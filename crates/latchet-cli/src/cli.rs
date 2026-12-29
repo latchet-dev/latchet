@@ -23,8 +23,9 @@ use crate::daemon;
 use crate::daemon::protocol::{self, Method};
 use crate::daemon::view::{
     AccessRequestItemView, AccessRequestSubmitView, AccessRequestsView, ControlView,
-    DoctorSnapshot, EventView, EventsView, ExposeView, ForwardView, LocalProxyView, NetworkView,
-    PeerView, PingView, ProxyView, RouteView, ServiceView, ServicesView, StatusView,
+    DoctorSnapshot, EventView, EventsView, ExitNodeListView, ExposeView, ForwardView,
+    LocalProxyView, NetworkView, PeerView, PingView, ProxyView, RouteView, ServiceView,
+    ServicesView, StatusView,
 };
 use crate::doctor::{self, DiagnosticReport, Inputs, TokenState, Verdict};
 use crate::login::{login_command, LoginOptions};
@@ -201,19 +202,32 @@ pub struct UpArgs {
     )]
     pub local_proxy: Option<std::net::SocketAddr>,
     /// Send this machine's traffic through an exit node, and keep doing so at
-    /// the next start (Linux and macOS, needs TUN mode).
+    /// the next start (Linux, macOS and Windows, needs TUN mode).
     ///
-    /// Same as latchet set exit-node on. Takes effect while an approved route
-    /// through a router offers 0.0.0.0/0 to this node. Only traffic that no
-    /// more specific route of this machine claims goes there: the local
-    /// network, other VPNs and the daemon's own connections keep their path.
-    /// Exit routes carry IPv4. On Linux, other IPv6 traffic is blocked while
-    /// the exit node is on if the kernel supports IPv6 policy routing; on
-    /// macOS, IPv6 is not covered. Everything is removed when the route goes
-    /// away or the daemon stops. On Linux, change the daemon's socket mark
-    /// with --bypass-mark.
-    #[arg(long, help_heading = "Access and networking")]
-    pub exit_node: bool,
+    /// Pass `--exit-node` (or `--exit-node=auto`) to pick an approved exit
+    /// router automatically, or `--exit-node=<peer>` to pin a specific exit
+    /// router by name or 64-character hex node key. Same as `latchet set
+    /// exit-node on` or `latchet set exit-node <peer>`. Takes effect while an
+    /// approved route through a router offers 0.0.0.0/0 to this node. Only
+    /// traffic that no more specific route of this machine claims goes there:
+    /// the local network, other VPNs and the daemon's own connections keep
+    /// their path. Exit routes carry IPv4. On Linux, other IPv6 traffic is
+    /// blocked while the exit node is on if the kernel supports IPv6 policy
+    /// routing; on Windows, public IPv6 is rejected through the TUN adapter
+    /// while IPv6 is active on it; on macOS, IPv6 is not covered. In automatic mode, exit routing
+    /// is removed when no approved exit route remains. When a specific exit
+    /// router is chosen, exit routing stays in place if that router goes
+    /// offline or loses its exit route, blocking public IPv4 traffic (and
+    /// public IPv6 on Linux with IPv6 policy routing) until it returns or you
+    /// switch or turn off exit-node. Everything is removed when the daemon
+    /// stops. On Linux, change the daemon's socket mark with --bypass-mark.
+    #[arg(
+        long,
+        num_args = 0..=1,
+        value_name = "PEER",
+        help_heading = "Access and networking"
+    )]
+    pub exit_node: Option<Option<String>>,
 
     /// Serve the public ingress entries the network map assigns to this node.
     #[arg(long, help_heading = "Routing and relay")]
@@ -488,6 +502,14 @@ pub enum Command {
         #[command(flatten)]
         network: NetworkArg,
     },
+    /// Inspect approved exit nodes (0.0.0.0/0 routers) available to this node.
+    #[command(name = "exit-node")]
+    ExitNode {
+        #[command(subcommand)]
+        action: Option<ExitNodeCommand>,
+        #[command(flatten)]
+        network: NetworkArg,
+    },
     /// Read-only policy diagnostics from this node's network map.
     Policy {
         #[command(subcommand)]
@@ -500,7 +522,7 @@ pub enum Command {
     /// stops. Pass --tun, --gateway or --local-proxy when starting it.
     ///
     /// exit-node sends this machine's traffic through the router of an approved
-    /// route to 0.0.0.0/0. It needs TUN mode and works on Linux and macOS.
+    /// route to 0.0.0.0/0. It needs TUN mode and works on Linux, macOS and Windows.
     ///
     /// router, exit-node and relay switch at once; the others start the node
     /// again inside the daemon, which takes a few seconds and keeps its
@@ -512,8 +534,8 @@ pub enum Command {
         /// router, tun, exit-node, gateway, local-proxy or relay.
         #[arg(value_name = "SETTING", value_parser = crate::daemon::settings::NAMES.to_vec())]
         name: String,
-        /// on or off; local-proxy also takes a loopback ADDRESS:PORT.
-        #[arg(value_name = "on|off")]
+        /// on or off; exit-node also takes auto, a peer name, or a node key; local-proxy also takes a loopback ADDRESS:PORT.
+        #[arg(value_name = "VALUE")]
         value: String,
         /// For exit-node: the network whose exit node is used, by id or
         /// suffix, when the device is in several. Without it, the one joined
@@ -836,6 +858,14 @@ pub enum ForwardAction {
     },
 }
 
+/// Subcommands for `latchet exit-node`.
+#[derive(Debug, Subcommand)]
+pub enum ExitNodeCommand {
+    /// List approved 0.0.0.0/0 exit routers with online state, active status, path, and RTT.
+    #[command(visible_alias = "ls")]
+    List,
+}
+
 /// The read-only policy diagnostic subcommands.
 #[derive(Debug, Subcommand)]
 pub enum PolicyCommand {
@@ -1017,6 +1047,7 @@ const SUBCOMMAND_GROUPS: &[(&str, &[&str])] = &[
             "forward",
             "nc",
             "routes",
+            "exit-node",
             "proxy",
             "local-proxy",
             "set",
@@ -1312,6 +1343,7 @@ fn can_retry_with_sudo(cli: &Cli) -> bool {
         | Command::Peers { .. }
         | Command::Services { .. }
         | Command::Routes { .. }
+        | Command::ExitNode { .. }
         | Command::Events { .. }
         | Command::Admin {
             command: AdminCommand::Stats,
@@ -1574,8 +1606,11 @@ pub(crate) fn check_up_args(args: &UpArgs) -> Result<(), ErrorObject> {
         ..
     } = args;
     let (tun, tun_userspace) = (*tun, *tun_userspace);
-    if *exit_node {
-        crate::daemon::settings::exit_node_supported()?;
+    if let Some(opt) = exit_node.as_ref() {
+        let parsed = crate::daemon::settings::ExitNodeStart::parse_flag(opt.as_deref())?;
+        if parsed.is_enabled() {
+            crate::daemon::settings::exit_node_supported()?;
+        }
     }
     let dns_listen = *dns_listen;
     if (dns.is_some() || dns_listen.is_some()) && !tun {
@@ -1775,6 +1810,10 @@ pub(crate) async fn start_up(
         status_configmap,
         status_configmap_namespace,
     } = args;
+    let exit_node = exit_node
+        .as_ref()
+        .map(|opt| crate::daemon::settings::ExitNodeStart::parse_flag(opt.as_deref()))
+        .transpose()?;
     let router_env = std::env::var("LATCHET_ROUTER").ok();
     let mut static_config =
         crate::config::parse_static_config(&expose, &forward, router, router_env.as_deref())?;
@@ -1946,7 +1985,7 @@ async fn run(cli: Cli) -> Result<ExitCode, ErrorObject> {
         if !explicit_state_dir && !args.ephemeral {
             refuse_if_other_standard_daemon_running(&state_dir)?;
         }
-        return start_up(args, state_dir, join, json).await;
+        return Box::pin(start_up(args, state_dir, join, json)).await;
     }
     let state_dir = match &cli.command {
         Command::Login { args, .. } if args.ephemeral => {
@@ -1979,7 +2018,7 @@ async fn run(cli: Cli) -> Result<ExitCode, ErrorObject> {
                 kind: kind.as_deref(),
                 network: network.as_deref(),
             };
-            login_command(&server, options, args, state_dir, join, json).await
+            Box::pin(login_command(&server, options, args, state_dir, join, json)).await
         }
         Command::Status {
             live,
@@ -2357,6 +2396,18 @@ async fn run(cli: Cli) -> Result<ExitCode, ErrorObject> {
             }
             Ok(ExitCode::SUCCESS)
         }
+        Command::ExitNode { action, network } => match action.unwrap_or(ExitNodeCommand::List) {
+            ExitNodeCommand::List => {
+                let list: ExitNodeListView = protocol::call_typed_once(
+                    &state_dir,
+                    Method::ExitNodes,
+                    for_network(json!({}), network.network.as_deref()),
+                )
+                .await?;
+                print_exit_nodes(json, &list);
+                Ok(ExitCode::SUCCESS)
+            }
+        },
         Command::Set {
             name,
             value,
@@ -2753,13 +2804,13 @@ async fn run(cli: Cli) -> Result<ExitCode, ErrorObject> {
         }
         Command::Doctor { connect, report } => {
             let targets = parse_connects(&connect)?;
-            let ok = doctor(
+            let ok = Box::pin(doctor(
                 &state_dir,
                 join.as_deref(),
                 json,
                 targets,
                 report.as_deref(),
-            )
+            ))
             .await?;
             Ok(if ok {
                 ExitCode::SUCCESS
@@ -3264,7 +3315,7 @@ fn has_foreground_up_overrides(args: &UpArgs, join: Option<&str>) -> bool {
         || args.tun
         || args.dns.is_some()
         || args.local_proxy.is_some()
-        || args.exit_node
+        || args.exit_node.is_some()
         || args.gateway
         || args.router
         || args.router_cidrs.is_some()
@@ -3934,7 +3985,7 @@ async fn doctor(
         DOCTOR_SLOW_NOTICE_DELAY,
         || eprintln!("Still checking. This can take up to a minute."),
         async {
-            let mut outcome = collect_doctor(state_dir, join, targets).await?;
+            let mut outcome = Box::pin(collect_doctor(state_dir, join, targets)).await?;
             append_network_checks(state_dir, &mut outcome).await;
             append_proxy_checks(state_dir, &mut outcome).await;
             Ok::<_, ErrorObject>(outcome)
@@ -4078,7 +4129,7 @@ async fn collect_doctor(
                 TokenState::Missing
             };
             let prober = doctor::DaemonProber::new(state_dir);
-            let report = doctor::report(
+            let report = Box::pin(doctor::report(
                 Inputs {
                     mode: String::from("daemon"),
                     snapshot: snapshot.clone(),
@@ -4086,7 +4137,7 @@ async fn collect_doctor(
                     targets,
                 },
                 &prober,
-            )
+            ))
             .await;
             return Ok(DoctorOutcome {
                 report,
@@ -4123,7 +4174,33 @@ async fn collect_doctor(
             }
         }
     }
-    standalone_doctor(state_dir, join, targets).await
+    Box::pin(standalone_doctor(state_dir, join, targets)).await
+}
+
+async fn standalone_failure_outcome(
+    state_dir: &Path,
+    error: &ErrorObject,
+    token: TokenState,
+    targets: Vec<doctor::ConnectTarget>,
+    temporary_node: bool,
+) -> DoctorOutcome {
+    let snapshot = failure_snapshot(state_dir, error);
+    let report = Box::pin(doctor::report(
+        Inputs {
+            mode: String::from("standalone"),
+            snapshot: snapshot.clone(),
+            token,
+            targets,
+        },
+        &NoProber,
+    ))
+    .await
+    .with_standalone_context(temporary_node);
+    DoctorOutcome {
+        report,
+        snapshot,
+        events: Vec::new(),
+    }
 }
 
 async fn standalone_doctor(
@@ -4135,27 +4212,12 @@ async fn standalone_doctor(
     let saved = match state::load(&directory) {
         Ok(saved) => saved,
         Err(error) => {
-            let snapshot = failure_snapshot(state_dir, &error);
-            let report = doctor::report(
-                Inputs {
-                    mode: String::from("standalone"),
-                    snapshot: snapshot.clone(),
-                    token: if join.is_some() {
-                        TokenState::Unverified
-                    } else {
-                        TokenState::Missing
-                    },
-                    targets,
-                },
-                &NoProber,
-            )
-            .await
-            .with_standalone_context(false);
-            return Ok(DoctorOutcome {
-                report,
-                snapshot,
-                events: Vec::new(),
-            });
+            let token = if join.is_some() {
+                TokenState::Unverified
+            } else {
+                TokenState::Missing
+            };
+            return Ok(standalone_failure_outcome(state_dir, &error, token, targets, false).await);
         }
     };
     let temporary_node = saved.is_none();
@@ -4172,48 +4234,31 @@ async fn standalone_doctor(
                 match latchet_core::discovery::resolve(&key, proxy.as_ref()).await {
                     Ok(token) => Some(token),
                     Err(error) => {
-                        let snapshot = failure_snapshot(state_dir, &error);
-                        let report = doctor::report(
-                            Inputs {
-                                mode: String::from("standalone"),
-                                snapshot: snapshot.clone(),
-                                token: TokenState::Rejected {
-                                    code: error.code.as_str().to_owned(),
-                                    message: error.message.clone(),
-                                },
-                                targets,
-                            },
-                            &NoProber,
+                        let token = TokenState::Rejected {
+                            code: error.code.as_str().to_owned(),
+                            message: error.message.clone(),
+                        };
+                        return Ok(standalone_failure_outcome(
+                            state_dir,
+                            &error,
+                            token,
+                            targets,
+                            temporary_node,
                         )
-                        .await
-                        .with_standalone_context(temporary_node);
-                        return Ok(DoctorOutcome {
-                            report,
-                            snapshot,
-                            events: Vec::new(),
-                        });
+                        .await);
                     }
                 }
             }
             Err(_) => {
                 let error = ErrorObject::from_code(ErrorCode::InvalidJoinToken);
-                let snapshot = failure_snapshot(state_dir, &error);
-                let report = doctor::report(
-                    Inputs {
-                        mode: String::from("standalone"),
-                        snapshot: snapshot.clone(),
-                        token: TokenState::Invalid,
-                        targets,
-                    },
-                    &NoProber,
+                return Ok(standalone_failure_outcome(
+                    state_dir,
+                    &error,
+                    TokenState::Invalid,
+                    targets,
+                    temporary_node,
                 )
-                .await
-                .with_standalone_context(temporary_node);
-                return Ok(DoctorOutcome {
-                    report,
-                    snapshot,
-                    events: Vec::new(),
-                });
+                .await);
             }
         },
         None => None,
@@ -4235,26 +4280,15 @@ async fn standalone_doctor(
         (None, None) => None,
     };
     let Some(endpoint) = endpoint else {
-        let snapshot = failure_snapshot(
+        let error = ErrorObject::from_code(ErrorCode::JoinSecretRequired);
+        return Ok(standalone_failure_outcome(
             state_dir,
-            &ErrorObject::from_code(ErrorCode::JoinSecretRequired),
-        );
-        let report = doctor::report(
-            Inputs {
-                mode: String::from("standalone"),
-                snapshot: snapshot.clone(),
-                token: token_state,
-                targets,
-            },
-            &NoProber,
+            &error,
+            token_state,
+            targets,
+            temporary_node,
         )
-        .await
-        .with_standalone_context(temporary_node);
-        return Ok(DoctorOutcome {
-            report,
-            snapshot,
-            events: Vec::new(),
-        });
+        .await);
     };
     if !control_reachable(&endpoint).await {
         let error = ErrorObject::new(
@@ -4264,48 +4298,28 @@ async fn standalone_doctor(
         if token_state == TokenState::Valid {
             token_state = TokenState::Unverified;
         }
-        let snapshot = failure_snapshot(state_dir, &error);
-        let report = doctor::report(
-            Inputs {
-                mode: String::from("standalone"),
-                snapshot: snapshot.clone(),
-                token: token_state,
-                targets,
-            },
-            &NoProber,
+        return Ok(standalone_failure_outcome(
+            state_dir,
+            &error,
+            token_state,
+            targets,
+            temporary_node,
         )
-        .await
-        .with_standalone_context(temporary_node);
-        return Ok(DoctorOutcome {
-            report,
-            snapshot,
-            events: Vec::new(),
-        });
+        .await);
     }
     let location = if saved.is_some() {
         directory
     } else {
         let Some(token) = token.clone() else {
-            let snapshot = failure_snapshot(
+            let error = ErrorObject::from_code(ErrorCode::JoinSecretRequired);
+            return Ok(standalone_failure_outcome(
                 state_dir,
-                &ErrorObject::from_code(ErrorCode::JoinSecretRequired),
-            );
-            let report = doctor::report(
-                Inputs {
-                    mode: String::from("standalone"),
-                    snapshot: snapshot.clone(),
-                    token: TokenState::Missing,
-                    targets,
-                },
-                &NoProber,
+                &error,
+                TokenState::Missing,
+                targets,
+                temporary_node,
             )
-            .await
-            .with_standalone_context(temporary_node);
-            return Ok(DoctorOutcome {
-                report,
-                snapshot,
-                events: Vec::new(),
-            });
+            .await);
         };
         let _ = token;
         StateLocation::memory()
@@ -4316,28 +4330,23 @@ async fn standalone_doctor(
             config = config.with_token(token.clone());
         }
     }
-    let started = tokio::time::timeout(DOCTOR_NODE_TIMEOUT, Node::start(config)).await;
+    let started = Box::pin(tokio::time::timeout(
+        DOCTOR_NODE_TIMEOUT,
+        Node::start(config),
+    ))
+    .await;
     let node = match started {
         Ok(Ok(node)) => node,
         Ok(Err(error)) => {
             token_state = classify_start_failure(token_state, token.is_some(), &error);
-            let snapshot = failure_snapshot(state_dir, &error);
-            let report = doctor::report(
-                Inputs {
-                    mode: String::from("standalone"),
-                    snapshot: snapshot.clone(),
-                    token: token_state,
-                    targets,
-                },
-                &NoProber,
+            return Ok(standalone_failure_outcome(
+                state_dir,
+                &error,
+                token_state,
+                targets,
+                temporary_node,
             )
-            .await
-            .with_standalone_context(temporary_node);
-            return Ok(DoctorOutcome {
-                report,
-                snapshot,
-                events: Vec::new(),
-            });
+            .await);
         }
         Err(_) => {
             let error = ErrorObject::new(
@@ -4347,32 +4356,29 @@ async fn standalone_doctor(
                     DOCTOR_NODE_TIMEOUT.as_secs()
                 ),
             );
-            let snapshot = failure_snapshot(state_dir, &error);
-            let report = doctor::report(
-                Inputs {
-                    mode: String::from("standalone"),
-                    snapshot: snapshot.clone(),
-                    token: if token.is_some() {
-                        TokenState::Unverified
-                    } else {
-                        token_state.clone()
-                    },
-                    targets,
-                },
-                &NoProber,
+            let token_state = if token.is_some() {
+                TokenState::Unverified
+            } else {
+                token_state.clone()
+            };
+            return Ok(standalone_failure_outcome(
+                state_dir,
+                &error,
+                token_state,
+                targets,
+                temporary_node,
             )
-            .await
-            .with_standalone_context(temporary_node);
-            return Ok(DoctorOutcome {
-                report,
-                snapshot,
-                events: Vec::new(),
-            });
+            .await);
         }
     };
-    let (report, snapshot) =
-        doctor::node_report_with_snapshot(&node, "standalone", state_dir, token_state, targets)
-            .await;
+    let (report, snapshot) = Box::pin(doctor::node_report_with_snapshot(
+        &node,
+        "standalone",
+        state_dir,
+        token_state,
+        targets,
+    ))
+    .await;
     let report = report.with_standalone_context(temporary_node);
     let _ = node.shutdown().await;
     Ok(DoctorOutcome {
@@ -5036,10 +5042,23 @@ fn parse_target(text: &str) -> Result<(String, u16), ErrorObject> {
 fn settings_text(settings: &crate::daemon::settings::SettingsView) -> String {
     let on_off = |on: bool| if on { "on" } else { "off" };
     let local_proxy = settings.local_proxy.as_deref().unwrap_or("off");
+    let exit_node_owned;
+    let exit_node = match settings.exit_node_mode.as_deref() {
+        Some("pinned") => {
+            exit_node_owned = match settings.exit_node_peer.as_deref() {
+                Some(peer) => format!("pinned ({peer})"),
+                None => String::from("pinned"),
+            };
+            exit_node_owned.as_str()
+        }
+        Some("auto") => "auto",
+        Some("off") => "off",
+        _ => on_off(settings.exit_node),
+    };
     [
         ("router", on_off(settings.router)),
         ("tun", on_off(settings.tun)),
-        ("exit-node", on_off(settings.exit_node)),
+        ("exit-node", exit_node),
         ("gateway", on_off(settings.gateway)),
         ("local-proxy", local_proxy),
         ("relay", on_off(settings.relay)),
@@ -5583,25 +5602,37 @@ fn set_saved(
         name: name.to_owned(),
         value: value.to_owned(),
     })?;
-    if change == crate::daemon::settings::Change::ExitNode(true) {
-        crate::daemon::settings::exit_node_supported()?;
+    if let crate::daemon::settings::Change::ExitNode(ref arg) = change {
+        if arg.is_enabled() {
+            crate::daemon::settings::exit_node_supported()?;
+        }
+        let _ = arg.to_preference_offline()?;
     }
     let location = StateLocation::directory(state_dir.to_path_buf());
     crate::daemon::settle_former_network(state_dir)?;
-    let mut saved = change.applied_to(state::load_preferences(&location)?);
-    if let crate::daemon::settings::Change::ExitNode(on) = change {
+    let mut saved = change
+        .clone()
+        .applied_to(state::load_preferences(&location)?);
+    if let crate::daemon::settings::Change::ExitNode(ref arg) = change {
+        let on = arg.is_enabled();
+        let arg_pref = arg.to_preference_offline()?;
         let mut list = latchet_tun::joined::Joined::load(state_dir)?;
         // The first network the device is in. When the one it joined first was
         // left, that is one of the list, which says so itself.
         let left = !state_dir.join(naming::STATE_FILE).exists();
         let through = list.networks.first().filter(|_| on && left).map(|n| n.id);
-        saved.exit_node &= through.is_none();
+        let through_peer = through.and_then(|_| arg_pref.pinned());
+        if through.is_some() {
+            saved.exit_node = false;
+            saved.exit_node_peer = None;
+        }
         // In the order in which a crash in between never leaves none on.
         if through.is_none() {
             state::save_preferences(&location, &saved)?;
         }
-        if list.exit != through {
+        if list.exit != through || list.exit_peer != through_peer {
             list.exit = through;
+            list.exit_peer = through_peer;
             list.save(state_dir)?;
         }
     }
@@ -5617,10 +5648,30 @@ fn set_saved(
             pending_restore = Some(manual_command);
         }
     }
+    let joined = latchet_tun::joined::Joined::load(state_dir)?;
+    let further_exit = joined.exit_on();
+    let pref = if further_exit && !saved.exit_node {
+        match joined.exit_peer {
+            Some(key) => state::ExitNodePreference::Pinned(key),
+            None => state::ExitNodePreference::Auto,
+        }
+    } else {
+        saved.exit_node_preference()
+    };
+    let (exit_node_mode, exit_node_peer) = match pref {
+        state::ExitNodePreference::Off => (Some(String::from("off")), None),
+        state::ExitNodePreference::Auto => (Some(String::from("auto")), None),
+        state::ExitNodePreference::Pinned(key) => {
+            (Some(String::from("pinned")), Some(key.to_hex()))
+        }
+    };
+    let exit_node = pref.is_enabled();
     let settings = crate::daemon::settings::SettingsView {
         router: saved.router,
         tun: saved.tun,
-        exit_node: saved.exit_node || latchet_tun::joined::Joined::load(state_dir)?.exit_on(),
+        exit_node,
+        exit_node_mode,
+        exit_node_peer,
         gateway: saved.gateway,
         local_proxy: saved.local_proxy.map(|addr| addr.to_string()),
         relay: saved.relay_enabled(),
@@ -6594,6 +6645,75 @@ fn print_forward(json: bool, added: &Added<ForwardView>) {
             added.where_text()
         ),
     }
+}
+
+fn format_exit_nodes_text(list: &ExitNodeListView) -> String {
+    if list.exit_nodes.is_empty() {
+        return String::from("no approved exit nodes available to this node");
+    }
+    let name_width = list
+        .exit_nodes
+        .iter()
+        .map(|router| router.name.len())
+        .max()
+        .unwrap_or(4)
+        .max(4);
+    let mut out = String::new();
+    let selection = match (list.mode.as_str(), list.pinned.as_deref()) {
+        ("pinned", Some(target)) => {
+            let label = list
+                .exit_nodes
+                .iter()
+                .find(|router| router.pinned)
+                .map(|router| router.name.as_str())
+                .unwrap_or(target);
+            format!("pinned ({label})")
+        }
+        (mode, _) => mode.to_owned(),
+    };
+    out.push_str(&format!("selection {selection}\n"));
+    out.push_str(&format!(
+        "{:<name_width$}  {:<8}  {:<8}  {:<12}  {:>6}  KEY",
+        "NAME", "ONLINE", "ACTIVE", "PATH", "RTT"
+    ));
+    for router in &list.exit_nodes {
+        let online = if router.paused {
+            "paused"
+        } else if !router.router_enabled {
+            "off"
+        } else if router.online {
+            "yes"
+        } else {
+            "no"
+        };
+        let active = if router.active && router.pinned {
+            "yes*"
+        } else if router.active {
+            "yes"
+        } else if router.pinned {
+            "pinned"
+        } else {
+            "no"
+        };
+        let path = router.path.as_deref().unwrap_or("-");
+        let rtt = router
+            .rtt_ms
+            .map(|ms| format!("{ms}ms"))
+            .unwrap_or_else(|| String::from("-"));
+        out.push_str(&format!(
+            "\n{:<name_width$}  {:<8}  {:<8}  {:<12}  {:>6}  {}",
+            router.name, online, active, path, rtt, router.key
+        ));
+    }
+    out
+}
+
+fn print_exit_nodes(json: bool, list: &ExitNodeListView) {
+    if json {
+        print_json(list);
+        return;
+    }
+    println!("{}", format_exit_nodes_text(list));
 }
 
 fn print_routes(routes: &[RouteView]) {
@@ -8834,7 +8954,7 @@ mod tests {
             }
         }
         assert_eq!(registered, grouped, "SUBCOMMAND_GROUPS must match Command");
-        assert_eq!(registered.len(), 26);
+        assert_eq!(registered.len(), 27);
 
         // Subcommand --help still renders normal clap help, with `--join` visible on `up` and `doctor`
         // and hidden on unrelated subcommands.
@@ -10419,6 +10539,166 @@ mod tests {
         assert!(cleared_ctrl_err
             .message
             .contains("running and still connecting"));
+    }
+
+    #[test]
+    fn exit_node_cli_flags_and_subcommands_parse() {
+        let parse = |argv: &[&str]| -> Cli {
+            let matches = cli_command()
+                .try_get_matches_from(argv)
+                .unwrap_or_else(|err| panic!("{argv:?} failed: {err}"));
+            Cli::from_arg_matches(&matches).expect("from_arg_matches")
+        };
+
+        // Bare --exit-node parses as Some(None) (keep any saved choice) on both `up` and `login`.
+        for sub in ["up", "login"] {
+            let cli = parse(&["latchet", sub, "--tun", "--exit-node"]);
+            let args = match cli.command {
+                Command::Up { args } | Command::Login { args, .. } => args,
+                other => panic!("unexpected command: {other:?}"),
+            };
+            assert!(args.tun);
+            assert_eq!(args.exit_node, Some(None));
+
+            let cli = parse(&["latchet", sub, "--exit-node", "--tun"]);
+            let args = match cli.command {
+                Command::Up { args } | Command::Login { args, .. } => args,
+                other => panic!("unexpected command: {other:?}"),
+            };
+            assert!(args.tun);
+            assert_eq!(args.exit_node, Some(None));
+
+            let cli = parse(&["latchet", sub, "--tun", "--exit-node=auto"]);
+            let args = match cli.command {
+                Command::Up { args } | Command::Login { args, .. } => args,
+                other => panic!("unexpected command: {other:?}"),
+            };
+            assert_eq!(
+                args.exit_node.as_ref().and_then(|v| v.as_deref()),
+                Some("auto")
+            );
+
+            let cli = parse(&["latchet", sub, "--tun", "--exit-node=eu-gw"]);
+            let args = match cli.command {
+                Command::Up { args } | Command::Login { args, .. } => args,
+                other => panic!("unexpected command: {other:?}"),
+            };
+            assert_eq!(
+                args.exit_node.as_ref().and_then(|v| v.as_deref()),
+                Some("eu-gw")
+            );
+
+            let cli = parse(&["latchet", sub, "--tun", "--exit-node", "us-gw"]);
+            let args = match cli.command {
+                Command::Up { args } | Command::Login { args, .. } => args,
+                other => panic!("unexpected command: {other:?}"),
+            };
+            assert_eq!(
+                args.exit_node.as_ref().and_then(|v| v.as_deref()),
+                Some("us-gw")
+            );
+        }
+
+        // `latchet exit-node list`, `ls`, bare `exit-node`, `--json`, and `--network`.
+        for argv in [
+            &["latchet", "exit-node", "list"][..],
+            &["latchet", "exit-node", "ls"][..],
+            &["latchet", "exit-node"][..],
+            &["latchet", "exit-node", "list", "--json"][..],
+            &["latchet", "exit-node", "list", "--network", "beta-owl"][..],
+            &["latchet", "exit-node", "--network", "beta-owl", "list"][..],
+        ] {
+            let cli = parse(argv);
+            assert!(matches!(cli.command, Command::ExitNode { .. }));
+        }
+
+        // `latchet set exit-node` accepts off/on/auto/peer, optionally with `--network`.
+        for val in ["off", "on", "auto", "eu-gw"] {
+            let cli = parse(&["latchet", "set", "exit-node", val]);
+            match cli.command {
+                Command::Set { name, value, .. } => {
+                    assert_eq!(name, "exit-node");
+                    assert_eq!(value, val);
+                }
+                other => panic!("unexpected command: {other:?}"),
+            }
+            let cli = parse(&["latchet", "set", "exit-node", val, "--network", "beta-owl"]);
+            match cli.command {
+                Command::Set {
+                    name,
+                    value,
+                    network,
+                } => {
+                    assert_eq!(name, "exit-node");
+                    assert_eq!(value, val);
+                    assert_eq!(network.as_deref(), Some("beta-owl"));
+                }
+                other => panic!("unexpected command: {other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn exit_node_list_and_settings_text_render_selection_modes() {
+        let empty = ExitNodeListView {
+            mode: String::from("off"),
+            pinned: None,
+            exit_nodes: Vec::new(),
+        };
+        assert_eq!(
+            format_exit_nodes_text(&empty),
+            "no approved exit nodes available to this node"
+        );
+
+        let populated = ExitNodeListView {
+            mode: String::from("pinned"),
+            pinned: Some("11".repeat(32)),
+            exit_nodes: vec![
+                crate::daemon::view::ExitRouterView {
+                    name: String::from("eu-gw"),
+                    key: "11".repeat(32),
+                    online: true,
+                    paused: false,
+                    router_enabled: true,
+                    active: true,
+                    pinned: true,
+                    path: Some(String::from("direct")),
+                    rtt_ms: Some(14),
+                },
+                crate::daemon::view::ExitRouterView {
+                    name: String::from("us-gw"),
+                    key: "22".repeat(32),
+                    online: false,
+                    paused: false,
+                    router_enabled: true,
+                    active: false,
+                    pinned: false,
+                    path: None,
+                    rtt_ms: None,
+                },
+            ],
+        };
+        let rendered = format_exit_nodes_text(&populated);
+        assert!(rendered.contains("selection pinned (eu-gw)"), "{rendered}");
+        assert!(rendered.contains("eu-gw"), "{rendered}");
+        assert!(rendered.contains("yes*"), "{rendered}");
+        assert!(rendered.contains("14ms"), "{rendered}");
+        assert!(rendered.contains("us-gw"), "{rendered}");
+
+        let pinned_settings = crate::daemon::settings::SettingsView {
+            exit_node: true,
+            exit_node_mode: Some(String::from("pinned")),
+            exit_node_peer: Some(String::from("eu-gw")),
+            ..Default::default()
+        };
+        assert!(settings_text(&pinned_settings).contains("exit-node pinned (eu-gw)"));
+
+        let auto_settings = crate::daemon::settings::SettingsView {
+            exit_node: true,
+            exit_node_mode: Some(String::from("auto")),
+            ..Default::default()
+        };
+        assert!(settings_text(&auto_settings).contains("exit-node auto"));
     }
 
     #[test]

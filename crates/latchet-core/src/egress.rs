@@ -6,8 +6,9 @@
 //! daemon reach the control server, relays and peers on the real network, or the
 //! tunnel would carry itself. The operator routes by a socket mark, so every
 //! socket the node opens for the outside world is marked here, in one place.
-//! macOS has no marks: there the sockets of the control connection, the paths
-//! and the relays are bound to the interface of the default route instead, see [set_transport_interface].
+//! macOS and Windows have no marks: there the sockets of the control connection,
+//! the paths and the relays are bound to the interface of the default route
+//! instead, see [set_transport_interface].
 //! Even without a mark, TCP connections use Happy Eyeballs v2 so a blackholed
 //! address family does not starve the other.
 
@@ -127,11 +128,18 @@ static PATH_SOCKETS: Mutex<Vec<Weak<UdpSocket>>> = Mutex::new(Vec::new());
 pub fn set_transport_interface(name: Option<&str>) -> io::Result<()> {
     let index = match name {
         None => 0,
-        Some(name) => if_addrs::get_if_addrs()?
-            .into_iter()
-            .find(|interface| interface.name == name)
-            .and_then(|interface| interface.index)
-            .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "no such interface"))?,
+        Some(name) => {
+            let all = if_addrs::get_if_addrs()?;
+            all.iter()
+                .find(|interface| interface.name == name)
+                .and_then(|interface| interface.index)
+                .or_else(|| {
+                    let parsed: u32 = name.parse().ok()?;
+                    (parsed != 0 && all.iter().any(|interface| interface.index == Some(parsed)))
+                        .then_some(parsed)
+                })
+                .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "no such interface"))?
+        }
     };
     let mut sockets = PATH_SOCKETS
         .lock()

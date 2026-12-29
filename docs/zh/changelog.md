@@ -1,4 +1,4 @@
-<!-- source-sha256: cce28d92d99b2aec6154b29d0db5e01fd9d9964ee04efb5736e9a1762e0c2850 -->
+<!-- source-sha256: deec8d2057980483a1b1fb70905c13a0693975a90b2adf5b3b25395535a94272 -->
 # 更新记录
 
 每个版本对使用者有什么变化，新版本在前。升级可能改变哪些接口，见[哪些接口是稳定的](stability.md)。
@@ -7,7 +7,7 @@
 
 ### 新增
 
-- 交互式终端下，`latchet status`、`peers`、`services`、`doctor`、`cross-org inspect` 和错误提示会按语义着色与加粗，并遵循 `NO_COLOR`、`CLICOLOR`、`CLICOLOR_FORCE` 和 `TERM=dumb`。
+- `latchet status`、`peers`、`doctor` 等命令在终端里用颜色区分内容。设置 `NO_COLOR=1` 可以关掉。
 - `latchet policy draft-check --offline` 支持在没有运行守护进程时本地校验策略草案，可选 `--nodes <file>` 提供节点样例以运行自测。
 - 一台设备可以同时加入多个网络：再运行一次 `latchet login` 就会加入另一个。见 [Several networks](reference/cli.md#several-networks)。
 - `latchet completion bash|zsh|fish|powershell` 输出对应 shell 的补全脚本。
@@ -21,6 +21,10 @@
 - SDK：Python 和 Node.js 现可作为子网路由节点运行，并在运行中切换路由角色（`set_router` / `setRouter`）。
 - SDK：节点可以撤销它为子节点生成的加入密钥。服务端也要是同一版本。
 - Packet 模式：支持节点之间的 IPv6，可以选择出口节点，一个接口可以承载多个网络。
+- `latchet exit-node list` 列出可用的出口节点，`latchet set exit-node <名字>` 固定使用其中一个。它离线时，互联网流量会被拦住，不会直接出去。
+- Windows 设备也可以使用出口节点。开着时，发往互联网的 IPv6 流量会被拦住。
+- `latchet nc <节点> <端口>` 把标准输入输出接到某个节点的端口，例如用作 SSH 的 `ProxyCommand`。
+- 运行 `latchet down` 之后，`latchet up` 会重新启动已安装的服务。
 - 用 Homebrew 或 WinGet 安装的，运行 `latchet update` 会给出对应包管理器的命令。
 
 ### 变化

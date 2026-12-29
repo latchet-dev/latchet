@@ -42,17 +42,35 @@
 //! so they could choose what leaves outside the exit node. The scoped halves
 //! outlive a crash of the daemon (the others go with the device), so they are
 //! recorded in a file and the next start removes what the record lists.
+//!
+//! Windows works the same way with `netsh` active routes (`store=active`):
+//! `0.0.0.0/1` and `128.0.0.0/1` (plus `::/1` and `8000::/1` while IPv6 is
+//! active on the Wintun adapter) go onto the TUN adapter, and the daemon's own
+//! sockets are bound to the physical default interface via `IP_UNICAST_IF` and
+//! `IPV6_UNICAST_IF`. Windows routes a bound socket through that interface's
+//! own default route without needing scoped half routes or host bypass routes,
+//! and active routes on the Wintun adapter disappear automatically if the
+//! daemon crashes.
 
+use std::collections::HashMap;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
+use latchet_core::node::Node;
+use latchet_core::state::{load_preferences, save_preferences, ExitNodePreference, StateLocation};
+use latchet_proto::identity::NodeId;
+use latchet_proto::netmap::Netmap;
+pub use latchet_proto::routes::{decide_outside_route, is_default_route, FlowKind, OutsideRoute};
 use tokio::sync::watch;
 use tracing::{info, warn};
 
-use crate::sys::host_net::{parse_netstat_routes, BsdRoute};
-use crate::tun::{CommandOutput, CommandRunner, RouteTool};
+use crate::sys::host_net::{
+    parse_netsh_interface_metrics, parse_netsh_routes, parse_netsh_routes6, parse_netstat_routes,
+    BsdRoute, NetshRoute, NetshRoute6,
+};
+use crate::tun::{CommandOutput, CommandRunner, RouteTool, ROUTE_METRIC};
 use latchet_tun::networks::{Networks, View};
 use latchet_tun::{LocalBlock, Resets};
 
@@ -74,6 +92,9 @@ pub const BYPASS_RECORD: &str = "/var/run/latchet-exit-routes";
 const MAX_RECORD: usize = 66;
 /// The two halves of the address space that together replace the default route.
 const HALVES: [&str; 2] = ["0.0.0.0/1", "128.0.0.0/1"];
+/// The two halves of the IPv6 address space installed on Windows when IPv6 is
+/// active on the TUN adapter, so public IPv6 is rejected instead of leaking.
+const HALVES6: [&str; 2] = ["::/1", "8000::/1"];
 /// How often a bridge looks at the exit routing between network maps.
 const CHECK_PERIOD: Duration = Duration::from_secs(10);
 /// How long a switch waits for the bridge to act on it.
@@ -92,12 +113,72 @@ const SAMPLES: [Ipv4Addr; 8] = [
     Ipv4Addr::new(200, 255, 0, 1),
 ];
 
+/// Sentinel `NodeId` published on `pinned_watch` while a startup
+/// `--exit-node=<name>` has not yet resolved to an approved exit router.
+/// No real Ed25519 peer key is all zeroes, so `decide_outside_route` fails closed.
+pub const UNRESOLVED_PINNED_SENTINEL: NodeId = NodeId::from_bytes([0u8; 32]);
+
+/// How this machine selects an exit router for default-route (`0.0.0.0/0`) traffic.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub enum ExitMode {
+    /// Do not send default-route traffic through an exit router.
+    #[default]
+    Off,
+    /// Automatically pick an approved exit router from the network map.
+    Auto,
+    /// Route default-route traffic only through this router (fail closed).
+    Pinned(NodeId),
+    /// Startup `--exit-node=<name>` waiting for the network map to resolve it.
+    PinnedName(String),
+}
+
+impl ExitMode {
+    /// True when exit-node routing is enabled (automatic or pinned).
+    pub fn is_enabled(&self) -> bool {
+        !matches!(self, Self::Off)
+    }
+
+    /// True when a specific exit router is pinned (resolved or awaiting resolution).
+    pub fn is_pinned(&self) -> bool {
+        matches!(self, Self::Pinned(_) | Self::PinnedName(_))
+    }
+
+    /// The resolved pinned router's node key, when one is pinned.
+    pub fn pinned_key(&self) -> Option<NodeId> {
+        match self {
+            Self::Pinned(key) => Some(*key),
+            Self::Off | Self::Auto | Self::PinnedName(_) => None,
+        }
+    }
+
+    /// Value published to TUN bridges via `watch::Receiver<Option<NodeId>>`.
+    pub fn watch_value(&self) -> Option<NodeId> {
+        match self {
+            Self::Off | Self::Auto => None,
+            Self::Pinned(key) => Some(*key),
+            Self::PinnedName(_) => Some(UNRESOLVED_PINNED_SENTINEL),
+        }
+    }
+
+    /// Mode label for JSON and status views: `"off"`, `"auto"`, or `"pinned"`.
+    pub fn label(&self) -> &'static str {
+        match self {
+            Self::Off => "off",
+            Self::Auto => "auto",
+            Self::Pinned(_) | Self::PinnedName(_) => "pinned",
+        }
+    }
+}
+
 /// Whether this machine wants its traffic to go through an exit node, shared
 /// by `latchet set`, `latchet status` and the bridge, which does the routing.
 #[derive(Debug)]
 pub struct ExitSwitch {
-    wanted: watch::Sender<bool>,
+    mode: watch::Sender<ExitMode>,
+    pinned: watch::Sender<Option<NodeId>>,
     outcome: watch::Sender<ExitOutcome>,
+    persist_dir: Option<PathBuf>,
+    node: Option<Node>,
 }
 
 /// What the bridge last did about the exit node.
@@ -113,25 +194,176 @@ pub struct ExitOutcome {
 
 impl ExitSwitch {
     /// A switch in the position the node starts with.
-    pub fn new(wanted: bool) -> Self {
+    pub fn new(mode: ExitMode) -> Self {
+        let pinned = mode.watch_value();
         Self {
-            wanted: watch::Sender::new(wanted),
+            mode: watch::Sender::new(mode),
+            pinned: watch::Sender::new(pinned),
             outcome: watch::Sender::default(),
+            persist_dir: None,
+            node: None,
         }
     }
 
-    /// The position of the switch.
+    /// A daemon switch that persists resolved startup peer names before
+    /// applying them and keeps `node`'s pinned exit synchronized for the proxy.
+    pub fn new_for_daemon(
+        mode: ExitMode,
+        persist_dir: Option<PathBuf>,
+        node: Option<Node>,
+    ) -> Self {
+        let pinned = mode.watch_value();
+        if let Some(ref node) = node {
+            node.set_pinned_exit(pinned);
+        }
+        Self {
+            mode: watch::Sender::new(mode),
+            pinned: watch::Sender::new(pinned),
+            outcome: watch::Sender::default(),
+            persist_dir,
+            node,
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn with_persist_dir(mode: ExitMode, persist_dir: PathBuf) -> Self {
+        let pinned = mode.watch_value();
+        Self {
+            mode: watch::Sender::new(mode),
+            pinned: watch::Sender::new(pinned),
+            outcome: watch::Sender::default(),
+            persist_dir: Some(persist_dir),
+            node: None,
+        }
+    }
+
+    /// Current exit mode.
+    pub fn mode(&self) -> ExitMode {
+        self.mode.borrow().clone()
+    }
+
+    /// True when exit-node routing is enabled (automatic or pinned).
     pub fn wanted(&self) -> bool {
-        *self.wanted.borrow()
+        self.mode.borrow().is_enabled()
+    }
+
+    /// Subscribes to the pinned exit router `NodeId` (`None` in `Off`/`Auto` mode).
+    ///
+    /// Both TUN bridges watch this receiver to route default-route traffic only
+    /// through the pinned router and close active default-route flows on change.
+    pub fn pinned_watch(&self) -> watch::Receiver<Option<NodeId>> {
+        self.pinned.subscribe()
     }
 
     /// Moves the switch and, with a running bridge, waits until it acted.
-    pub async fn set(&self, wanted: bool, bridge_runs: bool) {
-        self.wanted.send_replace(wanted);
+    pub async fn set(&self, mode: ExitMode, bridge_runs: bool) {
+        let wanted = mode.is_enabled();
+        let next_pinned = mode.watch_value();
+        if let Some(node) = &self.node {
+            node.set_pinned_exit(next_pinned);
+        }
+        self.mode.send_replace(mode);
+        self.pinned.send_if_modified(|current| {
+            if *current != next_pinned {
+                *current = next_pinned;
+                true
+            } else {
+                false
+            }
+        });
         if bridge_runs {
             let mut outcome = self.outcome.subscribe();
             let acted = outcome.wait_for(|outcome| outcome.wanted == wanted);
             let _ = tokio::time::timeout(SWITCH_WAIT, acted).await;
+        }
+    }
+
+    /// Resolves a startup `PinnedName(name)` against `map` once the netmap
+    /// arrives, persisting the resolved key before applying it.
+    pub fn resolve_pinned_name(&self, map: &Netmap) {
+        let name = match self.mode() {
+            ExitMode::PinnedName(name) => name,
+            _ => return,
+        };
+        if let Ok((key, _)) = resolve_exit_router(map, &name) {
+            if let Some(dir) = &self.persist_dir {
+                let location = StateLocation::directory(dir.clone());
+                let saved = load_preferences(&location).and_then(|mut prefs| {
+                    prefs.set_exit_node_preference(ExitNodePreference::Pinned(key));
+                    save_preferences(&location, &prefs)
+                });
+                if let Err(error) = saved {
+                    warn!(
+                        error = %error.message,
+                        peer = %name,
+                        "could not save resolved exit node choice; keeping fail-closed state"
+                    );
+                    return;
+                }
+            }
+            if let Some(node) = &self.node {
+                node.set_pinned_exit(Some(key));
+            }
+            self.mode.send_replace(ExitMode::Pinned(key));
+            self.pinned.send_if_modified(|current| {
+                if *current != Some(key) {
+                    *current = Some(key);
+                    true
+                } else {
+                    false
+                }
+            });
+        }
+    }
+
+    /// Resolves a startup `PinnedName(name)` against the exit network in `view`
+    /// once its netmap arrives.
+    pub fn resolve_pinned_name_in_view(&self, view: &View) {
+        let name = match self.mode() {
+            ExitMode::PinnedName(name) => name,
+            _ => return,
+        };
+        let exit_net = view.exit_network();
+        for (idx, map) in view.maps() {
+            if exit_net.is_none() || exit_net == Some(map.network.id) {
+                let Ok((key, _)) = resolve_exit_router(map, &name) else {
+                    continue;
+                };
+                if let Some(dir) = &self.persist_dir {
+                    let saved = latchet_tun::joined::Joined::load(dir).and_then(|mut list| {
+                        if list.exit == Some(map.network.id) {
+                            list.exit_peer = Some(key);
+                            list.save(dir)
+                        } else {
+                            let location = StateLocation::directory(dir.clone());
+                            let mut prefs = load_preferences(&location)?;
+                            prefs.set_exit_node_preference(ExitNodePreference::Pinned(key));
+                            save_preferences(&location, &prefs)
+                        }
+                    });
+                    if let Err(error) = saved {
+                        warn!(
+                            error = %error.message,
+                            peer = %name,
+                            "could not save resolved exit node choice; keeping fail-closed state"
+                        );
+                        return;
+                    }
+                }
+                if let Some(node) = view.node(idx).or_else(|| self.node.clone()) {
+                    node.set_pinned_exit(Some(key));
+                }
+                self.mode.send_replace(ExitMode::Pinned(key));
+                self.pinned.send_if_modified(|current| {
+                    if *current != Some(key) {
+                        *current = Some(key);
+                        true
+                    } else {
+                        false
+                    }
+                });
+                return;
+            }
         }
     }
 
@@ -143,7 +375,7 @@ impl ExitSwitch {
 
 /// Wakes a bridge when the switch moved or the exit routing is due for a look.
 pub struct ExitClock {
-    wanted: watch::Receiver<bool>,
+    mode: watch::Receiver<ExitMode>,
     every: tokio::time::Interval,
 }
 
@@ -151,7 +383,7 @@ impl ExitClock {
     /// Waits for the next wake-up. Cancelling it loses none.
     pub async fn due(&mut self) {
         tokio::select! {
-            Ok(()) = self.wanted.changed() => {}
+            Ok(()) = self.mode.changed() => {}
             _ = self.every.tick() => {}
         }
     }
@@ -172,6 +404,7 @@ impl ExitNode {
     pub fn new(
         switch: Arc<ExitSwitch>,
         device: &str,
+        ipv6: bool,
         runner: &dyn CommandRunner,
         networks: &Arc<Networks>,
         block: LocalBlock,
@@ -181,7 +414,7 @@ impl ExitNode {
         let networks = Arc::clone(networks);
         Self {
             switch,
-            rules: ExitRules::new(device, mark, runner),
+            rules: ExitRules::new(device, mark, ipv6, runner),
             end_connections: Box::new(move || {
                 let view = networks.view();
                 // IPv6 only goes to nodes, never through an exit node.
@@ -218,13 +451,18 @@ impl ExitNode {
         }
     }
 
+    /// Stops covering IPv6 on the device after IPv6 was withdrawn from it.
+    pub fn withdraw_ipv6(&mut self, runner: &dyn CommandRunner) {
+        self.rules.withdraw_ipv6(runner);
+    }
+
     /// The clock that says when to call [ExitNode::check].
     pub fn clock(&self) -> ExitClock {
         let start = tokio::time::Instant::now() + CHECK_PERIOD;
         let mut every = tokio::time::interval_at(start, CHECK_PERIOD);
         every.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         ExitClock {
-            wanted: self.switch.wanted.subscribe(),
+            mode: self.switch.mode.subscribe(),
             every,
         }
     }
@@ -238,12 +476,22 @@ impl ExitNode {
         reachable: impl Fn(&str) -> bool,
         runner: &dyn CommandRunner,
     ) {
-        let wanted = self.switch.wanted();
+        self.switch.resolve_pinned_name_in_view(view);
+        let mode = self.switch.mode();
+        let wanted = mode.is_enabled();
         let settled = wanted == self.switch.outcome().wanted;
-        let active = view.exit_offered() || held(view, &reachable);
+        let active = match mode {
+            ExitMode::Off => false,
+            ExitMode::Auto => view.exit_offered() || held(view, &reachable),
+            ExitMode::Pinned(_) | ExitMode::PinnedName(_) => {
+                view.exit_connected() || held(view, &reachable)
+            }
+        };
         let due = wanted
             && if active && self.rules.installed() {
-                self.rules.moved(runner).is_some() || self.rules.stale(runner)
+                self.rules.moved(runner).is_some()
+                    || self.rules.netsh_changed(runner).is_some()
+                    || self.rules.stale(runner)
             } else {
                 active != self.rules.installed()
             };
@@ -265,9 +513,21 @@ impl ExitNode {
         reachable: impl Fn(&str) -> bool,
         runner: &dyn CommandRunner,
     ) {
-        let wanted = self.switch.wanted();
+        self.switch.resolve_pinned_name_in_view(view);
+        let mode = self.switch.mode();
+        let wanted = mode.is_enabled();
         let held = held(view, &reachable);
-        let active = wanted && (view.exit_offered() || held);
+        // When a specific exit router is pinned and its network is connected,
+        // keep OS exit routing rules installed even if the router goes offline
+        // or loses route approval so default-route packets enter TUN and fail
+        // closed rather than leaking over the host default route. While its
+        // network is away, follow the same `held` conditions as automatic mode
+        // so the daemon (or a local outbound proxy) can still connect.
+        let active = match mode {
+            ExitMode::Off => false,
+            ExitMode::Auto => view.exit_offered() || held,
+            ExitMode::Pinned(_) | ExitMode::PinnedName(_) => view.exit_connected() || held,
+        };
         // Unmarked, the daemon's own packets would enter the tunnel they carry.
         let needs_mark = self.rules.tool == RouteTool::Ip;
         if active && needs_mark && latchet_core::egress::bypass_mark().is_none() {
@@ -354,7 +614,55 @@ pub fn taken_elsewhere(
     (others, all)
 }
 
-/// How the original default route leaves the machine.
+/// Resolves a peer name or 64-character hex node key against `map` and verifies
+/// that it is an approved `0.0.0.0/0` exit router for this node.
+pub fn resolve_exit_router(
+    map: &Netmap,
+    raw: &str,
+) -> Result<(NodeId, String), latchet_proto::errors::ErrorObject> {
+    use latchet_proto::errors::{ErrorCode, ErrorObject};
+
+    let suffix = map.network.suffix.as_str();
+    let stripped = raw
+        .trim_end_matches('.')
+        .strip_suffix(&format!(".{suffix}"))
+        .unwrap_or(raw);
+    let peer = if let Ok(key) = NodeId::from_hex(raw) {
+        map.peers.iter().find(|peer| peer.key == key)
+    } else {
+        map.peers
+            .iter()
+            .find(|peer| peer.name.as_str().eq_ignore_ascii_case(stripped))
+    };
+    let Some(peer) = peer else {
+        return Err(ErrorObject::new(
+            ErrorCode::NotFound,
+            format!("Peer {raw:?} was not found in this network."),
+        )
+        .with_hint("Run latchet exit-node list to see approved exit routers."));
+    };
+    let is_approved_exit = map
+        .self_node
+        .routes_out
+        .as_deref()
+        .unwrap_or_default()
+        .iter()
+        .filter(|route| is_default_route(route))
+        .any(|route| route.routers().any(|router| router == peer.key));
+    if !is_approved_exit {
+        return Err(ErrorObject::new(
+            ErrorCode::InvalidArgument,
+            format!(
+                "Peer {} does not have an approved 0.0.0.0/0 exit route for this node.",
+                peer.name
+            ),
+        )
+        .with_hint("Run latchet exit-node list to see approved exit routers."));
+    }
+    Ok((peer.key, peer.name.as_str().to_owned()))
+}
+
+/// How the original default route leaves the machine on macOS.
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum NextHop {
     Gateway(Ipv4Addr),
@@ -376,10 +684,13 @@ impl NextHop {
         }
     }
 
-    fn parse(kind: &str, value: &str) -> Option<Self> {
-        match kind {
-            "gateway" => value.parse().ok().map(NextHop::Gateway),
-            "interface" if valid_interface(value) => Some(NextHop::Interface(value.to_owned())),
+    fn parse(words: &mut std::str::SplitWhitespace<'_>) -> Option<Self> {
+        match words.next()? {
+            "gateway" => words.next()?.parse().ok().map(NextHop::Gateway),
+            "interface" => {
+                let name = words.next()?;
+                valid_interface(name).then(|| NextHop::Interface(name.to_owned()))
+            }
             _ => None,
         }
     }
@@ -389,13 +700,24 @@ fn valid_interface(name: &str) -> bool {
     !name.is_empty() && name.len() <= 15 && name.bytes().all(|byte| byte.is_ascii_alphanumeric())
 }
 
-/// The macOS half of the plan: what is installed right now.
+/// The macOS and Windows half of the plan: what is installed right now.
 #[derive(Debug, Default)]
 struct Split {
     record: PathBuf,
     next_hop: Option<NextHop>,
-    /// The interface of the default route, which the transport is bound to.
+    /// macOS: interface name of the default route; Windows: numeric interface
+    /// index (`Idx`) of the default route, which the transport is bound to.
     interface: String,
+}
+
+/// What changed in Windows' routing table while exit routing is installed.
+struct NetshChange {
+    /// New physical default interface index, when the default route moved.
+    interface: Option<u32>,
+    /// IPv4 half routes missing from the TUN device (e.g. removed externally).
+    missing_halves: Vec<&'static str>,
+    /// IPv6 half routes missing from the TUN device (e.g. removed externally).
+    missing_halves6: Vec<&'static str>,
 }
 
 type Bind = fn(Option<&str>) -> std::io::Result<()>;
@@ -411,9 +733,11 @@ pub struct ExitRules {
     sources: Vec<IpAddr>,
     /// Linux: the IPv6 addresses that have a [PREF_SOURCE] rule.
     sources6: Vec<IpAddr>,
-    /// Linux: whether the IPv6 exit rules are installed (false when the kernel
-    /// was booted with `ipv6.disable=1` or lacks IPv6 policy routing).
+    /// Linux/Windows: whether the IPv6 exit rules/routes are installed.
     ipv6_installed: bool,
+    /// Windows: whether IPv6 is active on the TUN adapter and should be covered
+    /// by `::/1` and `8000::/1` while exit routing is active.
+    ipv6_enabled: bool,
     split: Split,
     /// macOS: binds the transport to an interface, or unbinds it.
     bind: Bind,
@@ -427,7 +751,7 @@ impl ExitRules {
     ///
     /// `mark` is the daemon's socket mark (Linux only). What a previous run
     /// left behind after a crash is removed first, so it never piles up.
-    pub fn new(device: &str, mark: u32, runner: &dyn CommandRunner) -> Self {
+    pub fn new(device: &str, mark: u32, ipv6: bool, runner: &dyn CommandRunner) -> Self {
         Self::with_tool(
             crate::sys::tun::ROUTE_TOOL,
             device,
@@ -436,6 +760,7 @@ impl ExitRules {
             latchet_core::egress::set_transport_interface,
             runner,
         )
+        .with_ipv6(ipv6)
     }
 
     /// [ExitRules::new] with an explicit route tool, record file and binding.
@@ -455,6 +780,7 @@ impl ExitRules {
             sources: Vec::new(),
             sources6: Vec::new(),
             ipv6_installed: false,
+            ipv6_enabled: true,
             split: Split {
                 record,
                 ..Split::default()
@@ -473,10 +799,24 @@ impl ExitRules {
                 rules.remove_policy(runner);
             }
             RouteTool::Bsd => rules.remove_recorded(runner),
-            // The exit node setting is refused where there is no exit routing.
             RouteTool::Netsh => {}
         }
         rules
+    }
+
+    /// Sets whether IPv6 is active on the TUN device (used on Windows to decide
+    /// whether `::/1` and `8000::/1` are installed to capture public IPv6).
+    pub fn with_ipv6(mut self, enabled: bool) -> Self {
+        self.ipv6_enabled = enabled;
+        self
+    }
+
+    /// Removes IPv6 exit routes after IPv6 was withdrawn from the TUN device.
+    pub fn withdraw_ipv6(&mut self, runner: &dyn CommandRunner) {
+        self.ipv6_enabled = false;
+        if self.tool == RouteTool::Netsh && self.ipv6_installed {
+            self.remove_netsh_ipv6(runner);
+        }
     }
 
     /// The device of another daemon on this host whose exit routing is in
@@ -524,7 +864,7 @@ impl ExitRules {
                 match self.tool {
                     RouteTool::Ip => self.remove_policy(runner),
                     RouteTool::Bsd => self.remove_split(runner),
-                    RouteTool::Netsh => {}
+                    RouteTool::Netsh => self.remove_netsh(runner),
                 }
                 self.installed = false;
                 info!("the exit node no longer carries this machine's traffic");
@@ -561,7 +901,13 @@ impl ExitRules {
                     self.follow_route(next_hop, interface, runner);
                 }
             }
-            RouteTool::Netsh => {}
+            RouteTool::Netsh => {
+                if !self.installed {
+                    self.install_netsh(runner);
+                } else if let Some(change) = self.netsh_changed(runner) {
+                    self.follow_netsh(change, runner);
+                }
+            }
         }
     }
 
@@ -575,6 +921,91 @@ impl ExitRules {
         if self.problem.as_ref() != Some(&problem) {
             warn!(%problem, "the exit node is not used");
             self.problem = Some(problem);
+        }
+    }
+
+    /// Windows: returns what changed while exit routing is active: a new
+    /// physical default interface (ranked by route metric + interface metric),
+    /// or IPv4/IPv6 half routes removed externally.
+    fn netsh_changed(&self, runner: &dyn CommandRunner) -> Option<NetshChange> {
+        if self.tool != RouteTool::Netsh || !self.installed {
+            return None;
+        }
+        let routes = netsh_routes(runner)?;
+        let metrics = netsh_interface_metrics(runner);
+        let own_idx = self.own_netsh_interface(&routes);
+        let interface = self
+            .original_netsh_interface(&routes, &metrics, own_idx)
+            .filter(|idx| idx.to_string() != self.split.interface);
+        let missing_halves: Vec<&'static str> = HALVES
+            .into_iter()
+            .filter(|half| {
+                !self.has_own_netsh_half(half, &routes, own_idx)
+                    && self.netsh_half_conflict(half, &routes, own_idx).is_none()
+            })
+            .collect();
+        let missing_halves6: Vec<&'static str> = if self.ipv6_installed {
+            netsh_routes6(runner)
+                .map(|routes6| {
+                    let own_idx6 = own_idx.or_else(|| self.own_netsh_interface6(&routes6));
+                    HALVES6
+                        .into_iter()
+                        .filter(|half| {
+                            !self.has_own_netsh_half6(half, &routes6, own_idx6)
+                                && self
+                                    .netsh_half6_conflict(half, &routes6, own_idx6)
+                                    .is_none()
+                        })
+                        .collect()
+                })
+                .unwrap_or_default()
+        } else {
+            Vec::new()
+        };
+        (interface.is_some() || !missing_halves.is_empty() || !missing_halves6.is_empty())
+            .then_some(NetshChange {
+                interface,
+                missing_halves,
+                missing_halves6,
+            })
+    }
+
+    /// Windows: updates the bound physical interface and repairs any missing
+    /// IPv4 or IPv6 half route without removing the active `/1` routes.
+    fn follow_netsh(&mut self, change: NetshChange, runner: &dyn CommandRunner) {
+        if let Some(interface) = change.interface {
+            self.split.interface = interface.to_string();
+            if let Err(error) = (self.bind)(Some(&self.split.interface)) {
+                warn!(%error, "the daemon's own traffic could not follow the default route; trying again");
+            }
+        }
+        if !change.missing_halves.is_empty() {
+            let netsh = crate::sys::tun::netsh();
+            for half in change.missing_halves {
+                if let Err(error) = run(
+                    runner,
+                    &netsh,
+                    &netsh_half_command(&self.device, half, false, true),
+                ) {
+                    warn!(%half, %error, "a missing exit half route could not be restored");
+                } else {
+                    latchet_core::routes::own_routes_changed();
+                }
+            }
+        }
+        if !change.missing_halves6.is_empty() {
+            let netsh = crate::sys::tun::netsh();
+            for half in change.missing_halves6 {
+                if let Err(error) = run(
+                    runner,
+                    &netsh,
+                    &netsh_half_command(&self.device, half, true, true),
+                ) {
+                    warn!(%half, %error, "a missing IPv6 exit half route could not be restored");
+                } else {
+                    latchet_core::routes::own_routes_changed();
+                }
+            }
         }
     }
 
@@ -617,9 +1048,12 @@ impl ExitRules {
     /// rule of one that is gone. Without a default route the rules stay: the
     /// link may come back with the same address.
     fn follow_addresses(&mut self, runner: &dyn CommandRunner) {
-        if self.tool == RouteTool::Bsd && self.installed {
+        if matches!(self.tool, RouteTool::Bsd | RouteTool::Netsh)
+            && self.installed
+            && !self.split.interface.is_empty()
+        {
             // An adapter that was unplugged comes back as another interface of
-            // the same name.
+            // the same name, or a previous bind attempt may now succeed.
             let _ = (self.bind)(Some(&self.split.interface));
         }
         if self.tool != RouteTool::Ip || !self.installed {
@@ -989,24 +1423,26 @@ impl ExitRules {
         };
         for line in text.lines().take(MAX_RECORD) {
             let mut words = line.split_whitespace();
-            if let Some(scope) = line.strip_prefix("scope ") {
+            let scoped = if let Some(scope) = line.strip_prefix("scope ") {
                 words = scope.split_whitespace();
-            }
-            let (Some(address), Some(kind), Some(value)) =
-                (words.next(), words.next(), words.next())
-            else {
+                true
+            } else {
+                false
+            };
+            let Some(target) = words.next() else {
                 continue;
             };
-            let Some(next_hop) = NextHop::parse(kind, value) else {
+            let Some(next_hop) = NextHop::parse(&mut words) else {
                 continue;
             };
-            if line.starts_with("scope ") && valid_interface(address) {
+            if scoped && valid_interface(target) {
                 for half in HALVES {
-                    let args = scoped_command(half, address, &next_hop, false);
+                    let args = scoped_command(half, target, &next_hop, false);
                     let _ = run(runner, "route", &args);
                 }
+                continue;
             }
-            let Ok(address) = address.parse::<Ipv4Addr>() else {
+            let Ok(address) = target.parse::<Ipv4Addr>() else {
                 continue;
             };
             let mut args = strings(&["-n", "delete", "-inet", "-host", &address.to_string()]);
@@ -1014,6 +1450,226 @@ impl ExitRules {
             let _ = run(runner, "route", &args);
         }
         let _ = std::fs::remove_file(&self.split.record);
+    }
+
+    fn install_netsh(&mut self, runner: &dyn CommandRunner) {
+        let Some(routes) = netsh_routes(runner) else {
+            self.fail(String::from(
+                "this machine's routing table could not be read",
+            ));
+            return;
+        };
+        let metrics = netsh_interface_metrics(runner);
+        let own_idx = self.own_netsh_interface(&routes);
+        let Some(interface) = self.original_netsh_interface(&routes, &metrics, own_idx) else {
+            self.fail(String::from(
+                "this machine has no default route to keep the daemon's own traffic on",
+            ));
+            return;
+        };
+        // Another program's half would be replaced, or conflict with ours.
+        for half in HALVES {
+            if let Some(other) = self.netsh_half_conflict(half, &routes, own_idx) {
+                self.fail(format!(
+                    "{other} already carries {half}, which another VPN or proxy app routed there. Turn off that app's TUN mode or full tunnel"
+                ));
+                return;
+            }
+        }
+        let interface = interface.to_string();
+        if let Err(error) = (self.bind)(Some(&interface)) {
+            self.fail(format!(
+                "the daemon's own traffic could not be kept on interface {interface}: {error}"
+            ));
+            return;
+        }
+        self.split.interface = interface;
+        let netsh = crate::sys::tun::netsh();
+        for half in HALVES {
+            if run(
+                runner,
+                &netsh,
+                &netsh_half_command(&self.device, half, false, true),
+            )
+            .is_err()
+            {
+                self.fail(format!("the route for {half} could not be installed"));
+                self.remove_netsh(runner);
+                return;
+            }
+            latchet_core::routes::own_routes_changed();
+        }
+        if self.ipv6_enabled {
+            self.install_netsh_ipv6(runner);
+        } else {
+            self.ipv6_installed = false;
+        }
+        self.installed = true;
+        self.problem = None;
+        info!(
+            device = %self.device,
+            ipv6_blocked = self.ipv6_installed,
+            "traffic that no more specific route claims now goes through the exit node"
+        );
+    }
+
+    fn install_netsh_ipv6(&mut self, runner: &dyn CommandRunner) {
+        let netsh = crate::sys::tun::netsh();
+        for (index, half) in HALVES6.iter().enumerate() {
+            if let Err(error) = run(
+                runner,
+                &netsh,
+                &netsh_half_command(&self.device, half, true, true),
+            ) {
+                for installed in &HALVES6[..index] {
+                    let _ = run(
+                        runner,
+                        &netsh,
+                        &netsh_half_command(&self.device, installed, true, false),
+                    );
+                }
+                self.ipv6_installed = false;
+                warn!(
+                    %error,
+                    "IPv6 exit routing could not be installed; keeping IPv4 exit active"
+                );
+                return;
+            }
+        }
+        self.ipv6_installed = true;
+    }
+
+    fn remove_netsh_ipv6(&mut self, runner: &dyn CommandRunner) {
+        let netsh = crate::sys::tun::netsh();
+        for half in HALVES6 {
+            let _ = run(
+                runner,
+                &netsh,
+                &netsh_half_command(&self.device, half, true, false),
+            );
+        }
+        self.ipv6_installed = false;
+    }
+
+    fn remove_netsh(&mut self, runner: &dyn CommandRunner) {
+        let netsh = crate::sys::tun::netsh();
+        if self.ipv6_installed {
+            self.remove_netsh_ipv6(runner);
+        }
+        for half in HALVES {
+            let _ = run(
+                runner,
+                &netsh,
+                &netsh_half_command(&self.device, half, false, false),
+            );
+        }
+        // Last, or the transport would enter the device that still has the
+        // half routes.
+        if let Err(error) = (self.bind)(None) {
+            warn!(%error, "the daemon's own traffic stays on the interface it was bound to");
+        }
+        self.split.interface.clear();
+    }
+
+    fn own_netsh_interface(&self, routes: &[NetshRoute]) -> Option<u32> {
+        routes
+            .iter()
+            .find(|route| route.interface_name.as_deref() == Some(self.device.as_str()))
+            .map(|route| route.interface)
+    }
+
+    fn own_netsh_interface6(&self, routes: &[NetshRoute6]) -> Option<u32> {
+        routes
+            .iter()
+            .find(|route| route.interface_name.as_deref() == Some(self.device.as_str()))
+            .map(|route| route.interface)
+    }
+
+    /// The interface index (`Idx`) of Windows' active default route, excluding
+    /// this TUN device. Windows ranks routes by `route metric + interface metric`.
+    fn original_netsh_interface(
+        &self,
+        routes: &[NetshRoute],
+        metrics: &HashMap<u32, u32>,
+        own_idx: Option<u32>,
+    ) -> Option<u32> {
+        routes
+            .iter()
+            .filter(|route| {
+                route.cidr.prefix() == 0
+                    && Some(route.interface) != own_idx
+                    && route.interface_name.as_deref() != Some(self.device.as_str())
+            })
+            .min_by_key(|route| {
+                route
+                    .metric
+                    .saturating_add(metrics.get(&route.interface).copied().unwrap_or(0))
+            })
+            .map(|route| route.interface)
+    }
+
+    fn has_own_netsh_half(&self, half: &str, routes: &[NetshRoute], own_idx: Option<u32>) -> bool {
+        routes.iter().any(|route| {
+            route.cidr.to_string() == half
+                && (Some(route.interface) == own_idx
+                    || route.interface_name.as_deref() == Some(self.device.as_str()))
+        })
+    }
+
+    fn has_own_netsh_half6(
+        &self,
+        half: &str,
+        routes: &[NetshRoute6],
+        own_idx: Option<u32>,
+    ) -> bool {
+        routes.iter().any(|route| {
+            route.prefix == half
+                && (Some(route.interface) == own_idx
+                    || route.interface_name.as_deref() == Some(self.device.as_str()))
+        })
+    }
+
+    fn netsh_half_conflict(
+        &self,
+        half: &str,
+        routes: &[NetshRoute],
+        own_idx: Option<u32>,
+    ) -> Option<String> {
+        routes
+            .iter()
+            .find(|route| {
+                route.cidr.to_string() == half
+                    && Some(route.interface) != own_idx
+                    && route.interface_name.as_deref() != Some(self.device.as_str())
+            })
+            .map(|route| {
+                route
+                    .interface_name
+                    .clone()
+                    .or_else(|| route.gateway.map(|gateway| gateway.to_string()))
+                    .unwrap_or_else(|| format!("interface {}", route.interface))
+            })
+    }
+
+    fn netsh_half6_conflict(
+        &self,
+        half: &str,
+        routes: &[NetshRoute6],
+        own_idx: Option<u32>,
+    ) -> Option<String> {
+        routes
+            .iter()
+            .find(|route| {
+                route.prefix == half
+                    && Some(route.interface) != own_idx
+                    && route.interface_name.as_deref() != Some(self.device.as_str())
+            })
+            .map(|route| {
+                route
+                    .interface_name
+                    .clone()
+                    .unwrap_or_else(|| format!("interface {}", route.interface))
+            })
     }
 
     /// Records the device and the routes of the transport. The device line tells
@@ -1070,6 +1726,56 @@ fn scoped_command(half: &str, interface: &str, next_hop: &NextHop, add: bool) ->
         half,
     ]);
     args.extend(next_hop.args());
+    args
+}
+
+fn netsh_routes(runner: &dyn CommandRunner) -> Option<Vec<NetshRoute>> {
+    let output = runner
+        .run(
+            &crate::sys::tun::netsh(),
+            &strings(&["interface", "ipv4", "show", "route"]),
+        )
+        .ok()
+        .filter(|output| output.success)?;
+    Some(parse_netsh_routes(&output.stdout))
+}
+
+fn netsh_routes6(runner: &dyn CommandRunner) -> Option<Vec<NetshRoute6>> {
+    let output = runner
+        .run(
+            &crate::sys::tun::netsh(),
+            &strings(&["interface", "ipv6", "show", "route"]),
+        )
+        .ok()
+        .filter(|output| output.success)?;
+    Some(parse_netsh_routes6(&output.stdout))
+}
+
+fn netsh_interface_metrics(runner: &dyn CommandRunner) -> HashMap<u32, u32> {
+    runner
+        .run(
+            &crate::sys::tun::netsh(),
+            &strings(&["interface", "ipv4", "show", "interfaces"]),
+        )
+        .ok()
+        .filter(|output| output.success)
+        .map(|output| parse_netsh_interface_metrics(&output.stdout))
+        .unwrap_or_default()
+}
+
+fn netsh_half_command(device: &str, half: &str, ipv6: bool, add: bool) -> Vec<String> {
+    let mut args = vec![
+        String::from("interface"),
+        String::from(if ipv6 { "ipv6" } else { "ipv4" }),
+        String::from(if add { "add" } else { "delete" }),
+        String::from("route"),
+        format!("prefix={half}"),
+        format!("interface={device}"),
+    ];
+    if add {
+        args.push(format!("metric={ROUTE_METRIC}"));
+    }
+    args.push(String::from("store=active"));
     args
 }
 
@@ -1294,7 +2000,6 @@ mod tests {
     use std::sync::Mutex;
 
     use super::*;
-    use latchet_proto::netmap::Netmap;
     use latchet_proto::routes::{RouteOut, RouteTarget};
 
     #[derive(Default)]
@@ -1312,6 +2017,12 @@ mod tests {
         v6_show_stderr: Option<&'static str>,
         /// The half routes of macOS and the interface each goes into.
         halves: Arc<Mutex<BTreeMap<String, String>>>,
+        /// Windows `netsh interface ipv4 show route` table.
+        netsh_routes: Mutex<String>,
+        /// Windows `netsh interface ipv6 show route` table.
+        netsh_routes6: Mutex<String>,
+        /// Windows `netsh interface ipv4 show interfaces` table.
+        netsh_interfaces: Mutex<String>,
         /// The halves for one interface alone, and that interface.
         scoped: Mutex<BTreeMap<String, String>>,
         /// The table of macOS cannot be read.
@@ -1380,6 +2091,30 @@ mod tests {
                     success: !self.unreadable,
                     stdout: self.netstat(),
                     stderr: String::new(),
+                });
+            }
+            if args.len() >= 4
+                && args[0] == "interface"
+                && (args[1] == "ipv4" || args[1] == "ipv6")
+                && args[2] == "show"
+                && (args[3] == "route" || args[3] == "interfaces")
+            {
+                let failed = self.fail_on.is_some_and(|needle| line.contains(needle));
+                let table = if args[1] == "ipv6" {
+                    &self.netsh_routes6
+                } else if args[3] == "route" {
+                    &self.netsh_routes
+                } else {
+                    &self.netsh_interfaces
+                };
+                return Ok(CommandOutput {
+                    success: !failed,
+                    stdout: if failed {
+                        String::new()
+                    } else {
+                        table.lock().expect("lock").clone()
+                    },
+                    stderr: String::from(if failed { "netsh failed" } else { "" }),
                 });
             }
             let is_v6 = args.first().map(String::as_str) == Some("-6");
@@ -1880,7 +2615,8 @@ mod tests {
         assert!(!rules.stale(&recorder));
 
         let view = crate::daemon::view::exit_node_view(
-            true,
+            &ExitMode::Auto,
+            None,
             &crate::daemon::view::AccessView {
                 wanted: String::from("tun"),
                 mode: String::from("tun"),
@@ -1902,6 +2638,7 @@ mod tests {
                 router_enabled: true,
                 routers: vec![crate::daemon::view::RouterView {
                     name: String::from("gateway1"),
+                    key: None,
                     state: String::from("in_use"),
                 }],
             }],
@@ -1951,7 +2688,8 @@ mod tests {
         assert!(!rules.stale(&recorder));
 
         let view = crate::daemon::view::exit_node_view(
-            true,
+            &ExitMode::Auto,
+            None,
             &crate::daemon::view::AccessView {
                 wanted: String::from("tun"),
                 mode: String::from("tun"),
@@ -1973,6 +2711,7 @@ mod tests {
                 router_enabled: true,
                 routers: vec![crate::daemon::view::RouterView {
                     name: String::from("gateway1"),
+                    key: None,
                     state: String::from("in_use"),
                 }],
             }],
@@ -2327,7 +3066,11 @@ mod tests {
 
     fn mac_exit(tag: &str, wanted: bool, recorder: &Recorder) -> ExitNode {
         ExitNode {
-            switch: Arc::new(ExitSwitch::new(wanted)),
+            switch: Arc::new(ExitSwitch::new(if wanted {
+                ExitMode::Auto
+            } else {
+                ExitMode::Off
+            })),
             rules: with_tool(RouteTool::Bsd, "utun5", 0, record_path(tag), recorder),
             end_connections: Box::new(|| {}),
         }
@@ -2354,7 +3097,7 @@ mod tests {
         assert!(take(&recorder).is_empty());
         assert!(!switch.outcome().installed);
 
-        switch.wanted.send_replace(true);
+        switch.mode.send_replace(ExitMode::Auto);
         exit.check(&View::of(&map), |_| true, &recorder);
         assert!(switch.outcome().installed && switch.outcome().wanted);
         assert_eq!(recorder.halves.lock().expect("lock").len(), 2);
@@ -2366,7 +3109,7 @@ mod tests {
         exit.apply(&View::of(&map), |_| true, &recorder);
         assert!(switch.outcome().installed);
 
-        switch.wanted.send_replace(false);
+        switch.mode.send_replace(ExitMode::Off);
         exit.check(&View::of(&map), |_| true, &recorder);
         assert!(!switch.outcome().installed && !switch.outcome().wanted);
         assert!(recorder.halves.lock().expect("lock").is_empty());
@@ -2380,7 +3123,7 @@ mod tests {
     fn linux_without_the_mark_installs_nothing() {
         let recorder = Recorder::default();
         let mut exit = ExitNode {
-            switch: Arc::new(ExitSwitch::new(true)),
+            switch: Arc::new(ExitSwitch::new(ExitMode::Auto)),
             rules: linux(&recorder, 0x4c54),
             end_connections: Box::new(|| {}),
         };
@@ -2602,5 +3345,759 @@ mod tests {
             taken_elsewhere("utun5", part),
             (vec![String::from("utun7")], false)
         );
+    }
+    fn two_router_exit_map(
+        a_online: bool,
+        a_router: bool,
+        b_online: bool,
+    ) -> (Netmap, Vec<RouteOut>, NodeId, NodeId, NodeId) {
+        use latchet_proto::identity::NodeName;
+        use latchet_proto::netmap::Offers;
+        let mut map = latchet_tun::dns::block_fixture().2;
+        let template = map.peers[0].clone();
+
+        let make_peer = |byte: u8, name: &str, online: bool, router: bool| {
+            let mut peer = template.clone();
+            peer.key = NodeId::from_bytes([byte; 32]);
+            peer.name = NodeName::parse(name).expect("peer name");
+            peer.online = online;
+            peer.paused = false;
+            peer.offers = Offers::with_router(router);
+            peer
+        };
+
+        let peer_a = make_peer(0x11, "eu-gw", a_online, a_router);
+        let peer_b = make_peer(0x22, "us-gw", b_online, true);
+        let peer_c = make_peer(0x33, "db-node", true, true);
+        let key_a = peer_a.key;
+        let key_b = peer_b.key;
+        let key_c = peer_c.key;
+        map.peers.push(peer_a);
+        map.peers.push(peer_b);
+        map.peers.push(peer_c);
+        let all_ports = latchet_proto::policy::AllowList::canonicalise(vec![
+            latchet_proto::policy::PortSpec::Any,
+            latchet_proto::policy::PortSpec::Icmp,
+        ]);
+        let routes = vec![
+            RouteOut {
+                name: String::from("corp"),
+                via: key_c,
+                targets: vec![RouteTarget::parse("10.20.0.0/16").expect("cidr")],
+                ports: all_ports.clone(),
+                standby: Vec::new(),
+            },
+            RouteOut {
+                name: String::from("exit"),
+                via: key_a,
+                targets: vec![RouteTarget::parse("0.0.0.0/0").expect("default")],
+                ports: all_ports,
+                standby: vec![key_b],
+            },
+        ];
+        map.self_node.routes_out = Some(routes.clone());
+        (map, routes, key_a, key_b, key_c)
+    }
+
+    #[test]
+    fn resolve_exit_router_matches_name_short_name_hex_and_rejects_invalid() {
+        let (map, _routes, key_a, key_b, key_c) = two_router_exit_map(true, true, true);
+
+        // Exact name, suffix-qualified name, and 64-char hex key all resolve.
+        let (resolved, label) = resolve_exit_router(&map, "eu-gw").expect("exact name");
+        assert_eq!(resolved, key_a);
+        assert_eq!(label, "eu-gw");
+
+        let qualified = format!("us-gw.{}", map.network.suffix);
+        let (resolved, _) = resolve_exit_router(&map, &qualified).expect("qualified name");
+        assert_eq!(resolved, key_b);
+
+        let (resolved, _) = resolve_exit_router(&map, &key_a.to_hex()).expect("hex key");
+        assert_eq!(resolved, key_a);
+
+        // A peer that is a subnet router but not a 0.0.0.0/0 exit router is rejected with hint.
+        let err = resolve_exit_router(&map, "db-node").expect_err("not an exit router");
+        assert!(err.message.contains("0.0.0.0/0"), "{}", err.message);
+        assert!(err.hint.contains("latchet exit-node list"), "{}", err.hint);
+
+        // Unknown peer is rejected with actionable hint.
+        let err = resolve_exit_router(&map, "does-not-exist").expect_err("unknown peer");
+        assert!(err.hint.contains("latchet exit-node list"), "{}", err.hint);
+
+        // Hex key of non-exit router is also rejected.
+        let err = resolve_exit_router(&map, &key_c.to_hex()).expect_err("non-exit hex");
+        assert!(err.message.contains("0.0.0.0/0"), "{}", err.message);
+    }
+
+    #[test]
+    fn decide_outside_route_respects_pinning_fail_closed_and_narrower_routes() {
+        let (map, routes, key_a, key_b, key_c) = two_router_exit_map(true, true, true);
+        let public = Ipv4Addr::new(1, 1, 1, 1);
+        let corp = Ipv4Addr::new(10, 20, 1, 5);
+
+        // Auto mode returns both approved exit routers in failover order.
+        let auto = decide_outside_route(Some(&map), &routes, public, FlowKind::Tcp(443), None)
+            .expect("auto route");
+        assert!(auto.is_exit());
+        assert_eq!(auto.routers(), &[key_a, key_b]);
+
+        // Pinned mode routes only through the pinned router without failover.
+        let pinned_b =
+            decide_outside_route(Some(&map), &routes, public, FlowKind::Udp(53), Some(key_b))
+                .expect("pinned route");
+        assert!(pinned_b.is_exit());
+        assert_eq!(pinned_b.routers(), &[key_b]);
+
+        // ICMP also honors pinning.
+        let pinned_icmp =
+            decide_outside_route(Some(&map), &routes, public, FlowKind::Icmp, Some(key_b))
+                .expect("pinned icmp");
+        assert!(pinned_icmp.is_exit());
+        assert_eq!(pinned_icmp.routers(), &[key_b]);
+
+        // Narrower subnet route still wins over 0.0.0.0/0 even when pinned to an exit node.
+        let subnet =
+            decide_outside_route(Some(&map), &routes, corp, FlowKind::Tcp(5432), Some(key_b))
+                .expect("subnet route");
+        assert!(!subnet.is_exit());
+        assert_eq!(subnet.routers(), &[key_c]);
+
+        // When pinned router is offline, fail closed: do NOT fail over to online key_b.
+        let (map_a_down, routes_down, key_a, _key_b, _key_c) =
+            two_router_exit_map(false, true, true);
+        assert!(decide_outside_route(
+            Some(&map_a_down),
+            &routes_down,
+            public,
+            FlowKind::Tcp(443),
+            Some(key_a),
+        )
+        .is_none());
+
+        // When pinned router is paused, fail closed without failover.
+        let (mut map_a_paused, routes_paused, key_a, _key_b, _key_c) =
+            two_router_exit_map(true, true, true);
+        map_a_paused
+            .peers
+            .iter_mut()
+            .find(|p| p.key == key_a)
+            .expect("peer a")
+            .paused = true;
+        assert!(decide_outside_route(
+            Some(&map_a_paused),
+            &routes_paused,
+            public,
+            FlowKind::Tcp(443),
+            Some(key_a),
+        )
+        .is_none());
+
+        // When pinned router is not an approved 0.0.0.0/0 router (or unresolved sentinel), fail closed.
+        assert!(
+            decide_outside_route(Some(&map), &routes, public, FlowKind::Tcp(443), Some(key_c),)
+                .is_none()
+        );
+        assert!(decide_outside_route(
+            Some(&map),
+            &routes,
+            public,
+            FlowKind::Tcp(443),
+            Some(UNRESOLVED_PINNED_SENTINEL),
+        )
+        .is_none());
+    }
+
+    #[test]
+    fn resolve_pinned_name_persists_resolved_key_before_promoting() {
+        let dir = std::env::temp_dir().join(format!(
+            "latchet-exit-persist-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .expect("time")
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        let (map, _routes, _key_a, key_b, _key_c) = two_router_exit_map(true, true, true);
+        let switch =
+            ExitSwitch::with_persist_dir(ExitMode::PinnedName(String::from("us-gw")), dir.clone());
+        assert_eq!(
+            *switch.pinned_watch().borrow(),
+            Some(UNRESOLVED_PINNED_SENTINEL)
+        );
+
+        switch.resolve_pinned_name(&map);
+        assert_eq!(switch.mode(), ExitMode::Pinned(key_b));
+        assert_eq!(*switch.pinned_watch().borrow(), Some(key_b));
+
+        let saved = load_preferences(&StateLocation::directory(dir.clone())).expect("load prefs");
+        assert!(saved.exit_node);
+        assert_eq!(saved.exit_node_peer, Some(key_b));
+        assert_eq!(
+            saved.exit_node_preference(),
+            ExitNodePreference::Pinned(key_b)
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn exit_switch_notifies_pinned_watch_and_keeps_rules_installed_when_pinned() {
+        let key_a = NodeId::from_bytes([0x11; 32]);
+        let key_b = NodeId::from_bytes([0x22; 32]);
+        let switch = ExitSwitch::new(ExitMode::Off);
+        let mut watch = switch.pinned_watch();
+        assert_eq!(*watch.borrow(), None);
+
+        switch.set(ExitMode::Pinned(key_a), false).await;
+        watch.changed().await.expect("pinned a");
+        assert_eq!(*watch.borrow(), Some(key_a));
+
+        switch.set(ExitMode::Pinned(key_b), false).await;
+        watch.changed().await.expect("pinned b");
+        assert_eq!(*watch.borrow(), Some(key_b));
+
+        switch.set(ExitMode::Auto, false).await;
+        watch.changed().await.expect("back to auto");
+        assert_eq!(*watch.borrow(), None);
+
+        // Fail-closed rule retention: when pinned, losing the 0.0.0.0/0 route
+        // keeps OS exit rules installed so traffic cannot leak to host default route.
+        let recorder = Recorder {
+            lookups: vec![("default", DEFAULT_ROUTE)],
+            ..Recorder::default()
+        };
+        let mut exit = ExitNode {
+            switch: Arc::new(ExitSwitch::new(ExitMode::Pinned(key_a))),
+            rules: with_tool(
+                RouteTool::Bsd,
+                "utun5",
+                0,
+                record_path("pinned-fail-closed"),
+                &recorder,
+            ),
+            end_connections: Box::new(|| {}),
+        };
+        let without_exit = latchet_tun::dns::block_fixture().2;
+        exit.apply(&View::of(&without_exit), |_| true, &recorder);
+        assert!(
+            exit.switch.outcome().installed,
+            "pinned exit mode must keep OS exit rules installed to fail closed"
+        );
+    }
+
+    #[test]
+    fn pinned_exit_follows_held_conditions_while_network_is_away() {
+        let key_a = NodeId::from_bytes([0x11; 32]);
+        let (map, other) = (exit_map(), latchet_tun::dns::block_fixture().2);
+        let away = |claims: latchet_tun::ownership::Claims| {
+            let other_id = latchet_proto::identity::NetworkId::from_bytes([9; 16]);
+            View::of_parts(&[
+                (map.network.id, "a.example", None, Some(claims)),
+                (other_id, "b.example", Some(&other), None),
+            ])
+        };
+        let offered = latchet_tun::ownership::Claims::from_map(&map, "a.example", true);
+        let none = latchet_tun::ownership::Claims {
+            exit: false,
+            ..offered.clone()
+        };
+
+        for (tag, mode) in [
+            ("pinned-key", ExitMode::Pinned(key_a)),
+            ("pinned-name", ExitMode::PinnedName(String::from("us-gw"))),
+        ] {
+            let recorder = Recorder {
+                lookups: vec![("default", DEFAULT_ROUTE)],
+                ..Recorder::default()
+            };
+            let mut exit = ExitNode {
+                switch: Arc::new(ExitSwitch::new(mode)),
+                rules: with_tool(
+                    RouteTool::Bsd,
+                    "utun5",
+                    0,
+                    record_path(&format!("away-{tag}")),
+                    &recorder,
+                ),
+                end_connections: Box::new(|| {}),
+            };
+
+            // While the exit network is away and its control server is not yet
+            // reachable, do not install exit rules (so DNS / control can connect).
+            exit.apply(&away(offered.clone()), |_| false, &recorder);
+            assert!(
+                !exit.switch.outcome().installed,
+                "{tag}: must not install rules while away and unreachable"
+            );
+
+            // Once the control host is reachable, hold traffic fail-closed.
+            exit.check(
+                &away(offered.clone()),
+                |host| host == "a.example",
+                &recorder,
+            );
+            let outcome = exit.switch.outcome();
+            assert!(
+                outcome.installed && outcome.problem.as_deref() == Some(AWAY),
+                "{tag}: must hold traffic once away control host is reachable"
+            );
+
+            // If the away network had no saved exit claim, do not hold traffic.
+            exit.check(&away(none.clone()), |_| true, &recorder);
+            assert!(
+                !exit.switch.outcome().installed,
+                "{tag}: must not hold traffic when away network had no exit claim"
+            );
+
+            // Once connected, keep rules installed even if the map has no 0.0.0.0/0 route.
+            exit.apply(&View::of(&other), |_| true, &recorder);
+            assert!(
+                exit.switch.outcome().installed,
+                "{tag}: must stay installed fail-closed while exit network is connected"
+            );
+        }
+    }
+
+    const WIN_ROUTES_ETHERNET: &str = "\
+Publish  Type      Met  Prefix                    Idx  Gateway/Interface Name
+-------  --------  ---  ------------------------  ---  ------------------------
+No       Manual    25   0.0.0.0/0                  15  10.20.2.1
+No       Manual    0    0.0.0.0/0                  12  10.20.1.1
+No       System    256  10.20.1.0/24               12  Ethernet
+No       System    256  100.127.0.0/16             19  latchet0
+No       System    256  127.0.0.0/8                 1  Loopback Pseudo-Interface 1
+";
+
+    const WIN_INTERFACES_ETHERNET: &str = "\
+Idx     Met         MTU          State                Name
+---  ----------  ----------  ------------  ---------------------------
+  1          75  4294967295  connected     Loopback Pseudo-Interface 1
+ 12          25        1500  connected     Ethernet
+ 15          35        1500  connected     Wi-Fi
+ 19           5        1280  connected     latchet0
+";
+
+    fn netsh_cmd(args: &str) -> String {
+        format!("{} {args}", crate::sys::tun::netsh())
+    }
+
+    #[test]
+    fn windows_splits_the_default_route_and_binds_transport_to_physical_interface() {
+        static BOUND: Mutex<Vec<Option<String>>> = Mutex::new(Vec::new());
+        fn record_bind(interface: Option<&str>) -> std::io::Result<()> {
+            BOUND
+                .lock()
+                .expect("lock")
+                .push(interface.map(str::to_owned));
+            Ok(())
+        }
+        BOUND.lock().expect("lock").clear();
+
+        let recorder = Recorder {
+            netsh_routes: Mutex::new(String::from(WIN_ROUTES_ETHERNET)),
+            netsh_interfaces: Mutex::new(String::from(WIN_INTERFACES_ETHERNET)),
+            ..Recorder::default()
+        };
+        let mut rules = ExitRules::with_tool(
+            RouteTool::Netsh,
+            "latchet0",
+            0,
+            record_path("win-split"),
+            record_bind,
+            &recorder,
+        );
+        assert!(take(&recorder).is_empty());
+
+        rules.set(true, &recorder);
+        assert!(rules.installed());
+        assert!(rules.ipv6_installed);
+        assert_eq!(
+            std::mem::take(&mut *BOUND.lock().expect("lock")),
+            [Some(String::from("12"))]
+        );
+        let calls = take(&recorder);
+        assert_eq!(
+            calls,
+            [
+                netsh_cmd(&format!("interface ipv4 add route prefix=0.0.0.0/1 interface=latchet0 metric={ROUTE_METRIC} store=active")),
+                netsh_cmd(&format!("interface ipv4 add route prefix=128.0.0.0/1 interface=latchet0 metric={ROUTE_METRIC} store=active")),
+                netsh_cmd(&format!("interface ipv6 add route prefix=::/1 interface=latchet0 metric={ROUTE_METRIC} store=active")),
+                netsh_cmd(&format!("interface ipv6 add route prefix=8000::/1 interface=latchet0 metric={ROUTE_METRIC} store=active")),
+            ]
+        );
+        assert!(calls.iter().all(|call| call.ends_with("store=active")));
+        assert!(!calls.iter().any(|call| call.contains("/32")));
+
+        // Disabling removes IPv6 /1, IPv4 /1, and unbinds the transport last.
+        rules.set(false, &recorder);
+        assert!(!rules.installed());
+        assert!(!rules.ipv6_installed);
+        assert_eq!(
+            take(&recorder),
+            [
+                netsh_cmd("interface ipv6 delete route prefix=::/1 interface=latchet0 store=active"),
+                netsh_cmd("interface ipv6 delete route prefix=8000::/1 interface=latchet0 store=active"),
+                netsh_cmd("interface ipv4 delete route prefix=0.0.0.0/1 interface=latchet0 store=active"),
+                netsh_cmd("interface ipv4 delete route prefix=128.0.0.0/1 interface=latchet0 store=active"),
+            ]
+        );
+        assert_eq!(std::mem::take(&mut *BOUND.lock().expect("lock")), [None]);
+    }
+
+    #[test]
+    fn windows_picks_default_route_by_route_plus_interface_metric() {
+        static BOUND: Mutex<Vec<Option<String>>> = Mutex::new(Vec::new());
+        fn record_bind(interface: Option<&str>) -> std::io::Result<()> {
+            BOUND
+                .lock()
+                .expect("lock")
+                .push(interface.map(str::to_owned));
+            Ok(())
+        }
+        BOUND.lock().expect("lock").clear();
+
+        // Interface 12 has lower route metric (0 vs 10) but higher interface
+        // metric (50 vs 5), so Windows prefers interface 15 (10 + 5 = 15 < 50).
+        let routes = "\
+Publish  Type      Met  Prefix                    Idx  Gateway/Interface Name
+-------  --------  ---  ------------------------  ---  ------------------------
+No       Manual    0    0.0.0.0/0                  12  10.20.1.1
+No       Manual    10   0.0.0.0/0                  15  10.20.2.1
+No       System    256  100.127.0.0/16             19  latchet0
+";
+        let interfaces = "\
+Idx     Met         MTU          State                Name
+---  ----------  ----------  ------------  ---------------------------
+ 12          50        1500  connected     Wi-Fi
+ 15           5        1500  connected     Ethernet
+ 19           5        1280  connected     latchet0
+";
+        let recorder = Recorder {
+            netsh_routes: Mutex::new(String::from(routes)),
+            netsh_interfaces: Mutex::new(String::from(interfaces)),
+            ..Recorder::default()
+        };
+        let mut rules = ExitRules::with_tool(
+            RouteTool::Netsh,
+            "latchet0",
+            0,
+            record_path("win-metric"),
+            record_bind,
+            &recorder,
+        );
+        rules.set(true, &recorder);
+        assert!(rules.installed());
+        assert_eq!(
+            std::mem::take(&mut *BOUND.lock().expect("lock")),
+            [Some(String::from("15"))]
+        );
+    }
+
+    #[test]
+    fn windows_follows_network_change_without_removing_half_routes() {
+        static BOUND: Mutex<Vec<Option<String>>> = Mutex::new(Vec::new());
+        fn record_bind(interface: Option<&str>) -> std::io::Result<()> {
+            BOUND
+                .lock()
+                .expect("lock")
+                .push(interface.map(str::to_owned));
+            Ok(())
+        }
+        BOUND.lock().expect("lock").clear();
+
+        let recorder = Recorder {
+            netsh_routes: Mutex::new(String::from(WIN_ROUTES_ETHERNET)),
+            netsh_interfaces: Mutex::new(String::from(WIN_INTERFACES_ETHERNET)),
+            ..Recorder::default()
+        };
+        let mut exit = ExitNode {
+            switch: Arc::new(ExitSwitch::new(ExitMode::Auto)),
+            rules: ExitRules::with_tool(
+                RouteTool::Netsh,
+                "latchet0",
+                0,
+                record_path("win-roam"),
+                record_bind,
+                &recorder,
+            ),
+            end_connections: Box::new(|| {}),
+        };
+        let view = View::of(&exit_map());
+        exit.apply(&view, |_| true, &recorder);
+        assert!(exit.rules.installed());
+        assert_eq!(
+            std::mem::take(&mut *BOUND.lock().expect("lock")),
+            [Some(String::from("12"))]
+        );
+
+        let mut active_table = String::from(WIN_ROUTES_ETHERNET);
+        active_table.push_str(
+            "No       Manual    5    0.0.0.0/1                  19  latchet0\n\
+             No       Manual    5    128.0.0.0/1                19  latchet0\n",
+        );
+        *recorder.netsh_routes.lock().expect("lock") = active_table;
+        *recorder.netsh_routes6.lock().expect("lock") = String::from(
+            "\
+Publish  Type      Met  Prefix                    Idx  Gateway/Interface Name
+-------  --------  ---  ------------------------  ---  ------------------------
+No       Manual    5    ::/1                       19  latchet0
+No       Manual    5    8000::/1                   19  latchet0
+",
+        );
+        take(&recorder);
+
+        // Unchanged network does not touch routes.
+        exit.check(&view, |_| true, &recorder);
+        assert!(take(&recorder).is_empty(), "nothing moved");
+        BOUND.lock().expect("lock").clear();
+
+        // Roam to Wi-Fi on interface 15: the two /1 routes stay in place and
+        // only the socket binding moves to interface 15.
+        *recorder.netsh_routes.lock().expect("lock") = String::from(
+            "\
+Publish  Type      Met  Prefix                    Idx  Gateway/Interface Name
+-------  --------  ---  ------------------------  ---  ------------------------
+No       Manual    0    0.0.0.0/0                  15  198.51.100.1
+No       System    256  100.127.0.0/16             19  latchet0
+No       Manual    5    0.0.0.0/1                  19  latchet0
+No       Manual    5    128.0.0.0/1                19  latchet0
+",
+        );
+        exit.check(&view, |_| true, &recorder);
+        assert!(exit.rules.installed());
+        assert!(
+            take(&recorder).is_empty(),
+            "half routes must stay in place when the physical network changes"
+        );
+        assert_eq!(
+            std::mem::take(&mut *BOUND.lock().expect("lock")),
+            [Some(String::from("15"))]
+        );
+
+        // If another program removes one IPv4 half route, only that half is restored.
+        *recorder.netsh_routes.lock().expect("lock") = String::from(
+            "\
+Publish  Type      Met  Prefix                    Idx  Gateway/Interface Name
+-------  --------  ---  ------------------------  ---  ------------------------
+No       Manual    0    0.0.0.0/0                  15  198.51.100.1
+No       System    256  100.127.0.0/16             19  latchet0
+No       Manual    5    0.0.0.0/1                  19  latchet0
+",
+        );
+        exit.check(&view, |_| true, &recorder);
+        assert_eq!(
+            take(&recorder),
+            [netsh_cmd(&format!(
+                "interface ipv4 add route prefix=128.0.0.0/1 interface=latchet0 metric={ROUTE_METRIC} store=active"
+            ))]
+        );
+
+        // Restore IPv4 table, then remove one IPv6 half route: only that IPv6 half is restored.
+        *recorder.netsh_routes.lock().expect("lock") = String::from(
+            "\
+Publish  Type      Met  Prefix                    Idx  Gateway/Interface Name
+-------  --------  ---  ------------------------  ---  ------------------------
+No       Manual    0    0.0.0.0/0                  15  198.51.100.1
+No       System    256  100.127.0.0/16             19  latchet0
+No       Manual    5    0.0.0.0/1                  19  latchet0
+No       Manual    5    128.0.0.0/1                19  latchet0
+",
+        );
+        *recorder.netsh_routes6.lock().expect("lock") = String::from(
+            "\
+Publish  Type      Met  Prefix                    Idx  Gateway/Interface Name
+-------  --------  ---  ------------------------  ---  ------------------------
+No       Manual    5    ::/1                       19  latchet0
+",
+        );
+        exit.check(&view, |_| true, &recorder);
+        assert_eq!(
+            take(&recorder),
+            [netsh_cmd(&format!(
+                "interface ipv6 add route prefix=8000::/1 interface=latchet0 metric={ROUTE_METRIC} store=active"
+            ))]
+        );
+
+        // After IPv6 is withdrawn from the device, missing IPv6 halves are not restored.
+        exit.withdraw_ipv6(&recorder);
+        take(&recorder);
+        exit.check(&view, |_| true, &recorder);
+        assert!(take(&recorder).is_empty());
+    }
+
+    #[test]
+    fn windows_does_not_use_the_exit_node_when_the_transport_cannot_be_bound() {
+        fn refuse(_: Option<&str>) -> std::io::Result<()> {
+            Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "cannot bind",
+            ))
+        }
+        let recorder = Recorder {
+            netsh_routes: Mutex::new(String::from(WIN_ROUTES_ETHERNET)),
+            netsh_interfaces: Mutex::new(String::from(WIN_INTERFACES_ETHERNET)),
+            ..Recorder::default()
+        };
+        let mut rules = ExitRules::with_tool(
+            RouteTool::Netsh,
+            "latchet0",
+            0,
+            record_path("win-bind-fail"),
+            refuse,
+            &recorder,
+        );
+        rules.set(true, &recorder);
+        assert!(!rules.installed());
+        assert!(take(&recorder).is_empty());
+        assert!(rules.problem.expect("reason").contains("12"));
+    }
+
+    #[test]
+    fn windows_refuses_when_another_vpn_holds_a_half_route() {
+        let mut with_vpn = String::from(WIN_ROUTES_ETHERNET);
+        with_vpn.push_str("No       Manual    5    128.0.0.0/1                22  OtherVPN\n");
+        let recorder = Recorder {
+            netsh_routes: Mutex::new(with_vpn),
+            netsh_interfaces: Mutex::new(String::from(WIN_INTERFACES_ETHERNET)),
+            ..Recorder::default()
+        };
+        let mut rules = ExitRules::with_tool(
+            RouteTool::Netsh,
+            "latchet0",
+            0,
+            record_path("win-conflict"),
+            |_| Ok(()),
+            &recorder,
+        );
+        rules.set(true, &recorder);
+        assert!(!rules.installed());
+        assert!(take(&recorder).is_empty());
+        let problem = rules.problem.clone().expect("conflict reason");
+        assert!(problem.contains("OtherVPN"), "{problem}");
+        assert!(problem.contains("128.0.0.0/1"), "{problem}");
+
+        // Once the other VPN clears its half route, activation succeeds.
+        *recorder.netsh_routes.lock().expect("lock") = String::from(WIN_ROUTES_ETHERNET);
+        rules.set(true, &recorder);
+        assert!(rules.installed());
+        assert_eq!(rules.problem, None);
+    }
+
+    #[test]
+    fn windows_without_a_default_route_installs_nothing() {
+        let no_default = "\
+Publish  Type      Met  Prefix                    Idx  Gateway/Interface Name
+-------  --------  ---  ------------------------  ---  ------------------------
+No       System    256  10.20.1.0/24               12  Ethernet
+No       System    256  100.127.0.0/16             19  latchet0
+";
+        let recorder = Recorder {
+            netsh_routes: Mutex::new(String::from(no_default)),
+            netsh_interfaces: Mutex::new(String::from(WIN_INTERFACES_ETHERNET)),
+            ..Recorder::default()
+        };
+        let mut rules = ExitRules::with_tool(
+            RouteTool::Netsh,
+            "latchet0",
+            0,
+            record_path("win-nodefault"),
+            |_| Ok(()),
+            &recorder,
+        );
+        rules.set(true, &recorder);
+        assert!(!rules.installed());
+        assert!(take(&recorder).is_empty());
+        assert!(rules.problem.is_some());
+    }
+
+    #[test]
+    fn windows_a_failed_half_leaves_nothing_behind() {
+        static BOUND: Mutex<Vec<Option<String>>> = Mutex::new(Vec::new());
+        fn record_bind(interface: Option<&str>) -> std::io::Result<()> {
+            BOUND
+                .lock()
+                .expect("lock")
+                .push(interface.map(str::to_owned));
+            Ok(())
+        }
+        BOUND.lock().expect("lock").clear();
+
+        let recorder = Recorder {
+            fail_on: Some("prefix=128.0.0.0/1"),
+            netsh_routes: Mutex::new(String::from(WIN_ROUTES_ETHERNET)),
+            netsh_interfaces: Mutex::new(String::from(WIN_INTERFACES_ETHERNET)),
+            ..Recorder::default()
+        };
+        let mut rules = ExitRules::with_tool(
+            RouteTool::Netsh,
+            "latchet0",
+            0,
+            record_path("win-halffail"),
+            record_bind,
+            &recorder,
+        );
+        rules.set(true, &recorder);
+        assert!(!rules.installed());
+        let calls = take(&recorder);
+        assert_eq!(
+            &calls[2..],
+            [
+                netsh_cmd("interface ipv4 delete route prefix=0.0.0.0/1 interface=latchet0 store=active"),
+                netsh_cmd("interface ipv4 delete route prefix=128.0.0.0/1 interface=latchet0 store=active"),
+            ]
+        );
+        assert_eq!(
+            std::mem::take(&mut *BOUND.lock().expect("lock")),
+            [Some(String::from("12")), None]
+        );
+        assert!(rules.problem.expect("reason").contains("128.0.0.0/1"));
+    }
+
+    #[test]
+    fn windows_ipv6_disabled_or_failed_keeps_ipv4_exit_active() {
+        let recorder = Recorder {
+            netsh_routes: Mutex::new(String::from(WIN_ROUTES_ETHERNET)),
+            netsh_interfaces: Mutex::new(String::from(WIN_INTERFACES_ETHERNET)),
+            ..Recorder::default()
+        };
+        let mut rules = ExitRules::with_tool(
+            RouteTool::Netsh,
+            "latchet0",
+            0,
+            record_path("win-no-v6"),
+            |_| Ok(()),
+            &recorder,
+        )
+        .with_ipv6(false);
+        rules.set(true, &recorder);
+        assert!(rules.installed());
+        assert!(!rules.ipv6_installed);
+        let calls = take(&recorder);
+        assert!(!calls.iter().any(|call| call.contains("ipv6")));
+
+        // Partial IPv6 install failure rolls back ::/1 and keeps IPv4 exit active.
+        let fail_v6 = Recorder {
+            fail_on: Some("prefix=8000::/1"),
+            netsh_routes: Mutex::new(String::from(WIN_ROUTES_ETHERNET)),
+            netsh_interfaces: Mutex::new(String::from(WIN_INTERFACES_ETHERNET)),
+            ..Recorder::default()
+        };
+        let mut rules_v6 = ExitRules::with_tool(
+            RouteTool::Netsh,
+            "latchet0",
+            0,
+            record_path("win-fail-v6"),
+            |_| Ok(()),
+            &fail_v6,
+        )
+        .with_ipv6(true);
+        rules_v6.set(true, &fail_v6);
+        assert!(rules_v6.installed());
+        assert!(!rules_v6.ipv6_installed);
+        assert_eq!(rules_v6.problem, None);
+        let calls = take(&fail_v6);
+        assert!(calls.contains(&netsh_cmd(
+            "interface ipv6 delete route prefix=::/1 interface=latchet0 store=active"
+        )));
     }
 }
