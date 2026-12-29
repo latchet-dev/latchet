@@ -3893,28 +3893,35 @@ fn on_netmap(inner: &Arc<Inner>, mut map: Arc<Netmap>) {
             );
         }
     }
+    // Keep cached registration metadata and saved node state in sync when a
+    // network-wide setting such as the domain suffix changes while online. The
+    // state is saved before the version is visible, and outside the node lock.
     let updated_registration = {
+        let mut guard = write(&inner.registered);
+        if let Some(registered) = guard.as_mut() {
+            if registered.network != map.network {
+                registered.network = map.network.clone();
+                Some(registered.clone())
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+    };
+    if let Some(registered) = updated_registration {
+        if !inner.is_stopped() {
+            let locked = inner.session_admission.is_some();
+            save_network(&inner.location, registered.network, locked);
+        }
+    }
+    {
         let mut network_lock = write(&inner.lock);
         if let (Some(lock), Some(prepared)) = (network_lock.as_mut(), prepared) {
             lock.commit_prepared(prepared);
         }
         let map = inner.foreign.admit(map);
         feed_sinks(inner, &map);
-        // Keep cached registration metadata and saved node state in sync when a
-        // network-wide setting such as the domain suffix changes while online.
-        let updated_registration = {
-            let mut guard = write(&inner.registered);
-            if let Some(registered) = guard.as_mut() {
-                if registered.network != map.network {
-                    registered.network = map.network.clone();
-                    Some(registered.clone())
-                } else {
-                    None
-                }
-            } else {
-                None
-            }
-        };
         *write(&inner.netmap) = Some(map);
         inner.applied.store(version, Ordering::Release);
         if let Some((lock, admission)) = network_lock
@@ -3922,13 +3929,6 @@ fn on_netmap(inner: &Arc<Inner>, mut map: Arc<Netmap>) {
             .zip(inner.session_admission.as_deref())
         {
             admission.resume_after(version, lock);
-        }
-        updated_registration
-    };
-    if let Some(registered) = updated_registration {
-        if !inner.is_stopped() {
-            let locked = inner.session_admission.is_some();
-            save_network(&inner.location, registered.network, locked);
         }
     }
     inner.map_version.send_replace(version);
