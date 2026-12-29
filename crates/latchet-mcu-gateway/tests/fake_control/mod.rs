@@ -19,6 +19,7 @@ use latchet_proto::netmap::{Netmap, Network, RelayTicket, RelayTicketPayload, Se
 use ring::signature::{Ed25519KeyPair, KeyPair};
 use tokio::io::{AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::watch;
 use tokio_rustls::TlsAcceptor;
 
 const NETWORK_ID: &str = "u7Ql2mYb9Xe4Tz1pRc3aBw";
@@ -47,6 +48,7 @@ struct Behaviour {
 pub struct FakeControl {
     address: SocketAddr,
     behaviour: Arc<Mutex<Behaviour>>,
+    drop_all: watch::Sender<u64>,
 }
 
 fn network() -> Network {
@@ -185,16 +187,26 @@ impl FakeControl {
             seed: SEED,
             ..Behaviour::default()
         }));
-        let shared = behaviour.clone();
+        let drop_all = watch::Sender::new(0);
+        let (shared, dropped) = (behaviour.clone(), drop_all.clone());
         tokio::spawn(async move {
             while let Ok((stream, _)) = listener.accept().await {
                 let behaviour = shared.clone();
-                tokio::spawn(serve(stream, behaviour));
+                let mut dropped = dropped.subscribe();
+                tokio::spawn(async move {
+                    tokio::select! {
+                        _ = serve(stream, behaviour.clone()) => {}
+                        _ = dropped.changed() => {
+                            behaviour.lock().unwrap().live.clear();
+                        }
+                    }
+                });
             }
         });
         Self {
             address,
             behaviour,
+            drop_all,
         }
     }
 
@@ -222,5 +234,19 @@ impl FakeControl {
     pub fn live(&self, node: NodeId) -> usize {
         let behaviour = self.behaviour.lock().unwrap();
         behaviour.live.get(&node).copied().unwrap_or(0)
+    }
+
+    /// Answers every registration from now on with `refuse`, or accepts it.
+    pub fn refuse(&self, refuse: Option<ErrorCode>) {
+        self.behaviour.lock().unwrap().refuse = refuse;
+    }
+
+    /// Presents another server key from now on.
+    pub fn change_key(&self) {
+        self.behaviour.lock().unwrap().seed = [8; 32];
+    }
+
+    pub fn drop_connections(&self) {
+        self.drop_all.send_modify(|generation| *generation += 1);
     }
 }

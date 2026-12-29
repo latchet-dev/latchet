@@ -89,6 +89,8 @@ struct Device {
     waiters: Mutex<HashMap<u16, VecDeque<oneshot::Sender<Inbound>>>>,
     cancel: watch::Sender<bool>,
     claimed_at: Mutex<Option<Instant>>,
+    /// Why the child node is not running.
+    fault: Mutex<Option<ErrorCode>>,
     /// Where the device last connected from.
     address: Mutex<Option<IpAddr>>,
     runner: Mutex<Option<JoinHandle<()>>>,
@@ -109,6 +111,7 @@ impl Device {
             waiters: Mutex::default(),
             cancel: watch::Sender::new(false),
             claimed_at: Mutex::new(None),
+            fault: Mutex::new(None),
             address: Mutex::new(None),
             runner: Mutex::new(None),
         })
@@ -323,54 +326,85 @@ impl Gateway {
         *lock(&device.runner) = Some(runner);
     }
 
-    /// Keeps one child node running until its device goes away.
+    /// Keeps one child node running until its device goes away. A node that
+    /// stops for a reason that can pass is built again, later each time.
     async fn child(self: Arc<Self>, device: Arc<Device>, mut node: Option<Node>) {
         let mut backoff = Duration::from_secs(1);
-        let node = loop {
-            if let Some(node) = node.take() {
-                break node;
-            }
-            let built = {
-                let _permit = tokio::select! {
-                    permit = self.starts.acquire() => permit,
-                    () = device.cancelled() => return,
-                };
-                if *device.cancel.borrow() {
-                    return;
+        loop {
+            let built = match node.take() {
+                Some(node) => Ok(node),
+                None => {
+                    let _permit = tokio::select! {
+                        permit = self.starts.acquire() => permit,
+                        () = device.cancelled() => return,
+                    };
+                    if *device.cancel.borrow() {
+                        return;
+                    }
+                    Node::builder()
+                        .state_dir(self.store.node_dir(&device.id))
+                        .name(&device.name())
+                        .build()
+                        .await
                 }
-                Node::builder()
-                    .state_dir(self.store.node_dir(&device.id))
-                    .name(&device.name())
-                    .build()
-                    .await
             };
-            match built {
-                Ok(built) => node = Some(built),
+            let error = match built {
+                Ok(node) => {
+                    let started = Instant::now();
+                    let Some(error) = self.run_node(&device, &node).await else {
+                        lock(&device.node).take();
+                        let _ = node.shutdown().await;
+                        return;
+                    };
+                    if removed(error) {
+                        return self.child_removed(&device).await;
+                    }
+                    *lock(&device.fault) = Some(error);
+                    lock(&device.node).take();
+                    let _ = node.shutdown().await;
+                    if started.elapsed() > MAX_START_BACKOFF {
+                        backoff = Duration::from_secs(1);
+                    }
+                    error
+                }
                 Err(error) => {
                     warn!(device = %device.name(), code = error.code.as_str(), "a child node did not start");
                     if removed(error.code) {
                         return self.child_removed(&device).await;
                     }
-                    tokio::select! {
-                        () = tokio::time::sleep(backoff) => {}
-                        () = device.cancelled() => return,
-                    }
-                    backoff = (backoff * 2).min(MAX_START_BACKOFF);
+                    *lock(&device.fault) = Some(error.code);
+                    error.code
                 }
+            };
+            // A server with another key needs a person, not another attempt.
+            if error == ErrorCode::ServerKeyChanged {
+                return device.cancelled().await;
             }
-        };
+            tokio::select! {
+                () = tokio::time::sleep(backoff) => {}
+                () = device.cancelled() => return,
+            }
+            backoff = (backoff * 2).min(MAX_START_BACKOFF);
+        }
+    }
+
+    /// Serves a child node's ports until its membership or its control client
+    /// ends, which returns why, or its device goes away.
+    async fn run_node(&self, device: &Arc<Device>, node: &Node) -> Option<ErrorCode> {
         let mut events = node.events();
         *lock(&device.node) = Some(node.clone());
+        *lock(&device.fault) = None;
         if let Some(assigned) = node.name() {
-            self.keep_name(&device, assigned);
+            self.keep_name(device, assigned);
         }
         info!(device = %device.name(), fingerprint = %device.fingerprint(), "device node ready");
         let mut unpublished = lock(&device.record).ports.clone();
-        let mut left = match node.status().state {
-            ConnectionState::Failed(error) => removed(error.code),
-            _ => false,
+        let failure = |state| match state {
+            ConnectionState::Failed(error) => Some(error.code),
+            _ => None,
         };
-        while !left && !*device.cancel.borrow() {
+        let mut ended = failure(node.status().state);
+        while ended.is_none() && !*device.cancel.borrow() {
             let mut failed = Vec::new();
             for port in unpublished.drain(..) {
                 match node.runtime_unstable().listen_tcp(port).await {
@@ -394,27 +428,19 @@ impl Gateway {
                 event = events.recv() => match event {
                     Some(NodeEvent::Control(ConnectionState::Failed(error))) => {
                         warn!(device = %device.name(), code = error.code.as_str(), "a child node left the network");
-                        left = removed(error.code);
+                        ended = Some(error.code);
                     }
-                    Some(NodeEvent::Lagged { .. }) => {
-                        if let ConnectionState::Failed(error) = node.status().state {
-                            left = removed(error.code);
-                        }
-                    }
+                    Some(NodeEvent::Lagged { .. }) => ended = failure(node.status().state),
                     Some(_) => {}
-                    None => break,
+                    None => {
+                        device.cancelled().await;
+                    }
                 },
                 () = tokio::time::sleep(PUBLISH_RETRY), if !unpublished.is_empty() => {}
-                () = device.cancelled() => break,
+                () = device.cancelled() => {}
             }
         }
-        if left {
-            self.child_removed(&device).await;
-        } else {
-            device.cancelled().await;
-            lock(&device.node).take();
-            let _ = node.shutdown().await;
-        }
+        ended
     }
 
     /// Records the name the server gave a child, which is the one its removal
@@ -532,10 +558,12 @@ impl Gateway {
             .values()
             .map(|device| {
                 let record = lock(&device.record);
-                let state = match (record.status, lock(&device.node).is_some()) {
-                    (Status::Joining, _) => "joining",
-                    (Status::Active, false) => "starting",
-                    (Status::Active, true) => "ready",
+                let fault = *lock(&device.fault);
+                let state = match (record.status, fault, lock(&device.node).is_some()) {
+                    (Status::Joining, ..) => "joining",
+                    (Status::Active, Some(_), _) => "failed",
+                    (Status::Active, None, false) => "starting",
+                    (Status::Active, None, true) => "ready",
                 };
                 ApprovedDevice {
                     name: record.name.clone(),
@@ -544,6 +572,7 @@ impl Gateway {
                     tags: record.tags.clone(),
                     publish: record.ports.clone(),
                     state: state.to_owned(),
+                    error: fault.map(|code| code.as_str().to_owned()),
                 }
             })
             .collect();
@@ -738,6 +767,7 @@ impl Gateway {
             tags: record.tags,
             publish: record.ports,
             state: state.to_owned(),
+            error: None,
         }))
     }
 

@@ -132,13 +132,17 @@ fn print(answer: &Answer, json: bool) {
             println!("Approved:");
             for device in &devices.approved {
                 println!(
-                    "  {}  fingerprint {}  code {}  tags {}  ports {:?}  {}",
+                    "  {}  fingerprint {}  code {}  tags {}  ports {:?}  {}{}",
                     device.name,
                     device.fingerprint,
                     device.code,
                     device.tags.join(","),
                     device.publish,
-                    device.state
+                    device.state,
+                    device
+                        .error
+                        .as_ref()
+                        .map_or(String::new(), |code| format!(" ({code})"))
                 );
             }
             println!("Waiting:");

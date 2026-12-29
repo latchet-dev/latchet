@@ -19,6 +19,7 @@ use latchet_mcu_gateway::local::{self, Answer, ApprovedDevice, Command, Devices}
 use latchet_mcu_gateway::store::{device_id, Record, Status, Store};
 use latchet_mcu_gateway::sys;
 use latchet_mcu_gateway::tls::{server_config, Admission, ALPN};
+use latchet_proto::errors::ErrorCode;
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
 use rustls::client::Resumption;
 use rustls::crypto::ring as provider;
@@ -731,6 +732,52 @@ async fn a_key_approved_while_its_session_was_open_is_not_listed_again() {
     assert!(reply.is_empty());
     tokio::time::sleep(Duration::from_millis(500)).await;
     assert_eq!(control.live(child), 0, "the child node is gone");
+}
+
+#[tokio::test]
+async fn a_child_node_that_stops_is_shown_and_built_again() {
+    let control = FakeControl::start().await;
+    let dir = temporary("child");
+    sys::create_private_dir(&dir).unwrap();
+    let device = identity();
+    approve_on_disk(&dir, &device.spki, "sensor", &[80]);
+    let store = Store::open(&dir).unwrap();
+    // The server knows the child under another name than the record.
+    let child = control.member(&store.node_dir(&device_id(&device.spki)), "sensor-2");
+    let (running, fixture) = serve(dir, vec![device]).await;
+    running.start_children();
+
+    wait_for(&fixture, "ready device", |d| d.state == "ready").await;
+    wait_for(&fixture, "assigned name", |d| d.name == "sensor-2").await;
+    let records = Store::open(&fixture.dir).unwrap().recover().unwrap();
+    assert_eq!(records.devices[0].name, "sensor-2");
+
+    control.refuse(Some(ErrorCode::VersionUnsupported));
+    control.drop_connections();
+    wait_for(&fixture, "failed device", |d| {
+        d.state == "failed" && d.error.as_deref() == Some("version_unsupported")
+    })
+    .await;
+    control.refuse(None);
+    wait_for(&fixture, "device ready again", |d| {
+        d.state == "ready" && d.error.is_none()
+    })
+    .await;
+    assert_eq!(control.live(child), 1);
+
+    control.change_key();
+    control.drop_connections();
+    let changed = |d: &ApprovedDevice| {
+        d.state == "failed" && d.error.as_deref() == Some("server_key_changed")
+    };
+    wait_for(&fixture, "changed key", changed).await;
+    tokio::time::sleep(Duration::from_secs(5)).await;
+    wait_for(&fixture, "changed key", changed).await;
+
+    assert_eq!(
+        forget(&fixture, "sensor-2").await,
+        "latchet-server admin node remove sensor-2"
+    );
 }
 
 #[tokio::test]

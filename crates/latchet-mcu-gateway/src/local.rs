@@ -56,8 +56,11 @@ pub struct ApprovedDevice {
     pub code: String,
     pub tags: Vec<String>,
     pub publish: Vec<u16>,
-    /// `joining`, `starting` or `ready`.
+    /// `joining`, `starting`, `ready` or `failed`.
     pub state: String,
+    /// The error code of a device whose node is not running because of it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
