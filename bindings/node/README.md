@@ -73,10 +73,6 @@ const forwarded = await node.forward(15432, 'db', 5432)
 // An HTTP CONNECT / SOCKS5 proxy for clients that only know about proxies.
 const proxyUrl = await node.proxy()
 const socksUrl = await node.socks5Proxy()
-
-// Scoped fetch and HTTP agent (leaves global fetch and HTTP_PROXY untouched).
-const res = await node.fetch('http://llm.latchet.internal:8080/v1/models')
-const agent = await node.httpAgent()
 ```
 
 ## UDP
@@ -150,10 +146,6 @@ never log it or commit it. A child cannot mint further tokens.
   targetPort)` — bridge local services.
 - `node.proxy()` and `node.socks5Proxy()` — shared loopback HTTP CONNECT and
   SOCKS5 proxy URLs.
-- `node.httpAgent(options?)` — scoped `node:http` or `node:https` `Agent`
-  tunneling through the node's loopback proxy.
-- `node.fetch(input, init?)` — node-scoped `fetch` returning a standard Web
-  `Response` without mutating global `fetch`.
 - `node.whois(host, port)` — who is behind a local address of an exposed
   connection.
 - `node.bindUdp(port)` and `node.dialUdp(target, port)` — UDP datagrams, with

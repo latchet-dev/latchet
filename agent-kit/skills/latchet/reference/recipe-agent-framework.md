@@ -64,46 +64,16 @@ llm = ChatOpenAI(base_url="http://llm.latchet.internal:8080/v1",
 Set `HTTPS_PROXY` only on a child process you launch for this purpose; the URL
 holds a token.
 
-## Node.js: the Vercel AI SDK, fetch and HTTP clients
+## Node.js: the Vercel AI SDK and fetch
 
-`@ai-sdk/openai`, MCP clients, and plain `fetch` can pass `node.fetch.bind(node)`
-directly so in-network calls stay scoped to the node while global `fetch` keeps
-reaching public APIs:
+`@ai-sdk/openai` and plain `fetch` take a base URL. With `forward` the
+framework needs no proxy support at all:
 
 ```js
 import { up } from 'latchet'
 import { createOpenAI } from '@ai-sdk/openai'
 
 const node = await up({ name: 'agent', stateDir: './latchet-state' })
-
-const openai = createOpenAI({
-  baseURL: 'http://llm.latchet.internal:8080/v1',
-  apiKey: 'in-network',
-  fetch: node.fetch.bind(node),
-})
-
-// Or call an in-network or routed endpoint directly:
-const res = await node.fetch('http://llm.latchet.internal:8080/v1/models')
-```
-
-`node.fetch()` tunnels through the node's shared loopback proxy, ignores host
-`HTTP_PROXY`/`HTTPS_PROXY` variables, strips `Authorization` and `Cookie`
-headers on cross-origin redirects, and leaves global `fetch` untouched.
-
-For `node:http`, `node:https`, Axios, or SOCKS5-aware libraries, use
-`node.httpAgent()` or `node.socks5Proxy()` (both share the same loopback
-listener as `node.proxy()`, and `node.shutdown()` destroys pooled agent sockets):
-
-```js
-const httpAgent = await node.httpAgent()
-const httpsAgent = await node.httpAgent({ protocol: 'https:' })
-const socksUrl = await node.socks5Proxy()
-```
-
-For a client that accepts only a base URL and no custom `fetch` or agent, use
-`node.forward()`:
-
-```js
 // 127.0.0.1:18080 reaches llm:8080 inside the network; keep `forwarded` while it is used.
 const forwarded = await node.forward(18080, 'llm', 8080)
 
@@ -112,6 +82,46 @@ const openai = createOpenAI({
   apiKey: 'in-network',
 })
 ```
+
+A client that needs the proxy (for example, to reach multiple services or an
+off-network route by name) can pass a per-request `undici` `ProxyAgent` to
+`undici`'s own `fetch`. Import both `fetch` and `ProxyAgent` from your own
+`undici` dependency rather than calling `setGlobalDispatcher`, so global
+`fetch` keeps reaching public APIs unchanged, and keep `connections` well below
+the local proxy's 64-tunnel limit:
+
+```js
+import { up } from 'latchet'
+import { createOpenAI } from '@ai-sdk/openai'
+import { ProxyAgent, fetch as undiciFetch } from 'undici'
+
+const node = await up({ name: 'agent', stateDir: './latchet-state' })
+const proxyUrl = await node.proxy()
+
+// proxyTunnel: the proxy takes CONNECT, not a forwarded plain request.
+// connections: keep pooled sockets well below the local proxy's 64-tunnel limit.
+const dispatcher = new ProxyAgent({
+  uri: proxyUrl,
+  proxyTunnel: true,
+  connections: 16,
+})
+const nodeFetch = (url, init) => undiciFetch(url, { ...init, dispatcher })
+
+const openai = createOpenAI({
+  baseURL: 'http://llm.latchet.internal:8080/v1',
+  apiKey: 'in-network',
+  fetch: nodeFetch,
+})
+
+// Or call an in-network or routed endpoint directly:
+const res = await nodeFetch('http://llm.latchet.internal:8080/v1/models')
+
+await dispatcher.close()
+await node.shutdown()
+```
+
+For SOCKS5-aware libraries, `await node.socks5Proxy()` returns the SOCKS5 URL
+on the same loopback listener as `node.proxy()`.
 
 ## Rust
 

@@ -1,12 +1,9 @@
 // Compile-time checks for the declarations. Run with `npm run check:types`;
 // a missing field, a wrong argument type or a widened union fails tsc.
 
-import type { Agent as HttpAgent } from 'node:http'
-import type { Agent as HttpsAgent } from 'node:https'
 import { maxUdpPayload, up, version } from '../index.js'
 import type {
   FallbackReason,
-  HttpAgentOptions,
   Node,
   NodeEvent,
   NodeStatus,
@@ -65,35 +62,8 @@ async function useApi(): Promise<void> {
 
   const proxyUrl: string = await node.proxy()
   const socks5Url: string = await node.socks5Proxy()
-  const defaultAgent: HttpAgent = await node.httpAgent()
-  const httpOnlyOptions: HttpAgentOptions = { protocol: 'http:', keepAlive: true }
-  const httpOnlyAgent: HttpAgent = await node.httpAgent(httpOnlyOptions)
-  const httpsAgent: HttpsAgent = await node.httpAgent({
-    protocol: 'https:',
-    rejectUnauthorized: true,
-  })
-  const fetchedFromString: Response = await node.fetch(
-    'http://llm.latchet.internal:8080/v1/models',
-    { method: 'GET', redirect: 'follow' },
-  )
-  const fetchedFromUrl: Response = await node.fetch(
-    new URL('http://llm.latchet.internal:8080/v1/models'),
-  )
-  const fetchedFromRequest: Response = await node.fetch(
-    new Request('http://llm.latchet.internal:8080/v1/models'),
-  )
-  const boundFetch: typeof globalThis.fetch = node.fetch.bind(node)
-  // @ts-expect-error unsupported protocol literal
-  await node.httpAgent({ protocol: 'ftp:' })
   void proxyUrl
   void socks5Url
-  void defaultAgent
-  void httpOnlyAgent
-  void httpsAgent
-  void fetchedFromString
-  void fetchedFromUrl
-  void fetchedFromRequest
-  void boundFetch
 
   const udpListener: UdpListener = await node.bindUdp(5353)
   const udpPort: number = udpListener.port

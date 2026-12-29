@@ -5,11 +5,6 @@
 // consumer can switch on its type and let the compiler check the fields.
 
 import { EventEmitter } from 'node:events'
-import type { Agent as HttpAgent } from 'node:http'
-import type {
-  Agent as HttpsAgent,
-  AgentOptions as HttpsAgentOptions,
-} from 'node:https'
 import { Duplex } from 'node:stream'
 
 /** A network as the control plane describes it. */
@@ -378,16 +373,6 @@ export declare class Server extends EventEmitter {
   close(): Promise<void>
 }
 
-/** Options for Node.httpAgent(). */
-export interface HttpAgentOptions extends HttpsAgentOptions {
-  /**
-   * Optional protocol scope for the agent. Pass "https:" to get an https.Agent
-   * with default port 443, "http:" for an http.Agent with default port 80, or
-   * omit to accept both http: and https: requests.
-   */
-  readonly protocol?: 'http:' | 'https:'
-}
-
 /** A published or forwarded local service. */
 export interface ServiceHandle {
   /**
@@ -505,27 +490,6 @@ export declare class Node {
    * Shares the same loopback listener and token as proxy() until shutdown().
    */
   socks5Proxy(): Promise<string>
-  /**
-   * Returns a scoped node:https Agent that tunnels through this node's loopback
-   * HTTP CONNECT proxy and ignores host HTTP_PROXY / HTTPS_PROXY.
-   *
-   * Destroyed automatically when node.shutdown() runs.
-   */
-  httpAgent(
-    options: HttpAgentOptions & { readonly protocol: 'https:' },
-  ): Promise<HttpsAgent>
-  /**
-   * Returns a scoped node:http Agent that tunnels through this node's loopback
-   * HTTP CONNECT proxy and ignores host HTTP_PROXY / HTTPS_PROXY.
-   *
-   * Destroyed automatically when node.shutdown() runs.
-   */
-  httpAgent(options?: HttpAgentOptions): Promise<HttpAgent>
-  /**
-   * Sends an http:// or https:// request scoped to this node and returns a
-   * standard Web Response without mutating global fetch or proxy settings.
-   */
-  fetch(input: string | URL | Request, init?: RequestInit): Promise<Response>
   /**
    * Mints a narrower, shorter lived join key for a child node and returns its
    * token, optional keyId, and optional expiresAt.
