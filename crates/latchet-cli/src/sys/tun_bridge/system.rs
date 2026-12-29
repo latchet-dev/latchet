@@ -166,12 +166,8 @@ impl RouteState {
         // Now, and not only after the exit rules: those run more commands.
         latchet_core::routes::own_routes_changed();
         let guard = &self.guard;
-        self.exit.apply_with_transport(
-            view,
-            |host| guard.knows_control(host),
-            || guard.transport_addresses(view),
-            self.runner.as_ref(),
-        );
+        self.exit
+            .apply(view, |host| guard.knows_control(host), self.runner.as_ref());
         self.exit.tell(&self.networks);
         latchet_core::routes::own_routes_changed();
         self.guard.set_active(self.names.active());
@@ -180,12 +176,8 @@ impl RouteState {
 
     fn check_exit(&mut self, view: &View) {
         let guard = &self.guard;
-        self.exit.check_with_transport(
-            view,
-            |host| guard.knows_control(host),
-            || guard.transport_addresses(view),
-            self.runner.as_ref(),
-        );
+        self.exit
+            .check(view, |host| guard.knows_control(host), self.runner.as_ref());
         self.exit.tell(&self.networks);
         latchet_core::routes::own_routes_changed();
     }
@@ -540,13 +532,7 @@ pub async fn start_system(
     let checks = guard.checks();
     lock_files(&files).set_checks(Arc::clone(&checks));
     let monitor = guard.spawn_monitor(Arc::clone(&networks));
-    let exit = ExitNode::new(
-        exit,
-        &device_name,
-        options.state_dir.as_deref(),
-        address_v6.is_some(),
-        runner.as_ref(),
-    );
+    let exit = ExitNode::new(exit, &device_name, address_v6.is_some(), runner.as_ref());
     let exit_clock = exit.clock();
     let name_sync = NameSync::start(Arc::clone(&files), initial);
     let attachment = Attachment::new(&guard, &names);

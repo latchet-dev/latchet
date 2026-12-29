@@ -610,24 +610,6 @@ impl TunGuard {
         }
     }
 
-    /// Addresses the daemon's own transport talks to across all joined
-    /// networks: control servers, outbound proxies, relays, and peers' public
-    /// endpoints. Used on Windows where `/32` underlay host bypass routes keep
-    /// transport traffic off the TUN adapter.
-    pub fn transport_addresses(&self, view: &View) -> Vec<Ipv4Addr> {
-        let mut addresses = self.control_of(&view.control_servers());
-        for address in latchet_core::egress::control_proxies() {
-            if let IpAddr::V4(v4) = address {
-                if !v4.is_loopback() && !addresses.contains(&v4) {
-                    addresses.push(v4);
-                }
-            }
-        }
-        addresses.extend(view.relays());
-        addresses.extend(crate::sys::tun_bridge::exit::peer_endpoints(view));
-        addresses
-    }
-
     #[cfg(test)]
     pub(crate) fn bare_for_test() -> Arc<Self> {
         Arc::new(tests::bare_guard())

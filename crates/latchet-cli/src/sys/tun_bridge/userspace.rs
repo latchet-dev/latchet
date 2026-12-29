@@ -114,7 +114,6 @@ pub async fn start(
     options.instance = tun::instance_tag(&guard.state_location());
     options.dns = dns.enabled;
     options.dns_resolv_conf = dns.resolv_conf;
-    let exit_state_dir = state_dir.clone();
     options.state_dir = state_dir;
     let applied = networks.applied();
     let view = networks.refresh();
@@ -206,13 +205,7 @@ pub async fn start(
     lock_files(&files).set_checks(Arc::clone(&checks));
     let (shutdown, shutdown_rx) = watch::channel(false);
     let (ended_tx, ended) = watch::channel(false);
-    let exit = ExitNode::new(
-        exit,
-        bridge.device_name(),
-        exit_state_dir.as_deref(),
-        ip6,
-        &SystemRunner,
-    );
+    let exit = ExitNode::new(exit, bridge.device_name(), ip6, &SystemRunner);
     let name_sync = NameSync::start(files, initial);
     let attachment = Attachment::new(&guard, &names);
     let mut attached = Attached {
@@ -311,12 +304,8 @@ impl Attached {
     fn apply_exit(&mut self) {
         let view = self.networks.view();
         let guard = &self.guard;
-        self.exit.apply_with_transport(
-            &view,
-            |host| guard.knows_control(host),
-            || guard.transport_addresses(&view),
-            &SystemRunner,
-        );
+        self.exit
+            .apply(&view, |host| guard.knows_control(host), &SystemRunner);
         self.exit.tell(&self.networks);
         latchet_core::routes::own_routes_changed();
     }
@@ -359,12 +348,9 @@ async fn supervise(mut attached: Attached, mut shutdown: watch::Receiver<bool>) 
                 }
                 let view = attached.networks.view();
                 let guard = &attached.guard;
-                attached.exit.check_with_transport(
-                    &view,
-                    |host| guard.knows_control(host),
-                    || guard.transport_addresses(&view),
-                    &SystemRunner,
-                );
+                attached
+                    .exit
+                    .check(&view, |host| guard.knows_control(host), &SystemRunner);
                 attached.exit.tell(&attached.networks);
                 latchet_core::routes::own_routes_changed();
             }

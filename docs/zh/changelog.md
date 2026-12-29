@@ -1,4 +1,4 @@
-<!-- source-sha256: 2edc2b63eff6b385c11c986bcf9686b955d43e4572a296849ebf18ba6aaa8c51 -->
+<!-- source-sha256: ee05305ed36898916ad4e3e5d206294b589647024d29c41592305f1b3257c31a -->
 # 更新记录
 
 每个版本对使用者有什么变化，新版本在前。升级可能改变哪些接口，见[哪些接口是稳定的](stability.md)。
@@ -18,7 +18,7 @@
 - SDK：路径事件现在会说明流量为什么走中继（Node.js、Swift 和 Kotlin 里是 `fallbackReason`，Python 里是 `fallback_reason`，Go 里是 `FallbackReason`）。
 - SDK：节点可以撤销它为子节点生成的加入密钥。服务端也要是同一版本。
 - Packet 模式：支持节点之间的 IPv6，可以选择出口节点，一个接口可以承载多个网络。
-- Windows 出口节点：`latchet up --tun --exit-node` 和 `latchet set exit-node on` 使用 `netsh` 活动半默认路由和底层主机旁路路由，将互联网流量经出口节点转发；`latchet0` 启用 IPv6 时会同时拦截公网 IPv6 流量，避免绕过出口节点。
+- Windows 出口节点：`latchet up --tun --exit-node` 和 `latchet set exit-node on` 使用 `netsh` 活动半默认路由并将守护进程套接字绑定到物理接口，将互联网流量经出口节点转发；`latchet0` 启用 IPv6 时会同时拦截公网 IPv6 流量，避免绕过出口节点。
 - 用 Homebrew 或 WinGet 安装的，运行 `latchet update` 会给出对应包管理器的命令。
 
 ### 变化

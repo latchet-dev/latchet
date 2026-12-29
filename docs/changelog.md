@@ -28,7 +28,8 @@ What changed for users, newest release first. [What is stable](stability.md) say
   one interface.
 - Exit node on Windows: `latchet up --tun --exit-node` and `latchet set exit-node on`
   route internet traffic through an exit node using active `netsh` split routes,
-  underlay host bypasses, and IPv6 leak capture when IPv6 is active on `latchet0`.
+  interface-bound daemon sockets, and IPv6 leak capture when IPv6 is active on
+  `latchet0`.
 - `latchet update` on an installation made by Homebrew or WinGet shows the command
   of that package manager.
 

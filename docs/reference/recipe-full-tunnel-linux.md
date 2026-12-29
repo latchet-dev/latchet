@@ -214,25 +214,27 @@ The command is the same (run from an Administrator PowerShell with TUN mode on).
 Windows uses `netsh` active routes (`store=active`) so nothing persists across a
 reboot:
 
-- Before installing the split default routes, every address the daemon's own
-  transport uses (the control server, relays, public peer endpoints) that the
-  default route would carry gets a `/32` host route through the lowest-metric
-  underlay gateway and interface. Local LAN routes and other VPN routes keep
-  their path.
+- Before installing the split default routes, the daemon binds its own transport
+  sockets (`IP_UNICAST_IF` and `IPV6_UNICAST_IF`) to the physical interface of
+  the lowest-metric default route (route metric plus interface metric), so the
+  tunnel never carries itself. Other programs' traffic to the addresses of the
+  control server, relays and peers still goes through the exit node, and local
+  LAN routes and other VPN routes keep their path.
 - It installs `0.0.0.0/1` and `128.0.0.0/1` onto `latchet0`. If another VPN or
   proxy app already holds either half, Latchet leaves it alone, reports the
   conflict in `latchet status`, and retries every few seconds until it clears.
 - When IPv6 is active on `latchet0`, it also installs `::/1` and `8000::/1` onto
   `latchet0` so the userspace TUN stack rejects public IPv6 packets immediately
-  and prevents dual-stack leaks.
+  and prevents dual-stack leaks. If IPv6 cannot be taken into the tunnel and
+  public IPv6 traffic still leaves through another interface, `latchet status`
+  reports `partial` and names it.
 
 When you turn the exit node off, the route goes away or the daemon stops,
-Latchet removes the `/1` routes first, then the `/32` host routes and their
-record file. If the daemon is killed, Wintun removes the adapter and its active
-`/1` routes, and the next start removes the `/32` host routes recorded in
-`exit-routes` inside the daemon state directory. When you switch networks, the
-daemon detects the new underlay gateway within a few seconds and moves the
-bypass routes to it.
+Latchet removes the `/1` routes first and then unbinds its sockets. If the
+daemon is killed, Wintun removes the adapter and its active `/1` routes
+automatically. When you switch networks, the daemon detects the new default
+interface within a few seconds and rebinds its sockets while keeping `0.0.0.0/1`
+and `128.0.0.0/1` in place.
 
 You can also use `latchet proxy` through the router for individual apps; see
 [The proxy address](cli.md#the-proxy-address).

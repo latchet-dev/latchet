@@ -8,7 +8,7 @@
 //! "unsupported" and the callers report the check as not made.
 
 use std::io;
-use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr, ToSocketAddrs, UdpSocket};
+use std::net::{Ipv4Addr, Ipv6Addr, ToSocketAddrs, UdpSocket};
 use std::path::Path;
 use std::time::Duration;
 
@@ -292,87 +292,199 @@ pub fn link_is_up(text: &str) -> bool {
 /// `Ok(None)` means the kernel has no route. Platforms without the tool return
 /// an `Unsupported` error.
 pub fn route_get(address: Ipv4Addr) -> io::Result<Option<String>> {
-    if cfg!(target_os = "macos") {
-        return bsd_route_get(&["-n", "get", "-inet", &address.to_string()]);
+    #[cfg(target_os = "windows")]
+    {
+        return windows_best_interface(std::net::IpAddr::V4(address));
     }
-    if !cfg!(target_os = "linux") {
-        return Err(io::Error::from(io::ErrorKind::Unsupported));
+    #[cfg(not(target_os = "windows"))]
+    {
+        if cfg!(target_os = "macos") {
+            return bsd_route_get(&["-n", "get", "-inet", &address.to_string()]);
+        }
+        if !cfg!(target_os = "linux") {
+            return Err(io::Error::from(io::ErrorKind::Unsupported));
+        }
+        let output = crate::sys::tool::command("ip")
+            .args(["-4", "route", "get", &address.to_string()])
+            .output()
+            .map_err(unsupported_when_missing)?;
+        if !output.status.success() {
+            return Ok(None);
+        }
+        Ok(parse_route_get(&String::from_utf8_lossy(&output.stdout)))
     }
-    let output = crate::sys::tool::command("ip")
-        .args(["-4", "route", "get", &address.to_string()])
-        .output()
-        .map_err(unsupported_when_missing)?;
-    if !output.status.success() {
-        return Ok(None);
-    }
-    Ok(parse_route_get(&String::from_utf8_lossy(&output.stdout)))
 }
 
 /// Asks the kernel which interface it would send an IPv6 packet for `address` through.
 pub fn route_get_v6(address: Ipv6Addr) -> io::Result<Option<String>> {
-    if cfg!(target_os = "macos") {
-        return bsd_route_get(&["-n", "get", "-inet6", &address.to_string()]);
+    #[cfg(target_os = "windows")]
+    {
+        return windows_best_interface(std::net::IpAddr::V6(address));
     }
-    if !cfg!(target_os = "linux") {
-        return Err(io::Error::from(io::ErrorKind::Unsupported));
+    #[cfg(not(target_os = "windows"))]
+    {
+        if cfg!(target_os = "macos") {
+            return bsd_route_get(&["-n", "get", "-inet6", &address.to_string()]);
+        }
+        if !cfg!(target_os = "linux") {
+            return Err(io::Error::from(io::ErrorKind::Unsupported));
+        }
+        let output = crate::sys::tool::command("ip")
+            .args(["-6", "route", "get", &address.to_string()])
+            .output()
+            .map_err(unsupported_when_missing)?;
+        if !output.status.success() {
+            return Ok(None);
+        }
+        Ok(parse_route_get(&String::from_utf8_lossy(&output.stdout)))
     }
-    let output = crate::sys::tool::command("ip")
-        .args(["-6", "route", "get", &address.to_string()])
-        .output()
-        .map_err(unsupported_when_missing)?;
-    if !output.status.success() {
-        return Ok(None);
-    }
-    Ok(parse_route_get(&String::from_utf8_lossy(&output.stdout)))
 }
 
-/// Public IPv6 unicast address probed on Linux to verify default IPv6 egress
-/// is blocked while exit-node mode is active.
+/// Public IPv6 unicast address probed on Linux and Windows to verify default
+/// IPv6 egress is blocked while exit-node mode is active.
 pub const PUBLIC_IPV6_PROBE: Ipv6Addr = Ipv6Addr::new(0x2606, 0x4700, 0x4700, 0, 0, 0, 0, 0x1111);
 
-/// Checks on Linux whether an unmarked socket connecting to [PUBLIC_IPV6_PROBE]
-/// would leave through an interface other than `device` (the TUN device).
+/// Checks on Linux and Windows whether an unmarked socket connecting to
+/// [PUBLIC_IPV6_PROBE] would leave through an interface other than `device`
+/// (the TUN device).
 ///
-/// Connecting an unmarked IPv6 UDP socket triggers kernel source address
-/// selection without sending any packet, so the subsequent `ip -6 route get ...
-/// from <local>` reflects the actual second-pass route lookup (catching cases
-/// where a `from <own_v6>` rule sends traffic out a physical interface).
+/// Connecting an unmarked IPv6 UDP socket triggers OS source address selection
+/// without sending any packet: on Linux the subsequent `ip -6 route get ...
+/// from <local>` reflects the actual second-pass route lookup, and on Windows
+/// `GetBestInterfaceEx` returns the egress interface for [PUBLIC_IPV6_PROBE].
 ///
 /// Returns `Ok(Some(iface))` when public IPv6 would leave through `iface`
 /// (`iface != device`), `Ok(None)` when routed into `device`, blocked,
-/// unreachable, or IPv6 is disabled, and `Err(Unsupported)` on non-Linux.
+/// unreachable, or IPv6 is disabled, and `Err(Unsupported)` on other platforms.
 pub fn public_ipv6_egress(device: &str) -> io::Result<Option<String>> {
-    if !cfg!(target_os = "linux") {
-        return Err(io::Error::from(io::ErrorKind::Unsupported));
+    #[cfg(target_os = "windows")]
+    {
+        let Ok(socket) = UdpSocket::bind((Ipv6Addr::UNSPECIFIED, 0)) else {
+            return Ok(None);
+        };
+        if socket.connect((PUBLIC_IPV6_PROBE, 53)).is_err() {
+            return Ok(None);
+        }
+        return Ok(
+            windows_best_interface(std::net::IpAddr::V6(PUBLIC_IPV6_PROBE))?
+                .filter(|iface| iface != device),
+        );
     }
-    let Ok(socket) = UdpSocket::bind((Ipv6Addr::UNSPECIFIED, 0)) else {
-        return Ok(None);
+    #[cfg(not(target_os = "windows"))]
+    {
+        if !cfg!(target_os = "linux") {
+            return Err(io::Error::from(io::ErrorKind::Unsupported));
+        }
+        let Ok(socket) = UdpSocket::bind((Ipv6Addr::UNSPECIFIED, 0)) else {
+            return Ok(None);
+        };
+        if socket.connect((PUBLIC_IPV6_PROBE, 53)).is_err() {
+            return Ok(None);
+        }
+        let local = match socket.local_addr() {
+            Ok(std::net::SocketAddr::V6(addr)) => *addr.ip(),
+            _ => return Ok(None),
+        };
+        let output = crate::sys::tool::command("ip")
+            .args([
+                "-6",
+                "route",
+                "get",
+                &PUBLIC_IPV6_PROBE.to_string(),
+                "from",
+                &local.to_string(),
+            ])
+            .output()
+            .map_err(unsupported_when_missing)?;
+        if !output.status.success() {
+            return Ok(None);
+        }
+        Ok(
+            parse_route_get_egress(&String::from_utf8_lossy(&output.stdout))
+                .filter(|iface| iface != device),
+        )
+    }
+}
+
+/// Asks Windows which non-loopback interface alias carries packets to `address`.
+#[cfg(target_os = "windows")]
+fn windows_best_interface(address: std::net::IpAddr) -> io::Result<Option<String>> {
+    use std::net::IpAddr;
+    use windows_sys::Win32::Foundation::NO_ERROR;
+    use windows_sys::Win32::NetworkManagement::IpHelper::{
+        ConvertInterfaceIndexToLuid, ConvertInterfaceLuidToAlias, GetBestInterfaceEx,
+        IF_TYPE_SOFTWARE_LOOPBACK,
     };
-    if socket.connect((PUBLIC_IPV6_PROBE, 53)).is_err() {
-        return Ok(None);
-    }
-    let local = match socket.local_addr() {
-        Ok(SocketAddr::V6(addr)) => *addr.ip(),
-        _ => return Ok(None),
+    use windows_sys::Win32::NetworkManagement::Ndis::{IF_MAX_STRING_SIZE, NET_LUID_LH};
+    use windows_sys::Win32::Networking::WinSock::{
+        AF_INET, AF_INET6, IN6_ADDR, IN6_ADDR_0, IN_ADDR, IN_ADDR_0, SOCKADDR, SOCKADDR_IN,
+        SOCKADDR_IN6, SOCKADDR_IN6_0,
     };
-    let output = crate::sys::tool::command("ip")
-        .args([
-            "-6",
-            "route",
-            "get",
-            &PUBLIC_IPV6_PROBE.to_string(),
-            "from",
-            &local.to_string(),
-        ])
-        .output()
-        .map_err(unsupported_when_missing)?;
-    if !output.status.success() {
+
+    let mut index: u32 = 0;
+    let status = match address {
+        IpAddr::V4(v4) => {
+            let addr = SOCKADDR_IN {
+                sin_family: AF_INET,
+                sin_port: 0,
+                sin_addr: IN_ADDR {
+                    S_un: IN_ADDR_0 {
+                        S_addr: u32::from_ne_bytes(v4.octets()),
+                    },
+                },
+                sin_zero: [0; 8],
+            };
+            // SAFETY: `addr` is a valid initialized `SOCKADDR_IN` whose first
+            // field is `sa_family = AF_INET`, and `index` is a writable u32.
+            unsafe {
+                GetBestInterfaceEx((&addr as *const SOCKADDR_IN).cast::<SOCKADDR>(), &mut index)
+            }
+        }
+        IpAddr::V6(v6) => {
+            let addr = SOCKADDR_IN6 {
+                sin6_family: AF_INET6,
+                sin6_port: 0,
+                sin6_flowinfo: 0,
+                sin6_addr: IN6_ADDR {
+                    u: IN6_ADDR_0 { Byte: v6.octets() },
+                },
+                Anonymous: SOCKADDR_IN6_0 { sin6_scope_id: 0 },
+            };
+            // SAFETY: `addr` is a valid initialized `SOCKADDR_IN6` whose first
+            // field is `sa_family = AF_INET6`, and `index` is a writable u32.
+            unsafe {
+                GetBestInterfaceEx(
+                    (&addr as *const SOCKADDR_IN6).cast::<SOCKADDR>(),
+                    &mut index,
+                )
+            }
+        }
+    };
+    if status != NO_ERROR {
         return Ok(None);
     }
-    Ok(
-        parse_route_get_egress(&String::from_utf8_lossy(&output.stdout))
-            .filter(|iface| iface != device),
-    )
+    let mut luid = NET_LUID_LH::default();
+    // SAFETY: `luid` is a writable `NET_LUID_LH`.
+    if unsafe { ConvertInterfaceIndexToLuid(index, &mut luid) } != NO_ERROR {
+        return Ok(None);
+    }
+    // SAFETY: `luid` was initialized by `ConvertInterfaceIndexToLuid`; the top
+    // 16 bits of `NET_LUID_LH.Value` hold `IfType`.
+    if ((unsafe { luid.Value } >> 48) as u32) == IF_TYPE_SOFTWARE_LOOPBACK {
+        return Ok(None);
+    }
+    let mut alias = vec![0u16; IF_MAX_STRING_SIZE as usize + 1];
+    // SAFETY: `luid` is initialized and `alias` is a writable UTF-16 buffer of
+    // length `alias.len()`.
+    if unsafe { ConvertInterfaceLuidToAlias(&luid, alias.as_mut_ptr(), alias.len()) } != NO_ERROR {
+        return Ok(None);
+    }
+    let end = alias
+        .iter()
+        .position(|unit| *unit == 0)
+        .unwrap_or(alias.len());
+    let name = String::from_utf16_lossy(&alias[..end]);
+    Ok((!name.is_empty()).then_some(name))
 }
 
 /// Parses `ip route get` output for an active non-loopback egress interface,
@@ -478,6 +590,7 @@ fn run_ip(args: &[&str]) -> io::Result<String> {
 }
 
 /// Runs `route` with the arguments of one lookup and returns the interface.
+#[cfg(not(target_os = "windows"))]
 fn bsd_route_get(args: &[&str]) -> io::Result<Option<String>> {
     let output = crate::sys::tool::command("route")
         .args(args)
@@ -754,6 +867,31 @@ fn parse_ipv4_cidr_strict(text: &str) -> Option<Ipv4Cidr> {
     let addr: Ipv4Addr = addr.parse().ok()?;
     let prefix: u8 = prefix.parse().ok()?;
     (prefix <= 32).then(|| Ipv4Cidr::new(addr, prefix))
+}
+
+/// Parses Windows `netsh interface ipv4 show interfaces` in a locale-safe way,
+/// returning a map of interface index (`Idx`) to interface metric (`Met`).
+///
+/// Windows selects routes by `route metric + interface metric`. Every data row
+/// starts with three unsigned integers (`Idx`, `Met`, `MTU`) regardless of
+/// system locale, followed by the localized state and interface alias.
+pub fn parse_netsh_interface_metrics(text: &str) -> std::collections::HashMap<u32, u32> {
+    let mut metrics = std::collections::HashMap::new();
+    for line in text.lines().take(MAX_LINES) {
+        let mut words = line.split_whitespace();
+        let (Some(idx), Some(metric), Some(mtu)) = (words.next(), words.next(), words.next())
+        else {
+            continue;
+        };
+        if let (Ok(idx), Ok(metric), Ok(_mtu)) = (
+            idx.parse::<u32>(),
+            metric.parse::<u32>(),
+            mtu.parse::<u32>(),
+        ) {
+            metrics.insert(idx, metric);
+        }
+    }
+    metrics
 }
 
 /// Parses the name servers of a resolver file.
@@ -1433,6 +1571,31 @@ Nein     System    256  127.0.0.0/8                 1  Loopback Pseudo-Interface
             routes[5].interface_name.as_deref(),
             Some("Loopback Pseudo-Interface 1")
         );
+    }
+
+    #[test]
+    fn parses_netsh_interface_metrics_regardless_of_locale() {
+        let text = "\
+Idx     Met         MTU          State                Name
+---  ----------  ----------  ------------  ---------------------------
+  1          75  4294967295  connected     Loopback Pseudo-Interface 1
+ 12          25        1500  Verbunden     Ethernet
+ 15          50        1500  connecté      Wi-Fi
+ 19           5        1280  connected     latchet0
+";
+        let metrics = parse_netsh_interface_metrics(text);
+        assert_eq!(metrics.get(&1), Some(&75));
+        assert_eq!(metrics.get(&12), Some(&25));
+        assert_eq!(metrics.get(&15), Some(&50));
+        assert_eq!(metrics.get(&19), Some(&5));
+        assert_eq!(metrics.len(), 4);
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn windows_route_get_resolves_default_interface_alias() {
+        let iface = route_get(Ipv4Addr::new(1, 1, 1, 1)).expect("route_get");
+        assert!(iface.is_some_and(|name| !name.is_empty()));
     }
 
     #[test]
