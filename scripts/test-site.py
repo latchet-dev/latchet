@@ -299,7 +299,7 @@ class SyncTests(unittest.TestCase):
         self.assertEqual(found, [])
 
     def test_ui_defines_async_state_strings_for_every_locale(self):
-        required = ("copied", "copy_failed", "search_loading", "search_error", "search_retry")
+        required = ("copied", "copy_failed", "search_loading", "search_error", "search_retry", "table_scroll")
         for locale in ("en",) + sync.LOCALES:
             strings = self.config["ui"][locale]
             for key in required:
@@ -413,6 +413,34 @@ class BuiltSiteTests(unittest.TestCase):
         self.assertNotIn("location.replace", page)
         for href in ('href="/"', 'href="/zh"', 'href="/quickstart"', 'href="/zh/quickstart"'):
             self.assertIn(href, page)
+
+    def test_markdown_tables_are_wrapped_in_focusable_scroll_regions(self):
+        for rel, locale in (("reference/firewall-ports", "en"), ("zh/reference/firewall-ports", "zh")):
+            page = self.page(rel)
+            expected = (
+                '<div class="table-scroll" tabindex="0" role="region" aria-label="'
+                + sync.UI[locale]["table_scroll"]
+                + '"><table>'
+            )
+            table_count = page.count("<table>")
+            self.assertGreaterEqual(table_count, 2, rel)
+            self.assertEqual(page.count(expected), table_count, rel)
+        bare = []
+        for path, rel in postbuild.walk_files(DIST):
+            if rel.startswith(("pagefind/", "_astro/")) or ("." in os.path.basename(rel) and not rel.endswith(".html")):
+                continue
+            text = postbuild.read(path)
+            if "<table" not in text:
+                continue
+            locale = "zh" if rel == "zh/index.html" or rel.startswith("zh/") else "en"
+            expected = (
+                '<div class="table-scroll" tabindex="0" role="region" aria-label="'
+                + sync.UI[locale]["table_scroll"]
+                + '"><table>'
+            )
+            if text.count("<table>") != text.count(expected):
+                bare.append(rel)
+        self.assertEqual(bare, [], "unwrapped tables found in: " + ", ".join(bare))
 
 
 class ExternalScanTests(unittest.TestCase):

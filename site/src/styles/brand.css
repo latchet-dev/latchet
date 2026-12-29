@@ -130,7 +130,8 @@ h1, h2, h3, h4 {
 }
 
 /* Links in running text use the accent ink; focus rings use the opaque strong accent for contrast. */
-:focus-visible {
+:focus-visible,
+.sl-markdown-content .table-scroll:focus-visible {
   outline: 2px solid var(--accent-strong);
   outline-offset: 2px;
 }
@@ -146,13 +147,24 @@ h1, h2, h3, h4 {
   padding: 0.1em 0.35em;
   background: var(--surface-3);
 }
+.sl-markdown-content .table-scroll {
+  overflow-x: auto;
+  border: 1px solid var(--border);
+  border-radius: var(--r-md);
+  scroll-margin-top: calc(var(--sl-nav-height, 4rem) + var(--sl-mobile-toc-height, 0rem) + 1rem);
+}
 .sl-markdown-content table {
   border-collapse: separate;
   border-spacing: 0;
-  border: 1px solid var(--border);
-  border-radius: var(--r-md);
-  overflow-x: auto;
   font-size: var(--sl-text-sm);
+}
+.sl-markdown-content .table-scroll > table {
+  display: table;
+  width: 100%;
+  overflow: visible;
+  border: 0;
+  border-radius: 0;
+  margin: 0;
 }
 .sl-markdown-content :is(th, td) {
   border: 0;
