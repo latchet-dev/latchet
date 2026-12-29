@@ -1281,6 +1281,12 @@ pub struct MintChildKeyParams {
     /// How many nodes the returned token may admit.
     #[serde(default = "default_mint_max_uses")]
     pub max_uses: u32,
+    /// Whether the token admits a persistent child instead of an ephemeral one.
+    ///
+    /// Leaving it out keeps the request a 0.2 node sends, so an older server
+    /// that does not know the member never sees it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub persistent: bool,
 }
 
 fn default_mint_max_uses() -> u32 {
@@ -1312,6 +1318,11 @@ impl MintChildKeyParams {
         }
         if self.max_uses == 0 || self.max_uses > MAX_MINT_USES {
             return Err(invalid("the use limit is outside the allowed range"));
+        }
+        // One token per persistent child keeps every admission tied to one
+        // approval on the delegating node and one audit entry.
+        if self.persistent && self.max_uses != 1 {
+            return Err(invalid("a persistent child token admits exactly one node"));
         }
         Ok(())
     }

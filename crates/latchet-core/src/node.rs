@@ -3042,6 +3042,32 @@ impl Node {
         ttl: Duration,
         max_uses: u32,
     ) -> Result<MintChildKeyResult, ErrorObject> {
+        self.mint_child(tags, ttl, max_uses, false).await
+    }
+
+    /// Mints a single-use join key for a persistent child node.
+    ///
+    /// A gateway that stands in for devices holds one persistent child per
+    /// device: it stays a member across restarts until an administrator
+    /// removes it or its parent. `admission` bounds how long the key may wait
+    /// to be used, not how long the child lives. The parent's key must carry a
+    /// persistent delegation scope; the server refuses the call otherwise and
+    /// in a locked network.
+    pub async fn mint_persistent_child_key(
+        &self,
+        tags: &[&str],
+        admission: Duration,
+    ) -> Result<MintChildKeyResult, ErrorObject> {
+        self.mint_child(tags, admission, 1, true).await
+    }
+
+    async fn mint_child(
+        &self,
+        tags: &[&str],
+        ttl: Duration,
+        max_uses: u32,
+        persistent: bool,
+    ) -> Result<MintChildKeyResult, ErrorObject> {
         if self.netmap().is_none() {
             return Err(ErrorObject::new(
                 ErrorCode::PeerUnreachable,
@@ -3088,7 +3114,9 @@ impl Node {
                 "The control client is not running.",
             )
         })?;
-        handle.mint_child_key(parsed, ttl_secs, max_uses).await
+        handle
+            .mint_child_key(parsed, ttl_secs, max_uses, persistent)
+            .await
     }
 
     /// Mints a narrower, shorter lived join key for a child node.

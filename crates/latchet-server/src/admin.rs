@@ -218,10 +218,16 @@ async fn dispatch(
         "key.revoke" => run_blocking(server, move |server| key_revoke(server, params)).await,
         "node.list" => node_list(server, params),
         "node.remove" => {
-            run_blocking(server, move |server| node_remove(server, params, false)).await
+            run_blocking(server, move |server| {
+                node_remove(server, params, false, operator_uid)
+            })
+            .await
         }
         "node.expire" => {
-            run_blocking(server, move |server| node_remove(server, params, true)).await
+            run_blocking(server, move |server| {
+                node_remove(server, params, true, operator_uid)
+            })
+            .await
         }
         "node.tags" => {
             run_blocking(server, move |server| {
@@ -388,6 +394,9 @@ pub struct DelegableParams {
     pub max_ttl: u64,
     /// Largest number of live child nodes the holder may have.
     pub max_children: u32,
+    /// Whether the holder may also mint persistent children.
+    #[serde(default)]
+    pub persistent: bool,
 }
 
 /// The one-time answer of key.create.
@@ -457,6 +466,7 @@ fn key_create(server: &Server, params: Value) -> Result<Value, ErrorObject> {
                 tags: scope_tags,
                 max_ttl: delegable.max_ttl,
                 max_children: delegable.max_children,
+                persistent: delegable.persistent,
             })
         }
         None => None,
@@ -741,7 +751,12 @@ pub struct NameParams {
     pub name: String,
 }
 
-fn node_remove(server: &Server, params: Value, expire: bool) -> Result<Value, ErrorObject> {
+fn node_remove(
+    server: &Server,
+    params: Value,
+    expire: bool,
+    operator_uid: u32,
+) -> Result<Value, ErrorObject> {
     let params: NameParams = decode(params)?;
     let name = NodeName::parse(&params.name).map_err(|error| {
         ErrorObject::new(
@@ -751,9 +766,9 @@ fn node_remove(server: &Server, params: Value, expire: bool) -> Result<Value, Er
     })?;
     let mut open_key = None;
     if expire {
-        server.expire_node(&name)?;
+        server.expire_node(&name, operator_uid)?;
     } else {
-        open_key = server.remove_node(&name)?;
+        open_key = server.remove_node(&name, operator_uid)?;
     }
     let mut result = serde_json::json!({ "name": name, "removed": true, "expired": expire });
     if let Some(id) = open_key {

@@ -24,6 +24,10 @@ use std::time::Duration;
 #[cfg(feature = "daemon")]
 pub(crate) mod forward;
 
+#[allow(unsafe_code)]
+mod open_files;
+pub use open_files::raise_limit as raise_open_file_limit;
+
 /// IPv6 interface flags read safely from the host OS when available.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub(crate) struct Ipv6AddressFlags {

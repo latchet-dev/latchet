@@ -1,7 +1,8 @@
 # Approval log
 
 The approval log is an append-only record of policy applications,
-cross-organization approvals and revocations, and node tag changes. Verified log
+cross-organization approvals and revocations, node tag changes, and the
+admissions and removals of persistent children. Verified log
 snapshots allow offline confirmation that recorded entries match signed
 checkpoints in order without gaps.
 
@@ -16,7 +17,7 @@ consistency against checkpoints signed by an earlier key.
 
 ## 2. Leaves
 
-Four entry kinds share one log, each starting with a distinct ASCII type prefix:
+Five entry kinds share one log, each starting with a distinct ASCII type prefix:
 
 | Kind | Prefix | Recorded event |
 |---|---|---|
@@ -24,6 +25,7 @@ Four entry kinds share one log, each starting with a distinct ASCII type prefix:
 | cross-org approval | `latchet-cross-org-approval-leaf-1` | cross-org authorization record |
 | cross-org revocation | `latchet-cross-org-revocation-leaf-1` | cross-org revocation record |
 | node tags | `latchet-node-tags-leaf-1` | node tag change |
+| persistent child | `latchet-persistent-child-leaf-1` | persistent child admitted or removed |
 
 A policy leaf records one applied policy update as a binary record:
 
@@ -52,6 +54,22 @@ node                           32 bytes, NodeId
 before_sha256                  32 bytes, SHA-256 of sorted tag list before change
 after_sha256                   32 bytes, SHA-256 of sorted tag list after change
 operator_uid                   u32, big endian
+recorded_at                    u64, big endian, UNIX seconds
+~~~
+
+A persistent child leaf records one persistent child that joined, or one that
+left because an administrator removed or expired it or its parent, or because
+its parent expired ([Control channel](control.md) section 6.8). Minting a token
+and reconnecting record nothing:
+
+~~~
+"latchet-persistent-child-leaf-1"  31 bytes, ASCII
+event                          u8, 1 = child admitted, 2 = child removed
+parent                         32 bytes, NodeId of the delegating node
+child                          32 bytes, NodeId of the child
+key_id                         u64, big endian, the child's join key id
+tags_sha256                    32 bytes, SHA-256 of the sorted tags the child carries
+operator_uid                   u32, big endian; 4294967295 when no administrator command caused it
 recorded_at                    u64, big endian, UNIX seconds
 ~~~
 
@@ -84,10 +102,17 @@ recorded_at                    u64, big endian, UNIX seconds
 
 Every leaf payload MUST match the exact fixed length of its kind (87 bytes for
 policy apply, 132 for node tags, 134 for cross-org approval, 136 for cross-org
-revocation). A decoder MUST reject a truncated record, trailing bytes, a wrong
-prefix, a role byte other than 1 or 2, or any other length. An unrecognized
+revocation, 148 for persistent child). A decoder MUST reject a truncated record,
+trailing bytes, a wrong prefix, a role byte other than 1 or 2, an event byte
+other than 1 or 2, or any other length. An unrecognized
 prefix makes the whole export invalid. No private key material, join key,
 relay ticket, authorization body, or application payload appears in a leaf.
+
+Policy and persistent child leaves are saved in the server state together with
+the change they record, and written to the log after it. After a crash or a
+failed log write the server MUST add the ones the log lacks, each exactly once,
+before it writes another leaf or an export. The leaves of one removal are written
+as one batch: the log holds all of them or none.
 
 ## 3. Leaves file
 
@@ -187,9 +212,19 @@ Failures map to `audit_log_invalid` (invalid export, entry, or checkpoint) or
 
 | Limit | Value |
 |---|---|
-| leaf payload max | 256 bytes (87 policy apply, 132 node tags, 134 cross-org approval, 136 cross-org revocation) |
+| leaf payload max | 256 bytes (87 policy apply, 132 node tags, 134 cross-org approval, 136 cross-org revocation, 148 persistent child) |
 | leaves per log | 1,000,000 |
 | leaves stream size | 64 MiB |
 | checkpoint note | 4096 bytes |
 | signatures per note accepted by parser | 16 |
 | origin line | 255 bytes |
+
+The server refuses a change whose leaf would take the log past the leaf count or
+the stream size. It keeps room for one removal leaf per persistent child: the
+other changes are refused before they use that room. A persistent child is
+admitted only while the log, with that room and the leaves of the new child
+counted, stays within half of the leaf count and of the stream size. The other
+half is left to the other changes. A log that is full or cannot be written never stops an
+administrator from removing or expiring a node. The node leaves the network, the
+command reports the log problem, and the leaf is written when the log can take
+it.
