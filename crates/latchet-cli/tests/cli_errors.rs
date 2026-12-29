@@ -663,3 +663,85 @@ fn completion_exits_cleanly_when_stdout_pipe_closes() {
         String::from_utf8_lossy(&output.stderr)
     );
 }
+
+#[test]
+fn cli_color_env_vars_and_json_behavior() {
+    let directory = support::TempDir::new("color-env");
+    let state_dir = directory.path().to_str().expect("path");
+
+    let run_with_env = |args: &[&str], envs: &[(&str, &str)]| {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_latchet"));
+        cmd.args(args)
+            .env_remove("NO_COLOR")
+            .env_remove("CLICOLOR")
+            .env_remove("CLICOLOR_FORCE");
+        for (k, v) in envs {
+            cmd.env(k, v);
+        }
+        let output = cmd.output().expect("run latchet");
+        (
+            String::from_utf8_lossy(&output.stdout).into_owned(),
+            String::from_utf8_lossy(&output.stderr).into_owned(),
+        )
+    };
+
+    // Piped (non-TTY) emits plain text with zero ANSI escapes.
+    let (_stdout, stderr) = run_with_env(&["status", "--state-dir", state_dir], &[]);
+    assert!(!stderr.contains("\x1b["), "piped stderr: {stderr}");
+
+    // CLICOLOR_FORCE=1 emits styled ANSI output on human errors even when piped.
+    let (_stdout, stderr) = run_with_env(
+        &["status", "--state-dir", state_dir],
+        &[("CLICOLOR_FORCE", "1")],
+    );
+    assert!(
+        stderr.contains("\x1b[1;31merror:\x1b[0m"),
+        "expected styled error prefix: {stderr}"
+    );
+    assert!(
+        stderr.contains("\x1b[2mcode: not_running\x1b[0m"),
+        "expected dim code metadata: {stderr}"
+    );
+
+    // NO_COLOR=1 overrides CLICOLOR_FORCE=1 and emits zero ANSI escapes.
+    let (_stdout, stderr) = run_with_env(
+        &["status", "--state-dir", state_dir],
+        &[("NO_COLOR", "1"), ("CLICOLOR_FORCE", "1")],
+    );
+    assert!(!stderr.contains("\x1b["), "NO_COLOR stderr: {stderr}");
+
+    // --json never emits ANSI escapes even when CLICOLOR_FORCE=1 is set.
+    let (stdout, stderr) = run_with_env(
+        &["status", "--json", "--state-dir", state_dir],
+        &[("CLICOLOR_FORCE", "1")],
+    );
+    assert!(!stdout.contains("\x1b["), "json stdout: {stdout}");
+    assert!(!stderr.contains("\x1b["), "json stderr: {stderr}");
+    let parsed: Value = serde_json::from_str(stdout.trim()).expect("valid json");
+    assert_eq!(parsed["code"], "not_running");
+
+    // `latchet completion` never emits ANSI escapes even when CLICOLOR_FORCE=1 is set.
+    let (stdout, stderr) = run_with_env(&["completion", "bash"], &[("CLICOLOR_FORCE", "1")]);
+    assert!(!stdout.contains("\x1b["), "completion stdout: {stdout}");
+    assert!(!stderr.contains("\x1b["), "completion stderr: {stderr}");
+
+    // `latchet doctor --report <path>` writes plain JSON to the file even with CLICOLOR_FORCE=1.
+    let report_path = directory.path().join("doctor-report.json");
+    let (stdout, _stderr) = run_with_env(
+        &[
+            "doctor",
+            "--state-dir",
+            state_dir,
+            "--report",
+            report_path.to_str().expect("report path"),
+        ],
+        &[("CLICOLOR_FORCE", "1")],
+    );
+    assert!(
+        stdout.contains("\x1b["),
+        "expected styled human doctor output with CLICOLOR_FORCE=1: {stdout}"
+    );
+    let saved = std::fs::read_to_string(&report_path).expect("read report file");
+    assert!(!saved.contains("\x1b["), "report file must be plain JSON");
+    let _: Value = serde_json::from_str(&saved).expect("report file is valid JSON");
+}
