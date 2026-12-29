@@ -15,7 +15,7 @@ use latchet_proto::identity::NodeName;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{oneshot, watch, Semaphore};
-use tokio::task::JoinHandle;
+use tokio::task::{JoinHandle, JoinSet};
 use tokio_rustls::server::TlsStream;
 use tokio_rustls::TlsAcceptor;
 use tracing::{debug, info, warn};
@@ -79,21 +79,49 @@ pub fn link_identity(state_dir: &Path, create: bool) -> io::Result<Option<LinkId
 /// A stream from a peer and its name, for the accept session that takes it.
 type Inbound = (PeerStream<session::TcpStream>, String);
 
+/// A node that is built again when it stops, and what is known about it.
+#[derive(Default)]
+struct Kept {
+    node: Mutex<Option<Node>>,
+    /// Why the node is not running.
+    fault: Mutex<Option<ErrorCode>>,
+    cancel: watch::Sender<bool>,
+    runner: Mutex<Option<JoinHandle<()>>>,
+}
+
+impl Kept {
+    async fn cancelled(&self) {
+        let mut cancel = self.cancel.subscribe();
+        let _ = cancel.wait_for(|cancelled| *cancelled).await;
+    }
+}
+
+/// Which node a rebuild loop keeps.
+enum Owner {
+    Gateway { name: Option<String> },
+    Device(Arc<Device>),
+}
+
+impl Owner {
+    fn label(&self) -> String {
+        match self {
+            Self::Gateway { .. } => "gateway".to_owned(),
+            Self::Device(device) => device.name(),
+        }
+    }
+}
+
 /// One approved device.
 struct Device {
     id: String,
     spki: Vec<u8>,
     record: Mutex<Record>,
-    node: Mutex<Option<Node>>,
+    kept: Kept,
     sessions: Sessions,
     waiters: Mutex<HashMap<u16, VecDeque<oneshot::Sender<Inbound>>>>,
-    cancel: watch::Sender<bool>,
     claimed_at: Mutex<Option<Instant>>,
-    /// Why the child node is not running.
-    fault: Mutex<Option<ErrorCode>>,
     /// Where the device last connected from.
     address: Mutex<Option<IpAddr>>,
-    runner: Mutex<Option<JoinHandle<()>>>,
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -106,14 +134,11 @@ impl Device {
             id: device_id(&spki),
             spki,
             record: Mutex::new(record),
-            node: Mutex::new(None),
+            kept: Kept::default(),
             sessions: Sessions::default(),
             waiters: Mutex::default(),
-            cancel: watch::Sender::new(false),
             claimed_at: Mutex::new(None),
-            fault: Mutex::new(None),
             address: Mutex::new(None),
-            runner: Mutex::new(None),
         })
     }
 
@@ -138,11 +163,6 @@ impl Device {
             Status::Active => CLAIM_APPROVED,
             Status::Joining => CLAIM_PENDING,
         })
-    }
-
-    async fn cancelled(&self) {
-        let mut cancel = self.cancel.subscribe();
-        let _ = cancel.wait_for(|cancelled| *cancelled).await;
     }
 
     /// Hands a peer's stream to a waiting accept session, or resets it: the
@@ -196,7 +216,8 @@ pub struct Gateway {
     acceptor: TlsAcceptor,
     handshakes: Handshakes,
     starts: Semaphore,
-    parent: Mutex<Option<Node>>,
+    /// The gateway's own node.
+    parent: Kept,
     abandoned_keys: Mutex<Vec<String>>,
     _state_lock: sys::StateLock,
 }
@@ -231,7 +252,7 @@ impl Gateway {
             acceptor: TlsAcceptor::from(Arc::new(config)),
             handshakes: Handshakes::default(),
             starts: Semaphore::new(CONCURRENT_STARTS),
-            parent: Mutex::new(None),
+            parent: Kept::default(),
             abandoned_keys: Mutex::new(found.abandoned_keys),
             _state_lock: state_lock,
         }))
@@ -250,65 +271,23 @@ impl Gateway {
         self: &Arc<Self>,
         name: Option<String>,
     ) -> Result<(), latchet::Error> {
-        let directory = self.state_dir.join(PARENT_DIR);
-        let builder = move || {
-            let mut builder = Node::builder().state_dir(&directory);
-            if let Some(name) = &name {
-                builder = builder.name(name);
-            }
-            builder.join_from_env()
-        };
-        if self
+        let joined = self
             .state_dir
             .join(PARENT_DIR)
             .join(latchet_proto::naming::STATE_FILE)
-            .is_file()
-        {
-            let gateway = self.clone();
-            tokio::spawn(async move {
-                let mut backoff = Duration::from_secs(1);
-                loop {
-                    match builder().build().await {
-                        Ok(node) => break gateway.parent_up(node).await,
-                        Err(error) => {
-                            warn!(code = error.code.as_str(), "the gateway node did not start");
-                            if removed(error.code) {
-                                break;
-                            }
-                        }
-                    }
-                    tokio::time::sleep(backoff).await;
-                    backoff = (backoff * 2).min(MAX_START_BACKOFF);
-                }
-            });
+            .is_file();
+        let owner = Owner::Gateway { name };
+        let node = if joined {
+            None
         } else {
-            let node = builder().build().await?;
-            self.parent_up(node).await;
-        }
+            let node = self.build(&owner).await?;
+            // An approval can follow at once, before the task has run.
+            *lock(&self.parent.node) = Some(node.clone());
+            Some(node)
+        };
+        let runner = tokio::spawn(self.clone().keep_running(owner, node));
+        *lock(&self.parent.runner) = Some(runner);
         Ok(())
-    }
-
-    async fn parent_up(self: &Arc<Self>, node: Node) {
-        info!(
-            name = node.name().as_deref().unwrap_or(""),
-            "gateway node ready"
-        );
-        let mut events = node.events();
-        tokio::spawn(async move {
-            while let Some(event) = events.recv().await {
-                if let NodeEvent::Control(ConnectionState::Failed(error)) = event {
-                    warn!(
-                        code = error.code.as_str(),
-                        "the gateway node left the network"
-                    );
-                }
-            }
-        });
-        *lock(&self.parent) = Some(node.clone());
-        let abandoned = std::mem::take(&mut *lock(&self.abandoned_keys));
-        for key_id in abandoned {
-            revoke(&node, &key_id).await;
-        }
     }
 
     /// Starts the child node of every approved device, a few at a time.
@@ -320,97 +299,140 @@ impl Gateway {
     }
 
     fn run_child(self: &Arc<Self>, device: Arc<Device>, node: Option<Node>) {
-        let gateway = self.clone();
-        let owner = device.clone();
-        let runner = tokio::spawn(async move { gateway.child(owner, node).await });
-        *lock(&device.runner) = Some(runner);
+        let owner = Owner::Device(device.clone());
+        let runner = tokio::spawn(self.clone().keep_running(owner, node));
+        *lock(&device.kept.runner) = Some(runner);
     }
 
-    /// Keeps one child node running until its device goes away. A node that
-    /// stops for a reason that can pass is built again, later each time.
-    async fn child(self: Arc<Self>, device: Arc<Device>, mut node: Option<Node>) {
+    fn kept<'a>(&'a self, owner: &'a Owner) -> &'a Kept {
+        match owner {
+            Owner::Gateway { .. } => &self.parent,
+            Owner::Device(device) => &device.kept,
+        }
+    }
+
+    async fn build(&self, owner: &Owner) -> Result<Node, latchet::Error> {
+        match owner {
+            Owner::Gateway { name } => {
+                let mut builder = Node::builder().state_dir(self.state_dir.join(PARENT_DIR));
+                if let Some(name) = name {
+                    builder = builder.name(name);
+                }
+                builder.join_from_env().build().await
+            }
+            Owner::Device(device) => {
+                // Never closed, so there is always a permit to wait for.
+                let _permit = self.starts.acquire().await.ok();
+                Node::builder()
+                    .state_dir(self.store.node_dir(&device.id))
+                    .name(&device.name())
+                    .build()
+                    .await
+            }
+        }
+    }
+
+    /// Keeps one node running until it is cancelled. A node that stops for a
+    /// reason that can pass is built again, later each time.
+    async fn keep_running(self: Arc<Self>, owner: Owner, mut node: Option<Node>) {
+        let kept = self.kept(&owner);
         let mut backoff = Duration::from_secs(1);
         loop {
             let built = match node.take() {
                 Some(node) => Ok(node),
-                None => {
-                    let _permit = tokio::select! {
-                        permit = self.starts.acquire() => permit,
-                        () = device.cancelled() => return,
-                    };
-                    if *device.cancel.borrow() {
-                        return;
-                    }
-                    Node::builder()
-                        .state_dir(self.store.node_dir(&device.id))
-                        .name(&device.name())
-                        .build()
-                        .await
-                }
+                // Dropping the start cancels it.
+                None => tokio::select! {
+                    biased;
+                    () = kept.cancelled() => return,
+                    built = self.build(&owner) => built,
+                },
             };
-            let error = match built {
+            let (error, stopped) = match built {
                 Ok(node) => {
                     let started = Instant::now();
-                    let Some(error) = self.run_node(&device, &node).await else {
-                        lock(&device.node).take();
+                    let Some(error) = self.run_node(&owner, &node).await else {
+                        lock(&kept.node).take();
                         let _ = node.shutdown().await;
                         return;
                     };
-                    if removed(error) {
-                        return self.child_removed(&device).await;
-                    }
-                    *lock(&device.fault) = Some(error);
-                    lock(&device.node).take();
-                    let _ = node.shutdown().await;
                     if started.elapsed() > MAX_START_BACKOFF {
                         backoff = Duration::from_secs(1);
                     }
-                    error
+                    (error, Some(node))
                 }
                 Err(error) => {
-                    warn!(device = %device.name(), code = error.code.as_str(), "a child node did not start");
-                    if removed(error.code) {
-                        return self.child_removed(&device).await;
-                    }
-                    *lock(&device.fault) = Some(error.code);
-                    error.code
+                    warn!(node = %owner.label(), code = error.code.as_str(), "a node did not start");
+                    (error.code, None)
                 }
             };
-            // A server with another key needs a person, not another attempt.
-            if error == ErrorCode::ServerKeyChanged {
-                return device.cancelled().await;
+            if removed(error) {
+                if let Owner::Device(device) = &owner {
+                    return self.child_removed(device).await;
+                }
+            }
+            *lock(&kept.fault) = Some(error);
+            if let Some(node) = stopped {
+                lock(&kept.node).take();
+                let _ = node.shutdown().await;
+            }
+            // Neither passes by itself: the gateway was removed, or the server
+            // has another key and a person has to find out why.
+            if removed(error) || error == ErrorCode::ServerKeyChanged {
+                warn!(node = %owner.label(), code = error.as_str(), "the node is not started again");
+                return kept.cancelled().await;
             }
             tokio::select! {
                 () = tokio::time::sleep(backoff) => {}
-                () = device.cancelled() => return,
+                () = kept.cancelled() => return,
             }
             backoff = (backoff * 2).min(MAX_START_BACKOFF);
         }
     }
 
-    /// Serves a child node's ports until its membership or its control client
-    /// ends, which returns why, or its device goes away.
-    async fn run_node(&self, device: &Arc<Device>, node: &Node) -> Option<ErrorCode> {
+    /// Serves a node, and a child's ports, until its membership or its control
+    /// client ends, which returns why, or it is cancelled.
+    async fn run_node(&self, owner: &Owner, node: &Node) -> Option<ErrorCode> {
+        let kept = self.kept(owner);
         let mut events = node.events();
-        *lock(&device.node) = Some(node.clone());
-        *lock(&device.fault) = None;
-        if let Some(assigned) = node.name() {
-            self.keep_name(device, assigned);
+        *lock(&kept.node) = Some(node.clone());
+        *lock(&kept.fault) = None;
+        let mut unpublished = Vec::new();
+        match owner {
+            Owner::Gateway { .. } => {
+                info!(
+                    name = node.name().as_deref().unwrap_or(""),
+                    "gateway node ready"
+                );
+                let abandoned = std::mem::take(&mut *lock(&self.abandoned_keys));
+                for key_id in abandoned {
+                    revoke(node, &key_id).await;
+                }
+            }
+            Owner::Device(device) => {
+                if let Some(assigned) = node.name() {
+                    self.keep_name(device, assigned);
+                }
+                info!(device = %device.name(), fingerprint = %device.fingerprint(), "device node ready");
+                unpublished = lock(&device.record).ports.clone();
+            }
         }
-        info!(device = %device.name(), fingerprint = %device.fingerprint(), "device node ready");
-        let mut unpublished = lock(&device.record).ports.clone();
         let failure = |state| match state {
             ConnectionState::Failed(error) => Some(error.code),
             _ => None,
         };
         let mut ended = failure(node.status().state);
-        while ended.is_none() && !*device.cancel.borrow() {
+        // A listener outlives its node, so its task ends with this function.
+        let mut accepting = JoinSet::new();
+        while ended.is_none() && !*kept.cancel.borrow() {
             let mut failed = Vec::new();
             for port in unpublished.drain(..) {
+                let Owner::Device(device) = owner else {
+                    break;
+                };
                 match node.runtime_unstable().listen_tcp(port).await {
                     Ok(mut listener) => {
                         let device = device.clone();
-                        tokio::spawn(async move {
+                        accepting.spawn(async move {
                             while let Ok((stream, peer)) = listener.accept().await {
                                 let name = peer.name.as_str().to_owned();
                                 device.deliver(port, (PeerStream::new(stream), name));
@@ -427,36 +449,41 @@ impl Gateway {
             tokio::select! {
                 event = events.recv() => match event {
                     Some(NodeEvent::Control(ConnectionState::Failed(error))) => {
-                        warn!(device = %device.name(), code = error.code.as_str(), "a child node left the network");
+                        warn!(node = %owner.label(), code = error.code.as_str(), "a node left the network");
                         ended = Some(error.code);
                     }
                     Some(NodeEvent::Lagged { .. }) => ended = failure(node.status().state),
                     Some(_) => {}
-                    None => {
-                        device.cancelled().await;
-                    }
+                    None => kept.cancelled().await,
                 },
                 () = tokio::time::sleep(PUBLISH_RETRY), if !unpublished.is_empty() => {}
-                () = device.cancelled() => {}
+                () = kept.cancelled() => {}
             }
         }
         ended
     }
 
-    /// Records the name the server gave a child, which is the one its removal
-    /// command needs. It differs from the approved one when that was taken.
-    fn keep_name(&self, device: &Device, assigned: String) {
-        let record = {
-            let mut record = lock(&device.record);
-            if record.name == assigned {
-                return;
-            }
-            record.name = assigned;
-            record.clone()
-        };
+    /// Changes a device's record and writes it when `change` says so. Nothing is
+    /// written for a device that is being removed, whose files are going away.
+    fn update_record(&self, device: &Device, change: impl FnOnce(&mut Record) -> bool) {
+        // Held while writing, so that writes and the removal take turns.
+        let mut record = lock(&device.record);
+        if !change(&mut record) || *device.kept.cancel.borrow() {
+            return;
+        }
         if self.store.save(&device.id, &record).is_err() {
             warn!(device = %record.name, code = "io_error", "the device record was not updated");
         }
+    }
+
+    /// Records the name the server gave a child, which is the one its removal
+    /// command needs. It differs from the approved one when that was taken.
+    fn keep_name(&self, device: &Device, assigned: String) {
+        self.update_record(device, |record| {
+            let changed = record.name != assigned;
+            record.name = assigned;
+            changed
+        });
     }
 
     /// Unpins a device so that no new session of it can start, and ends the
@@ -465,12 +492,15 @@ impl Gateway {
         let mut registry = self.registry();
         let device = registry.devices.remove(spki)?;
         registry.removing.insert(device.id.clone());
-        device.cancel.send_replace(true);
+        device.kept.cancel.send_replace(true);
         Some(device)
     }
 
     fn delete(&self, device: &Device) -> io::Result<()> {
-        let result = self.store.remove(&device.id);
+        let result = {
+            let _writes = lock(&device.record);
+            self.store.remove(&device.id)
+        };
         self.registry().removing.remove(&device.id);
         result
     }
@@ -478,7 +508,7 @@ impl Gateway {
     /// The administrator removed the child, so its keys are worth nothing.
     async fn child_removed(&self, device: &Arc<Device>) {
         let taken = self.take(&device.spki);
-        let node = lock(&device.node).take();
+        let node = lock(&device.kept.node).take();
         if let Some(node) = node {
             let _ = node.shutdown().await;
         }
@@ -502,16 +532,18 @@ impl Gateway {
         let devices: Vec<_> = self.registry().devices.values().cloned().collect();
         let mut runners = Vec::new();
         for device in &devices {
-            device.cancel.send_replace(true);
-            runners.extend(lock(&device.runner).take());
+            device.kept.cancel.send_replace(true);
+            runners.extend(lock(&device.kept.runner).take());
         }
-        let parent = lock(&self.parent).take();
+        let parent = lock(&self.parent.runner).take();
         let _ = tokio::time::timeout(CLOSE_TIMEOUT, async {
             for runner in runners {
                 let _ = runner.await;
             }
+            // Last, so that the children leave while the gateway is a member.
+            self.parent.cancel.send_replace(true);
             if let Some(parent) = parent {
-                let _ = parent.shutdown().await;
+                let _ = parent.await;
             }
         })
         .await;
@@ -558,8 +590,9 @@ impl Gateway {
             .values()
             .map(|device| {
                 let record = lock(&device.record);
-                let fault = *lock(&device.fault);
-                let state = match (record.status, fault, lock(&device.node).is_some()) {
+                let fault = *lock(&device.kept.fault);
+                let running = lock(&device.kept.node).is_some();
+                let state = match (record.status, fault, running) {
                     (Status::Joining, ..) => "joining",
                     (Status::Active, Some(_), _) => "failed",
                     (Status::Active, None, false) => "starting",
@@ -582,6 +615,7 @@ impl Gateway {
                 open: remaining.is_some(),
                 seconds_left: remaining.map_or(0, |left| left.as_secs()),
             },
+            gateway_error: lock(&self.parent.fault).map(|code| code.as_str().to_owned()),
             approved,
             pending,
         })
@@ -694,13 +728,16 @@ impl Gateway {
     /// Takes back an approval whose child never joined.
     fn undo(&self, device: &Device) {
         let taken = self.take(&device.spki);
+        let writes = lock(&device.record);
         let result = if self.store.node_dir(&device.id).exists() {
             // The server may know this identity although the join failed
             // here; keeping it means a second child is never made.
             let result = self.store.unapprove(&device.id);
+            drop(writes);
             self.registry().removing.remove(&device.id);
             result
         } else {
+            drop(writes);
             self.delete(device)
         };
         if result.is_err() && taken.is_some() {
@@ -715,7 +752,7 @@ impl Gateway {
         tags: &[String],
         ports: &[u16],
     ) -> Result<Answer, Failure> {
-        let parent = lock(&self.parent).clone().ok_or_else(|| {
+        let parent = lock(&self.parent.node).clone().ok_or_else(|| {
             Failure::new(
                 "gateway_not_ready",
                 "The gateway's own node is not connected yet.",
@@ -751,15 +788,15 @@ impl Gateway {
         self.run_child(device.clone(), node);
         // The child may have learned its name already, so only that is taken
         // from here.
-        let record = {
-            let mut current = lock(&device.record);
+        self.update_record(&device, |current| {
             current.status = record.status;
             current.key_id = None;
             if let Some(assigned) = assigned {
                 current.name = assigned;
             }
-            current.clone()
-        };
+            true
+        });
+        let record = lock(&device.record).clone();
         Ok(Answer::Approved(ApprovedDevice {
             name: record.name,
             fingerprint: device.fingerprint(),
@@ -866,7 +903,7 @@ impl Gateway {
             return Err(busy());
         }
         let device = self.take(&spki).ok_or_else(busy)?;
-        let runner = lock(&device.runner).take();
+        let runner = lock(&device.kept.runner).take();
         if let Some(runner) = runner {
             let _ = runner.await;
         }
@@ -928,7 +965,7 @@ impl Gateway {
         drop(slot);
         tokio::select! {
             biased;
-            () = device.cancelled() => {}
+            () = device.kept.cancelled() => {}
             () = self.serve(&device, tls, socket, address) => {}
         }
     }
@@ -1020,7 +1057,7 @@ impl Gateway {
                 close(tls).await;
             }
             Request::Dial { port, target } => {
-                let node = lock(&device.node).clone();
+                let node = lock(&device.kept.node).clone();
                 let dialled = match node {
                     // The node refuses what its own allow list does not admit
                     // before anything is sent.

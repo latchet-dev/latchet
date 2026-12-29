@@ -39,6 +39,10 @@ struct Behaviour {
     /// Seed of the key the server presents.
     seed: [u8; 32],
     refuse: Option<ErrorCode>,
+    /// Registrations get no answer.
+    hold: bool,
+    /// Connections accepted so far.
+    attempts: usize,
     /// The name each node key is registered under.
     names: HashMap<NodeId, String>,
     /// Connections that are registered now, by node key.
@@ -139,6 +143,9 @@ async fn serve(stream: TcpStream, behaviour: Arc<Mutex<Behaviour>>) -> std::io::
                 };
                 match request.method {
                     Method::Register => {
+                        if behaviour.lock().unwrap().hold {
+                            continue;
+                        }
                         if let Some(code) = refuse {
                             let error = ErrorObject::from_code(code);
                             let response = Response::err(request.id, error);
@@ -192,6 +199,7 @@ impl FakeControl {
         tokio::spawn(async move {
             while let Ok((stream, _)) = listener.accept().await {
                 let behaviour = shared.clone();
+                behaviour.lock().unwrap().attempts += 1;
                 let mut dropped = dropped.subscribe();
                 tokio::spawn(async move {
                     tokio::select! {
@@ -239,6 +247,15 @@ impl FakeControl {
     /// Answers every registration from now on with `refuse`, or accepts it.
     pub fn refuse(&self, refuse: Option<ErrorCode>) {
         self.behaviour.lock().unwrap().refuse = refuse;
+    }
+
+    /// Leaves every registration from now on unanswered.
+    pub fn hold(&self) {
+        self.behaviour.lock().unwrap().hold = true;
+    }
+
+    pub fn attempts(&self) -> usize {
+        self.behaviour.lock().unwrap().attempts
     }
 
     /// Presents another server key from now on.

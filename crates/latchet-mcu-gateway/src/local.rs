@@ -75,6 +75,10 @@ pub struct PendingDevice {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Devices {
     pub claim_mode: ClaimMode,
+    /// The error code of the gateway's own node, when it is not running because
+    /// of it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gateway_error: Option<String>,
     pub approved: Vec<ApprovedDevice>,
     pub pending: Vec<PendingDevice>,
 }

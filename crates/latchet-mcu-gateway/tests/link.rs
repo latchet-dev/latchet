@@ -665,6 +665,111 @@ async fn wait_for(fixture: &Fixture, what: &str, wanted: impl Fn(&ApprovedDevice
     }
 }
 
+/// Nothing connects for longer than the first waits between two attempts.
+async fn assert_no_new_attempts(control: &FakeControl) {
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let attempts = control.attempts();
+    tokio::time::sleep(Duration::from_secs(5)).await;
+    assert_eq!(control.attempts(), attempts);
+}
+
+async fn wait_for_gateway(fixture: &Fixture, wanted: Option<&str>) {
+    let deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        let error = fixture.devices().await.gateway_error;
+        if error.as_deref() == wanted {
+            return;
+        }
+        assert!(Instant::now() < deadline, "{wanted:?}: {error:?}");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+}
+
+#[tokio::test]
+async fn the_gateway_node_is_built_again_unless_the_server_key_changed() {
+    let control = FakeControl::start().await;
+    let dir = temporary("parent");
+    sys::create_private_dir(&dir).unwrap();
+    let parent = control.member(&dir.join("parent"), "gateway");
+    let (running, fixture) = serve(dir, Vec::new()).await;
+    running.start_parent(None).await.unwrap();
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while control.live(parent) == 0 {
+        assert!(Instant::now() < deadline);
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+
+    control.refuse(Some(ErrorCode::VersionUnsupported));
+    control.drop_connections();
+    wait_for_gateway(&fixture, Some("version_unsupported")).await;
+    control.refuse(None);
+    wait_for_gateway(&fixture, None).await;
+    while control.live(parent) == 0 {
+        assert!(Instant::now() < deadline);
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+
+    control.change_key();
+    control.drop_connections();
+    wait_for_gateway(&fixture, Some("server_key_changed")).await;
+    assert_no_new_attempts(&control).await;
+    wait_for_gateway(&fixture, Some("server_key_changed")).await;
+    running.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_forgotten_child_leaves_no_tasks() {
+    let control = FakeControl::start().await;
+    let dir = temporary("tasks");
+    sys::create_private_dir(&dir).unwrap();
+    let device = identity();
+    approve_on_disk(&dir, &device.spki, "sensor", &[80, 81]);
+    let store = Store::open(&dir).unwrap();
+    control.member(&store.node_dir(&device_id(&device.spki)), "sensor");
+    let (running, fixture) = serve(dir, vec![device]).await;
+    // Answered once, so the tasks of serving commands exist already.
+    fixture.devices().await;
+    let tasks = || {
+        tokio::runtime::Handle::current()
+            .metrics()
+            .num_alive_tasks()
+    };
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let before = tasks();
+    running.start_children();
+    wait_for(&fixture, "ready device", |d| d.state == "ready").await;
+    // Both ports are published shortly after.
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    forget(&fixture, "sensor").await;
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while tasks() > before {
+        assert!(Instant::now() < deadline, "{} > {before}", tasks());
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+}
+
+#[tokio::test]
+async fn forget_does_not_wait_for_a_node_that_is_being_built() {
+    let control = FakeControl::start().await;
+    control.hold();
+    let dir = temporary("hung");
+    sys::create_private_dir(&dir).unwrap();
+    let device = identity();
+    approve_on_disk(&dir, &device.spki, "sensor", &[80]);
+    let store = Store::open(&dir).unwrap();
+    control.member(&store.node_dir(&device_id(&device.spki)), "sensor");
+    let (running, fixture) = serve(dir, vec![device]).await;
+    running.start_children();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while control.attempts() == 0 {
+        assert!(Instant::now() < deadline);
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let started = Instant::now();
+    forget(&fixture, "sensor").await;
+    assert!(started.elapsed() < Duration::from_secs(1), "{started:?}");
+}
+
 fn forgotten(answer: Result<Answer, local::Failure>) -> String {
     match answer {
         Ok(Answer::Forgotten {
@@ -771,7 +876,7 @@ async fn a_child_node_that_stops_is_shown_and_built_again() {
         d.state == "failed" && d.error.as_deref() == Some("server_key_changed")
     };
     wait_for(&fixture, "changed key", changed).await;
-    tokio::time::sleep(Duration::from_secs(5)).await;
+    assert_no_new_attempts(&control).await;
     wait_for(&fixture, "changed key", changed).await;
 
     assert_eq!(

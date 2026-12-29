@@ -129,6 +129,9 @@ fn print(answer: &Answer, json: bool) {
             } else {
                 println!("Claim mode is closed.");
             }
+            if let Some(code) = &devices.gateway_error {
+                println!("The gateway's own node is not running ({code}).");
+            }
             println!("Approved:");
             for device in &devices.approved {
                 println!(

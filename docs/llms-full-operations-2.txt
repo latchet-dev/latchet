@@ -1449,9 +1449,11 @@ it, and it can reach nothing, until an access rule says so. For example, to let 
 [how to write a policy](reference/policy-guide.md).
 
 `devices` shows `ready` for a device whose node runs. It shows `failed` with an
-error code for one whose node stopped. The gateway tries again by itself, except
-after `server_key_changed`. That one means the server has another key, and you
-have to find out why.
+error code for one whose node stopped. It also says when the gateway's own node
+is not running. The gateway tries again by itself, except after
+`server_key_changed`. That one means the server has another key, and you have to
+find out why. A node the server removed or let expire is not started again
+either.
 
 ## Remove a device
 
