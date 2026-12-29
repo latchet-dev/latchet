@@ -7,8 +7,10 @@ import (
 	"crypto/rand"
 	"encoding/json"
 	"io"
+	"maps"
 	"net"
 	"runtime"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -67,6 +69,7 @@ type member struct {
 	raw     *quic.Transport
 	version int
 	peers   map[wire.NodeID]access
+	routes  []any
 
 	mu     sync.Mutex
 	events []Event
@@ -133,7 +136,10 @@ func (m *member) netmap() *wire.Netmap {
 	network := wire.NetworkID{1, 2, 3}
 	encode := wire.EncodeBase64
 	peers := []any{}
-	for key, access := range m.peers {
+	// A valid map lists the peers by name, which starts with the key here.
+	keys := slices.SortedFunc(maps.Keys(m.peers), wire.NodeID.Compare)
+	for _, key := range keys {
+		access := m.peers[key]
 		name := "n" + key.String()[:8]
 		in, out := access.in, access.out
 		if in == nil {
@@ -149,11 +155,14 @@ func (m *member) netmap() *wire.Netmap {
 		}
 		peers = append(peers, peer)
 	}
+	self := map[string]any{"key": m.id.ID.String(), "name": "me", "ip6": wire.NodeIP6(network, m.id.ID).String(), "tags": []any{}, "expires_at": nil}
+	if m.routes != nil {
+		self["routes_out"] = m.routes
+	}
 	ticket, _ := json.Marshal(map[string]any{"node": m.id.ID.String(), "net": network.String(), "exp": 2_000_000_000})
 	document, _ := json.Marshal(map[string]any{"event": "netmap", "data": map[string]any{
 		"version": m.version, "network": map[string]any{"id": network.String(), "suffix": "latchet.internal"},
-		"self":  map[string]any{"key": m.id.ID.String(), "name": "me", "ip6": wire.NodeIP6(network, m.id.ID).String(), "tags": []any{}, "expires_at": nil},
-		"peers": peers, "relays": []any{}, "endpoints": []any{}, "server_time": 1_900_000_000,
+		"self": self, "peers": peers, "relays": []any{}, "endpoints": []any{}, "server_time": 1_900_000_000,
 		"relay_ticket": map[string]any{"payload": encode(ticket), "sig": encode(make([]byte, 64))},
 	}})
 	message, err := wire.DecodeMessage(document)

@@ -353,6 +353,7 @@ fn router_failure(error: &SessionError) -> bool {
             | SessionError::NotPublished
             | SessionError::PeerPaused(_)
             | SessionError::PeerUnknown(_)
+            | SessionError::GrantExpired(_)
             | SessionError::Unsupported
             | SessionError::Transport(_)
             | SessionError::Io(_)
@@ -6816,6 +6817,9 @@ mod tests {
         assert!(router_failure(&SessionError::Unreachable));
         assert!(router_failure(&SessionError::Timeout));
         assert!(router_failure(&SessionError::NotPublished));
+        let router = NodeId::from_bytes([7; 32]);
+        assert!(router_failure(&SessionError::GrantExpired(router)));
+        assert!(!router_failure(&SessionError::PolicyExpired));
         assert!(!router_failure(&SessionError::Denied));
         assert!(!router_failure(&SessionError::Closed));
         assert!(!router_failure(&SessionError::InvalidPort));

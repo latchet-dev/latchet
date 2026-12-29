@@ -256,6 +256,10 @@ func (n *Node) Dial(ctx context.Context, target string, port uint16) (*session.S
 		if err == nil {
 			return stream, nil
 		}
+		// An expired membership of one replica says nothing about the others.
+		if err.Code == wire.CodePolicyDenied && n.admission.PeerExpired(keys[0]) {
+			err = wire.Errorf(wire.CodePeerUnreachable, "%s", err.Message)
+		}
 		if ctx.Err() != nil || !replicaFailed(err.Code) {
 			return nil, err
 		}

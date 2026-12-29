@@ -338,3 +338,32 @@ func TestStreamChecksIgnoreVersionMismatchAndPauseWhileNewSessionsEnforceThem(t 
 		t.Fatalf("already-open stream read failed after deadline: %q err=%v", buf, err)
 	}
 }
+
+func TestRouterWithExpiredMembershipIsPassedOver(t *testing.T) {
+	f := newFabric(t)
+	client, first, second := f.node(), f.node(), f.node()
+	for _, router := range []*member{first, second} {
+		router.allow(client, access{})
+		client.allow(router, access{})
+		router.start()
+	}
+	client.routes = []any{map[string]any{"name": "lan", "via": first.id.ID.String(), "standby": []any{second.id.ID.String()},
+		"targets": []any{"10.1.0.0/16"}, "ports": []any{"tcp:80"}}}
+	client.start()
+
+	admission := NewAdmission()
+	admission.SetClock(func() uint64 { return 1000 })
+	client.SetAdmission(admission)
+	admission.ResumeAfter(client.Netmap().Version, nil, nil, map[wire.NodeID]uint64{first.id.ID: 999})
+	target, _ := wire.ParseViaTarget("10.1.0.5")
+
+	// The second router does not serve routes, and says so: it was asked.
+	_, err := client.DialTCPVia(context.Background(), first.id.ID, target, 80)
+	expect(t, err, wire.CodePortNotPublished)
+
+	// An expired policy concerns every router.
+	policy := uint64(999)
+	admission.ResumeAfter(client.Netmap().Version, &policy, nil, nil)
+	_, err = client.DialTCPVia(context.Background(), first.id.ID, target, 80)
+	expect(t, err, wire.CodePolicyDenied)
+}
