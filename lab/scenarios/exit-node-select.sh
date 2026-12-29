@@ -15,7 +15,7 @@
 #   choose-by-name       start with --exit-node=exit-b; list shows both exits,
 #                        traffic leaves through exit-b, and node-config.json
 #                        saves exit_node=true with exit_node_peer
-#   restart-keeps-choice stop and restart without --exit-node; the saved choice
+#   restart-keeps-choice stop and restart with bare --exit-node; the saved choice
 #                        survives and traffic still leaves through exit-b
 #   offline-fails-closed stop exit-b while exit-a stays online; status reports
 #                        not_working, exit rules stay installed, and HTTP to
@@ -219,9 +219,9 @@ else
     fail_step "choose-by-name" "source=[$source_ip] want=$EXIT_B_WAN list_ok=[$list_ok] saved_ok=[$saved_ok]"
 fi
 
-# --- 2. Restart daemon without --exit-node; saved choice must persist --------
+# --- 2. Restart daemon with bare --exit-node; saved choice must persist ------
 stop_node node_a "$CLIENT_STATE" '[l]atchet up --name esclient'
-lab_exec_detached node_a sh -c "$LATCHET up --name esclient --tun --state-dir $CLIENT_STATE >/tmp/es-client-restart.out 2>/tmp/es-client-restart.log"
+lab_exec_detached node_a sh -c "$LATCHET up --name esclient --tun --exit-node --state-dir $CLIENT_STATE >/tmp/es-client-restart.out 2>/tmp/es-client-restart.log"
 wait_registered node_a "$CLIENT_STATE" || fail_step "restart-registered" "client did not re-register"
 
 source_after=""

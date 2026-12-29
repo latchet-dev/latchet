@@ -93,6 +93,35 @@ impl Default for SettingsView {
     }
 }
 
+/// How `--exit-node` was passed at daemon startup (or restored from saved state).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ExitNodeStart {
+    /// Bare `--exit-node`: enable exit routing while keeping any saved choice
+    /// (including a pinned router on the first or a further network).
+    Keep,
+    /// Explicit value (`off`, `on`/`auto`, or a specific peer name/key).
+    Explicit(ExitNodeArg),
+}
+
+impl ExitNodeStart {
+    /// True when exit-node routing is enabled (`Keep`, `Auto`, or `Peer`).
+    pub fn is_enabled(&self) -> bool {
+        match self {
+            Self::Keep => true,
+            Self::Explicit(arg) => arg.is_enabled(),
+        }
+    }
+
+    /// Parses the optional value of `--exit-node[=PEER]`: `None` means the bare
+    /// flag (`Keep`), and `Some(raw)` parses an explicit [`ExitNodeArg`].
+    pub fn parse_flag(raw: Option<&str>) -> Result<Self, ErrorObject> {
+        match raw {
+            None => Ok(Self::Keep),
+            Some(value) => ExitNodeArg::parse(value).map(Self::Explicit),
+        }
+    }
+}
+
 /// A parsed `exit-node` argument from `latchet set exit-node` or `--exit-node`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ExitNodeArg {
@@ -314,8 +343,21 @@ pub fn with_saved(options: &UpOptions, saved: &NodePreferences) -> UpOptions {
         effective.tun = true;
         effective.dns = true;
     }
-    if effective.exit_node.is_none() {
-        effective.exit_node = ExitNodeArg::from_preference(saved.exit_node_preference());
+    match effective.exit_node {
+        None => {
+            effective.exit_node = ExitNodeArg::from_preference(saved.exit_node_preference())
+                .map(ExitNodeStart::Explicit);
+        }
+        Some(ExitNodeStart::Keep) => {
+            // Bare --exit-node keeps any saved choice on the first network; if
+            // the first network has exit off, leave `Keep` so daemon startup can
+            // still preserve a saved choice on a further network before falling
+            // back to automatic mode.
+            if let Some(arg) = ExitNodeArg::from_preference(saved.exit_node_preference()) {
+                effective.exit_node = Some(ExitNodeStart::Explicit(arg));
+            }
+        }
+        Some(ExitNodeStart::Explicit(_)) => {}
     }
     effective.gateway |= saved.gateway;
     effective

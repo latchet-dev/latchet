@@ -438,7 +438,9 @@ impl ExitNode {
         let active = match mode {
             ExitMode::Off => false,
             ExitMode::Auto => view.exit_offered() || held(view, &reachable),
-            ExitMode::Pinned(_) | ExitMode::PinnedName(_) => true,
+            ExitMode::Pinned(_) | ExitMode::PinnedName(_) => {
+                view.exit_connected() || held(view, &reachable)
+            }
         };
         let due = wanted
             && if active && self.rules.installed() {
@@ -468,14 +470,16 @@ impl ExitNode {
         let mode = self.switch.mode();
         let wanted = mode.is_enabled();
         let held = held(view, &reachable);
-        // When a specific exit router is pinned, keep OS exit routing rules
-        // installed even if the router goes offline or loses route approval so
-        // default-route packets enter TUN and fail closed rather than leaking
-        // over the host default route.
+        // When a specific exit router is pinned and its network is connected,
+        // keep OS exit routing rules installed even if the router goes offline
+        // or loses route approval so default-route packets enter TUN and fail
+        // closed rather than leaking over the host default route. While its
+        // network is away, follow the same `held` conditions as automatic mode
+        // so the daemon (or a local outbound proxy) can still connect.
         let active = match mode {
             ExitMode::Off => false,
             ExitMode::Auto => view.exit_offered() || held,
-            ExitMode::Pinned(_) | ExitMode::PinnedName(_) => true,
+            ExitMode::Pinned(_) | ExitMode::PinnedName(_) => view.exit_connected() || held,
         };
         // Unmarked, the daemon's own packets would enter the tunnel they carry.
         let needs_mark = self.rules.tool == RouteTool::Ip;
@@ -3101,5 +3105,77 @@ mod tests {
             exit.switch.outcome().installed,
             "pinned exit mode must keep OS exit rules installed to fail closed"
         );
+    }
+
+    #[test]
+    fn pinned_exit_follows_held_conditions_while_network_is_away() {
+        let key_a = NodeId::from_bytes([0x11; 32]);
+        let (map, other) = (exit_map(), latchet_tun::dns::block_fixture().2);
+        let away = |claims: latchet_tun::ownership::Claims| {
+            let other_id = latchet_proto::identity::NetworkId::from_bytes([9; 16]);
+            View::of_parts(&[
+                (map.network.id, "a.example", None, Some(claims)),
+                (other_id, "b.example", Some(&other), None),
+            ])
+        };
+        let offered = latchet_tun::ownership::Claims::from_map(&map, "a.example", true);
+        let none = latchet_tun::ownership::Claims {
+            exit: false,
+            ..offered.clone()
+        };
+
+        for (tag, mode) in [
+            ("pinned-key", ExitMode::Pinned(key_a)),
+            ("pinned-name", ExitMode::PinnedName(String::from("us-gw"))),
+        ] {
+            let recorder = Recorder {
+                lookups: vec![("default", DEFAULT_ROUTE)],
+                ..Recorder::default()
+            };
+            let mut exit = ExitNode {
+                switch: Arc::new(ExitSwitch::new(mode)),
+                rules: with_tool(
+                    RouteTool::Bsd,
+                    "utun5",
+                    0,
+                    record_path(&format!("away-{tag}")),
+                    &recorder,
+                ),
+            };
+
+            // While the exit network is away and its control server is not yet
+            // reachable, do not install exit rules (so DNS / control can connect).
+            exit.apply(&away(offered.clone()), |_| false, &recorder);
+            assert!(
+                !exit.switch.outcome().installed,
+                "{tag}: must not install rules while away and unreachable"
+            );
+
+            // Once the control host is reachable, hold traffic fail-closed.
+            exit.check(
+                &away(offered.clone()),
+                |host| host == "a.example",
+                &recorder,
+            );
+            let outcome = exit.switch.outcome();
+            assert!(
+                outcome.installed && outcome.problem.as_deref() == Some(AWAY),
+                "{tag}: must hold traffic once away control host is reachable"
+            );
+
+            // If the away network had no saved exit claim, do not hold traffic.
+            exit.check(&away(none.clone()), |_| true, &recorder);
+            assert!(
+                !exit.switch.outcome().installed,
+                "{tag}: must not hold traffic when away network had no exit claim"
+            );
+
+            // Once connected, keep rules installed even if the map has no 0.0.0.0/0 route.
+            exit.apply(&View::of(&other), |_| true, &recorder);
+            assert!(
+                exit.switch.outcome().installed,
+                "{tag}: must stay installed fail-closed while exit network is connected"
+            );
+        }
     }
 }

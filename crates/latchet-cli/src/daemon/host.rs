@@ -128,6 +128,20 @@ pub(super) struct Found {
 const MAX_INACTIVE: usize = 100;
 
 impl Found {
+    #[cfg(test)]
+    pub(super) fn for_exit_test(
+        exit: Option<NetworkId>,
+        exit_on: bool,
+        exit_peer: Option<latchet_proto::identity::NodeId>,
+    ) -> Self {
+        Self {
+            places: Vec::new(),
+            exit,
+            exit_on,
+            exit_peer,
+        }
+    }
+
     /// Reads them, or none when the device is in at most one network.
     ///
     /// A listed network without a registration was being left when the daemon

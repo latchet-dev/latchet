@@ -844,6 +844,13 @@ impl View {
         (entry.map.is_none() && had).then_some(entry.member.control_host.as_str())
     }
 
+    /// True when the exit network currently has a network map.
+    pub fn exit_connected(&self) -> bool {
+        self.entries
+            .get(self.exit)
+            .is_some_and(|entry| entry.map.is_some())
+    }
+
     /// True when a route of the exit network offers to carry everything.
     pub fn exit_offered(&self) -> bool {
         self.maps()

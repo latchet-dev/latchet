@@ -615,12 +615,12 @@ pub async fn login_command(
     crate::cli::check_up_args(&args)?;
     let exit_node_arg = args
         .exit_node
-        .as_deref()
-        .map(crate::daemon::settings::ExitNodeArg::parse)
+        .as_ref()
+        .map(|opt| crate::daemon::settings::ExitNodeStart::parse_flag(opt.as_deref()))
         .transpose()?;
     if exit_node_arg
         .as_ref()
-        .is_some_and(crate::daemon::settings::ExitNodeArg::is_enabled)
+        .is_some_and(crate::daemon::settings::ExitNodeStart::is_enabled)
         && !args.tun
     {
         let saved = if args.ephemeral {
@@ -1016,15 +1016,26 @@ async fn register_for_installed_service(
         if args.tun {
             preferences.tun = true;
         }
-        if let Some(raw) = args.exit_node.as_deref() {
-            match crate::daemon::settings::ExitNodeArg::parse(raw)? {
-                crate::daemon::settings::ExitNodeArg::Off => {
+        if let Some(opt) = args.exit_node.as_ref() {
+            match crate::daemon::settings::ExitNodeStart::parse_flag(opt.as_deref())? {
+                crate::daemon::settings::ExitNodeStart::Keep => {
+                    if preferences.exit_node_preference().is_off() {
+                        preferences.set_exit_node_preference(state::ExitNodePreference::Auto);
+                    }
+                }
+                crate::daemon::settings::ExitNodeStart::Explicit(
+                    crate::daemon::settings::ExitNodeArg::Off,
+                ) => {
                     preferences.set_exit_node_preference(state::ExitNodePreference::Off);
                 }
-                crate::daemon::settings::ExitNodeArg::Auto => {
+                crate::daemon::settings::ExitNodeStart::Explicit(
+                    crate::daemon::settings::ExitNodeArg::Auto,
+                ) => {
                     preferences.set_exit_node_preference(state::ExitNodePreference::Auto);
                 }
-                crate::daemon::settings::ExitNodeArg::Peer(peer) => {
+                crate::daemon::settings::ExitNodeStart::Explicit(
+                    crate::daemon::settings::ExitNodeArg::Peer(peer),
+                ) => {
                     if let Ok(key) = latchet_proto::identity::NodeId::from_hex(&peer) {
                         preferences
                             .set_exit_node_preference(state::ExitNodePreference::Pinned(key));

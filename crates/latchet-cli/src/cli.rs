@@ -222,11 +222,10 @@ pub struct UpArgs {
     #[arg(
         long,
         num_args = 0..=1,
-        default_missing_value = "auto",
         value_name = "PEER",
         help_heading = "Access and networking"
     )]
-    pub exit_node: Option<String>,
+    pub exit_node: Option<Option<String>>,
 
     /// Serve the public ingress entries the network map assigns to this node.
     #[arg(long, help_heading = "Routing and relay")]
@@ -1561,8 +1560,8 @@ pub(crate) fn check_up_args(args: &UpArgs) -> Result<(), ErrorObject> {
         ..
     } = args;
     let (tun, tun_userspace) = (*tun, *tun_userspace);
-    if let Some(raw) = exit_node.as_deref() {
-        let parsed = crate::daemon::settings::ExitNodeArg::parse(raw)?;
+    if let Some(opt) = exit_node.as_ref() {
+        let parsed = crate::daemon::settings::ExitNodeStart::parse_flag(opt.as_deref())?;
         if parsed.is_enabled() {
             crate::daemon::settings::exit_node_supported()?;
         }
@@ -1766,8 +1765,8 @@ pub(crate) async fn start_up(
         status_configmap_namespace,
     } = args;
     let exit_node = exit_node
-        .as_deref()
-        .map(crate::daemon::settings::ExitNodeArg::parse)
+        .as_ref()
+        .map(|opt| crate::daemon::settings::ExitNodeStart::parse_flag(opt.as_deref()))
         .transpose()?;
     let router_env = std::env::var("LATCHET_ROUTER").ok();
     let mut static_config =
@@ -1915,7 +1914,7 @@ async fn run(cli: Cli) -> Result<ExitCode, ErrorObject> {
         if !explicit_state_dir && !args.ephemeral {
             refuse_if_other_standard_daemon_running(&state_dir)?;
         }
-        return start_up(args, state_dir, join, json).await;
+        return Box::pin(start_up(args, state_dir, join, json)).await;
     }
     let state_dir = match &cli.command {
         Command::Login { args, .. } if args.ephemeral => {
@@ -1948,7 +1947,7 @@ async fn run(cli: Cli) -> Result<ExitCode, ErrorObject> {
                 kind: kind.as_deref(),
                 network: network.as_deref(),
             };
-            login_command(&server, options, args, state_dir, join, json).await
+            Box::pin(login_command(&server, options, args, state_dir, join, json)).await
         }
         Command::Status {
             live,
@@ -2730,13 +2729,13 @@ async fn run(cli: Cli) -> Result<ExitCode, ErrorObject> {
         }
         Command::Doctor { connect, report } => {
             let targets = parse_connects(&connect)?;
-            let ok = doctor(
+            let ok = Box::pin(doctor(
                 &state_dir,
                 join.as_deref(),
                 json,
                 targets,
                 report.as_deref(),
-            )
+            ))
             .await?;
             Ok(if ok {
                 ExitCode::SUCCESS
@@ -3593,7 +3592,7 @@ async fn doctor(
         DOCTOR_SLOW_NOTICE_DELAY,
         || eprintln!("Still checking. This can take up to a minute."),
         async {
-            let mut outcome = collect_doctor(state_dir, join, targets).await?;
+            let mut outcome = Box::pin(collect_doctor(state_dir, join, targets)).await?;
             append_network_checks(state_dir, &mut outcome).await;
             append_proxy_checks(state_dir, &mut outcome).await;
             Ok::<_, ErrorObject>(outcome)
@@ -3737,7 +3736,7 @@ async fn collect_doctor(
                 TokenState::Missing
             };
             let prober = doctor::DaemonProber::new(state_dir);
-            let report = doctor::report(
+            let report = Box::pin(doctor::report(
                 Inputs {
                     mode: String::from("daemon"),
                     snapshot: snapshot.clone(),
@@ -3745,7 +3744,7 @@ async fn collect_doctor(
                     targets,
                 },
                 &prober,
-            )
+            ))
             .await;
             return Ok(DoctorOutcome {
                 report,
@@ -3782,7 +3781,33 @@ async fn collect_doctor(
             }
         }
     }
-    standalone_doctor(state_dir, join, targets).await
+    Box::pin(standalone_doctor(state_dir, join, targets)).await
+}
+
+async fn standalone_failure_outcome(
+    state_dir: &Path,
+    error: &ErrorObject,
+    token: TokenState,
+    targets: Vec<doctor::ConnectTarget>,
+    temporary_node: bool,
+) -> DoctorOutcome {
+    let snapshot = failure_snapshot(state_dir, error);
+    let report = Box::pin(doctor::report(
+        Inputs {
+            mode: String::from("standalone"),
+            snapshot: snapshot.clone(),
+            token,
+            targets,
+        },
+        &NoProber,
+    ))
+    .await
+    .with_standalone_context(temporary_node);
+    DoctorOutcome {
+        report,
+        snapshot,
+        events: Vec::new(),
+    }
 }
 
 async fn standalone_doctor(
@@ -3794,27 +3819,12 @@ async fn standalone_doctor(
     let saved = match state::load(&directory) {
         Ok(saved) => saved,
         Err(error) => {
-            let snapshot = failure_snapshot(state_dir, &error);
-            let report = doctor::report(
-                Inputs {
-                    mode: String::from("standalone"),
-                    snapshot: snapshot.clone(),
-                    token: if join.is_some() {
-                        TokenState::Unverified
-                    } else {
-                        TokenState::Missing
-                    },
-                    targets,
-                },
-                &NoProber,
-            )
-            .await
-            .with_standalone_context(false);
-            return Ok(DoctorOutcome {
-                report,
-                snapshot,
-                events: Vec::new(),
-            });
+            let token = if join.is_some() {
+                TokenState::Unverified
+            } else {
+                TokenState::Missing
+            };
+            return Ok(standalone_failure_outcome(state_dir, &error, token, targets, false).await);
         }
     };
     let temporary_node = saved.is_none();
@@ -3831,48 +3841,31 @@ async fn standalone_doctor(
                 match latchet_core::discovery::resolve(&key, proxy.as_ref()).await {
                     Ok(token) => Some(token),
                     Err(error) => {
-                        let snapshot = failure_snapshot(state_dir, &error);
-                        let report = doctor::report(
-                            Inputs {
-                                mode: String::from("standalone"),
-                                snapshot: snapshot.clone(),
-                                token: TokenState::Rejected {
-                                    code: error.code.as_str().to_owned(),
-                                    message: error.message.clone(),
-                                },
-                                targets,
-                            },
-                            &NoProber,
+                        let token = TokenState::Rejected {
+                            code: error.code.as_str().to_owned(),
+                            message: error.message.clone(),
+                        };
+                        return Ok(standalone_failure_outcome(
+                            state_dir,
+                            &error,
+                            token,
+                            targets,
+                            temporary_node,
                         )
-                        .await
-                        .with_standalone_context(temporary_node);
-                        return Ok(DoctorOutcome {
-                            report,
-                            snapshot,
-                            events: Vec::new(),
-                        });
+                        .await);
                     }
                 }
             }
             Err(_) => {
                 let error = ErrorObject::from_code(ErrorCode::InvalidJoinToken);
-                let snapshot = failure_snapshot(state_dir, &error);
-                let report = doctor::report(
-                    Inputs {
-                        mode: String::from("standalone"),
-                        snapshot: snapshot.clone(),
-                        token: TokenState::Invalid,
-                        targets,
-                    },
-                    &NoProber,
+                return Ok(standalone_failure_outcome(
+                    state_dir,
+                    &error,
+                    TokenState::Invalid,
+                    targets,
+                    temporary_node,
                 )
-                .await
-                .with_standalone_context(temporary_node);
-                return Ok(DoctorOutcome {
-                    report,
-                    snapshot,
-                    events: Vec::new(),
-                });
+                .await);
             }
         },
         None => None,
@@ -3894,26 +3887,15 @@ async fn standalone_doctor(
         (None, None) => None,
     };
     let Some(endpoint) = endpoint else {
-        let snapshot = failure_snapshot(
+        let error = ErrorObject::from_code(ErrorCode::JoinSecretRequired);
+        return Ok(standalone_failure_outcome(
             state_dir,
-            &ErrorObject::from_code(ErrorCode::JoinSecretRequired),
-        );
-        let report = doctor::report(
-            Inputs {
-                mode: String::from("standalone"),
-                snapshot: snapshot.clone(),
-                token: token_state,
-                targets,
-            },
-            &NoProber,
+            &error,
+            token_state,
+            targets,
+            temporary_node,
         )
-        .await
-        .with_standalone_context(temporary_node);
-        return Ok(DoctorOutcome {
-            report,
-            snapshot,
-            events: Vec::new(),
-        });
+        .await);
     };
     if !control_reachable(&endpoint).await {
         let error = ErrorObject::new(
@@ -3923,48 +3905,28 @@ async fn standalone_doctor(
         if token_state == TokenState::Valid {
             token_state = TokenState::Unverified;
         }
-        let snapshot = failure_snapshot(state_dir, &error);
-        let report = doctor::report(
-            Inputs {
-                mode: String::from("standalone"),
-                snapshot: snapshot.clone(),
-                token: token_state,
-                targets,
-            },
-            &NoProber,
+        return Ok(standalone_failure_outcome(
+            state_dir,
+            &error,
+            token_state,
+            targets,
+            temporary_node,
         )
-        .await
-        .with_standalone_context(temporary_node);
-        return Ok(DoctorOutcome {
-            report,
-            snapshot,
-            events: Vec::new(),
-        });
+        .await);
     }
     let location = if saved.is_some() {
         directory
     } else {
         let Some(token) = token.clone() else {
-            let snapshot = failure_snapshot(
+            let error = ErrorObject::from_code(ErrorCode::JoinSecretRequired);
+            return Ok(standalone_failure_outcome(
                 state_dir,
-                &ErrorObject::from_code(ErrorCode::JoinSecretRequired),
-            );
-            let report = doctor::report(
-                Inputs {
-                    mode: String::from("standalone"),
-                    snapshot: snapshot.clone(),
-                    token: TokenState::Missing,
-                    targets,
-                },
-                &NoProber,
+                &error,
+                TokenState::Missing,
+                targets,
+                temporary_node,
             )
-            .await
-            .with_standalone_context(temporary_node);
-            return Ok(DoctorOutcome {
-                report,
-                snapshot,
-                events: Vec::new(),
-            });
+            .await);
         };
         let _ = token;
         StateLocation::memory()
@@ -3975,28 +3937,23 @@ async fn standalone_doctor(
             config = config.with_token(token.clone());
         }
     }
-    let started = tokio::time::timeout(DOCTOR_NODE_TIMEOUT, Node::start(config)).await;
+    let started = Box::pin(tokio::time::timeout(
+        DOCTOR_NODE_TIMEOUT,
+        Node::start(config),
+    ))
+    .await;
     let node = match started {
         Ok(Ok(node)) => node,
         Ok(Err(error)) => {
             token_state = classify_start_failure(token_state, token.is_some(), &error);
-            let snapshot = failure_snapshot(state_dir, &error);
-            let report = doctor::report(
-                Inputs {
-                    mode: String::from("standalone"),
-                    snapshot: snapshot.clone(),
-                    token: token_state,
-                    targets,
-                },
-                &NoProber,
+            return Ok(standalone_failure_outcome(
+                state_dir,
+                &error,
+                token_state,
+                targets,
+                temporary_node,
             )
-            .await
-            .with_standalone_context(temporary_node);
-            return Ok(DoctorOutcome {
-                report,
-                snapshot,
-                events: Vec::new(),
-            });
+            .await);
         }
         Err(_) => {
             let error = ErrorObject::new(
@@ -4006,32 +3963,29 @@ async fn standalone_doctor(
                     DOCTOR_NODE_TIMEOUT.as_secs()
                 ),
             );
-            let snapshot = failure_snapshot(state_dir, &error);
-            let report = doctor::report(
-                Inputs {
-                    mode: String::from("standalone"),
-                    snapshot: snapshot.clone(),
-                    token: if token.is_some() {
-                        TokenState::Unverified
-                    } else {
-                        token_state.clone()
-                    },
-                    targets,
-                },
-                &NoProber,
+            let token_state = if token.is_some() {
+                TokenState::Unverified
+            } else {
+                token_state.clone()
+            };
+            return Ok(standalone_failure_outcome(
+                state_dir,
+                &error,
+                token_state,
+                targets,
+                temporary_node,
             )
-            .await
-            .with_standalone_context(temporary_node);
-            return Ok(DoctorOutcome {
-                report,
-                snapshot,
-                events: Vec::new(),
-            });
+            .await);
         }
     };
-    let (report, snapshot) =
-        doctor::node_report_with_snapshot(&node, "standalone", state_dir, token_state, targets)
-            .await;
+    let (report, snapshot) = Box::pin(doctor::node_report_with_snapshot(
+        &node,
+        "standalone",
+        state_dir,
+        token_state,
+        targets,
+    ))
+    .await;
     let report = report.with_standalone_context(temporary_node);
     let _ = node.shutdown().await;
     Ok(DoctorOutcome {
@@ -8520,7 +8474,7 @@ mod tests {
             Cli::from_arg_matches(&matches).expect("from_arg_matches")
         };
 
-        // Bare --exit-node defaults to "auto" on both `up` and `login`.
+        // Bare --exit-node parses as Some(None) (keep any saved choice) on both `up` and `login`.
         for sub in ["up", "login"] {
             let cli = parse(&["latchet", sub, "--tun", "--exit-node"]);
             let args = match cli.command {
@@ -8528,7 +8482,7 @@ mod tests {
                 other => panic!("unexpected command: {other:?}"),
             };
             assert!(args.tun);
-            assert_eq!(args.exit_node.as_deref(), Some("auto"));
+            assert_eq!(args.exit_node, Some(None));
 
             let cli = parse(&["latchet", sub, "--exit-node", "--tun"]);
             let args = match cli.command {
@@ -8536,21 +8490,37 @@ mod tests {
                 other => panic!("unexpected command: {other:?}"),
             };
             assert!(args.tun);
-            assert_eq!(args.exit_node.as_deref(), Some("auto"));
+            assert_eq!(args.exit_node, Some(None));
+
+            let cli = parse(&["latchet", sub, "--tun", "--exit-node=auto"]);
+            let args = match cli.command {
+                Command::Up { args } | Command::Login { args, .. } => args,
+                other => panic!("unexpected command: {other:?}"),
+            };
+            assert_eq!(
+                args.exit_node.as_ref().and_then(|v| v.as_deref()),
+                Some("auto")
+            );
 
             let cli = parse(&["latchet", sub, "--tun", "--exit-node=eu-gw"]);
             let args = match cli.command {
                 Command::Up { args } | Command::Login { args, .. } => args,
                 other => panic!("unexpected command: {other:?}"),
             };
-            assert_eq!(args.exit_node.as_deref(), Some("eu-gw"));
+            assert_eq!(
+                args.exit_node.as_ref().and_then(|v| v.as_deref()),
+                Some("eu-gw")
+            );
 
             let cli = parse(&["latchet", sub, "--tun", "--exit-node", "us-gw"]);
             let args = match cli.command {
                 Command::Up { args } | Command::Login { args, .. } => args,
                 other => panic!("unexpected command: {other:?}"),
             };
-            assert_eq!(args.exit_node.as_deref(), Some("us-gw"));
+            assert_eq!(
+                args.exit_node.as_ref().and_then(|v| v.as_deref()),
+                Some("us-gw")
+            );
         }
 
         // `latchet exit-node list`, `ls`, bare `exit-node`, `--json`, and `--network`.
