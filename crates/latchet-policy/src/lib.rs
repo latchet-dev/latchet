@@ -45,4 +45,4 @@ pub use model::{
     RouteChange, RouteExplain, RouteSummary, Validation, WarningKind, GATEWAY_TAG,
 };
 pub use suggest::suggest;
-pub use validate::{validate_apply, validate_draft};
+pub use validate::{validate_apply, validate_apply_without_nodes, validate_draft};
