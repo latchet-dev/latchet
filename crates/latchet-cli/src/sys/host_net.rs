@@ -340,18 +340,20 @@ pub fn route_get_v6(address: Ipv6Addr) -> io::Result<Option<String>> {
     }
 }
 
-/// Public IPv6 unicast address probed on Linux and Windows to verify default
-/// IPv6 egress is blocked while exit-node mode is active.
+/// Public IPv6 unicast address probed on Linux, macOS, and Windows to verify
+/// default IPv6 egress is blocked while exit-node mode is active.
 pub const PUBLIC_IPV6_PROBE: Ipv6Addr = Ipv6Addr::new(0x2606, 0x4700, 0x4700, 0, 0, 0, 0, 0x1111);
 
-/// Checks on Linux and Windows whether an unmarked socket connecting to
+/// Checks on Linux, macOS, and Windows whether an unmarked socket connecting to
 /// [PUBLIC_IPV6_PROBE] would leave through an interface other than `device`
 /// (the TUN device).
 ///
 /// Connecting an unmarked IPv6 UDP socket triggers OS source address selection
 /// without sending any packet: on Linux the subsequent `ip -6 route get ...
-/// from <local>` reflects the actual second-pass route lookup, and on Windows
-/// `GetBestInterfaceEx` returns the egress interface for [PUBLIC_IPV6_PROBE].
+/// from <local>` reflects the actual second-pass route lookup, on macOS
+/// `route -n get -inet6` resolves the egress interface for [PUBLIC_IPV6_PROBE],
+/// and on Windows `GetBestInterfaceEx` returns the egress interface for
+/// [PUBLIC_IPV6_PROBE].
 ///
 /// Returns `Ok(Some(iface))` when public IPv6 would leave through `iface`
 /// (`iface != device`), `Ok(None)` when routed into `device`, blocked,
@@ -372,6 +374,12 @@ pub fn public_ipv6_egress(device: &str) -> io::Result<Option<String>> {
     }
     #[cfg(not(target_os = "windows"))]
     {
+        if cfg!(target_os = "macos") {
+            let can_connect = UdpSocket::bind((Ipv6Addr::UNSPECIFIED, 0))
+                .and_then(|socket| socket.connect((PUBLIC_IPV6_PROBE, 53)))
+                .is_ok();
+            return macos_public_ipv6_egress(device, can_connect, route_get_v6);
+        }
         if !cfg!(target_os = "linux") {
             return Err(io::Error::from(io::ErrorKind::Unsupported));
         }
@@ -404,6 +412,19 @@ pub fn public_ipv6_egress(device: &str) -> io::Result<Option<String>> {
                 .filter(|iface| iface != device),
         )
     }
+}
+
+#[cfg(any(not(target_os = "windows"), test))]
+fn macos_public_ipv6_egress(
+    device: &str,
+    can_connect: bool,
+    route_lookup: impl FnOnce(Ipv6Addr) -> io::Result<Option<String>>,
+) -> io::Result<Option<String>> {
+    if !can_connect {
+        return Ok(None);
+    }
+    Ok(route_lookup(PUBLIC_IPV6_PROBE)?
+        .filter(|iface| iface != device && iface != "lo" && iface != "lo0"))
 }
 
 /// Asks Windows which non-loopback interface alias carries packets to `address`.
@@ -1119,6 +1140,58 @@ pub fn parse_netstat_routes(text: &str) -> (Vec<LocalRoute>, Vec<Ipv4Addr>) {
     (routes, gateways)
 }
 
+/// One IPv6 prefix route from macOS `netstat -rn -f inet6`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BsdNetstatRoute6 {
+    /// Canonical `addr/prefix` string (e.g. `::/1`, `8000::/1`).
+    pub prefix: String,
+    /// True when the route carries the `I` (interface-scoped) flag.
+    pub scoped: bool,
+    /// The `Netif` column of the route.
+    pub device: String,
+}
+
+/// Parses macOS `netstat -rn -f inet6` prefix routes, skipping cloned
+/// neighbour entries (`W`) and keeping track of interface-scoped (`I`) routes.
+pub fn parse_netstat_routes6(text: &str) -> Vec<BsdNetstatRoute6> {
+    let mut routes = Vec::new();
+    let mut netif = None;
+    for line in text.lines().take(MAX_LINES) {
+        let tokens: Vec<&str> = line.split_whitespace().collect();
+        if tokens.first() == Some(&"Destination") {
+            netif = tokens.iter().position(|token| *token == "Netif");
+            continue;
+        }
+        let (Some(netif), Some(destination), Some(flags)) = (netif, tokens.first(), tokens.get(2))
+        else {
+            continue;
+        };
+        if flags.contains('W') {
+            continue;
+        }
+        let Some(prefix) = parse_bsd_ipv6_prefix(destination) else {
+            continue;
+        };
+        let Some(device) = tokens.get(netif).copied().filter(|name| !name.is_empty()) else {
+            continue;
+        };
+        routes.push(BsdNetstatRoute6 {
+            prefix,
+            scoped: flags.contains('I'),
+            device: device.to_owned(),
+        });
+    }
+    routes
+}
+
+fn parse_bsd_ipv6_prefix(text: &str) -> Option<String> {
+    let (addr, prefix) = text.split_once('/')?;
+    let addr = addr.split('%').next()?;
+    let addr: Ipv6Addr = addr.parse().ok()?;
+    let prefix: u8 = prefix.parse().ok()?;
+    (prefix <= 128).then(|| format!("{addr}/{prefix}"))
+}
+
 /// A BSD route destination as `netstat` prints it: trailing zero octets are
 /// left out (`172.20.10/24`), and so is the prefix when it is the address
 /// class's own (`127` is `127.0.0.0/8`, `192.0.2` is `192.0.2.0/24`, and
@@ -1747,6 +1820,81 @@ Nein         Manuell  1    ::/0                       12  fe80::1
         assert_eq!(
             parse_route_get_egress("2606:4700:4700::1111 dev lo src ::1\n"),
             None
+        );
+    }
+
+    #[test]
+    fn macos_public_ipv6_egress_reports_physical_interface_and_ignores_utun_or_no_route() {
+        assert_eq!(
+            macos_public_ipv6_egress("utun5", true, |addr| {
+                assert_eq!(addr, PUBLIC_IPV6_PROBE);
+                Ok(Some(String::from("en0")))
+            })
+            .expect("egress"),
+            Some(String::from("en0"))
+        );
+        assert_eq!(
+            macos_public_ipv6_egress("utun5", true, |_| Ok(Some(String::from("utun5"))))
+                .expect("egress"),
+            None
+        );
+        assert_eq!(
+            macos_public_ipv6_egress("utun5", true, |_| Ok(Some(String::from("lo0"))))
+                .expect("egress"),
+            None
+        );
+        assert_eq!(
+            macos_public_ipv6_egress("utun5", true, |_| Ok(None)).expect("egress"),
+            None
+        );
+        assert_eq!(
+            macos_public_ipv6_egress("utun5", false, |_| Ok(Some(String::from("en0"))))
+                .expect("egress"),
+            None
+        );
+    }
+
+    #[test]
+    fn macos_netstat_ipv6_parses_unscoped_and_scoped_halves() {
+        let text = "Routing tables\n\nInternet6:\n\
+                    Destination                             Gateway                         Flags         Netif Expire\n\
+                    default                                 fe80::1%en0                     UGcg            en0\n\
+                    ::/1                                    utun5                           USc           utun5\n\
+                    ::/1                                    fe80::1%en0                     UGScI           en0\n\
+                    8000::/1                                utun5                           USc           utun5\n\
+                    8000::/1                                fe80::1%en0                     UGScI           en0\n\
+                    fe80::%en0/64                           link#11                         UCI             en0\n\
+                    2001:db8::/64                           fe80::1%en0                     UHLWIi          en0\n";
+        let routes = parse_netstat_routes6(text);
+        assert_eq!(
+            routes,
+            vec![
+                BsdNetstatRoute6 {
+                    prefix: String::from("::/1"),
+                    scoped: false,
+                    device: String::from("utun5"),
+                },
+                BsdNetstatRoute6 {
+                    prefix: String::from("::/1"),
+                    scoped: true,
+                    device: String::from("en0"),
+                },
+                BsdNetstatRoute6 {
+                    prefix: String::from("8000::/1"),
+                    scoped: false,
+                    device: String::from("utun5"),
+                },
+                BsdNetstatRoute6 {
+                    prefix: String::from("8000::/1"),
+                    scoped: true,
+                    device: String::from("en0"),
+                },
+                BsdNetstatRoute6 {
+                    prefix: String::from("fe80::/64"),
+                    scoped: true,
+                    device: String::from("en0"),
+                },
+            ]
         );
     }
 }

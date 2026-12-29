@@ -578,17 +578,7 @@ pub fn exit_node_view(
     if let (true, Some(reason)) = (outcome.installed, &outcome.problem) {
         return view("not_working", Some(reason.clone()));
     }
-    let blocked_traffic = |covers_ipv6: bool| -> String {
-        if let Some(iface) = ipv6_leak {
-            format!(
-                "public IPv4 traffic is blocked (public IPv6 traffic still leaves through {iface} outside the exit node)"
-            )
-        } else if !covers_ipv6 {
-            String::from("public IPv4 traffic is blocked (IPv6 is not covered on macOS)")
-        } else {
-            String::from("public traffic is blocked")
-        }
-    };
+    let blocked_traffic = |covers_ipv6: bool| blocked_traffic_message(ipv6_leak, covers_ipv6);
     let not_installed_reason = || -> String {
         match &outcome.problem {
             Some(problem) => {
@@ -719,6 +709,18 @@ pub fn exit_node_view(
         );
     }
     view("active", None)
+}
+
+fn blocked_traffic_message(ipv6_leak: Option<&str>, covers_ipv6: bool) -> String {
+    if let Some(iface) = ipv6_leak {
+        format!(
+            "public IPv4 traffic is blocked (public IPv6 traffic still leaves through {iface} outside the exit node)"
+        )
+    } else if !covers_ipv6 {
+        String::from("public IPv4 traffic is blocked (IPv6 is not covered on this platform)")
+    } else {
+        String::from("public traffic is blocked")
+    }
 }
 
 /// Daemon peer-relay hosting status and aggregate counters (`docs/spec/peer-relay.md` §9.2).
@@ -2028,6 +2030,42 @@ mod tests {
         assert!(
             line.contains("public IPv4 traffic is blocked") && line.contains("eth0"),
             "{line}"
+        );
+        assert!(!line.contains("macOS"), "{line}");
+
+        // Active pinned router with an IPv6 leak reports partial with the interface name.
+        let active_v6_leak = exit_node_view(
+            &pinned_a,
+            Some("eu-gw"),
+            &tun,
+            &installed,
+            &free,
+            false,
+            Some("en0"),
+            &route_with("standby"),
+        );
+        assert_eq!(active_v6_leak.state, "partial");
+        let line = active_v6_leak.status_line().expect("active v6 leak line");
+        assert!(
+            line.contains("public IPv6 traffic still leaves through en0"),
+            "{line}"
+        );
+
+        // When IPv6 is covered and not leaking, fail-closed text never prints a macOS caveat.
+        let down_line = down.status_line().expect("down line");
+        assert!(
+            down_line.contains("public traffic is blocked"),
+            "{down_line}"
+        );
+        assert!(!down_line.contains("macOS"), "{down_line}");
+        assert_eq!(
+            blocked_traffic_message(None, false),
+            "public IPv4 traffic is blocked (IPv6 is not covered on this platform)"
+        );
+        assert!(!blocked_traffic_message(None, false).contains("macOS"));
+        assert_eq!(
+            blocked_traffic_message(None, true),
+            "public traffic is blocked"
         );
 
         // When the tunnel fails to start, status explicitly warns traffic goes out directly.
