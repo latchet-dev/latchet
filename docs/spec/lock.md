@@ -179,12 +179,14 @@ For new inbound and outbound peer sessions, the node MUST enforce `now <
 not_after` (policy) and `now < member_until` (both peers). For new inbound and
 outbound streams on an existing session, the node MUST enforce those last
 verified deadlines (ignoring map-update pause state and version transitions),
-resetting disallowed inbound streams with `not_allowed`; streams that are
-already open run to their end. When a new map update fails verification, the
-node keeps the last verified map, policy, and deadlines (allowing established
-sessions and their streams to continue until their verified deadlines expire),
-refuses all new inbound and outbound peer sessions until a valid higher-version
-map arrives, and surfaces a rejection event.
+resetting disallowed inbound streams with `not_allowed`; keepalive `PING`
+streams are still answered, and already-open streams continue until a newer map
+removes the peer or its access (which closes the connection). When a new map
+update fails verification, the node keeps the last verified map, policy, and
+deadlines (allowing established sessions and their streams to continue until
+their verified deadlines expire), refuses all new inbound and outbound peer
+sessions until a valid higher-version map arrives, and surfaces a rejection
+event.
 
 ## 6. Server obligations
 

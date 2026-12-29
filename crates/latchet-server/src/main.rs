@@ -528,7 +528,7 @@ enum PolicyCommand {
         network_key: Option<PathBuf>,
         /// Signed policy expiry as a Unix timestamp; after this time, nodes
         /// refuse new peer sessions and new streams while already-open streams
-        /// run to their end.
+        /// continue until a newer map removes the peer or its access.
         #[arg(long, requires = "network_key")]
         not_after: Option<u64>,
         /// Reset node revocations and reject declarations issued before this Unix timestamp.
@@ -553,7 +553,7 @@ enum PolicyCommand {
         network_key: Option<PathBuf>,
         /// Signed policy expiry as a Unix timestamp; after this time, nodes
         /// refuse new peer sessions and new streams while already-open streams
-        /// run to their end.
+        /// continue until a newer map removes the peer or its access.
         #[arg(long, requires = "network_key")]
         not_after: Option<u64>,
         /// Reset node revocations and reject declarations issued before this Unix timestamp.

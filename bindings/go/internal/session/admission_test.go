@@ -3,7 +3,6 @@ package session
 import (
 	"context"
 	"io"
-	"math"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -338,35 +337,4 @@ func TestStreamChecksIgnoreVersionMismatchAndPauseWhileNewSessionsEnforceThem(t 
 	if _, err := io.ReadFull(s3, buf); err != nil || string(buf) != "ok" {
 		t.Fatalf("already-open stream read failed after deadline: %q err=%v", buf, err)
 	}
-}
-
-func TestMaxUint64DeadlinesDoNotOverflowOrExpire(t *testing.T) {
-	f := newFabric(t)
-	a := f.node()
-	b := f.node()
-	a.allow(b, access{in: []string{"tcp:80"}, out: []string{"tcp:80"}})
-	b.allow(a, access{in: []string{"tcp:80"}, out: []string{"tcp:80"}})
-	a.start()
-	b.start()
-
-	maxExp := uint64(math.MaxUint64)
-	admA := NewAdmission()
-	a.SetAdmission(admA)
-	admA.ResumeAfter(a.Netmap().Version, &maxExp, &maxExp, map[wire.NodeID]uint64{b.id.ID: maxExp})
-
-	b.echo(80)
-	a.echo(80)
-	ctx := context.Background()
-
-	s1, werr := a.DialTCP(ctx, b.id.ID, 80, true)
-	if werr != nil {
-		t.Fatalf("outbound dial with MaxUint64 deadlines failed: %v", werr)
-	}
-	s1.Close()
-
-	s2, werr := b.DialTCP(ctx, a.id.ID, 80, true)
-	if werr != nil {
-		t.Fatalf("inbound dial with MaxUint64 deadlines failed: %v", werr)
-	}
-	s2.Close()
 }

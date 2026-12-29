@@ -1485,6 +1485,12 @@ impl SessionAdmission {
         write(&self.0).paused = true;
     }
 
+    #[cfg(test)]
+    pub(crate) fn is_paused(&self) -> bool {
+        let s = read(&self.0);
+        s.paused || s.verified.is_none()
+    }
+
     pub(crate) fn resume_after(&self, version: u64, lock: &crate::lock::NetworkLock) {
         let mut state = write(&self.0);
         state.paused = false;
@@ -1594,14 +1600,18 @@ impl NetmapView {
         Ok(())
     }
 
-    fn check_new_stream(&self, peer: &NodeKey, now: u64) -> Result<(), SessionError> {
+    fn check_new_stream(
+        &self,
+        self_key: &NodeKey,
+        peer: &NodeKey,
+        now: u64,
+    ) -> Result<(), SessionError> {
         if let Some(admission) = &self.admission {
-            let self_key = read(&self.current)
-                .as_deref()
-                .map(|applied| applied.self_node.key)
-                .unwrap_or(NodeId::from_bytes([0; 32]));
-            let peer = NodeId::from_bytes(*peer);
-            admission.check_stream(self_key, peer, now)?;
+            admission.check_stream(
+                NodeId::from_bytes(*self_key),
+                NodeId::from_bytes(*peer),
+                now,
+            )?;
         }
         Ok(())
     }
@@ -3457,7 +3467,8 @@ impl Inner {
         }
         let called = Instant::now();
         if let Some(found) = self.live_connection_for_dial(&peer) {
-            self.netmap.check_new_stream(&peer, unix_now())?;
+            self.netmap
+                .check_new_stream(&self.self_key, &peer, unix_now())?;
             return Ok(found);
         }
         self.netmap.check_new_session(&peer, unix_now())?;
@@ -3502,13 +3513,9 @@ impl Inner {
             .or_else(|| outcome.borrow().clone())
             .unwrap_or_else(|| Err(Arc::new(SessionError::Timeout)));
         match result {
-            Ok(()) => {
-                let found = self
-                    .live_connection_for_dial(&peer)
-                    .ok_or(SessionError::Unreachable)?;
-                self.netmap.check_new_stream(&peer, unix_now())?;
-                Ok(found)
-            }
+            Ok(()) => self
+                .live_connection_for_dial(&peer)
+                .ok_or(SessionError::Unreachable),
             Err(error) => Err(error.shared_copy()),
         }
     }
@@ -4455,7 +4462,7 @@ impl Inner {
         if !matches!(header, StreamHeader::Ping { .. } | StreamHeader::ReservedL3)
             && self
                 .netmap
-                .check_new_stream(&conn.peer(), unix_now())
+                .check_new_stream(&self.self_key, &conn.peer(), unix_now())
                 .is_err()
         {
             let _ = send.reset(VarInt::from_u32(STREAM_ERROR_NOT_ALLOWED));
