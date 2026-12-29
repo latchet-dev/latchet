@@ -732,3 +732,20 @@ async fn a_key_approved_while_its_session_was_open_is_not_listed_again() {
     tokio::time::sleep(Duration::from_millis(500)).await;
     assert_eq!(control.live(child), 0, "the child node is gone");
 }
+
+#[tokio::test]
+async fn forget_names_the_node_as_its_own_state_does() {
+    let control = FakeControl::start().await;
+    let dir = temporary("named");
+    sys::create_private_dir(&dir).unwrap();
+    let device = identity();
+    approve_on_disk(&dir, &device.spki, "sensor", &[80]);
+    let store = Store::open(&dir).unwrap();
+    control.member(&store.node_dir(&device_id(&device.spki)), "sensor-2");
+    // No child node is started, as after a crash and before the next start.
+    let (_, fixture) = serve(dir, vec![device]).await;
+    assert_eq!(
+        forget(&fixture, "sensor").await,
+        "latchet-server admin node remove sensor-2"
+    );
+}

@@ -8,6 +8,7 @@
 use std::io;
 use std::path::{Path, PathBuf};
 
+use latchet_core::state::StateLocation;
 use ring::digest::{digest, SHA256};
 use serde::{Deserialize, Serialize};
 
@@ -81,6 +82,13 @@ impl Store {
     /// True when the server has admitted the child of this device.
     pub fn joined(&self, id: &str) -> bool {
         self.node_dir(id).join(JOINED_FILE).is_file()
+    }
+
+    /// The name the server gave the child of this device, from the child's own
+    /// state.
+    pub fn assigned_name(&self, id: &str) -> Option<String> {
+        let state = latchet_core::state::load(&StateLocation::directory(self.node_dir(id)));
+        Some(state.ok()??.name.as_str().to_owned())
     }
 
     pub fn save(&self, id: &str, record: &Record) -> io::Result<()> {

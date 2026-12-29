@@ -361,6 +361,9 @@ impl Gateway {
         };
         let mut events = node.events();
         *lock(&device.node) = Some(node.clone());
+        if let Some(assigned) = node.name() {
+            self.keep_name(&device, assigned);
+        }
         info!(device = %device.name(), fingerprint = %device.fingerprint(), "device node ready");
         let mut unpublished = lock(&device.record).ports.clone();
         let mut left = match node.status().state {
@@ -411,6 +414,22 @@ impl Gateway {
             device.cancelled().await;
             lock(&device.node).take();
             let _ = node.shutdown().await;
+        }
+    }
+
+    /// Records the name the server gave a child, which is the one its removal
+    /// command needs. It differs from the approved one when that was taken.
+    fn keep_name(&self, device: &Device, assigned: String) {
+        let record = {
+            let mut record = lock(&device.record);
+            if record.name == assigned {
+                return;
+            }
+            record.name = assigned;
+            record.clone()
+        };
+        if self.store.save(&device.id, &record).is_err() {
+            warn!(device = %record.name, code = "io_error", "the device record was not updated");
         }
     }
 
@@ -699,8 +718,19 @@ impl Gateway {
         let state = if node.is_some() { "ready" } else { "starting" };
         // Until the record says active, `forget` waits, so it cannot run
         // between the join and the task that owns the node.
+        let assigned = node.as_ref().and_then(Node::name);
         self.run_child(device.clone(), node);
-        *lock(&device.record) = record.clone();
+        // The child may have learned its name already, so only that is taken
+        // from here.
+        let record = {
+            let mut current = lock(&device.record);
+            current.status = record.status;
+            current.key_id = None;
+            if let Some(assigned) = assigned {
+                current.name = assigned;
+            }
+            current.clone()
+        };
         Ok(Answer::Approved(ApprovedDevice {
             name: record.name,
             fingerprint: device.fingerprint(),
@@ -810,11 +840,17 @@ impl Gateway {
         if let Some(runner) = runner {
             let _ = runner.await;
         }
+        // A node that has not come up in this run may be recorded under the
+        // name that was asked for.
+        let assigned = self.store.assigned_name(&device.id);
         self.delete(&device).map_err(Failure::io)?;
         info!(device = %name, fingerprint = %device.fingerprint(), "device forgotten");
         Ok(Answer::Forgotten {
             forgotten: name.to_owned(),
-            remove_node_command: format!("latchet-server admin node remove {name}"),
+            remove_node_command: format!(
+                "latchet-server admin node remove {}",
+                assigned.as_deref().unwrap_or(name)
+            ),
         })
     }
 
