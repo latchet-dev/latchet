@@ -86,6 +86,7 @@ wait_peer_online() {
 }
 
 # 1. Control plane and relay ready.
+lab_reset || { result_emitted=1; lab_result "$SCENARIO" false "the lab did not start"; exit 1; }
 lab_network_init || { result_emitted=1; lab_result "$SCENARIO" false "the network could not be initialised"; exit 1; }
 lab_server_start || { result_emitted=1; lab_result "$SCENARIO" false "the control plane did not start"; exit 1; }
 pass_step "network"
