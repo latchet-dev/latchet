@@ -3106,6 +3106,11 @@ async fn run(cli: Cli) -> Result<ExitCode, ErrorObject> {
                 if report.verified_ok {
                     Ok(ExitCode::SUCCESS)
                 } else {
+                    if !json {
+                        if let Some(error) = report.verification_error() {
+                            print_error(false, &error);
+                        }
+                    }
                     Ok(ExitCode::FAILURE)
                 }
             }
@@ -6338,188 +6343,226 @@ fn format_cross_org_inspect(
     has_verify_key: bool,
     style: Style,
 ) -> String {
+    match object {
+        crate::cross_org::InspectedObject::Authorization(info) => {
+            format_cross_org_authorization_inspect(info, style)
+        }
+        crate::cross_org::InspectedObject::Revocation(info) => {
+            format_cross_org_revocation_inspect(info, has_verify_key, style)
+        }
+    }
+}
+
+fn format_cross_org_authorization_inspect(
+    info: &crate::cross_org::InspectedAuthorization,
+    style: Style,
+) -> String {
     use std::fmt::Write as _;
 
     let mut out = String::new();
-    match object {
-        crate::cross_org::InspectedObject::Authorization(info) => {
-            let auth = &info.authorization;
-            let id = crate::cross_org::hex_encode(&auth.id);
-            let connector_key = crate::cross_org::hex_encode(auth.connector_vendor_key.as_bytes());
-            let not_before_utc =
-                latchet_proto::policy::UtcTimestamp::from_unix(auth.not_before).to_string();
-            let not_after_utc =
-                latchet_proto::policy::UtcTimestamp::from_unix(auth.not_after).to_string();
-            let subjects: Vec<String> = auth
-                .subjects
-                .iter()
-                .map(|node| crate::cross_org::hex_encode(node.as_bytes()))
-                .collect();
-            let state_text = match info.state {
-                crate::cross_org::AuthorizationState::FullySigned => style.ok(info.state.as_str()),
-                crate::cross_org::AuthorizationState::PartiallySigned => {
-                    style.warn(info.state.as_str())
-                }
-                crate::cross_org::AuthorizationState::BareBody
-                | crate::cross_org::AuthorizationState::UnsignedSlots => {
-                    style.dim(info.state.as_str())
-                }
-            };
-            let format_sig = |status: crate::cross_org::SignatureSlotStatus| match status {
-                crate::cross_org::SignatureSlotStatus::Valid => style.ok(status.as_str()),
-                crate::cross_org::SignatureSlotStatus::Invalid
-                | crate::cross_org::SignatureSlotStatus::Missing => style.error(status.as_str()),
-                crate::cross_org::SignatureSlotStatus::Present => style.warn(status.as_str()),
-                crate::cross_org::SignatureSlotStatus::Empty => style.dim(status.as_str()),
-            };
-            let _ = writeln!(
-                out,
-                "{} authorization ({state_text})",
-                style.bold("object:")
-            );
-            let _ = writeln!(out, "{} {id}", style.bold("authorization id:"));
-            let _ = writeln!(out, "{} {}", style.bold("version:"), auth.version);
-            let _ = writeln!(
-                out,
-                "{} {}",
-                style.bold("customer network:"),
-                auth.customer_network_id.to_text()
-            );
-            let _ = writeln!(
-                out,
-                "{} {}",
-                style.bold("vendor network:"),
-                auth.vendor_network_id.to_text()
-            );
-            let _ = writeln!(
-                out,
-                "{} {connector_key}",
-                style.bold("connector vendor key:")
-            );
-            let _ = writeln!(
-                out,
-                "{} {not_before_utc} ({})",
-                style.bold("not before:"),
-                auth.not_before
-            );
-            let _ = writeln!(
-                out,
-                "{} {not_after_utc} ({})",
-                style.bold("not after:"),
-                auth.not_after
-            );
-            let _ = writeln!(
-                out,
-                "{} max_streams={}, max_new_streams_per_sec={}",
-                style.bold("limits:"),
-                auth.max_streams,
-                auth.max_new_streams_per_sec
-            );
-            let _ = writeln!(
-                out,
-                "{}",
-                style.bold(&format!("subjects ({}):", subjects.len()))
-            );
-            for subject in &subjects {
-                let _ = writeln!(out, "  - {subject}");
-            }
-            let _ = writeln!(
-                out,
-                "{}",
-                style.bold(&format!("services ({}):", auth.services.len()))
-            );
-            for svc in &auth.services {
-                match &svc.target {
-                    latchet_proto::cross_org::ServiceTarget::Address(ip) => {
-                        let _ = writeln!(out, "  - tcp {ip}:{} (address)", svc.port);
-                    }
-                    latchet_proto::cross_org::ServiceTarget::HostName(host) => {
-                        let _ = writeln!(out, "  - tcp {host}:{} (host)", svc.port);
-                    }
-                }
-            }
-            let _ = writeln!(
-                out,
-                "{} {}",
-                style.bold("customer signature:"),
-                format_sig(info.customer_status)
-            );
-            let _ = writeln!(
-                out,
-                "{} {}",
-                style.bold("vendor signature:"),
-                format_sig(info.vendor_status)
-            );
+    let auth = &info.authorization;
+    let id = crate::cross_org::hex_encode(&auth.id);
+    let connector_key = crate::cross_org::hex_encode(auth.connector_vendor_key.as_bytes());
+    let not_before_utc =
+        latchet_proto::policy::UtcTimestamp::from_unix(auth.not_before).to_string();
+    let not_after_utc = latchet_proto::policy::UtcTimestamp::from_unix(auth.not_after).to_string();
+    let subjects: Vec<String> = auth
+        .subjects
+        .iter()
+        .map(|node| crate::cross_org::hex_encode(node.as_bytes()))
+        .collect();
+    let state_text = match info.state {
+        crate::cross_org::AuthorizationState::FullySigned => style.ok(info.state.human_label()),
+        crate::cross_org::AuthorizationState::PartiallySigned => {
+            style.warn(info.state.human_label())
         }
-        crate::cross_org::InspectedObject::Revocation(info) => {
-            let rev = &info.revocation;
-            let issued_at_utc =
-                latchet_proto::policy::UtcTimestamp::from_unix(rev.issued_at).to_string();
-            let _ = writeln!(out, "{} revocation", style.bold("object:"));
-            let _ = writeln!(out, "{} {}", style.bold("list version:"), rev.list_version);
-            let _ = writeln!(
-                out,
-                "{} {}",
-                style.bold("network id:"),
-                rev.network_id.to_text()
-            );
-            let _ = writeln!(
-                out,
-                "{} {issued_at_utc} ({})",
-                style.bold("issued at:"),
-                rev.issued_at
-            );
-            let _ = writeln!(
-                out,
-                "{}",
-                style.bold(&format!("entries ({}):", rev.entries.len()))
-            );
-            for entry in &rev.entries {
-                match entry {
-                    latchet_proto::cross_org::RevocationEntry::Authorization(id) => {
-                        let _ = writeln!(
-                            out,
-                            "  - kind 1 authorization {}",
-                            crate::cross_org::hex_encode(id)
-                        );
-                    }
-                    latchet_proto::cross_org::RevocationEntry::VendorSubject(node) => {
-                        let _ = writeln!(
-                            out,
-                            "  - kind 2 vendor_subject {}",
-                            crate::cross_org::hex_encode(node.as_bytes())
-                        );
-                    }
-                }
+        crate::cross_org::AuthorizationState::BareBody
+        | crate::cross_org::AuthorizationState::UnsignedSlots => {
+            style.dim(info.state.human_label())
+        }
+    };
+    let format_sig = |status: crate::cross_org::SignatureSlotStatus| match status {
+        crate::cross_org::SignatureSlotStatus::Valid => style.ok(status.human_label()),
+        crate::cross_org::SignatureSlotStatus::Invalid
+        | crate::cross_org::SignatureSlotStatus::Missing => style.error(status.human_label()),
+        crate::cross_org::SignatureSlotStatus::Present => style.warn(status.human_label()),
+        crate::cross_org::SignatureSlotStatus::Empty => style.dim(status.human_label()),
+    };
+    let _ = writeln!(
+        out,
+        "{} authorization ({state_text})",
+        style.bold("object:")
+    );
+    let _ = writeln!(out, "{} {id}", style.bold("authorization id:"));
+    let _ = writeln!(out, "{} {}", style.bold("version:"), auth.version);
+    let _ = writeln!(
+        out,
+        "{} {}",
+        style.bold("customer network:"),
+        auth.customer_network_id.to_text()
+    );
+    let _ = writeln!(
+        out,
+        "{} {}",
+        style.bold("vendor network:"),
+        auth.vendor_network_id.to_text()
+    );
+    let _ = writeln!(
+        out,
+        "{} {connector_key}",
+        style.bold("connector vendor key:")
+    );
+    let _ = writeln!(
+        out,
+        "{} {not_before_utc} ({})",
+        style.bold("not before:"),
+        auth.not_before
+    );
+    let _ = writeln!(
+        out,
+        "{} {not_after_utc} ({})",
+        style.bold("not after:"),
+        auth.not_after
+    );
+    let _ = writeln!(
+        out,
+        "{} {} concurrent streams, {} new streams/sec",
+        style.bold("limits:"),
+        auth.max_streams,
+        auth.max_new_streams_per_sec
+    );
+    let _ = writeln!(
+        out,
+        "{}",
+        style.bold(&format!("subjects ({}):", subjects.len()))
+    );
+    for subject in &subjects {
+        let _ = writeln!(out, "  - {subject}");
+    }
+    let _ = writeln!(
+        out,
+        "{}",
+        style.bold(&format!("services ({}):", auth.services.len()))
+    );
+    for svc in &auth.services {
+        match &svc.target {
+            latchet_proto::cross_org::ServiceTarget::Address(ip) => {
+                let _ = writeln!(out, "  - tcp {ip}:{} (address)", svc.port);
             }
-            if let Some(role) = info.verified_by {
+            latchet_proto::cross_org::ServiceTarget::HostName(host) => {
+                let _ = writeln!(out, "  - tcp {host}:{} (host)", svc.port);
+            }
+        }
+    }
+    let _ = writeln!(
+        out,
+        "{} {}",
+        style.bold("customer signature:"),
+        format_sig(info.customer_status)
+    );
+    let _ = writeln!(
+        out,
+        "{} {}",
+        style.bold("vendor signature:"),
+        format_sig(info.vendor_status)
+    );
+    out
+}
+
+fn format_cross_org_revocation_inspect(
+    info: &crate::cross_org::InspectedRevocation,
+    has_verify_key: bool,
+    style: Style,
+) -> String {
+    use std::fmt::Write as _;
+
+    let mut out = String::new();
+    let rev = &info.revocation;
+    let issued_at_utc = latchet_proto::policy::UtcTimestamp::from_unix(rev.issued_at).to_string();
+    let _ = writeln!(out, "{} revocation", style.bold("object:"));
+    let _ = writeln!(out, "{} {}", style.bold("list version:"), rev.list_version);
+    let _ = writeln!(
+        out,
+        "{} {}",
+        style.bold("network id:"),
+        rev.network_id.to_text()
+    );
+    let _ = writeln!(
+        out,
+        "{} {issued_at_utc} ({})",
+        style.bold("issued at:"),
+        rev.issued_at
+    );
+    let _ = writeln!(
+        out,
+        "{}",
+        style.bold(&format!("entries ({}):", rev.entries.len()))
+    );
+    for entry in &rev.entries {
+        match entry {
+            latchet_proto::cross_org::RevocationEntry::Authorization(id) => {
                 let _ = writeln!(
                     out,
-                    "{} {} (verified by {})",
-                    style.bold("signature:"),
-                    style.ok("valid"),
-                    role.as_str()
+                    "  - authorization {}",
+                    crate::cross_org::hex_encode(id)
                 );
-            } else if !info.signature_present {
-                let _ = writeln!(out, "{} {}", style.bold("signature:"), style.dim("empty"));
-            } else if has_verify_key {
+            }
+            latchet_proto::cross_org::RevocationEntry::VendorSubject(node) => {
                 let _ = writeln!(
                     out,
-                    "{} {} (customer={}, vendor={})",
-                    style.bold("signature:"),
-                    style.error("invalid"),
-                    info.customer_check.as_str(),
-                    info.vendor_check.as_str()
-                );
-            } else {
-                let _ = writeln!(
-                    out,
-                    "{} {} (unverified)",
-                    style.bold("signature:"),
-                    style.warn("present")
+                    "  - vendor subject {}",
+                    crate::cross_org::hex_encode(node.as_bytes())
                 );
             }
         }
+    }
+    if let Some(role) = info.verified_by {
+        let _ = writeln!(
+            out,
+            "{} {} (verified by {})",
+            style.bold("signature:"),
+            style.ok("valid"),
+            role.as_str()
+        );
+    } else if !info.signature_present {
+        if has_verify_key {
+            let _ = writeln!(
+                out,
+                "{} {}",
+                style.bold("signature:"),
+                style.error("missing")
+            );
+        } else {
+            let _ = writeln!(
+                out,
+                "{} {}",
+                style.bold("signature:"),
+                style.dim("not signed")
+            );
+        }
+    } else if has_verify_key {
+        let summary = if info.customer_check == crate::cross_org::RevocationKeyCheck::RoleNotAllowed
+            && info.vendor_check == crate::cross_org::RevocationKeyCheck::Unchecked
+        {
+            "role not allowed"
+        } else {
+            "invalid"
+        };
+        let _ = writeln!(
+            out,
+            "{} {} (customer: {}, vendor: {})",
+            style.bold("signature:"),
+            style.error(summary),
+            info.customer_check.human_label(),
+            info.vendor_check.human_label()
+        );
+    } else {
+        let _ = writeln!(
+            out,
+            "{} {}",
+            style.bold("signature:"),
+            style.warn("present (not verified)")
+        );
     }
     out
 }
@@ -9965,11 +10008,183 @@ mod tests {
         let styled = format_cross_org_inspect(&object, true, Style::styled());
         assert!(!plain.contains("\x1b["), "{plain}");
         assert!(
-            styled.contains("\x1b[1mobject:\x1b[0m authorization (\x1b[32mfully_signed\x1b[0m)")
+            styled.contains("\x1b[1mobject:\x1b[0m authorization (\x1b[32mfully signed\x1b[0m)"),
+            "{styled}"
         );
+        assert!(plain.contains("limits: 64 concurrent streams, 50 new streams/sec"));
+        assert!(!plain.contains("fully_signed"));
+        assert!(!plain.contains("max_streams"));
+        assert!(!plain.contains("max_new_streams_per_sec"));
         assert!(styled.contains("\x1b[1mcustomer signature:\x1b[0m \x1b[32mvalid\x1b[0m"));
         assert!(styled.contains("\x1b[1mvendor signature:\x1b[0m \x1b[1;31minvalid\x1b[0m"));
         assert_eq!(strip_ansi(&styled), plain);
+    }
+
+    #[test]
+    fn cross_org_inspect_formats_all_authorization_and_revocation_states() {
+        let auth = latchet_proto::cross_org::CrossOrgAuthorization {
+            version: 2,
+            id: [0x11; 16],
+            customer_network_id: latchet_proto::identity::NetworkId::from_bytes([0x22; 16]),
+            vendor_network_id: latchet_proto::identity::NetworkId::from_bytes([0x33; 16]),
+            connector_vendor_key: latchet_proto::identity::NodeId::from_bytes([0x44; 32]),
+            not_before: 1_700_000_000,
+            not_after: 1_700_086_400,
+            max_streams: 32,
+            max_new_streams_per_sec: 10,
+            subjects: Vec::new(),
+            services: Vec::new(),
+        };
+
+        for (state, customer_status, vendor_status, expected_state, expected_cust, expected_vend) in [
+            (
+                crate::cross_org::AuthorizationState::BareBody,
+                crate::cross_org::SignatureSlotStatus::Empty,
+                crate::cross_org::SignatureSlotStatus::Missing,
+                "unsigned body",
+                "not signed",
+                "missing",
+            ),
+            (
+                crate::cross_org::AuthorizationState::UnsignedSlots,
+                crate::cross_org::SignatureSlotStatus::Empty,
+                crate::cross_org::SignatureSlotStatus::Empty,
+                "unsigned (empty slots)",
+                "not signed",
+                "not signed",
+            ),
+            (
+                crate::cross_org::AuthorizationState::PartiallySigned,
+                crate::cross_org::SignatureSlotStatus::Present,
+                crate::cross_org::SignatureSlotStatus::Empty,
+                "partially signed",
+                "present (not verified)",
+                "not signed",
+            ),
+            (
+                crate::cross_org::AuthorizationState::FullySigned,
+                crate::cross_org::SignatureSlotStatus::Valid,
+                crate::cross_org::SignatureSlotStatus::Invalid,
+                "fully signed",
+                "valid",
+                "invalid",
+            ),
+        ] {
+            let info = crate::cross_org::InspectedAuthorization {
+                authorization: auth.clone(),
+                state,
+                customer_present: matches!(
+                    customer_status,
+                    crate::cross_org::SignatureSlotStatus::Present
+                        | crate::cross_org::SignatureSlotStatus::Valid
+                        | crate::cross_org::SignatureSlotStatus::Invalid
+                ),
+                vendor_present: matches!(
+                    vendor_status,
+                    crate::cross_org::SignatureSlotStatus::Present
+                        | crate::cross_org::SignatureSlotStatus::Valid
+                        | crate::cross_org::SignatureSlotStatus::Invalid
+                ),
+                customer_status,
+                vendor_status,
+            };
+            let plain = format_cross_org_authorization_inspect(&info, Style::plain());
+            assert!(
+                plain.contains(&format!("object: authorization ({expected_state})")),
+                "{plain}"
+            );
+            assert!(
+                plain.contains(&format!("customer signature: {expected_cust}")),
+                "{plain}"
+            );
+            assert!(
+                plain.contains(&format!("vendor signature: {expected_vend}")),
+                "{plain}"
+            );
+            assert!(plain.contains("limits: 32 concurrent streams, 10 new streams/sec"));
+            for forbidden in [
+                "bare_body",
+                "unsigned_slots",
+                "partially_signed",
+                "fully_signed",
+                "max_streams",
+                "max_new_streams_per_sec",
+            ] {
+                assert!(
+                    !plain.contains(forbidden),
+                    "unexpected {forbidden} in {plain}"
+                );
+            }
+        }
+
+        let rev = latchet_proto::cross_org::CrossOrgRevocation {
+            list_version: 3,
+            network_id: latchet_proto::identity::NetworkId::from_bytes([0xAA; 16]),
+            issued_at: 1_700_000_000,
+            entries: vec![
+                latchet_proto::cross_org::RevocationEntry::Authorization([0x11; 16]),
+                latchet_proto::cross_org::RevocationEntry::VendorSubject(
+                    latchet_proto::identity::NodeId::from_bytes([0x55; 32]),
+                ),
+            ],
+        };
+
+        let rev_role_not_allowed = crate::cross_org::InspectedRevocation {
+            revocation: rev.clone(),
+            signature_present: true,
+            verified_by: None,
+            customer_check: crate::cross_org::RevocationKeyCheck::RoleNotAllowed,
+            vendor_check: crate::cross_org::RevocationKeyCheck::Unchecked,
+        };
+        let plain =
+            format_cross_org_revocation_inspect(&rev_role_not_allowed, true, Style::plain());
+        assert!(plain.contains("  - authorization 11111111111111111111111111111111"));
+        assert!(plain.contains(&format!("  - vendor subject {}", "55".repeat(32))));
+        assert!(
+            plain.contains(
+                "signature: role not allowed (customer: role not allowed, vendor: not checked)"
+            ),
+            "{plain}"
+        );
+        for forbidden in ["kind 1", "kind 2", "vendor_subject", "role_not_allowed"] {
+            assert!(
+                !plain.contains(forbidden),
+                "unexpected {forbidden} in {plain}"
+            );
+        }
+
+        let rev_missing = crate::cross_org::InspectedRevocation {
+            revocation: rev.clone(),
+            signature_present: false,
+            verified_by: None,
+            customer_check: crate::cross_org::RevocationKeyCheck::Missing,
+            vendor_check: crate::cross_org::RevocationKeyCheck::Unchecked,
+        };
+        let plain_missing = format_cross_org_revocation_inspect(&rev_missing, true, Style::plain());
+        assert!(
+            plain_missing.contains("signature: missing"),
+            "{plain_missing}"
+        );
+        let plain_unsigned =
+            format_cross_org_revocation_inspect(&rev_missing, false, Style::plain());
+        assert!(
+            plain_unsigned.contains("signature: not signed"),
+            "{plain_unsigned}"
+        );
+
+        let rev_unverified = crate::cross_org::InspectedRevocation {
+            revocation: rev,
+            signature_present: true,
+            verified_by: None,
+            customer_check: crate::cross_org::RevocationKeyCheck::Unchecked,
+            vendor_check: crate::cross_org::RevocationKeyCheck::Unchecked,
+        };
+        let plain_unverified =
+            format_cross_org_revocation_inspect(&rev_unverified, false, Style::plain());
+        assert!(
+            plain_unverified.contains("signature: present (not verified)"),
+            "{plain_unverified}"
+        );
     }
 
     #[test]
