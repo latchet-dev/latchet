@@ -15,14 +15,14 @@ need an Administrator PowerShell).
 | Tailscale | Latchet | Notes |
 |---|---|---|
 | `tailscale login` | `sudo latchet login` | Prints a browser sign-in link and code for `https://app.latchet.dev` (Administrator PowerShell on Windows). |
-| `tailscale up --auth-key=<key>` | `LATCHET_JOIN=<key>` + [installer](install.md#unattended-installs-with-a-join-key) | One node per key by default (`--reusable` to share). `latchet up` runs in the foreground and refuses to start next to an installed service unless `--state-dir` is explicit. |
+| `tailscale up --auth-key=<key>` | `LATCHET_JOIN=<key>` + [installer](install.md#unattended-installs-with-a-join-key) | One node per key by default (`--reusable` to share). Bare `latchet up` starts a stopped installed service; pass `--state-dir` to run a separate foreground daemon. |
 | `tailscale status` | `sudo latchet status`, `sudo latchet peers` | `peers` shows `NAME`, `ONLINE`, `PATH`, `RTT`, `PORTS`; `ip6`, `tun_addr`, and `kx` are in `--json`. |
 | `tailscale ping <peer>` | `sudo latchet ping <node>` | Shows `direct` or `relay:<id>` and RTT. |
 | `tailscale serve <port>` | `sudo latchet expose add <port>` | `tailscale serve` is an HTTPS proxy with certificates; `latchet expose` forwards raw TCP or UDP. |
 | `tailscale funnel <port>` | **Public ingress**, `--gateway`, or [nginx](../reference/recipe-public-tcp-udp.md) | Hosted ingress is HTTPS-only under **Public ingress**; self-hosted uses `--gateway` and `endpoints`. |
 | `--advertise-routes=<cidr>` | `sudo latchet set router on` + `routes` | Needs both the router role and an approved policy route. |
 | Exit node | `sudo latchet set router on` on the exit node + `0.0.0.0/0` route, then `sudo latchet set exit-node on` on the client | IPv4 only, on Linux and macOS. |
-| `tailscale down` / `logout` | `sudo latchet down` / `sudo latchet logout` | `down` pauses without deleting state; see [Rollback](#rollback) to restart the service. |
+| `tailscale down` / `logout` | `sudo latchet down` / `sudo latchet logout` | `down` pauses without deleting state; run `sudo latchet up` (or see [Rollback](#rollback)) to start the service again. |
 | MagicDNS | Private DNS names (`<node>.<suffix>`, **Names**) | No shared IPv4; TUN maps names to a host-local block. See [Give a service a name](../reference/recipe-split-domain.md). |
 | `tsnet` | [Latchet SDKs](../reference/install-sdk.md) | Rust, Go, Python, Node.js, Kotlin, Swift. |
 | Tailscale SSH | No equivalent | Tailscale SSH signs users in by identity. `sudo latchet expose add 22` forwards SSH, but normal SSH keys or certificates still apply. |
@@ -119,14 +119,10 @@ and picks `198.19.0.0/16` (or `10.213.0.0/16` if `198.18.0.0/15` is taken; see
 - **Service:** switch the client back to Tailscale and run `sudo latchet expose del <port>` if needed.
 - **Exit node:** `sudo latchet set exit-node off`.
 - **Pause and restart Latchet:** `sudo latchet down` stops the daemon while
-  keeping state. Start a system install again with
-  `sudo systemctl start latchet` (Linux),
-  `sudo launchctl kickstart system/com.latchet.daemon` (macOS), or
-  `Start-ScheduledTask -TaskName Latchet` (Windows, in an Administrator
-  PowerShell). For `--user` installs, use `systemctl --user start latchet`
-  (Linux) or `launchctl kickstart gui/$(id -u)/com.latchet.agent` (macOS); on
-  Windows with `-User` there is no scheduled task, so run the installer again
-  with `-User`.
+  keeping state. Start a stopped system install again with `sudo latchet up`
+  (Linux and macOS) or `latchet up` in an Administrator PowerShell (Windows).
+  For `--user` installs, run `latchet up` (Linux and macOS); on Windows with
+  `-User` there is no scheduled task, so run the installer again with `-User`.
 - **SSH over Tailscale:** If you use SSH over the old network, first allow
   `tcp:22` from your node (replace the `tcp:22` deny test), run
   `sudo latchet expose add 22`, and log in over Latchet. Retire the old network
