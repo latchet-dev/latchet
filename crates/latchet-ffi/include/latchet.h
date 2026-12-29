@@ -698,6 +698,21 @@ void latchet_events_free(latchet_event_stream stream);
 int32_t latchet_set_power_mode(latchet_node node, int32_t mode, char ** out_error);
 
 /*
+ * Round trips a small encrypted message to another member.
+ *
+ * This opens the session to the peer if there is none, checking the path, the
+ * peer identity and that the peer answers without requiring a published port.
+ * target may be a member name, a suffixed name or a node id. A timeout_ms
+ * of zero uses the default deadline of 30 seconds.
+ *
+ * Safety:
+ *
+ * target must be NUL terminated UTF-8, and out_error must be null or
+ * writable for one string pointer.
+ */
+int32_t latchet_ping(latchet_node node, const char * target, int32_t timeout_ms, char ** out_error);
+
+/*
  * Mints a narrower, shorter lived join key for a child node and writes a
  * caller-owned JSON object ({"token":...,"key_id":...,"expires_at":...}) to
  * out_json.
