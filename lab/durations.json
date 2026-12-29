@@ -57,6 +57,7 @@
   "multi-replica": 119000,
   "multiaddr": 118000,
   "nat-asymmetric": 104000,
+  "nc": 60000,
   "network-restricted": 172000,
   "node-sdk": 182000,
   "node-sharing": 92000,

@@ -47,6 +47,9 @@ func (t RouteTarget) String() string {
 	return t.host
 }
 
+// Compare orders targets in canonical order: addresses, ranges, hosts.
+func (t RouteTarget) Compare(other RouteTarget) int { return t.compare(other) }
+
 // compare is the order targets are listed in: addresses, ranges, hosts.
 func (t RouteTarget) compare(other RouteTarget) int {
 	if t.kind != other.kind {

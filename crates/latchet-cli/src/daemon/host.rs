@@ -1116,6 +1116,7 @@ impl Host {
                 let target = match method {
                     Method::Ping
                     | Method::DialCheck
+                    | Method::Dial
                     | Method::Forward
                     | Method::ForwardPorts
                     | Method::ForwardVia => params["node"].as_str(),
@@ -1652,10 +1653,51 @@ impl Host {
     }
 }
 
+impl Host {
+    async fn execute_stream(
+        &self,
+        method: Method,
+        mut params: Value,
+    ) -> Result<(Value, BoxedStream), ErrorObject> {
+        let named = match params
+            .as_object_mut()
+            .and_then(|params| params.remove("network"))
+        {
+            None | Some(Value::Null) => None,
+            Some(Value::String(text)) => Some(text),
+            Some(_) => {
+                return Err(ErrorObject::new(
+                    ErrorCode::InvalidParams,
+                    "The network must be an id or a suffix.",
+                ))
+            }
+        };
+        match method {
+            Method::Dial => {
+                let state = self.choose(method, named.as_deref(), &params)?;
+                let params: DialParams = decode(params)?;
+                state.dial_stream(params).await
+            }
+            other => Err(ErrorObject::new(
+                ErrorCode::Unsupported,
+                format!(
+                    "The daemon does not support streaming for {}.",
+                    other.as_str()
+                ),
+            )),
+        }
+    }
+}
+
 impl Handler for Host {
     fn handle(&self, method: Method, params: Value) -> HandlerFuture {
         let host = self.clone();
         Box::pin(async move { host.execute(method, params).await })
+    }
+
+    fn handle_stream(&self, method: Method, params: Value) -> StreamHandlerFuture {
+        let host = self.clone();
+        Box::pin(async move { host.execute_stream(method, params).await })
     }
 }
 

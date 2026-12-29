@@ -53,7 +53,7 @@ use crate::daemon::protocol::{check_port_list, Method};
 use crate::daemon::publications::{
     Exposed, Forwarded, Publications, StagedExpose, UdpExposed, UdpForwardSocket,
 };
-use crate::daemon::server::{decode, Handler, HandlerFuture};
+use crate::daemon::server::{decode, BoxedStream, Handler, HandlerFuture, StreamHandlerFuture};
 use crate::daemon::view::{
     doctor_snapshot, peer_views, route_views, services_view, status_view, AccessRequestItemView,
     AccessRequestSubmitView, AccessRequestsView, ControlView, DialCheckView, EventView, EventsView,
@@ -1740,6 +1740,29 @@ impl<H: Handler + Clone> Handler for SwitchableHandler<H> {
             }
         })
     }
+
+    fn handle_stream(&self, method: Method, params: Value) -> StreamHandlerFuture {
+        let mut rx = self.phase.clone();
+        Box::pin(async move {
+            let current = rx.borrow_and_update().clone();
+            match current {
+                HandlerPhase::Running(state) => state.handle_stream(method, params).await,
+                HandlerPhase::Stopped => Err(ErrorObject::from_code(ErrorCode::NotRunning)),
+                HandlerPhase::Waiting(_) => Err(ErrorObject::new(
+                    ErrorCode::ControlUnavailable,
+                    "The daemon is waiting for a join key before starting the node.",
+                )
+                .with_hint("Provide the join key or wait for the Secret to be mounted.")),
+                HandlerPhase::Starting(_) => Err(ErrorObject::new(
+                    ErrorCode::ControlUnavailable,
+                    "The daemon is still connecting to the control plane.",
+                )
+                .with_hint(
+                    "Wait for the control check to pass, inspect the daemon log, and retry.",
+                )),
+            }
+        })
+    }
 }
 
 /// A UDP service is addressed by IP: a datagram flow keeps one socket to one
@@ -2602,6 +2625,10 @@ impl DaemonState {
                 let params: DialCheckParams = decode(params)?;
                 self.dial_check(params).await
             }
+            Method::Dial => Err(ErrorObject::new(
+                ErrorCode::Unsupported,
+                "The dial method requires a streaming daemon connection.",
+            )),
             Method::PolicyExplain => {
                 let params: PolicyExplainParams = decode(params)?;
                 let publications = self.inner.publications.lock().expect("publications");
@@ -3652,6 +3679,39 @@ impl DaemonState {
             elapsed_ms: started.elapsed().as_millis() as u64,
         })
     }
+
+    async fn dial_stream(&self, params: DialParams) -> Result<(Value, BoxedStream), ErrorObject> {
+        if params.port == 0 {
+            return Err(ErrorObject::new(
+                ErrorCode::InvalidArgument,
+                "Port 0 is not a valid port.",
+            )
+            .with_hint("Use a port from 1 to 65535."));
+        }
+        let host = params.node.trim();
+        if host.is_empty() {
+            return Err(ErrorObject::new(
+                ErrorCode::InvalidName,
+                "The target host cannot be empty.",
+            )
+            .with_hint("Specify a peer name, custom name, or node ID."));
+        }
+        let target = Target::from(host.to_owned());
+        let stream = self
+            .inner
+            .node
+            .dial_tcp_target(&target, params.port)
+            .await?;
+        let peer = stream.peer().to_hex();
+        Ok((
+            json!({
+                "connected": true,
+                "peer": peer,
+                "port": params.port,
+            }),
+            Box::new(stream),
+        ))
+    }
 }
 
 fn dial_result(code: ErrorCode) -> &'static str {
@@ -3983,6 +4043,13 @@ struct DialCheckParams {
     port: u16,
     #[serde(default = "default_proto")]
     proto: String,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct DialParams {
+    node: String,
+    port: u16,
 }
 
 fn default_proto() -> String {
