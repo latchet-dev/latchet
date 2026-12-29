@@ -129,6 +129,7 @@ func (s *Session) adopt(qc *quic.Conn, peer wire.NodeID, dialed bool) *wire.Erro
 	c.unpath = s.path.Opened(peer)
 	s.conns[peer] = c
 	c.keepalive = time.AfterFunc(keepaliveEvery, c.check)
+	s.scheduleExpiryLocked()
 	// Under the lock, so that close cannot start waiting for the tasks first.
 	s.run(c.serve)
 	s.mu.Unlock()
@@ -230,5 +231,11 @@ func (c *conn) admits() (quic.StreamErrorCode, bool) {
 	if c.gone {
 		return wire.ResetNotAllowed, false
 	}
-	return 0, !c.closed.Load() && !c.session.stopping
+	if c.closed.Load() || c.session.stopping {
+		return 0, false
+	}
+	if c.session.admitPeer(c.peer) != nil {
+		return wire.ResetNotAllowed, false
+	}
+	return 0, true
 }

@@ -294,12 +294,23 @@ A node in a locked network MUST:
    node's own name when signed by a peer, as unresolvable across dials,
    selectors, routes, and ingress.
 
-For new inbound and outbound peer sessions, the node MUST enforce `now <
-not_after` (policy) and `now < member_until` (both peers). When a new map update
-fails verification, the node keeps the last verified map and policy (allowing
-established sessions to continue), refuses all new inbound and outbound peer
-sessions until a valid higher-version map arrives, and surfaces a rejection
-event.
+For new inbound and outbound peer sessions and for every new inbound and
+outbound stream on an existing session, the node MUST enforce `now < not_after`
+(policy) and `now < member_until` (both peers), resetting disallowed inbound
+streams with `not_allowed`. When a verified deadline passes without a newer
+verified map, the node MUST refuse new streams on affected connections, drain
+active streams for up to 1500 ms, and close the QUIC connections with
+`peer_unknown`.
+
+When a cryptographically verified signed policy revokes this node's own
+membership or has expired, the node MUST pause new session admission, revoke
+active streams, immediately tear down all active peer QUIC connections with
+`peer_unknown`, and surface a rejection event. When a new map update fails
+verification due to an unverified, forged, rolled-back, non-monotonic, or
+malformed map or policy, the node MUST keep the last verified map, policy, and
+deadlines (allowing established sessions to continue until their verified
+deadlines expire), refuse all new inbound and outbound peer sessions and streams
+until a valid higher-version map arrives, and surface a rejection event.
 
 ## 6. Server obligations
 

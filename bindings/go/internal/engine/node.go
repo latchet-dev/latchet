@@ -744,8 +744,16 @@ func (n *Node) apply(netmap *wire.Netmap) {
 	var names *lockNameView
 	if n.lock != nil {
 		verified := netmap.Clone()
-		if err := n.lock.ApplyToMap(verified, control.Now()); err != nil {
+		if revokeSessions, err := n.lock.ApplyToMapDetailed(verified, control.Now()); err != nil {
 			n.admission.Pause()
+			if revokeSessions {
+				n.mu.Lock()
+				sessions := n.session
+				n.mu.Unlock()
+				if sessions != nil {
+					sessions.RevokeAll()
+				}
+			}
 			n.emitNetmapRejectedEvent(err)
 			return
 		}

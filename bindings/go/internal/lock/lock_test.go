@@ -394,3 +394,69 @@ func TestPoisonedNamesAndOvercommittedGrant(t *testing.T) {
 		t.Fatalf("expected overcommitted peers to be dropped, got %d", len(m2.Peers))
 	}
 }
+
+func TestApplyToMapDetailedDistinguishesVerifiedRevocationAndExpiry(t *testing.T) {
+	netPriv, netPub := testKeyPair(0x61)
+	otherPriv, _ := testKeyPair(0x62)
+	admitPriv, admitPub := testKeyPair(0x63)
+	_, selfKey := testKeyPair(0x64)
+
+	selfGrant, selfGrantSig := makeGrant(netPriv, admitPub, 0x11, []string{"api"}, 1, 2, "", nil)
+	nl, err := FromToken(&wire.JoinToken{
+		Locked: true,
+		Lock: &wire.JoinLock{
+			NetworkKey:     netPub,
+			Grant:          selfGrant,
+			GrantSignature: selfGrantSig,
+			AdmissionKey:   marshalPKCS8v2(admitPriv),
+		},
+	}, selfKey, "api", 1000)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	doc := `{"rules":[{"src":["tag:api"],"dst":["tag:api"],"ports":["tcp:80"]}],"tests":[],"endpoints":[],"routes":[]}`
+	revGrant := wire.GrantID{0xee}
+	pol1 := makeSignedPolicy(netPriv, 1, doc, nil, nil, 0, nil)
+	if revoke, err := nl.ApplyToMapDetailed(baseNetmap(selfKey, "api", pol1, nil), 1001); err != nil || revoke {
+		t.Fatalf("ApplyToMapDetailed v1 failed: revoke=%v err=%v", revoke, err)
+	}
+	pol2 := makeSignedPolicy(netPriv, 2, doc, []wire.GrantID{revGrant}, nil, 0, nil)
+	if revoke, err := nl.ApplyToMapDetailed(baseNetmap(selfKey, "api", pol2, nil), 1002); err != nil || revoke {
+		t.Fatalf("ApplyToMapDetailed v2 failed: revoke=%v err=%v", revoke, err)
+	}
+
+	// Unverified/forged/rolled-back/malformed maps MUST NOT revoke active sessions.
+	mNoPol := baseNetmap(selfKey, "api", pol2, nil)
+	mNoPol.LockPolicy = nil
+	if revoke, err := nl.ApplyToMapDetailed(mNoPol, 1003); err == nil || revoke {
+		t.Fatalf("missing policy: expected err!=nil, revoke=false; got revoke=%v err=%v", revoke, err)
+	}
+	forged := makeSignedPolicy(otherPriv, 3, doc, []wire.GrantID{revGrant}, nil, 0, nil)
+	if revoke, err := nl.ApplyToMapDetailed(baseNetmap(selfKey, "api", forged, nil), 1003); err == nil || revoke {
+		t.Fatalf("forged policy: expected err!=nil, revoke=false; got revoke=%v err=%v", revoke, err)
+	}
+	if revoke, err := nl.ApplyToMapDetailed(baseNetmap(selfKey, "api", pol1, nil), 1003); err == nil || revoke {
+		t.Fatalf("rolled-back policy: expected err!=nil, revoke=false; got revoke=%v err=%v", revoke, err)
+	}
+	missingRev := makeSignedPolicy(netPriv, 3, doc, nil, nil, 0, nil)
+	if revoke, err := nl.ApplyToMapDetailed(baseNetmap(selfKey, "api", missingRev, nil), 1003); err == nil || revoke {
+		t.Fatalf("missing revocations: expected err!=nil, revoke=false; got revoke=%v err=%v", revoke, err)
+	}
+	if revoke, err := nl.ApplyToMapDetailed(baseNetmap(selfKey, "wrong-name", pol2, nil), 1003); err == nil || revoke {
+		t.Fatalf("renamed self: expected err!=nil, revoke=false; got revoke=%v err=%v", revoke, err)
+	}
+
+	// Cryptographically verified expired policy MUST revoke active sessions.
+	expiredAt := uint64(1003)
+	pol3Expired := makeSignedPolicy(netPriv, 3, doc, []wire.GrantID{revGrant}, nil, 0, &expiredAt)
+	if revoke, err := nl.ApplyToMapDetailed(baseNetmap(selfKey, "api", pol3Expired, nil), 1003); err == nil || !revoke {
+		t.Fatalf("verified expired policy: expected err!=nil, revoke=true; got revoke=%v err=%v", revoke, err)
+	}
+
+	// Cryptographically verified own-membership revocation MUST revoke active sessions.
+	pol3RevokeSelf := makeSignedPolicy(netPriv, 3, doc, []wire.GrantID{selfGrant.ID, revGrant}, nil, 0, nil)
+	if revoke, err := nl.ApplyToMapDetailed(baseNetmap(selfKey, "api", pol3RevokeSelf, nil), 1003); err == nil || !revoke {
+		t.Fatalf("verified self revocation: expected err!=nil, revoke=true; got revoke=%v err=%v", revoke, err)
+	}
+}

@@ -3772,22 +3772,35 @@ fn on_netmap_rejected(inner: &Inner, error: ErrorObject) {
     inner.emit(NodeEvent::NetmapRejected(error));
 }
 
+#[cfg(test)]
 pub(crate) fn verify_locked_netmap(
     lock: &mut crate::lock::NetworkLock,
     admission: &crate::session::SessionAdmission,
     map: &mut Netmap,
 ) -> Result<(), ErrorObject> {
+    verify_locked_netmap_checked(lock, admission, map).map_err(|(error, _)| error)
+}
+
+fn verify_locked_netmap_checked(
+    lock: &mut crate::lock::NetworkLock,
+    admission: &crate::session::SessionAdmission,
+    map: &mut Netmap,
+) -> Result<(), (ErrorObject, bool)> {
     // The lock cannot vouch for a node that its admission key never signed.
     if crate::foreign::has_foreign(map) {
         admission.pause();
-        return Err(ErrorObject::new(
-            ErrorCode::NetmapInvalid,
-            "The network map of a locked network names a node of another network.",
+        return Err((
+            ErrorObject::new(
+                ErrorCode::NetmapInvalid,
+                "The network map of a locked network names a node of another network.",
+            ),
+            false,
         ));
     }
     lock.apply_to_map(map, unix_now()).map_err(|reject| {
         admission.pause();
-        reject.to_error()
+        let revoke_sessions = reject.revokes_sessions();
+        (reject.to_error(), revoke_sessions)
     })
 }
 
@@ -3824,7 +3837,15 @@ fn on_netmap(inner: &Arc<Inner>, mut map: Arc<Netmap>) {
     {
         // The control view keeps the wire map as the base of the next delta, so
         // the verified view is a separate copy only in a locked network.
-        if let Err(error) = verify_locked_netmap(lock, admission, Arc::make_mut(&mut map)) {
+        if let Err((error, revoke_sessions)) =
+            verify_locked_netmap_checked(lock, admission, Arc::make_mut(&mut map))
+        {
+            drop(network_lock);
+            if revoke_sessions {
+                if let Some(session) = read(&inner.network).clone() {
+                    session.revoke_all_sessions();
+                }
+            }
             warn!(code = %error.code, %error, "the node rejected a network map under the network lock");
             inner.emit(NodeEvent::NetmapRejected(error));
             return;

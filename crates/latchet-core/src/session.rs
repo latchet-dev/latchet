@@ -61,7 +61,7 @@ use latchet_proto::varint;
 use quinn::{RecvStream, SendStream, VarInt};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::sync::mpsc::error::TrySendError;
-use tokio::sync::{mpsc, oneshot, watch, OwnedSemaphorePermit, Semaphore};
+use tokio::sync::{mpsc, oneshot, watch, Notify, OwnedSemaphorePermit, Semaphore};
 use tokio::task::JoinHandle;
 use tokio::time::Instant;
 use tracing::debug;
@@ -1463,7 +1463,16 @@ async fn forward_events(sink: Arc<EventSink>, tx: mpsc::Sender<ConnectionEvent>)
 
 /// Pausing admission leaves the last applied map available to existing sessions.
 #[derive(Debug, Default)]
-pub(crate) struct SessionAdmission(RwLock<Option<VerifiedSessionMap>>);
+struct AdmissionState {
+    paused: bool,
+    verified: Option<VerifiedSessionMap>,
+}
+
+#[derive(Debug, Default)]
+pub(crate) struct SessionAdmission {
+    state: RwLock<AdmissionState>,
+    notify: Arc<Notify>,
+}
 
 #[derive(Debug)]
 struct VerifiedSessionMap {
@@ -1475,23 +1484,38 @@ struct VerifiedSessionMap {
 
 impl SessionAdmission {
     pub(crate) fn pause(&self) {
-        *write(&self.0) = None;
+        // Keep the last verified deadlines intact so established sessions still
+        // expire on schedule even if an unverified map paused new handshakes.
+        write(&self.state).paused = true;
     }
 
     pub(crate) fn resume_after(&self, version: u64, lock: &crate::lock::NetworkLock) {
-        *write(&self.0) = Some(VerifiedSessionMap {
-            version,
-            own_not_after: lock.own_not_after(),
-            policy_not_after: lock.policy_not_after(),
-            peer_not_after: lock.peer_session_deadlines(),
-        });
+        {
+            let mut state = write(&self.state);
+            state.paused = false;
+            state.verified = Some(VerifiedSessionMap {
+                version,
+                own_not_after: lock.own_not_after(),
+                policy_not_after: lock.policy_not_after(),
+                peer_not_after: lock.peer_session_deadlines(),
+            });
+        }
+        self.notify.notify_one();
+    }
+
+    fn notify(&self) -> Arc<Notify> {
+        Arc::clone(&self.notify)
     }
 
     fn check(&self, applied: &Netmap, peer: NodeId, now: u64) -> Result<(), SessionError> {
-        let verified = read(&self.0);
+        let state = read(&self.state);
+        if state.paused {
+            return Err(SessionError::LockPaused);
+        }
         // The session layer receives maps asynchronously. It must not use the
         // deadlines from a different map, even when admission was already open.
-        let verified = verified
+        let verified = state
+            .verified
             .as_ref()
             .filter(|verified| verified.version == applied.version)
             .ok_or(SessionError::LockPaused)?;
@@ -1512,6 +1536,42 @@ impl SessionAdmission {
             return Err(SessionError::GrantExpired(peer));
         }
         Ok(())
+    }
+
+    /// Returns connected peers whose verified deadline has already passed and
+    /// the earliest upcoming deadline among the remaining connected peers.
+    fn classify_deadlines(
+        &self,
+        peers: impl IntoIterator<Item = NodeKey>,
+        now: u64,
+    ) -> (Vec<NodeKey>, Option<u64>) {
+        let state = read(&self.state);
+        let Some(verified) = state.verified.as_ref() else {
+            return (Vec::new(), None);
+        };
+        let global = min_opt(verified.policy_not_after, verified.own_not_after);
+        let mut expired = Vec::new();
+        let mut next: Option<u64> = None;
+        for key in peers {
+            let peer_id = NodeId::from_bytes(key);
+            let deadline = min_opt(global, verified.peer_not_after.get(&peer_id).copied());
+            if let Some(deadline) = deadline {
+                if now >= deadline {
+                    expired.push(key);
+                } else {
+                    next = min_opt(next, Some(deadline));
+                }
+            }
+        }
+        (expired, next)
+    }
+}
+
+fn min_opt(a: Option<u64>, b: Option<u64>) -> Option<u64> {
+    match (a, b) {
+        (Some(x), Some(y)) => Some(x.min(y)),
+        (Some(x), None) | (None, Some(x)) => Some(x),
+        (None, None) => None,
     }
 }
 
@@ -1735,6 +1795,9 @@ struct Inner {
     /// True from the start of a graceful shutdown: no new connections or
     /// streams are accepted while the remaining ones flush.
     stopping: AtomicBool,
+    /// Wakes the single earliest-deadline expiry timer when connections or
+    /// verified lock deadlines change.
+    expiry_notify: Arc<Notify>,
     tasks: Mutex<Vec<JoinHandle<()>>>,
     /// The node's data plane when one was given to new_on: the thread the
     /// layer's own tasks run on. Keeping it here keeps the thread alive for
@@ -1938,6 +2001,12 @@ impl SessionLayer {
         // connection or stream is judged.
         let initial = netmap_rx.borrow_and_update().clone();
         let map_version_at_start = initial.version;
+        let expiry_notify = netmap
+            .admission
+            .as_ref()
+            .map(|admission| admission.notify())
+            .unwrap_or_else(|| Arc::new(Notify::new()));
+        let has_admission = netmap.admission.is_some();
         let layer = Arc::new(Self {
             inner: Arc::new(Inner {
                 plane: plane.clone(),
@@ -1977,6 +2046,7 @@ impl SessionLayer {
                 #[cfg(feature = "cross-org")]
                 cross_org: RwLock::new(None),
                 stopping: AtomicBool::new(false),
+                expiry_notify,
                 tasks: Mutex::new(Vec::new()),
             }),
         });
@@ -2003,7 +2073,13 @@ impl SessionLayer {
         }));
         let inner = layer.inner.clone();
         let acceptor = spawn(Box::pin(async move { inner.accept_loop(transport).await }));
-        lock(&layer.inner.tasks).extend([watcher, acceptor, forwarder]);
+        let mut tasks = lock(&layer.inner.tasks);
+        tasks.extend([watcher, acceptor, forwarder]);
+        if has_admission {
+            let inner = layer.inner.clone();
+            tasks.push(spawn(Box::pin(async move { inner.expiry_loop().await })));
+        }
+        drop(tasks);
         Ok(layer)
     }
 
@@ -2435,6 +2511,13 @@ impl SessionLayer {
         }
     }
 
+    /// Immediately revokes all active streams and closes every live peer QUIC
+    /// connection when a cryptographically verified policy revokes this node
+    /// or has expired.
+    pub(crate) fn revoke_all_sessions(&self) {
+        self.inner.revoke_all_sessions();
+    }
+
     /// True while silent mode has paused peer session traffic.
     pub fn is_paused(&self) -> bool {
         self.inner.is_paused()
@@ -2706,6 +2789,126 @@ impl Inner {
                 conn.close(CLOSE_PEER_UNKNOWN, b"");
             })));
         }
+    }
+
+    /// Immediately revokes active streams and closes every live peer QUIC
+    /// connection.
+    fn revoke_all_sessions(&self) {
+        let entries: Vec<ConnEntry> = {
+            let mut connections = lock(&self.connections);
+            let drained: Vec<ConnEntry> = connections.drain().map(|(_, entry)| entry).collect();
+            crate::shrink_map_if_sparse(&mut connections, 16);
+            drained
+        };
+        for entry in &entries {
+            entry.state.closed.store(true, Ordering::Release);
+        }
+        for stream in self.streams.snapshot() {
+            stream.revoke(StreamFailure::PolicyDenied);
+        }
+        for entry in entries {
+            entry.conn.close(CLOSE_PEER_UNKNOWN, b"");
+            entry.task.abort();
+            entry.keepalive.abort();
+        }
+    }
+
+    /// Single earliest-deadline eviction loop for Network Lock sessions.
+    async fn expiry_loop(self: Arc<Self>) {
+        loop {
+            if self.is_closed() {
+                return;
+            }
+            // Register the waiter before inspecting deadlines so no concurrent
+            // connection insertion or verified map update is missed.
+            let notified = self.expiry_notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            match self.evict_expired_connections() {
+                Some(wait) if wait.is_zero() => continue,
+                Some(wait) => {
+                    tokio::select! {
+                        biased;
+                        _ = &mut notified => {}
+                        _ = tokio::time::sleep(wait) => {}
+                    }
+                }
+                None => notified.await,
+            }
+        }
+    }
+
+    /// Evicts connected peers whose verified Network Lock deadline has passed,
+    /// draining active streams for `DEPARTED_PEER_GRACE`, and returns the wait
+    /// until the earliest remaining deadline.
+    fn evict_expired_connections(&self) -> Option<Duration> {
+        let admission = self.netmap.admission.as_ref()?;
+        let now_sys = SystemTime::now();
+        let now = now_sys
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs();
+        let mut expired: HashMap<NodeKey, (ConnEntry, Vec<Arc<StreamShared>>)> = HashMap::new();
+        let next_deadline = {
+            let mut connections = lock(&self.connections);
+            if connections.is_empty() {
+                return None;
+            }
+            let (expired_keys, next) =
+                admission.classify_deadlines(connections.keys().copied(), now);
+            if !expired_keys.is_empty() {
+                expired.reserve(expired_keys.len());
+                for key in expired_keys {
+                    if let Some(entry) = connections.end(&key) {
+                        expired.insert(key, (entry, Vec::new()));
+                    }
+                }
+                crate::shrink_map_if_sparse(&mut connections, 16);
+            }
+            next
+        };
+        if !expired.is_empty() {
+            for (key, (entry, _)) in &expired {
+                debug!(
+                    peer = %ShortPeer(key),
+                    "a peer's network-lock deadline passed; draining its streams for a moment"
+                );
+                entry.state.closed.store(true, Ordering::Release);
+            }
+            for stream in self.streams.snapshot() {
+                if let Some((entry, streams)) = expired.get_mut(&stream.peer) {
+                    if Arc::ptr_eq(&stream.connection, &entry.state) {
+                        streams.push(stream);
+                    }
+                }
+            }
+            for (_, (entry, streams)) in expired {
+                let conn = entry.conn;
+                drop(self.spawn_on_plane(boxed(async move {
+                    tokio::time::sleep(DEPARTED_PEER_GRACE).await;
+                    for stream in streams {
+                        stream.revoke(StreamFailure::Unreachable);
+                    }
+                    conn.close(CLOSE_PEER_UNKNOWN, b"");
+                })));
+            }
+        }
+        next_deadline.map(|deadline| {
+            let current = SystemTime::now();
+            if current
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_secs()
+                >= deadline
+            {
+                return Duration::ZERO;
+            }
+            let target = UNIX_EPOCH + Duration::from_secs(deadline);
+            target
+                .duration_since(current)
+                .unwrap_or(Duration::from_millis(1))
+                .max(Duration::from_millis(1))
+        })
     }
 
     /// Record one access decision on a connection this node opened.
@@ -2981,6 +3184,7 @@ impl Inner {
             },
         );
         drop(connections);
+        self.expiry_notify.notify_one();
         self.opened_connections.fetch_add(1, Ordering::Relaxed);
         if let Some(replaced) = replaced {
             replaced.state.closed.store(true, Ordering::Release);
@@ -3412,11 +3616,11 @@ impl Inner {
         if self.netmap.peer(&peer).is_some_and(|entry| entry.paused) {
             return Err(SessionError::PeerPaused(NodeId::from_bytes(peer)));
         }
+        self.netmap.check_new_session(&peer, unix_now())?;
         let called = Instant::now();
         if let Some(found) = self.live_connection_for_dial(&peer) {
             return Ok(found);
         }
-        self.netmap.check_new_session(&peer, unix_now())?;
         let mut outcome = {
             let mut rounds = lock(&self.dial_rounds);
             // A round whose task ended without publishing (the runtime shut
@@ -3458,9 +3662,11 @@ impl Inner {
             .or_else(|| outcome.borrow().clone())
             .unwrap_or_else(|| Err(Arc::new(SessionError::Timeout)));
         match result {
-            Ok(()) => self
-                .live_connection_for_dial(&peer)
-                .ok_or(SessionError::Unreachable),
+            Ok(()) => {
+                self.netmap.check_new_session(&peer, unix_now())?;
+                self.live_connection_for_dial(&peer)
+                    .ok_or(SessionError::Unreachable)
+            }
             Err(error) => Err(error.shared_copy()),
         }
     }
@@ -4406,21 +4612,61 @@ impl Inner {
         };
         match header {
             StreamHeader::TcpConnect { port } => {
+                if self
+                    .netmap
+                    .check_new_session(&conn.peer(), unix_now())
+                    .is_err()
+                {
+                    let _ = send.reset(VarInt::from_u32(STREAM_ERROR_NOT_ALLOWED));
+                    return;
+                }
                 self.accept_tcp(conn, state, port, (send, recv, place))
                     .await;
             }
             StreamHeader::UdpAssoc { port } => {
+                if self
+                    .netmap
+                    .check_new_session(&conn.peer(), unix_now())
+                    .is_err()
+                {
+                    let _ = send.reset(VarInt::from_u32(STREAM_ERROR_NOT_ALLOWED));
+                    return;
+                }
                 self.accept_udp(conn, state, port, send, recv).await;
             }
             StreamHeader::TcpConnectVia { port, target } => {
+                if self
+                    .netmap
+                    .check_new_session(&conn.peer(), unix_now())
+                    .is_err()
+                {
+                    let _ = send.reset(VarInt::from_u32(STREAM_ERROR_NOT_ALLOWED));
+                    return;
+                }
                 self.dispatch_via(conn, state, Proto::Tcp, port, target, (send, recv, place))
                     .await;
             }
             StreamHeader::UdpAssocVia { port, target } => {
+                if self
+                    .netmap
+                    .check_new_session(&conn.peer(), unix_now())
+                    .is_err()
+                {
+                    let _ = send.reset(VarInt::from_u32(STREAM_ERROR_NOT_ALLOWED));
+                    return;
+                }
                 self.dispatch_via(conn, state, Proto::Udp, port, target, (send, recv, place))
                     .await;
             }
             StreamHeader::IcmpEchoVia { target } => {
+                if self
+                    .netmap
+                    .check_new_session(&conn.peer(), unix_now())
+                    .is_err()
+                {
+                    let _ = send.reset(VarInt::from_u32(STREAM_ERROR_NOT_ALLOWED));
+                    return;
+                }
                 #[cfg(feature = "daemon")]
                 self.accept_icmp_via(conn, target, (send, recv)).await;
                 #[cfg(not(feature = "daemon"))]
@@ -4514,6 +4760,10 @@ impl Inner {
         self.widen(&shared.connection);
         // Register before rechecking so a concurrent map change either
         // denies the open here or finds the stream in its enforcement pass.
+        if self.netmap.check_new_session(&peer, unix_now()).is_err() {
+            let _ = send.reset(VarInt::from_u32(STREAM_ERROR_NOT_ALLOWED));
+            return;
+        }
         if !self
             .netmap
             .peer(&peer)
@@ -4628,6 +4878,11 @@ impl Inner {
         // Register before rechecking, and before the answer that may have to
         // wait for the peer, so a concurrent map change either denies the open
         // here or finds the association in its enforcement pass.
+        if self.netmap.check_new_session(&peer, unix_now()).is_err() {
+            state.remove_flow(false, flow_id);
+            let _ = send.reset(VarInt::from_u32(STREAM_ERROR_NOT_ALLOWED));
+            return;
+        }
         if !self
             .netmap
             .peer(&peer)
@@ -4859,6 +5114,10 @@ impl Inner {
         // Resolving and connecting took time, and the answer may have to wait
         // for the peer. A map change since the check above either denies the
         // open here or finds the registered stream in its enforcement pass.
+        if self.netmap.check_new_session(&peer, unix_now()).is_err() {
+            let _ = send.reset(VarInt::from_u32(STREAM_ERROR_NOT_ALLOWED));
+            return;
+        }
         if !self.still_routed(peer_id, Proto::Tcp, port, &target) {
             self.record_inbound(&peer, Proto::Tcp, port, ConnectionEventKind::Denied);
             answer_status(&mut send, StreamStatus::PolicyDenied).await;
@@ -5074,6 +5333,11 @@ impl Inner {
         );
         self.widen(&shared.connection);
         // As for a routed TCP stream: registered first, then checked again.
+        if self.netmap.check_new_session(&peer, unix_now()).is_err() {
+            state.remove_flow(false, flow_id);
+            let _ = send.reset(VarInt::from_u32(STREAM_ERROR_NOT_ALLOWED));
+            return;
+        }
         if !self.still_routed(peer_id, Proto::Udp, port, &target) {
             state.remove_flow(false, flow_id);
             self.record_inbound(&peer, Proto::Udp, port, ConnectionEventKind::Denied);
@@ -5124,6 +5388,7 @@ impl Inner {
             entry.keepalive.abort();
         }
         self.transport.close();
+        self.expiry_notify.notify_one();
         let tasks: Vec<JoinHandle<()>> = lock(&self.tasks).drain(..).collect();
         for task in tasks {
             task.abort();
