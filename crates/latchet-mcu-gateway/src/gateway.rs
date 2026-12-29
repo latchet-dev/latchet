@@ -666,6 +666,7 @@ impl Gateway {
             warn!(device = %record.name, code = "io_error", "the device record was not updated");
         }
         info!(device = %record.name, fingerprint = %device.fingerprint(), "device approved");
+        let state = if node.is_some() { "ready" } else { "starting" };
         // Until the record says active, `forget` waits, so it cannot run
         // between the join and the task that owns the node.
         self.run_child(device.clone(), node);
@@ -676,7 +677,7 @@ impl Gateway {
             code: code::claim_code(&device.spki, &self.spki),
             tags: record.tags,
             publish: record.ports,
-            state: "ready".to_owned(),
+            state: state.to_owned(),
         }))
     }
 
@@ -1019,5 +1020,57 @@ async fn relay(
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn refused(gateway: &Gateway, code: &str, name: &str, ports: &[u16]) -> String {
+        match gateway.admit(code, name, &["device".to_owned()], ports) {
+            Ok(device) => panic!("approved {}", device.name()),
+            Err(failure) => failure.code,
+        }
+    }
+
+    #[test]
+    fn an_approval_stays_inside_the_port_and_device_limits() {
+        let dir = std::env::temp_dir().join(format!("mcu-admit-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let gateway = Gateway::open(&dir).unwrap();
+        let address = IpAddr::from([192, 0, 2, 1]);
+        {
+            let mut registry = gateway.registry();
+            registry.claims.open(Instant::now(), MAX_CLAIM_MODE);
+            registry.claims.claim(Instant::now(), b"waiting", address);
+        }
+        let code = code::claim_code(b"waiting", &gateway.spki);
+        let too_many: Vec<u16> = (1..=MAX_PUBLISHED_PORTS as u16 + 1).collect();
+        for ports in [&too_many[..], &[80, 80], &[0]] {
+            assert_eq!(refused(&gateway, &code, "new", ports), "invalid_argument");
+        }
+        assert_eq!(refused(&gateway, "AAAA-AAAA", "new", &[80]), "not_found");
+        for index in 0..MAX_DEVICES {
+            let spki = format!("device {index}").into_bytes();
+            let record = Record {
+                key: hex::encode(&spki),
+                name: format!("sensor-{index}"),
+                tags: Vec::new(),
+                ports: Vec::new(),
+                status: Status::Active,
+                key_id: None,
+            };
+            let device = Device::new(spki.clone(), record);
+            gateway.registry().devices.insert(spki, device);
+        }
+        assert_eq!(refused(&gateway, &code, "sensor-0", &[80]), "name_taken");
+        assert_eq!(refused(&gateway, &code, "new", &[80]), "limit_reached");
+        gateway.registry().devices.remove(&b"device 0"[..]);
+        let ports = &too_many[..MAX_PUBLISHED_PORTS];
+        assert!(gateway
+            .admit(&code, "new", &["device".to_owned()], ports)
+            .is_ok());
+        std::fs::remove_dir_all(dir).unwrap();
     }
 }

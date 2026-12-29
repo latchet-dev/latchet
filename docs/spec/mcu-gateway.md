@@ -42,8 +42,8 @@ peer.
 * Cipher suite `TLS_AES_128_GCM_SHA256`. Key exchange group `x25519`.
   Signature scheme `ecdsa_secp256r1_sha256` (`0x0403`). Nothing else is offered
   or accepted.
-* ALPN `latchet-dev/1`. A session that negotiates no ALPN or another one is
-  closed after the handshake.
+* ALPN `latchet-dev/1`. A client that offers only other names fails the
+  handshake; one that offers none is closed after it.
 * Mutual authentication: the gateway requests a client certificate and a session
   without one is closed.
 
@@ -91,24 +91,33 @@ seconds. All integers are big-endian.
 | 1 | `kind` | `1` dial, `2` accept, `3` claim; any other value closes the session |
 
 `dial` (`kind` 1) is followed by `port` u16, `len` u8 (`1..253`) and `len`
-bytes of target: a node name, a name under the network suffix, or a service
-name, as a peer would dial it. The gateway opens a stream from the device's child
-node to that target and port and answers with the status byte of [Peer
-sessions](session.md) section 3. After `0x00` the session carries the stream's
-bytes both ways; any other status closes the session.
+bytes of target in printable ASCII: a node name, a name under the network
+suffix, or a service name, as a peer would dial it. `port` is not zero. The
+gateway opens a stream from the device's child node to that target and port and
+answers with the status byte of [Peer sessions](session.md) section 3. After
+`0x00` the session carries the stream's bytes both ways; any other status closes
+the session. The status is `0x01` when the child's allow list does not admit the
+port of a peer it sees. A peer that no rule relates to the child is not in its
+network map, so it answers like an unknown name, `0x03`, as does a child node
+that is still starting.
 
 `accept` (`kind` 2) is followed by `port` u16, which MUST be one of the
 device's published ports. The session then waits for one inbound stream to
 that port. When a peer's stream arrives, the gateway sends `0x00`, `len` u8 and
 `len` bytes of the peer's node name, and the session carries that stream. For a
-port the device does not publish the gateway answers `0x02` and closes. A peer
-stream that arrives while no accept session waits for its port is refused with
-`0x03`; the gateway does not buffer it.
+port the device does not publish the gateway answers `0x02` and closes. A
+waiting device sends nothing: data, or the end of its sending side, ends the
+session. A peer stream that arrives while no accept session waits for its port
+is closed at once. The gateway does not buffer it. The child node has answered
+the peer's open with success by then, so the peer sees a stream that ends
+without a byte.
 
 `claim` (`kind` 3) has no fields. The gateway answers one byte and closes:
 `0x00` approved, `0x01` pending, `0x03` refused because the pending list is
 full. These claim answers are not the stream status bytes. Section 3 defines
-when each is sent.
+when each is sent. A claim that follows the device's previous one in less than
+5 seconds is closed without an answer, as is one that arrives after claim mode
+closed.
 
 When the device closes its sending side, the gateway half-closes the stream, and
 the other way round. Closing the TLS session ends the stream. The device opens
@@ -149,7 +158,9 @@ platform; there, NVS with flash encryption is one form of protected storage.
 1. The device boots without an approval and repeatedly opens a session and
    sends `claim`, at most once every 5 seconds.
 2. A person opens claim mode on the gateway host, for at most 10 minutes. Outside
-   claim mode an unknown device key fails the handshake.
+   claim mode an unknown device key fails the handshake. An unknown key may send
+   only a claim, and its session counts as a handshake in progress until the
+   request has arrived.
 3. In claim mode the gateway records the claim as pending: the device's public
    key, its source address and when it was first and last seen. It answers
    `0x01` (pending) and closes. A repeated claim from the same key refreshes
@@ -173,6 +184,11 @@ platform; there, NVS with flash encryption is one form of protected storage.
    `0x00`. A device that pinned the gateway key during enrollment keeps it from
    then on, and then sends `dial` and `accept` requests.
 
+An approval whose child cannot join is undone, and the device claims again. The
+gateway keeps the child's node key from the failed attempt and reuses it, so
+one device never gets two child nodes. If the server had already admitted that
+node, it keeps the name and tags of the first attempt.
+
 Approval exists only on the gateway host. A device cannot approve itself, and
 nothing reachable over the network can approve a device.
 
@@ -186,10 +202,10 @@ nothing reachable over the network can approve a device.
   enforcement deadline of [Peer sessions](session.md) section 8.
 * Removing the gateway node removes all of its children and revokes their unused
   tokens.
-* A person can forget a device on the gateway host. The gateway then deletes the
-  device's pinned key, stops the child and prints the administrator command
-  that removes the child node; removing a node stays on the administrator's
-  side.
+* A person can forget a device on the gateway host. The gateway then stops the
+  child, deletes the device's pinned key and the child's node key, and prints
+  the administrator command that removes the child node; removing a node stays
+  on the administrator's side.
 * A device that generates a new key enrolls again as a new device.
 
 Every persistent child token and every administrator removal of a persistent

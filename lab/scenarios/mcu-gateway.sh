@@ -131,18 +131,26 @@ probe_dial() { # TARGET PORT
         --name probe --bytes 65536 --timeout 20" 2>/dev/null | tail -1
 }
 
-# The device waits on its port, a probe dials it; prints the probe's verdict.
+# The device waits on its port and a probe dials it. Prints "echoed" when the
+# probe got its bytes back and the device was told the probe's own name.
 inbound() { # DEVICE NAME
-    local result
+    local probe match peer bytes probe_name
     lab_compose exec -T node_a2 sh -c ': > /tmp/accept.out'
     lab_compose exec -T -d node_a2 sh -c "$DEVICE --gateway $LISTEN --key /tmp/$1.key --pin /tmp/$1.pin \
         --do accept --port 9500 >/tmp/accept.out 2>&1"
     lab_wait_for_text node_a2 /tmp/accept.out '"event":"waiting"' 30 || return 1
-    result="$(probe_dial "$2" 9500)"
+    probe="$(lab_compose exec -T node_b sh -c "LATCHET_JOIN=\$(cat /lab-secrets/probe.token) $DIAL --target $2 \
+        --port 9500 --name probe --bytes 65536 --timeout 20" 2>/dev/null)"
     lab_wait_for_text node_a2 /tmp/accept.out '"event":"accept-end"' 30 || return 1
-    printf '%s %s %s' "$(printf '%s' "$result" | json_field match)" \
-        "$(lab_compose exec -T node_a2 grep '"event":"accepted"' /tmp/accept.out | json_field peer)" \
-        "$(lab_compose exec -T node_a2 grep '"event":"accept-end"' /tmp/accept.out | json_field bytes)"
+    probe_name="$(printf '%s\n' "$probe" | grep '"event":"joined"' | json_field name)"
+    match="$(printf '%s\n' "$probe" | tail -1 | json_field match)"
+    peer="$(lab_compose exec -T node_a2 grep '"event":"accepted"' /tmp/accept.out | json_field peer)"
+    bytes="$(lab_compose exec -T node_a2 grep '"event":"accept-end"' /tmp/accept.out | json_field bytes)"
+    if [ "$match $bytes" = "true 65536" ] && [ -n "$probe_name" ] && [ "$peer" = "$probe_name" ]; then
+        echo echoed
+    else
+        echo "match=$match bytes=$bytes peer=$peer probe=$probe_name"
+    fi
 }
 
 # Dials until the status settles on the wanted one: a new map takes a moment.
@@ -235,7 +243,7 @@ check dial-allowed "0 true" "$(device_dial dev-a api 8000 0)"
 check dial-denied-port "1 " "$(device_dial dev-a api 8001 1)"
 check dial-no-rule "3 " "$(device_dial dev-b api 8000 3)"
 check device-to-device-denied "3 " "$(device_dial dev-a sensor-b 9500 3)"
-check inbound "true probe 65536" "$(inbound dev-a sensor-a)"
+check inbound echoed "$(inbound dev-a sensor-a)"
 check unpublished port_not_published "$(probe_dial sensor-a 9600 | json_field code)"
 check accept-unpublished 2 "$(device dev-a --do accept --port 9600 | json_field status)"
 # No session waits, so the stream ends without carrying anything.
@@ -263,7 +271,7 @@ else
     fail_step restart "$(lab_compose exec -T node_a tail -3 /tmp/gateway.log | cut -c1-200)"
 fi
 check restart-dial "0 true" "$(device_dial dev-a api 8000 0)"
-check restart-inbound "true probe 65536" "$(inbound dev-a sensor-a)"
+check restart-inbound echoed "$(inbound dev-a sensor-a)"
 check restart-pending '[]' "$(mcu devices | json_field pending)"
 
 # Removed by the administrator while the gateway runs.

@@ -6,6 +6,9 @@ What changed for users, newest release first. [What is stable](stability.md) say
 
 ### New
 
+- `latchet-mcu-gateway`, built from source, gives microcontrollers on your local
+  network their own nodes, names and access rules. See
+  [the MCU gateway](operator/mcu-gateway.md).
 - `latchet status`, `peers`, `doctor` and other commands use color in a terminal.
   Set `NO_COLOR=1` to turn it off.
 - `latchet policy draft-check --offline` validates policy drafts without a
