@@ -1269,8 +1269,8 @@ the peer's open with success by then, so the peer sees a stream that fails
 without a byte.
 
 `claim` (`kind` 3) has no fields. The gateway answers one byte and closes:
-`0x00` approved, `0x01` pending, `0x03` refused because the pending list is
-full, as a whole or for this source address. These claim answers are not the stream status bytes. Section 3 defines
+`0x00` approved, `0x01` pending, `0x03` refused because the pending list has
+no room for this source address (section 6). These claim answers are not the stream status bytes. Section 3 defines
 when each is sent. A claim that follows the device's previous one in less than
 5 seconds is closed without an answer, as is one that arrives after claim mode
 closed.
@@ -1391,7 +1391,7 @@ The admission and the removal of every persistent child are entries in the
 | Limit | Value |
 |---|---|
 | devices per gateway | 256 (the delegation's `max_children`, at most 256) |
-| pending claims | 16, 4 per source address; a claim beyond them is answered `0x03` and closed |
+| pending claims | 16, 4 per source address; see below |
 | pending claim lifetime | 10 minutes after the last claim |
 | claim mode | at most 10 minutes per opening |
 | claim requests per device | 1 per 5 seconds |
@@ -1404,6 +1404,11 @@ The admission and the removal of every persistent child are entries in the
 | published ports per device | 4 |
 | TCP keepalive | after 60 s idle, every 10 s, 3 probes |
 | sent bytes without an acknowledgement (Linux) | 90 s, then the connection is dropped |
+
+A source address that holds 4 pending claims gets `0x03` for another one. When
+the list holds 16, a new claim replaces the oldest entry of the address that
+holds the most entries. When every address in the list holds one, the new claim
+is answered `0x03`.
 
 A new connection is never refused for the number of handshakes in progress. It
 ends an older unfinished one instead: the oldest of its own source address when

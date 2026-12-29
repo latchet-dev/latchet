@@ -80,8 +80,14 @@ impl Claims {
             return Claimed::Pending;
         }
         let same = self.pending.iter().filter(|e| e.address == address).count();
-        if self.pending.len() >= MAX_PENDING_CLAIMS || same >= MAX_PENDING_CLAIMS_PER_ADDRESS {
+        if same >= MAX_PENDING_CLAIMS_PER_ADDRESS {
             return Claimed::Full;
+        }
+        if self.pending.len() >= MAX_PENDING_CLAIMS {
+            let Some(index) = self.crowded() else {
+                return Claimed::Full;
+            };
+            self.pending.remove(index);
         }
         let seen_at = unix_now();
         self.pending.push(Pending {
@@ -92,6 +98,21 @@ impl Claims {
             seen: now,
         });
         Claimed::Pending
+    }
+
+    /// The oldest entry of the address that holds the most, unless every
+    /// address holds one.
+    fn crowded(&self) -> Option<usize> {
+        let held: Vec<usize> = self
+            .pending
+            .iter()
+            .map(|entry| {
+                let same = self.pending.iter().filter(|e| e.address == entry.address);
+                same.count()
+            })
+            .collect();
+        let most = held.iter().copied().max().filter(|most| *most > 1)?;
+        held.iter().position(|count| *count == most)
     }
 
     pub fn pending(&mut self, now: Instant) -> &[Pending] {
@@ -160,6 +181,29 @@ mod tests {
             MAX_PENDING_CLAIMS
         );
         assert!(claims.pending(start + PENDING_LIFETIME).is_empty());
+    }
+
+    #[test]
+    fn a_full_list_makes_room_from_the_address_that_holds_the_most() {
+        let start = Instant::now();
+        let mut claims = Claims::default();
+        claims.open(start, MAX_CLAIM_MODE);
+        let address = |last: usize| IpAddr::from([192, 0, 2, last as u8]);
+        // Three entries of one address, then four of another, then single ones.
+        let sources = [1, 1, 1, 2, 2, 2, 2]
+            .into_iter()
+            .chain(10..)
+            .take(MAX_PENDING_CLAIMS);
+        for (index, source) in sources.enumerate() {
+            let claimed = claims.claim(start, &[index as u8], address(source));
+            assert_eq!(claimed, Claimed::Pending);
+        }
+        assert_eq!(claims.claim(start, b"new", address(100)), Claimed::Pending);
+        let pending = claims.pending(start);
+        assert_eq!(pending.len(), MAX_PENDING_CLAIMS);
+        let listed = |spki: &[u8]| pending.iter().any(|entry| entry.spki == spki);
+        assert!(!listed(&[3]), "the oldest of the address with four");
+        assert!(listed(&[0]) && listed(&[4]) && listed(b"new"));
     }
 
     #[test]
