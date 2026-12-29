@@ -10,7 +10,7 @@
 //! when the token carried lock material, and every check below is a no-op
 //! without it.
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 use ring::signature::{Ed25519KeyPair, KeyPair};
@@ -88,14 +88,15 @@ pub struct NetworkLock {
     poisoned: std::collections::BTreeSet<NodeName>,
     /// Digests of proof chains with verified signatures under this network key.
     verified_cache: HashSet<[u8; 32]>,
+    #[cfg(test)]
+    peer_sig_verifications: usize,
 }
 
 /// How many verified signature pairs one node keeps.
 ///
-/// The cache exists to make the maps of a stable restricted network cheap; a
-/// network large enough to fill this is better served by clearing it than by
-/// growing it.
-const VERIFIED_CACHE_LIMIT: usize = 4096;
+/// Sized above `MAX_NETMAP_PEERS` (10,000) so steady-state updates in a
+/// maximum-size locked network stay warm without re-verifying Ed25519 chains.
+const VERIFIED_CACHE_LIMIT: usize = 16_384;
 
 /// Digest of one peer's proof chain, the cache key for a repeated map.
 ///
@@ -361,6 +362,8 @@ impl NetworkLock {
             verified: BTreeMap::new(),
             poisoned: Default::default(),
             verified_cache: HashSet::new(),
+            #[cfg(test)]
+            peer_sig_verifications: 0,
         })
     }
 
@@ -435,6 +438,8 @@ impl NetworkLock {
             verified: BTreeMap::new(),
             poisoned: Default::default(),
             verified_cache: HashSet::new(),
+            #[cfg(test)]
+            peer_sig_verifications: 0,
         }))
     }
 
@@ -587,6 +592,14 @@ impl NetworkLock {
         let mut members = vec![(own_grant.id, self.node_key, own_grant.max_members)];
         let mut verified = BTreeMap::new();
         let mut name_mismatches = 0;
+        let track_active =
+            self.verified_cache.len().saturating_add(map.peers.len()) > VERIFIED_CACHE_LIMIT;
+        let mut active_proofs = if track_active {
+            Vec::with_capacity(map.peers.len())
+        } else {
+            Vec::new()
+        };
+        let mut overflow_proofs: HashSet<[u8; 32]> = HashSet::new();
         for peer in &map.peers {
             let Some(encoded) = peer.lock.as_ref() else {
                 tracing::warn!(
@@ -606,17 +619,25 @@ impl NetworkLock {
                 continue;
             };
             let proof = proof_digest(&encoded.grant, &encoded.member);
-            if !self.verified_cache.contains(&proof) {
+            if !self.verified_cache.contains(&proof) && !overflow_proofs.contains(&proof) {
+                #[cfg(test)]
+                {
+                    self.peer_sig_verifications += 1;
+                }
                 if !lock::verify_grant(&grant, &grant_signature, &self.network_key, verify)
                     || !lock::verify_member(&member, &member_signature, &grant, verify)
                 {
                     tracing::warn!(peer = %peer.key.short(), "a peer's proof signatures failed verification and were ignored");
                     continue;
                 }
-                if self.verified_cache.len() >= VERIFIED_CACHE_LIMIT {
-                    self.verified_cache.clear();
+                if self.verified_cache.len() < VERIFIED_CACHE_LIMIT {
+                    self.verified_cache.insert(proof);
+                } else if overflow_proofs.len() < VERIFIED_CACHE_LIMIT {
+                    overflow_proofs.insert(proof);
                 }
-                self.verified_cache.insert(proof);
+            }
+            if track_active {
+                active_proofs.push(proof);
             }
             let check = ChainCheck {
                 grant: &grant,
@@ -663,6 +684,20 @@ impl NetworkLock {
                     peer = %peer.key.short(),
                     "a peer's proof chain failed verification and was ignored"
                 ),
+            }
+        }
+        if !overflow_proofs.is_empty() {
+            // Prune stale digests to the active map's verified proofs before
+            // admitting overflow entries so active peers stay cached without
+            // clearing the whole table mid-pass.
+            let active_set: HashSet<[u8; 32]> = active_proofs.into_iter().collect();
+            self.verified_cache
+                .retain(|digest| active_set.contains(digest));
+            for proof in overflow_proofs {
+                if self.verified_cache.len() >= VERIFIED_CACHE_LIMIT {
+                    break;
+                }
+                self.verified_cache.insert(proof);
             }
         }
         let overcommitted = lock::overcommitted_grants(members);
@@ -782,19 +817,22 @@ impl NetworkLock {
         // applies to node: selectors, route via, and ingress gateway and
         // target alike, while tag rules keep working untouched.
         let poisoned = self.poisoned_names(&verified);
-        // The two directions of every pair, from the verified identities only.
-        let mut allow_out = lock::local_allow_out_with(
+        // Transient per-map name indexes built from the verified peer set.
+        let mut name_to_key: HashMap<&NodeName, NodeId> = HashMap::with_capacity(verified.len());
+        let mut verified_names: HashSet<&str> = HashSet::with_capacity(verified.len());
+        for (key, peer) in &verified {
+            verified_names.insert(peer.name.as_str());
+            if !poisoned.contains(&peer.name) {
+                name_to_key.insert(&peer.name, *key);
+            }
+        }
+        // Both directions of every pair, evaluated in a single policy pass.
+        let (mut allow_out, mut allow_in) = lock::local_allow_tables_with(
             &document,
             &self_ident,
             peer_idents.iter().copied(),
             &poisoned,
         );
-        let mut allow_in: BTreeMap<NodeId, AllowList> = BTreeMap::new();
-        for (key, ident) in &peer_idents {
-            let table =
-                lock::local_allow_out_with(&document, ident, [(self_key, self_ident)], &poisoned);
-            allow_in.insert(*key, table.get(&self_key).cloned().unwrap_or_default());
-        }
         // Public ingress adds exactly one implicit permission per active entry,
         // the same one the control plane adds: gateway to target on the target
         // port. A node that skipped this would diverge from the policy it
@@ -815,12 +853,12 @@ impl NetworkLock {
             let gateway_key = if gateway == &self_name {
                 Some(self_key)
             } else {
-                verified_key_by_name(&verified, gateway, &poisoned)
+                name_to_key.get(gateway).copied()
             };
             let target_key = if target == &self_name {
                 Some(self_key)
             } else {
-                verified_key_by_name(&verified, target, &poisoned)
+                name_to_key.get(target).copied()
             };
             let (Some(gateway_key), Some(target_key)) = (gateway_key, target_key) else {
                 continue;
@@ -836,9 +874,15 @@ impl NetworkLock {
                 append_port(&mut allow_in, gateway_key, spec);
             }
         }
-        let (routes_out, routes_in) =
-            local_routes(&document, &self_name, &self_ident, &verified, &poisoned);
-        let endpoints = local_ingress(&document, &self_name, now, &verified, &poisoned);
+        let (routes_out, routes_in) = local_routes(
+            &document,
+            &self_name,
+            &self_ident,
+            &verified,
+            &name_to_key,
+            &poisoned,
+        );
+        let endpoints = local_ingress(&document, &self_name, now, &name_to_key);
         // Route partners stay visible even when neither direction allows a
         // port: a source must be able to open a session to its router.
         // Extended, not collected: collecting a set compiles in a stable sort.
@@ -882,6 +926,30 @@ impl NetworkLock {
         if services.len() > latchet_proto::names::MAX_NAMES {
             return Err(LockReject::UnusableMap);
         }
+        let raw_custom_names = map.names.take().unwrap_or_default();
+        let need_outbound_by_tag = !services.is_empty();
+        let need_outbound_peers = !raw_custom_names.is_empty();
+        let mut outbound_by_tag: HashMap<&Tag, Vec<NodeId>> = HashMap::new();
+        let mut outbound_peers: HashSet<NodeId> = if need_outbound_peers {
+            HashSet::with_capacity(map.peers.len())
+        } else {
+            HashSet::new()
+        };
+        if need_outbound_by_tag || need_outbound_peers {
+            for peer in &map.peers {
+                if peer.allow_out.is_empty() {
+                    continue;
+                }
+                if need_outbound_peers {
+                    outbound_peers.insert(peer.key);
+                }
+                if need_outbound_by_tag {
+                    for tag in &peer.tags {
+                        outbound_by_tag.entry(tag).or_default().push(peer.key);
+                    }
+                }
+            }
+        }
         for (name, tag) in services {
             if latchet_proto::names::parse_name(&name).is_err() {
                 return Err(LockReject::UnusableMap);
@@ -889,17 +957,12 @@ impl NetworkLock {
             // A valid, unscoped grant can sign a node name, but it cannot
             // override a service label reserved by the signed policy.
             let label = name.split('.').next().unwrap_or_default();
-            if self_name.as_str() == label || verified.values().any(|p| p.name.as_str() == label) {
+            if self_name.as_str() == label || verified_names.contains(label) {
                 return Err(LockReject::UnusableMap);
             }
-            let mut keys: Vec<_> = map
-                .peers
-                .iter()
-                .filter(|p| p.tags.contains(tag) && !p.allow_out.is_empty())
-                .map(|p| p.key)
-                .collect();
+            let mut keys = outbound_by_tag.get(tag).cloned().unwrap_or_default();
             if map.self_node.tags.contains(tag) {
-                keys.push(map.self_node.key)
+                keys.push(map.self_node.key);
             }
             sort(&mut keys);
             if !keys.is_empty() {
@@ -913,17 +976,13 @@ impl NetworkLock {
                 });
             }
         }
-        for mut entry in map.names.take().unwrap_or_default() {
+        for mut entry in raw_custom_names {
             if !latchet_proto::names::outside_suffix(&entry.name, &map.network.suffix) {
                 continue;
             }
-            entry.targets.retain(|t| {
-                t.node() == map.self_node.key
-                    || map
-                        .peers
-                        .iter()
-                        .any(|p| p.key == t.node() && !p.allow_out.is_empty())
-            });
+            entry
+                .targets
+                .retain(|t| t.node() == map.self_node.key || outbound_peers.contains(&t.node()));
             if !entry.targets.is_empty() {
                 names.push(entry);
             }
@@ -1096,22 +1155,6 @@ fn single_tcp_port(spec: &PortSpec) -> Option<u16> {
     }
 }
 
-/// The key of the verified peer with this name, if the map verified one and
-/// the name is not poisoned.
-fn verified_key_by_name(
-    verified: &BTreeMap<NodeId, VerifiedPeer>,
-    name: &NodeName,
-    poisoned: &std::collections::BTreeSet<NodeName>,
-) -> Option<NodeId> {
-    if poisoned.contains(name) {
-        return None;
-    }
-    verified
-        .iter()
-        .find(|(_, peer)| &peer.name == name)
-        .map(|(key, _)| *key)
-}
-
 /// Adds one port specification to a peer's locally computed allow list.
 fn append_port(table: &mut lock::AllowTable, key: NodeId, spec: PortSpec) {
     let mut specs = table
@@ -1134,10 +1177,12 @@ fn local_routes(
     self_name: &NodeName,
     self_ident: &NodeIdent<'_>,
     verified: &BTreeMap<NodeId, VerifiedPeer>,
+    name_to_key: &HashMap<&NodeName, NodeId>,
     poisoned: &std::collections::BTreeSet<NodeName>,
 ) -> (Vec<RouteOut>, Vec<RouteIn>) {
     let mut out = Vec::new();
     let mut incoming = Vec::new();
+    let mut tag_to_peers: Option<HashMap<&Tag, Vec<(NodeId, &NodeName)>>> = None;
     for route in &document.routes {
         let mut router_names = Vec::with_capacity(route.via.as_slice().len());
         for selector in route.via.as_slice() {
@@ -1164,7 +1209,7 @@ fn local_routes(
         {
             let mut routers = router_names
                 .iter()
-                .filter_map(|name| verified_key_by_name(verified, name, poisoned));
+                .filter_map(|name| name_to_key.get(*name).copied());
             if let Some(via) = routers.next() {
                 out.push(RouteOut {
                     name: route.name.clone(),
@@ -1176,22 +1221,51 @@ fn local_routes(
             }
         }
         if serves {
-            // The members are keyed by node, so the list is sorted and unique.
-            let src: Vec<NodeId> = verified
-                .iter()
-                .filter(|(_, peer)| {
-                    let ident = NodeIdent {
-                        name: &peer.name,
-                        tags: &peer.tags,
-                    };
-                    !router_names.contains(&&peer.name)
-                        && route
-                            .src
-                            .iter()
-                            .any(|selector| lock::matches_selector(selector, &ident, poisoned))
-                })
-                .map(|(key, _)| *key)
-                .collect();
+            let has_any = route.src.iter().any(|s| matches!(s, Selector::Any));
+            let src: Vec<NodeId> = if has_any {
+                // `verified` is keyed by NodeId, so this is already sorted and unique.
+                verified
+                    .iter()
+                    .filter(|(_, peer)| !router_names.contains(&&peer.name))
+                    .map(|(key, _)| *key)
+                    .collect()
+            } else {
+                let mut matched = Vec::new();
+                for selector in &route.src {
+                    match selector {
+                        Selector::Tag(tag) => {
+                            let index = tag_to_peers.get_or_insert_with(|| {
+                                let mut by_tag: HashMap<&Tag, Vec<(NodeId, &NodeName)>> =
+                                    HashMap::new();
+                                for (key, peer) in verified {
+                                    for t in &peer.tags {
+                                        by_tag.entry(t).or_default().push((*key, &peer.name));
+                                    }
+                                }
+                                by_tag
+                            });
+                            if let Some(entries) = index.get(tag) {
+                                for &(key, name) in entries {
+                                    if !router_names.contains(&name) {
+                                        matched.push(key);
+                                    }
+                                }
+                            }
+                        }
+                        Selector::Node(name) => {
+                            if !router_names.contains(&name) {
+                                if let Some(&key) = name_to_key.get(name) {
+                                    matched.push(key);
+                                }
+                            }
+                        }
+                        Selector::Any | Selector::Shared(_) => {}
+                    }
+                }
+                sort(&mut matched);
+                matched.dedup();
+                matched
+            };
             if !src.is_empty() {
                 incoming.push(RouteIn {
                     name: route.name.clone(),
@@ -1212,8 +1286,7 @@ fn local_ingress(
     document: &PolicyDocument,
     self_name: &NodeName,
     now: u64,
-    verified: &BTreeMap<NodeId, VerifiedPeer>,
-    poisoned: &std::collections::BTreeSet<NodeName>,
+    name_to_key: &HashMap<&NodeName, NodeId>,
 ) -> Vec<IngressEndpoint> {
     let mut out = Vec::new();
     for endpoint in &document.endpoints {
@@ -1230,7 +1303,7 @@ fn local_ingress(
         let Selector::Node(target) = &endpoint.target else {
             continue;
         };
-        let Some(target_key) = verified_key_by_name(verified, target, poisoned) else {
+        let Some(&target_key) = name_to_key.get(target) else {
             continue;
         };
         let (Some(listen), Some(port)) = (
@@ -2568,6 +2641,11 @@ pub(crate) mod tests {
             member(0x44, "desk"),
         ]);
         let poisoned = std::collections::BTreeSet::from([NodeName::parse("laptop").expect("name")]);
+        let name_to_key: HashMap<&NodeName, NodeId> = verified
+            .iter()
+            .filter(|(_, peer)| !poisoned.contains(&peer.name))
+            .map(|(key, peer)| (&peer.name, *key))
+            .collect();
         let router = NodeName::parse("router").expect("name");
         let sources = |src: &str| {
             let document: PolicyDocument = serde_json::from_str(&format!(
@@ -2578,7 +2656,14 @@ pub(crate) mod tests {
                 name: &router,
                 tags: &[],
             };
-            let (_, incoming) = local_routes(&document, &router, &ident, &verified, &poisoned);
+            let (_, incoming) = local_routes(
+                &document,
+                &router,
+                &ident,
+                &verified,
+                &name_to_key,
+                &poisoned,
+            );
             incoming.into_iter().flat_map(|route| route.src).count()
         };
         assert_eq!(sources("node:laptop"), 0);
@@ -2593,7 +2678,14 @@ pub(crate) mod tests {
             name: &router,
             tags: &[],
         };
-        let (_, incoming) = local_routes(&document, &router, &ident, &verified, &poisoned);
+        let (_, incoming) = local_routes(
+            &document,
+            &router,
+            &ident,
+            &verified,
+            &name_to_key,
+            &poisoned,
+        );
         assert!(!incoming[0].src.contains(&NodeId::from_bytes([0x44; 32])));
         assert_eq!(incoming[0].src.len(), 2);
     }
@@ -2644,5 +2736,318 @@ pub(crate) mod tests {
             );
         }
         assert_eq!(map.self_node.name, test_name());
+    }
+
+    #[test]
+    fn indexed_apply_to_map_matches_reference_evaluator() {
+        let (admission, admission_key) = key_pair();
+        let (network, _) = key_pair();
+        let now = 1_760_000_001;
+        let token = locked_token(&admission, &network, admission_key);
+        let self_key = NodeId::from_bytes([0x11; 32]);
+        let mut lock = NetworkLock::from_token(&token, self_key, test_name(), now)
+            .unwrap()
+            .unwrap();
+
+        let p_client = peer_lock(
+            &network,
+            &admission,
+            NodeId::from_bytes([0x25; 32]),
+            "client",
+            &["client"],
+            14,
+        );
+        let p_db = peer_lock(
+            &network,
+            &admission,
+            NodeId::from_bytes([0x21; 32]),
+            "db",
+            &["db", "svc-web"],
+            10,
+        );
+        let p_dup1 = peer_lock(
+            &network,
+            &admission,
+            NodeId::from_bytes([0x22; 32]),
+            "dup",
+            &["worker"],
+            11,
+        );
+        let p_dup2 = peer_lock(
+            &network,
+            &admission,
+            NodeId::from_bytes([0x23; 32]),
+            "dup",
+            &["other"],
+            12,
+        );
+        let p_router = peer_lock(
+            &network,
+            &admission,
+            NodeId::from_bytes([0x24; 32]),
+            "gw",
+            &["router"],
+            13,
+        );
+
+        let doc_json = br#"{
+            "rules": [
+                {"src": ["tag:agent"], "dst": ["tag:svc-web"], "ports": ["tcp:443"]},
+                {"src": ["node:api"], "dst": ["node:db", "node:dup"], "ports": ["tcp:5432"]},
+                {"src": ["tag:client"], "dst": ["tag:agent"], "ports": ["tcp:8080"]},
+                {"src": ["tag:worker"], "dst": ["*"], "ports": ["udp:53"]}
+            ],
+            "tests": [],
+            "endpoints": [
+                {"name": "pub-db", "gateway": "node:api", "listen": "tcp:8443", "target": "node:db", "port": "tcp:5432", "allow_cidrs": ["10.0.0.0/8"], "expires_at": null},
+                {"name": "pub-dup", "gateway": "node:api", "listen": "tcp:8444", "target": "node:dup", "port": "tcp:80", "allow_cidrs": ["10.0.0.0/8"], "expires_at": null},
+                {"name": "pub-in", "gateway": "node:gw", "listen": "tcp:8445", "target": "node:api", "port": "tcp:9090", "allow_cidrs": ["10.0.0.0/8"], "expires_at": null}
+            ],
+            "routes": [
+                {"name": "egress", "via": ["node:gw", "node:dup"], "targets": ["10.20.0.0/16"], "ports": ["tcp:443"], "src": ["tag:agent"]},
+                {"name": "served-tag", "via": ["node:api", "node:gw"], "targets": ["10.30.0.0/16"], "ports": ["tcp:80"], "src": ["tag:worker", "node:db", "node:dup"]}
+            ]
+        }"#;
+        let policy = signed_policy(&network, 1, doc_json.to_vec());
+        let mut map = test_map(
+            policy,
+            vec![
+                peer_entry(0x25, "client", &[], Some(p_client)),
+                peer_entry(0x21, "db", &[], Some(p_db)),
+                peer_entry(0x22, "dup", &[], Some(p_dup1)),
+                peer_entry(0x23, "dup", &[], Some(p_dup2)),
+                peer_entry(0x24, "gw", &[], Some(p_router)),
+            ],
+        );
+        map.names = Some(vec![
+            latchet_proto::names::NameEntry {
+                name: "ext.example.com".to_owned(),
+                targets: vec![
+                    latchet_proto::names::NameTarget::Node { key: self_key },
+                    latchet_proto::names::NameTarget::Node {
+                        key: NodeId::from_bytes([0x21; 32]),
+                    },
+                    latchet_proto::names::NameTarget::Node {
+                        key: NodeId::from_bytes([0x25; 32]),
+                    },
+                ],
+            },
+            latchet_proto::names::NameEntry {
+                name: "inside.latchet.internal".to_owned(),
+                targets: vec![latchet_proto::names::NameTarget::Node {
+                    key: NodeId::from_bytes([0x21; 32]),
+                }],
+            },
+        ]);
+
+        lock.apply_to_map(&mut map, now).expect("apply_to_map");
+
+        // db: allow_out tcp:443 + tcp:5432 (and implicit ingress tcp:5432).
+        let db = map
+            .peers
+            .iter()
+            .find(|p| p.key == NodeId::from_bytes([0x21; 32]))
+            .expect("db kept");
+        assert_eq!(
+            db.allow_out,
+            AllowList::canonicalise(vec![PortSpec::tcp(443), PortSpec::tcp(5432)])
+        );
+        assert!(db.allow_in.is_empty());
+
+        // dup1 (worker): poisoned name blocks node:dup, wildcard inbound udp:53 still works.
+        let dup1 = map
+            .peers
+            .iter()
+            .find(|p| p.key == NodeId::from_bytes([0x22; 32]))
+            .expect("dup1 kept");
+        assert!(dup1.allow_out.is_empty());
+        assert_eq!(
+            dup1.allow_in,
+            AllowList::canonicalise(vec![PortSpec::udp(53)])
+        );
+
+        // dup2 (other): poisoned name blocks node:dup and no tag rule matches, so dropped.
+        assert!(map
+            .peers
+            .iter()
+            .all(|p| p.key != NodeId::from_bytes([0x23; 32])));
+
+        // gw: implicit ingress pub-in grants allow_in tcp:9090.
+        let gw = map
+            .peers
+            .iter()
+            .find(|p| p.key == NodeId::from_bytes([0x24; 32]))
+            .expect("gw kept");
+        assert!(gw.allow_out.is_empty());
+        assert_eq!(
+            gw.allow_in,
+            AllowList::canonicalise(vec![PortSpec::tcp(9090)])
+        );
+
+        // Ingress served by self: pub-db kept, pub-dup skipped because dup is poisoned.
+        assert_eq!(map.endpoints.len(), 1);
+        assert_eq!(map.endpoints[0].name, "pub-db");
+        assert_eq!(map.endpoints[0].target, NodeId::from_bytes([0x21; 32]));
+
+        // Routes: egress uses gw (poisoned standby dup omitted); served-tag matches db + dup1.
+        let routes_out = map.self_node.routes_out.as_ref().expect("routes_out");
+        assert_eq!(routes_out.len(), 1);
+        assert_eq!(routes_out[0].via, NodeId::from_bytes([0x24; 32]));
+        assert!(routes_out[0].standby.is_empty());
+
+        let routes_in = map.self_node.routes_in.as_ref().expect("routes_in");
+        assert_eq!(routes_in.len(), 1);
+        assert_eq!(routes_in[0].name, "served-tag");
+        assert_eq!(
+            routes_in[0].src,
+            vec![
+                NodeId::from_bytes([0x21; 32]),
+                NodeId::from_bytes([0x22; 32])
+            ]
+        );
+
+        // Names: ext.example.com keeps self + db (not inbound-only client); web.latchet.internal has db.
+        let names = map.names.as_ref().expect("names");
+        assert_eq!(names.len(), 2);
+        assert_eq!(names[0].name, "ext.example.com");
+        assert_eq!(
+            names[0].targets,
+            vec![
+                latchet_proto::names::NameTarget::Node { key: self_key },
+                latchet_proto::names::NameTarget::Node {
+                    key: NodeId::from_bytes([0x21; 32])
+                },
+            ]
+        );
+        assert_eq!(names[1].name, "web.latchet.internal");
+        assert_eq!(
+            names[1].targets,
+            vec![latchet_proto::names::NameTarget::Node {
+                key: NodeId::from_bytes([0x21; 32])
+            }]
+        );
+    }
+
+    #[test]
+    fn verified_cache_avoids_reverification_above_4096_peers_and_prunes_on_overflow() {
+        let (admission, admission_key) = key_pair();
+        let (network, _) = key_pair();
+        let now = 1_760_000_001;
+        let token = locked_token(&admission, &network, admission_key);
+        let self_key = NodeId::from_bytes([0x11; 32]);
+        let mut lock = NetworkLock::from_token(&token, self_key, test_name(), now)
+            .unwrap()
+            .unwrap();
+
+        let peer_count = 5_000usize;
+        let grant = Grant {
+            id: [0x55; GRANT_ID_LEN],
+            tags: vec![Tag::parse("worker").unwrap()],
+            ephemeral: false,
+            admit_until: None,
+            max_members: peer_count as u16,
+            grant_pub: admission_key,
+            policy_version: 1,
+            name: None,
+        };
+        let grant_sig = sign_with(&network, &grant.sign_bytes());
+        let encoded_grant = grant.encode_signed(&grant_sig);
+        let net_id = latchet_proto::identity::NetworkId::parse("u7Ql2mYb9Xe4Tz1pRc3aBw").unwrap();
+
+        let mut peers = Vec::with_capacity(peer_count);
+        for i in 0..peer_count {
+            let mut raw = [0u8; 32];
+            raw[0] = (i >> 8) as u8;
+            raw[1] = i as u8;
+            raw[2] = 0x77;
+            let key = NodeId::from_bytes(raw);
+            let name = NodeName::parse(&format!("n-{i:05}")).unwrap();
+            let member = MemberDeclaration {
+                node_key: key,
+                grant_id: grant.id,
+                name: name.clone(),
+                issued_at: now - 1,
+                member_until: None,
+            };
+            let member_sig = sign_with(&admission, &member.sign_bytes());
+            let proof = latchet_proto::netmap::PeerLock::new(
+                &encoded_grant,
+                &member.encode_signed(&member_sig),
+            );
+            let mut entry = peer_entry(0x22, "placeholder", &[], Some(proof));
+            entry.key = key;
+            entry.name = name;
+            entry.ip6 = latchet_proto::names::node_ip6(&net_id, &key);
+            peers.push(entry);
+        }
+
+        let policy = signed_policy(&network, 1, policy_json("agent", "worker", 443));
+        let template = test_map(policy, peers);
+
+        // First apply populates the cache for all 5,000 peers (> 4,096).
+        let mut first = template.clone();
+        lock.apply_to_map(&mut first, now).expect("first apply");
+        assert_eq!(first.peers.len(), peer_count);
+        assert_eq!(lock.peer_sig_verifications, peer_count);
+        assert_eq!(lock.verified_cache.len(), peer_count);
+
+        // Second identical apply must hit the cache for every peer (0 Ed25519 verifications).
+        let mut second = template.clone();
+        lock.apply_to_map(&mut second, now).expect("second apply");
+        assert_eq!(second.peers.len(), peer_count);
+        assert_eq!(
+            lock.peer_sig_verifications, peer_count,
+            "second identical map update above 4,096 peers must trigger zero Ed25519 peer verifications"
+        );
+
+        // Fill cache with stale digests up to VERIFIED_CACHE_LIMIT and add one
+        // new peer to trigger overflow pruning: active peers must stay cached.
+        let mut stale_idx = 0u64;
+        while lock.verified_cache.len() < VERIFIED_CACHE_LIMIT {
+            let mut digest = [0u8; 32];
+            digest[..8].copy_from_slice(&stale_idx.to_le_bytes());
+            digest[31] = 0xfe;
+            lock.verified_cache.insert(digest);
+            stale_idx += 1;
+        }
+        let extra_key = NodeId::from_bytes([0xee; 32]);
+        let extra_proof = peer_lock(
+            &network,
+            &admission,
+            extra_key,
+            "z-extra",
+            &["worker"],
+            0x66,
+        );
+        let mut with_extra = template.clone();
+        with_extra
+            .peers
+            .push(peer_entry(0xee, "z-extra", &[], Some(extra_proof)));
+        lock.apply_to_map(&mut with_extra, now)
+            .expect("overflow apply");
+        assert_eq!(with_extra.peers.len(), peer_count + 1);
+        assert!(lock.verified_cache.len() <= VERIFIED_CACHE_LIMIT);
+        assert_eq!(lock.peer_sig_verifications, peer_count + 1);
+
+        // A follow-up apply of the same 5,001-peer map must still trigger 0 verifications.
+        let mut after_prune = template;
+        let extra_proof_again = peer_lock(
+            &network,
+            &admission,
+            extra_key,
+            "z-extra",
+            &["worker"],
+            0x66,
+        );
+        after_prune
+            .peers
+            .push(peer_entry(0xee, "z-extra", &[], Some(extra_proof_again)));
+        lock.apply_to_map(&mut after_prune, now)
+            .expect("after prune apply");
+        assert_eq!(
+            lock.peer_sig_verifications,
+            peer_count + 1,
+            "active peers must remain cached after overflow pruning"
+        );
     }
 }

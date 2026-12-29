@@ -17,7 +17,9 @@ import (
 	"latchet.dev/latchet/internal/wire"
 )
 
-const verifiedCacheLimit = 4096
+// verifiedCacheLimit is sized above wire.MaxNetmapPeers (10,000) so
+// steady-state updates in a maximum-size locked network stay warm.
+const verifiedCacheLimit = 16384
 
 // VerifiedPeer holds the cryptographically verified identity of one peer from
 // the last verified map.
@@ -30,23 +32,24 @@ type VerifiedPeer struct {
 
 // NetworkLock holds the pinned network lock state of a locked node.
 type NetworkLock struct {
-	nodeKey          wire.NodeID
-	networkKey       wire.NodeID
-	proof            wire.PeerLock
-	name             string
-	ownTags          []string
-	ownNotAfter      *uint64
-	policyNotAfter   *uint64
-	policyVersion    uint64
-	policySHA256     string
-	revokedGrants    []wire.GrantID
-	revokedNodes     []wire.NodeID
-	revokedBefore    uint64
-	stateDir         *statedir.Dir
-	stateNeedsCommit bool
-	verified         map[wire.NodeID]VerifiedPeer
-	poisoned         map[string]bool
-	verifiedCache    map[[32]byte]struct{}
+	nodeKey              wire.NodeID
+	networkKey           wire.NodeID
+	proof                wire.PeerLock
+	name                 string
+	ownTags              []string
+	ownNotAfter          *uint64
+	policyNotAfter       *uint64
+	policyVersion        uint64
+	policySHA256         string
+	revokedGrants        []wire.GrantID
+	revokedNodes         []wire.NodeID
+	revokedBefore        uint64
+	stateDir             *statedir.Dir
+	stateNeedsCommit     bool
+	verified             map[wire.NodeID]VerifiedPeer
+	poisoned             map[string]bool
+	verifiedCache        map[[32]byte]struct{}
+	peerSigVerifications uint64
 }
 
 // FromToken verifies a join token's lock material, signs the node's member
@@ -276,15 +279,17 @@ func (l *NetworkLock) ApplyToMap(m *wire.Netmap, now uint64) *wire.Error {
 
 	poisoned := l.poisonedNames(verified)
 
-	allowOut := wire.LocalAllowOutWith(doc, selfIdent, peerIdents, poisoned)
-	allowIn := make(map[wire.NodeID]wire.AllowList, len(peerIdents))
-	selfPeer := []wire.PeerIdent{{Key: selfKey, Ident: selfIdent}}
-	for _, pi := range peerIdents {
-		table := wire.LocalAllowOutWith(doc, pi.Ident, selfPeer, poisoned)
-		if list, ok := table[selfKey]; ok {
-			allowIn[pi.Key] = list
+	// Transient per-map name indexes built from the verified peer set.
+	nameToKey := make(map[string]wire.NodeID, len(verified))
+	verifiedNames := make(map[string]struct{}, len(verified))
+	for k, vp := range verified {
+		verifiedNames[vp.Name] = struct{}{}
+		if !poisoned[vp.Name] {
+			nameToKey[vp.Name] = k
 		}
 	}
+
+	allowOut, allowIn := wire.LocalAllowTablesWith(doc, selfIdent, peerIdents, poisoned)
 
 	// Implicit ingress permission: gateway -> target on target port.
 	for _, ep := range doc.Endpoints {
@@ -298,11 +303,11 @@ func (l *NetworkLock) ApplyToMap(m *wire.Netmap, now uint64) *wire.Error {
 		if !ok {
 			continue
 		}
-		gatewayKey, ok := resolveEndpointNode(ep.Gateway.Value, selfName, selfKey, verified, poisoned)
+		gatewayKey, ok := resolveEndpointNode(ep.Gateway.Value, selfName, selfKey, nameToKey)
 		if !ok {
 			continue
 		}
-		targetKey, ok := resolveEndpointNode(ep.Target.Value, selfName, selfKey, verified, poisoned)
+		targetKey, ok := resolveEndpointNode(ep.Target.Value, selfName, selfKey, nameToKey)
 		if !ok || gatewayKey == targetKey {
 			continue
 		}
@@ -315,8 +320,8 @@ func (l *NetworkLock) ApplyToMap(m *wire.Netmap, now uint64) *wire.Error {
 		}
 	}
 
-	routesOut, routesIn := localRoutes(doc, selfName, selfIdent, peerKeys, verified, poisoned)
-	endpoints := localIngress(doc, selfName, now, verified, poisoned)
+	routesOut, routesIn := localRoutes(doc, selfName, selfIdent, peerKeys, verified, nameToKey, poisoned)
+	endpoints := localIngress(doc, selfName, now, nameToKey)
 
 	routeRelated := make(map[wire.NodeID]bool)
 	for i := range routesOut {
@@ -367,6 +372,32 @@ func (l *NetworkLock) ApplyToMap(m *wire.Netmap, now uint64) *wire.Error {
 	if len(services) > wire.MaxNames {
 		return unusableMap()
 	}
+	needOutboundByTag := len(services) > 0
+	needOutboundPeers := len(m.Names) > 0
+	var outboundByTag map[string][]wire.NodeID
+	var outboundPeers map[wire.NodeID]struct{}
+	if needOutboundByTag {
+		outboundByTag = make(map[string][]wire.NodeID)
+	}
+	if needOutboundPeers {
+		outboundPeers = make(map[wire.NodeID]struct{}, len(m.Peers))
+	}
+	if needOutboundByTag || needOutboundPeers {
+		for i := range m.Peers {
+			p := &m.Peers[i]
+			if len(p.AllowOut) == 0 {
+				continue
+			}
+			if needOutboundPeers {
+				outboundPeers[p.Key] = struct{}{}
+			}
+			if needOutboundByTag {
+				for _, tag := range p.Tags {
+					outboundByTag[tag] = append(outboundByTag[tag], p.Key)
+				}
+			}
+		}
+	}
 	for _, svc := range services {
 		if _, ok := wire.ParseCustomName(svc.Name); !ok {
 			return unusableMap()
@@ -375,18 +406,10 @@ func (l *NetworkLock) ApplyToMap(m *wire.Netmap, now uint64) *wire.Error {
 		if selfName == label {
 			return unusableMap()
 		}
-		for _, vp := range verified {
-			if vp.Name == label {
-				return unusableMap()
-			}
+		if _, exists := verifiedNames[label]; exists {
+			return unusableMap()
 		}
-		var keys []wire.NodeID
-		for i := range m.Peers {
-			p := &m.Peers[i]
-			if slices.Contains(p.Tags, svc.Tag) && len(p.AllowOut) > 0 {
-				keys = append(keys, p.Key)
-			}
-		}
+		keys := slices.Clone(outboundByTag[svc.Tag])
 		if slices.Contains(m.SelfTags, svc.Tag) {
 			keys = append(keys, m.Self)
 		}
@@ -408,11 +431,8 @@ func (l *NetworkLock) ApplyToMap(m *wire.Netmap, now uint64) *wire.Error {
 				targets = append(targets, t)
 				continue
 			}
-			for i := range m.Peers {
-				if m.Peers[i].Key == t && len(m.Peers[i].AllowOut) > 0 {
-					targets = append(targets, t)
-					break
-				}
+			if _, ok := outboundPeers[t]; ok {
+				targets = append(targets, t)
 			}
 		}
 		if len(targets) > 0 {
@@ -528,6 +548,12 @@ func (l *NetworkLock) verifyMap(m *wire.Netmap, now uint64) (*wire.PolicyDocumen
 		MaxMembers: ownGrant.MaxMembers,
 	}}
 	verified := make(map[wire.NodeID]VerifiedPeer, len(m.Peers))
+	trackActive := len(l.verifiedCache)+len(m.Peers) > verifiedCacheLimit
+	var activeProofs [][32]byte
+	if trackActive {
+		activeProofs = make([][32]byte, 0, len(m.Peers))
+	}
+	var overflowProofs map[[32]byte]struct{}
 	for i := range m.Peers {
 		peer := &m.Peers[i]
 		if peer.Lock == nil {
@@ -538,14 +564,28 @@ func (l *NetworkLock) verifyMap(m *wire.Netmap, now uint64) (*wire.PolicyDocumen
 			continue
 		}
 		pd := proofDigest(peer.Lock.Grant, peer.Lock.Member)
-		if _, cached := l.verifiedCache[pd]; !cached {
+		_, cached := l.verifiedCache[pd]
+		if !cached && overflowProofs != nil {
+			_, cached = overflowProofs[pd]
+		}
+		if !cached {
+			l.peerSigVerifications++
 			if !wire.VerifyGrant(grant, grantSig, l.networkKey) || !wire.VerifyMember(member, memberSig, grant) {
 				continue
 			}
-			if len(l.verifiedCache) >= verifiedCacheLimit {
-				clear(l.verifiedCache)
+			if len(l.verifiedCache) < verifiedCacheLimit {
+				l.verifiedCache[pd] = struct{}{}
+			} else {
+				if overflowProofs == nil {
+					overflowProofs = make(map[[32]byte]struct{})
+				}
+				if len(overflowProofs) < verifiedCacheLimit {
+					overflowProofs[pd] = struct{}{}
+				}
 			}
-			l.verifiedCache[pd] = struct{}{}
+		}
+		if trackActive {
+			activeProofs = append(activeProofs, pd)
 		}
 		data, ok := wire.CheckChainClaims(wire.ChainCheck{
 			Grant:           grant,
@@ -571,6 +611,27 @@ func (l *NetworkLock) verifyMap(m *wire.Netmap, now uint64) (*wire.PolicyDocumen
 			Name:     data.Name,
 			NotAfter: data.MemberUntil,
 			GrantID:  data.GrantID,
+		}
+	}
+
+	if len(overflowProofs) > 0 {
+		// Prune stale digests to the active map's verified proofs before
+		// admitting overflow entries so active peers stay cached without
+		// clearing the whole table mid-pass.
+		activeSet := make(map[[32]byte]struct{}, len(activeProofs))
+		for _, pd := range activeProofs {
+			activeSet[pd] = struct{}{}
+		}
+		for pd := range l.verifiedCache {
+			if _, ok := activeSet[pd]; !ok {
+				delete(l.verifiedCache, pd)
+			}
+		}
+		for pd := range overflowProofs {
+			if len(l.verifiedCache) >= verifiedCacheLimit {
+				break
+			}
+			l.verifiedCache[pd] = struct{}{}
 		}
 	}
 
@@ -668,16 +729,23 @@ func loadProof(saved *statedir.LockState) (wire.LockGrant, wire.LockMember, *wir
 	return grant, member, nil
 }
 
+type taggedPeer struct {
+	key  wire.NodeID
+	name string
+}
+
 func localRoutes(
 	doc *wire.PolicyDocument,
 	selfName string,
 	selfIdent wire.NodeIdent,
 	peerKeys []wire.NodeID,
 	verified map[wire.NodeID]VerifiedPeer,
+	nameToKey map[string]wire.NodeID,
 	poisoned map[string]bool,
 ) ([]wire.RouteOut, []wire.RouteIn) {
 	var out []wire.RouteOut
 	var incoming []wire.RouteIn
+	var tagToPeers map[string][]taggedPeer
 	for _, route := range doc.Routes {
 		routerNames := make([]string, 0, len(route.Via))
 		for _, sel := range route.Via {
@@ -700,7 +768,7 @@ func localRoutes(
 		if wire.MatchesAny(route.Src, selfIdent, poisoned) && !serves {
 			var routers []wire.NodeID
 			for _, name := range routerNames {
-				if key, ok := verifiedKeyByName(verified, name, poisoned); ok {
+				if key, ok := nameToKey[name]; ok {
 					routers = append(routers, key)
 				}
 			}
@@ -719,12 +787,50 @@ func localRoutes(
 			}
 		}
 		if serves {
-			var sources []wire.NodeID
-			for _, key := range peerKeys {
-				vp := verified[key]
-				if !slices.Contains(routerNames, vp.Name) && wire.MatchesAny(route.Src, wire.NodeIdent{Name: vp.Name, Tags: vp.Tags}, poisoned) {
-					sources = append(sources, key)
+			hasAny := false
+			for _, sel := range route.Src {
+				if sel.Kind == wire.SelectorAny {
+					hasAny = true
+					break
 				}
+			}
+			var sources []wire.NodeID
+			if hasAny {
+				// peerKeys is already sorted and unique.
+				for _, key := range peerKeys {
+					vp := verified[key]
+					if !slices.Contains(routerNames, vp.Name) {
+						sources = append(sources, key)
+					}
+				}
+			} else {
+				for _, sel := range route.Src {
+					switch sel.Kind {
+					case wire.SelectorTag:
+						if tagToPeers == nil {
+							tagToPeers = make(map[string][]taggedPeer)
+							for _, key := range peerKeys {
+								vp := verified[key]
+								for _, tag := range vp.Tags {
+									tagToPeers[tag] = append(tagToPeers[tag], taggedPeer{key: key, name: vp.Name})
+								}
+							}
+						}
+						for _, tp := range tagToPeers[sel.Value] {
+							if !slices.Contains(routerNames, tp.name) {
+								sources = append(sources, tp.key)
+							}
+						}
+					case wire.SelectorNode:
+						if !slices.Contains(routerNames, sel.Value) {
+							if key, ok := nameToKey[sel.Value]; ok {
+								sources = append(sources, key)
+							}
+						}
+					}
+				}
+				slices.SortFunc(sources, wire.NodeID.Compare)
+				sources = slices.Compact(sources)
 			}
 			if len(sources) > 0 {
 				incoming = append(incoming, wire.RouteIn{
@@ -745,8 +851,7 @@ func localIngress(
 	doc *wire.PolicyDocument,
 	selfName string,
 	now uint64,
-	verified map[wire.NodeID]VerifiedPeer,
-	poisoned map[string]bool,
+	nameToKey map[string]wire.NodeID,
 ) []wire.Ingress {
 	var out []wire.Ingress
 	for _, ep := range doc.Endpoints {
@@ -759,7 +864,7 @@ func localIngress(
 		if ep.Target.Kind != wire.SelectorNode {
 			continue
 		}
-		targetKey, ok := verifiedKeyByName(verified, ep.Target.Value, poisoned)
+		targetKey, ok := nameToKey[ep.Target.Value]
 		if !ok {
 			continue
 		}
@@ -789,23 +894,12 @@ func localIngress(
 	return out
 }
 
-func resolveEndpointNode(name, selfName string, selfKey wire.NodeID, verified map[wire.NodeID]VerifiedPeer, poisoned map[string]bool) (wire.NodeID, bool) {
+func resolveEndpointNode(name, selfName string, selfKey wire.NodeID, nameToKey map[string]wire.NodeID) (wire.NodeID, bool) {
 	if name == selfName {
 		return selfKey, true
 	}
-	return verifiedKeyByName(verified, name, poisoned)
-}
-
-func verifiedKeyByName(verified map[wire.NodeID]VerifiedPeer, name string, poisoned map[string]bool) (wire.NodeID, bool) {
-	if poisoned[name] {
-		return wire.NodeID{}, false
-	}
-	for k, vp := range verified {
-		if vp.Name == name {
-			return k, true
-		}
-	}
-	return wire.NodeID{}, false
+	key, ok := nameToKey[name]
+	return key, ok
 }
 
 func appendPort(table map[wire.NodeID]wire.AllowList, key wire.NodeID, spec wire.PortSpec) {
