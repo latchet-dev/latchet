@@ -1,4 +1,4 @@
-<!-- source-sha256: a1d2751eae243302d74f822f5ab290e6f6912ec548460b623450333fea346966 -->
+<!-- source-sha256: 4c934b98755e45ec6e1c9c6577b564c9efd790a18a94b065d6c5eb0e911dfc2a -->
 # 更新记录
 
 每个版本对使用者有什么变化，新版本在前。升级可能改变哪些接口，见[哪些接口是稳定的](stability.md)。
@@ -25,7 +25,7 @@
 - Kotlin 和 C ABI 可以 ping 其他节点；Rust 和 Kotlin 可以列出每个节点发布的端口。
 - Packet 模式：支持节点之间的 IPv6，可以选择出口节点，一个接口可以承载多个网络。
 - `latchet exit-node list` 列出可用的出口节点，`latchet set exit-node <名字>` 固定使用其中一个。它离线时，互联网流量会被拦住，不会直接出去。
-- Windows 设备也可以使用出口节点。开着时，发往互联网的 IPv6 流量会被拦住。
+- Windows 设备也可以使用出口节点。开着时，发往互联网的 IPv6 流量会被拦住，macOS 现在也一样。
 - `latchet nc <节点> <端口>` 把标准输入输出接到某个节点的端口，例如用作 SSH 的 `ProxyCommand`。
 - 运行 `latchet down` 之后，`latchet up` 会重新启动已安装的服务。
 - 用 Homebrew 或 WinGet 安装的，运行 `latchet update` 会给出对应包管理器的命令。

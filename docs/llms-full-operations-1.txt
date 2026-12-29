@@ -1594,7 +1594,7 @@ What changed for users, newest release first. [What is stable](stability.md) say
   `latchet set exit-node <name>` keeps to one of them. While that one is offline,
   internet traffic is blocked instead of leaving directly.
 - Windows devices can use an exit node too. IPv6 traffic to the internet is
-  blocked while it is on.
+  blocked while it is on, now also on macOS.
 - `latchet nc <node> <port>` connects standard input and output to a port of a
   node, for example as the `ProxyCommand` of SSH.
 - `latchet up` starts the installed service again after `latchet down`.

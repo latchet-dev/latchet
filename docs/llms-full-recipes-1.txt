@@ -1913,6 +1913,10 @@ rejected immediately and do not leak outside. If IPv6 cannot be taken into the
 tunnel and public IPv6 traffic still leaves through another interface,
 `latchet status` reports `partial` and names it.
 
+The exit node cannot be turned on in a network that has IPv6 only, because the
+daemon needs an IPv4 default route to start with. `latchet status` then says so,
+and traffic goes out directly.
+
 ## Windows
 
 The command is the same (run from an Administrator PowerShell with TUN mode on).
