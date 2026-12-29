@@ -571,3 +571,7 @@ jobs:
             cat "$RUNNER_TEMP/sdk-size-report.md" >> "$GITHUB_STEP_SUMMARY"
           fi
           exit "$RC"
+      - name: Check CLI size budget (Linux x86_64)
+        run: |
+          RELEASE_NATIVE=1 scripts/build-release.sh --build-linux x86_64-unknown-linux-gnu -p latchet-cli --locked
+          python3 scripts/check-size-budgets.py --binary x86_64-unknown-linux-gnu=target/x86_64-unknown-linux-gnu/release/latchet
