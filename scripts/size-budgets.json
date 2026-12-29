@@ -90,13 +90,13 @@
   },
   "release_artifacts": {
     "cli_binary_bytes": {
-      "x86_64-unknown-linux-gnu": 8660000,
-      "aarch64-unknown-linux-gnu": 6800000,
+      "x86_64-unknown-linux-gnu": 9700000,
+      "aarch64-unknown-linux-gnu": 7020000,
       "riscv64gc-unknown-linux-gnu": 6650000,
-      "x86_64-unknown-linux-musl": 8390000,
-      "aarch64-unknown-linux-musl": 6610000,
+      "x86_64-unknown-linux-musl": 8930000,
+      "aarch64-unknown-linux-musl": 6790000,
       "x86_64-pc-windows-msvc": 7850000,
-      "aarch64-pc-windows-msvc": 7450000
+      "aarch64-pc-windows-msvc": 7630000
     },
     "installer_archive_bytes": {
       "latchet-linux-amd64.tar.gz": 4250000,

@@ -1297,10 +1297,14 @@ connected, it prints the network it joined. If the daemon is waiting for
 `--join-file`, write the join key to that file. To sign in with a browser,
 stop the daemon with `latchet down` first. Run `latchet login` in the same
 state directory.
-When `--state-dir` and `LATCHET_STATE_DIR` are omitted and a system or per-user
-installation already exists on the machine, `latchet up` exits non-zero and
-points to that service instead of starting a second daemon; pass `--state-dir`
-explicitly if you want another daemon.
+When `--state-dir` and `LATCHET_STATE_DIR` are omitted and a registered system
+or per-user service is installed and stopped, bare `latchet up` starts that
+service and waits for the node to start (noting if the service is disabled at
+boot). If the installed service is already running, not logged in, or passed
+foreground-only flags (such as `--ephemeral`, `--config`, `--expose`,
+`--forward`, or `--join`), `latchet up` exits non-zero instead of starting a
+second daemon; pass `--state-dir` explicitly if you want a separate foreground
+daemon.
 
 From another terminal, use the same state directory to inspect or stop a CLI
 daemon (embedded SDK nodes run inside their host application without a
@@ -1671,6 +1675,30 @@ replicas in total. UDP keeps the same replica while it remains eligible.
 Check `replicas` in `latchet status --json` for the last successful choice.
 A node name takes precedence over a service name. Only an administrator
 can bind a name on a self-hosted server.
+
+### Direct TCP stream (`nc`)
+
+`latchet nc <host> <port>` pipes `stdin` and `stdout` directly to a peer's
+published TCP port over the running daemon without opening a local listening
+port, saving a forward, or enabling TUN mode. Errors always go to `stderr` so
+`stdout` carries only remote peer bytes. A `--user` service needs no root; with
+a system service, the control socket belongs to root (`0600`), so use
+`sudo latchet nc`.
+
+```sh
+# With a --user service
+ssh -o ProxyCommand='latchet nc %h %p' api
+
+# With a system service
+ssh -o ProxyCommand='sudo latchet nc %h %p' api
+```
+
+Or in `~/.ssh/config` (use `sudo latchet nc %h %p` with a system service):
+
+```text
+Host api
+    ProxyCommand latchet nc %h %p
+```
 
 ### Saved ports and forwards
 
@@ -2043,9 +2071,11 @@ latchet policy explain <src> <dst> tcp:<port>          # human summary of verdic
 latchet policy explain self db tcp:5432 --json         # structured ExplainView JSON
 latchet policy draft-check latchet-policy.json --json  # validate draft, run self tests, and diff locally
 cat latchet-policy.json | latchet policy draft-check - --json
+latchet policy draft-check --offline latchet-policy.json --json                   # validate syntax and schema without a daemon
+latchet policy draft-check --offline --nodes nodes.json latchet-policy.json --json # also run self tests against fixture nodes
 ```
 
-Both commands are strictly read-only and advisory: they evaluate only what this node can observe from its local network map (peers and routes visible to this node). `latchet policy draft-check` exits 0 when `valid` is `true` and 1 when `valid` is `false`. It prints `widening: yes` only when it observes added local access, or a declared route or public ingress that affects this node and is not already in force. A declared route or public ingress that does not affect this node, or is already in force, prints `widening: unknown`. For an authoritative network-wide check, submit a proposal on the hosted service or run `latchet-server --data <dir> admin policy explain` on a self-hosted control host.
+Both commands are strictly read-only and advisory: they evaluate only what this node can observe from its local network map (peers and routes visible to this node). `latchet policy draft-check` exits 0 when `valid` is `true` and 1 when `valid` is `false`. Pass `--offline` to validate raw policy bytes without a running daemon; offline mode runs `latchet-policy` validation (including duplicate JSON keys, expired endpoints, and route self-routing, assuming the default endpoint listen port range `1024..=65535`), skips live netmap diffing, and reports `widening: unknown`. Add `--nodes <file>` (a JSON array of `{"name": "...", "tags": [...]}` objects) to also check `node:` selector existence, gateway `gateway` tags, compiled per-pair limits, and embedded self tests against the fixture nodes (without `--nodes`, those node-dependent checks are skipped; `shared:` destinations are treated as inactive shares since fixtures cannot describe shares). When connected to a daemon, it prints `widening: yes` only when it observes added local access, or a declared route or public ingress that affects this node and is not already in force. A declared route or public ingress that does not affect this node, or is already in force, prints `widening: unknown`. For an authoritative network-wide check, submit a proposal on the hosted service or run `latchet-server --data <dir> admin policy explain` on a self-hosted control host.
 
 ## Update
 

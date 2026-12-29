@@ -24,12 +24,12 @@ pub enum DaemonProbe {
 #[cfg(unix)]
 mod unix;
 #[cfg(unix)]
-pub use unix::{connect, path_over_limit, probe, Listener, Stream};
+pub use unix::{connect, path_over_limit, probe, Listener, ReadHalf, Stream, WriteHalf};
 
 #[cfg(windows)]
 mod windows;
 #[cfg(windows)]
-pub use windows::{connect, probe, Listener, Stream};
+pub use windows::{connect, probe, Listener, ReadHalf, Stream, WriteHalf};
 
 /// Named pipes have no path limit that a state directory can hit.
 #[cfg(windows)]

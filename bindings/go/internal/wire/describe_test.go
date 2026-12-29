@@ -263,8 +263,8 @@ func describePeer(p *Peer) Object {
 	if p.Router {
 		out["offers"] = []any{"router"}
 	}
-	if p.grant != "" {
-		out["lock"] = Object{"grant": p.grant, "member": p.member}
+	if p.Lock != nil {
+		out["lock"] = Object{"grant": p.Lock.Grant, "member": p.Lock.Member}
 	}
 	return out
 }
@@ -287,7 +287,7 @@ func describeNetmap(m *Netmap) Object {
 				return Object{"name": r.Name, "via": r.Via.String(), "targets": texts(r.Targets),
 					"ports": texts(r.Ports), "standby": texts(r.Standby)}
 			}),
-			"routes_in": objects(m.routesIn, func(r *RouteIn) Object {
+			"routes_in": objects(m.RoutesIn, func(r *RouteIn) Object {
 				return Object{"name": r.Name, "src": texts(r.Sources), "targets": texts(r.Targets),
 					"ports": texts(r.Ports)}
 			}),
@@ -316,8 +316,8 @@ func describeNetmap(m *Netmap) Object {
 				"predicted_ms": int64(o.predicted), "share": int64(o.share)}
 		}),
 	}
-	if m.lockPolicy != nil {
-		out["lock_policy"] = *m.lockPolicy
+	if m.LockPolicy != nil {
+		out["lock_policy"] = *m.LockPolicy
 	}
 	if n := m.KeyNext; n != nil {
 		out["server_key_next"] = Object{"key": n.Key.String(), "at": int64(n.At), "sig": hex.EncodeToString(n.signature[:])}

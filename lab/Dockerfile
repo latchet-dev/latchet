@@ -6,7 +6,7 @@ FROM ${REGISTRY_PREFIX}debian:trixie-slim
 RUN apt-get update && apt-get install -y --no-install-recommends \
         iproute2 iptables nftables iputils-ping traceroute \
         curl openssl socat netcat-openbsd tcpdump dnsutils \
-        python3 jq ca-certificates procps openssh-client git \
+        python3 jq ca-certificates procps openssh-client openssh-server git \
         systemd systemd-resolved dbus passwd sudo zopfli \
     && rm -rf /var/lib/apt/lists/*
 

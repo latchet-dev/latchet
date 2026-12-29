@@ -571,6 +571,19 @@ pub enum Command {
         #[arg(short = 'c', long, default_value_t = 1, value_name = "N")]
         count: u32,
     },
+    /// Pipe stdin and stdout to a peer TCP port through the running daemon.
+    ///
+    /// Works without TUN mode, persistent forwards, or local proxy ports, and
+    /// can be used directly as an OpenSSH ProxyCommand:
+    /// `ssh -o ProxyCommand="latchet nc %h %p" <peer>`.
+    Nc {
+        /// Peer node name, custom name, or node ID.
+        #[arg(value_name = "HOST")]
+        host: String,
+        /// Peer TCP port (1-65535).
+        #[arg(value_name = "PORT")]
+        port: u16,
+    },
     /// Ask an administrator for access to a peer port, or check request status.
     ///
     /// Pass TARGET:PORT and --reason to submit a request; omit TARGET:PORT (or
@@ -838,13 +851,19 @@ pub enum PolicyCommand {
         #[arg(value_name = "PORT")]
         port: String,
     },
-    /// Validate a policy draft and diff it against this node's network map.
+    /// Validate a policy draft against this node's network map, or locally with `--offline`.
     ///
     /// Pass a JSON policy draft file, or `-` (or omit FILE) to read from standard input.
     DraftCheck {
         /// Path to a JSON policy draft file, or `-` for standard input.
         #[arg(value_name = "FILE")]
         file: Option<PathBuf>,
+        /// Validate syntax, schema, and self tests locally without a running daemon.
+        #[arg(long)]
+        offline: bool,
+        /// Path to a JSON node fixture file (`[{"name": "...", "tags": [...]}]`) for offline self tests.
+        #[arg(long, value_name = "FILE", requires = "offline")]
+        nodes: Option<PathBuf>,
     },
 }
 
@@ -996,6 +1015,7 @@ const SUBCOMMAND_GROUPS: &[(&str, &[&str])] = &[
             "services",
             "expose",
             "forward",
+            "nc",
             "routes",
             "proxy",
             "local-proxy",
@@ -1218,6 +1238,7 @@ pub fn main() -> ExitCode {
         latchet_core::session::limit_connections(room.clamp(MIN_CONNECTIONS, MAX_CONNECTIONS));
     }
     let json = cli.json;
+    let stderr_only = matches!(cli.command, Command::Nc { .. });
     let starting = matches!(cli.command, Command::Up { .. });
     let retry_allowed = can_retry_with_sudo(&cli);
     let given_state_dir = cli.state_dir.clone();
@@ -1236,7 +1257,7 @@ pub fn main() -> ExitCode {
                 ErrorCode::IoError,
                 format!("The async runtime could not start: {error}."),
             );
-            print_error(json, &error);
+            print_error_with_stderr_only(json, stderr_only, &error);
             return ExitCode::FAILURE;
         }
     };
@@ -1272,7 +1293,7 @@ pub fn main() -> ExitCode {
                     );
                 }
             }
-            print_error(json, &error);
+            print_error_with_stderr_only(json, stderr_only, &error);
             if starting && start_cannot_succeed_by_retrying(error.code) {
                 return ExitCode::from(EXIT_WILL_NOT_RETRY);
             }
@@ -1432,9 +1453,17 @@ fn clap_error_message(error: &clap::Error) -> String {
 }
 
 fn print_error(json: bool, error: &ErrorObject) {
+    print_error_with_stderr_only(json, false, error);
+}
+
+fn print_error_with_stderr_only(json: bool, stderr_only: bool, error: &ErrorObject) {
     let error = &without_false_promise(without_deadline(error.clone()));
     if json {
-        println!("{}", error_json(error));
+        if stderr_only {
+            eprintln!("{}", error_json(error));
+        } else {
+            println!("{}", error_json(error));
+        }
         return;
     }
     eprint!("{}", format_error(error, Style::stderr()));
@@ -1855,19 +1884,44 @@ async fn run(cli: Cli) -> Result<ExitCode, ErrorObject> {
         check_up_args(&args)?;
         if !explicit_state_dir {
             if let Some(installed) = sys::state_dir::detect_installed_daemon() {
-                let error = installed_daemon_error(&installed);
-                let joined = installed.state == sys::state_dir::InstalledState::Running
-                    && installed.registered != Some(false);
-                return Err(if joined && join.is_some() {
-                    let command = if crate::sys::proxy_detect::powershell_default() {
-                        "latchet login --join -"
-                    } else {
-                        "sudo latchet login --join -"
-                    };
-                    error.with_hint(format!("To join another network with this key as well, run {command}. The node that is running stays in its network."))
+                let service_active = if installed.service_installed
+                    && installed.state == sys::state_dir::InstalledState::PermissionDenied
+                {
+                    let scope = installed.scope;
+                    tokio::task::spawn_blocking(move || sys::service::is_active(scope))
+                        .await
+                        .ok()
+                        .flatten()
                 } else {
-                    error
-                });
+                    None
+                };
+                return match decide_installed_up(&installed, service_active, &args, join.as_deref())
+                {
+                    InstalledUpDecision::StartService => {
+                        start_installed_service_from_up(&installed, json).await
+                    }
+                    InstalledUpDecision::StoppedNeedsPrivilege => {
+                        Err(stopped_needs_privilege_error(&installed))
+                    }
+                    InstalledUpDecision::RefuseForegroundFlags => {
+                        Err(foreground_flags_for_installed_service_error(&installed))
+                    }
+                    InstalledUpDecision::InstalledError => {
+                        let error = installed_daemon_error(&installed);
+                        let joined = installed.state == sys::state_dir::InstalledState::Running
+                            && installed.registered != Some(false);
+                        Err(if joined && join.is_some() {
+                            let command = if crate::sys::proxy_detect::powershell_default() {
+                                "latchet login --join -"
+                            } else {
+                                "sudo latchet login --join -"
+                            };
+                            error.with_hint(format!("To join another network with this key as well, run {command}. The node that is running stays in its network."))
+                        } else {
+                            error
+                        })
+                    }
+                };
             }
         }
         let state_dir = resolve_state_dir(cli.state_dir.as_deref())?;
@@ -2444,6 +2498,10 @@ async fn run(cli: Cli) -> Result<ExitCode, ErrorObject> {
             ping(&state_dir, node, count, json).await?;
             Ok(ExitCode::SUCCESS)
         }
+        Command::Nc { host, port } => {
+            nc(&state_dir, host, port).await?;
+            Ok(ExitCode::SUCCESS)
+        }
         Command::Request {
             target,
             reason,
@@ -2720,14 +2778,27 @@ async fn run(cli: Cli) -> Result<ExitCode, ErrorObject> {
                 print_policy_explain(json, &view);
                 Ok(ExitCode::SUCCESS)
             }
-            PolicyCommand::DraftCheck { file } => {
-                let policy = read_policy_draft_input(file.as_deref())?;
-                let view: crate::policy::DraftCheckView = protocol::call_typed_once(
-                    &state_dir,
-                    Method::PolicyDraftCheck,
-                    json!({ "policy": policy }),
-                )
-                .await?;
+            PolicyCommand::DraftCheck {
+                file,
+                offline,
+                nodes,
+            } => {
+                let view: crate::policy::DraftCheckView = if offline {
+                    let bytes = read_policy_draft_bytes(file.as_deref())?;
+                    let fixture_nodes = match nodes.as_deref() {
+                        Some(path) => Some(read_offline_nodes_input(path)?),
+                        None => None,
+                    };
+                    crate::policy::draft_check_offline(&bytes, fixture_nodes.as_deref())?
+                } else {
+                    let policy = read_policy_draft_input(file.as_deref())?;
+                    protocol::call_typed_once(
+                        &state_dir,
+                        Method::PolicyDraftCheck,
+                        json!({ "policy": policy }),
+                    )
+                    .await?
+                };
                 print_policy_draft_check(json, &view);
                 Ok(if view.valid {
                     ExitCode::SUCCESS
@@ -3184,6 +3255,203 @@ fn installed_daemon_error(found: &sys::state_dir::InstalledDaemon) -> ErrorObjec
     }
 }
 
+const SERVICE_READY_TIMEOUT: Duration = Duration::from_secs(15);
+
+fn has_foreground_up_overrides(args: &UpArgs, join: Option<&str>) -> bool {
+    join.is_some()
+        || args.name.is_some()
+        || args.ephemeral
+        || args.tun
+        || args.dns.is_some()
+        || args.local_proxy.is_some()
+        || args.exit_node
+        || args.gateway
+        || args.router
+        || args.router_cidrs.is_some()
+        || args.relay.is_some()
+        || args.join_file.is_some()
+        || args.hostname.is_some()
+        || args.config.is_some()
+        || !args.expose.is_empty()
+        || !args.forward.is_empty()
+        || args.forward_bind.is_some()
+        || args.dns_listen.is_some()
+        || args.tun_userspace
+        || args.bypass_mark.is_some()
+        || args.cross_org_dir.is_some()
+        || args.state_secret.is_some()
+        || args.state_secret_namespace.is_some()
+        || args.status_configmap.is_some()
+        || args.status_configmap_namespace.is_some()
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum InstalledUpDecision {
+    StartService,
+    StoppedNeedsPrivilege,
+    RefuseForegroundFlags,
+    InstalledError,
+}
+
+fn decide_installed_up(
+    installed: &sys::state_dir::InstalledDaemon,
+    service_active: Option<bool>,
+    args: &UpArgs,
+    join: Option<&str>,
+) -> InstalledUpDecision {
+    if !installed.service_installed {
+        return InstalledUpDecision::InstalledError;
+    }
+    match installed.state {
+        sys::state_dir::InstalledState::Stopped if installed.registered != Some(false) => {
+            if has_foreground_up_overrides(args, join) {
+                InstalledUpDecision::RefuseForegroundFlags
+            } else {
+                InstalledUpDecision::StartService
+            }
+        }
+        sys::state_dir::InstalledState::PermissionDenied if service_active == Some(false) => {
+            if has_foreground_up_overrides(args, join) {
+                InstalledUpDecision::RefuseForegroundFlags
+            } else {
+                InstalledUpDecision::StoppedNeedsPrivilege
+            }
+        }
+        _ => InstalledUpDecision::InstalledError,
+    }
+}
+
+fn scope_name(scope: sys::state_dir::InstalledScope) -> &'static str {
+    match scope {
+        sys::state_dir::InstalledScope::System => "system",
+        sys::state_dir::InstalledScope::User => "user",
+    }
+}
+
+fn service_label(scope: sys::state_dir::InstalledScope) -> &'static str {
+    match scope {
+        sys::state_dir::InstalledScope::System => "Latchet system service",
+        sys::state_dir::InstalledScope::User => "Latchet user service",
+    }
+}
+
+fn stopped_needs_privilege_error(found: &sys::state_dir::InstalledDaemon) -> ErrorObject {
+    ErrorObject::new(
+        ErrorCode::PermissionDenied,
+        format!(
+            "The {} at {} is installed, but it is stopped.",
+            service_label(found.scope),
+            found.state_dir.display()
+        ),
+    )
+    .with_hint(sys::service::start_privilege_hint(found.scope))
+}
+
+fn foreground_flags_for_installed_service_error(
+    found: &sys::state_dir::InstalledDaemon,
+) -> ErrorObject {
+    ErrorObject::new(
+        ErrorCode::InvalidArgument,
+        format!(
+            "The {} at {} is stopped, and foreground-only flags cannot be applied when starting an installed service.",
+            service_label(found.scope),
+            found.state_dir.display()
+        ),
+    )
+    .with_hint(
+        "Run `latchet up` without foreground flags to start the installed service, or pass `--state-dir DIRECTORY` to run a separate foreground daemon.",
+    )
+}
+
+fn service_error_to_object(
+    scope: sys::state_dir::InstalledScope,
+    state_dir: &Path,
+    error: sys::service::ServiceError,
+) -> ErrorObject {
+    let label = service_label(scope);
+    match error {
+        sys::service::ServiceError::PermissionDenied(detail) => ErrorObject::new(
+            ErrorCode::PermissionDenied,
+            format!("Could not start the {label}: {detail}."),
+        )
+        .with_hint(sys::service::start_privilege_hint(scope)),
+        sys::service::ServiceError::NotFound(detail) => ErrorObject::new(
+            ErrorCode::NotFound,
+            format!("The {label} was not found: {detail}."),
+        )
+        .with_hint(
+            "Reinstall the service or pass `--state-dir DIRECTORY` to run a daemon directly.",
+        ),
+        sys::service::ServiceError::Unsupported(detail) => {
+            let start_cmd = match scope {
+                sys::state_dir::InstalledScope::System => sys::state_dir::system_start_command(),
+                sys::state_dir::InstalledScope::User => {
+                    sys::state_dir::user_start_command(false, state_dir)
+                }
+            };
+            ErrorObject::new(
+                ErrorCode::Unsupported,
+                format!("Cannot start the {label} on this machine: {detail}."),
+            )
+            .with_hint(format!(
+                "Start it manually instead (for example: {start_cmd})."
+            ))
+        }
+        sys::service::ServiceError::Failed(detail) => ErrorObject::new(
+            ErrorCode::IoError,
+            format!("Could not start the {label}: {detail}."),
+        )
+        .with_hint(sys::service::service_logs_hint(scope)),
+    }
+}
+
+async fn start_installed_service_from_up(
+    installed: &sys::state_dir::InstalledDaemon,
+    json: bool,
+) -> Result<ExitCode, ErrorObject> {
+    let scope = installed.scope;
+    let state_dir = installed.state_dir.clone();
+    tokio::task::spawn_blocking(move || sys::service::start(scope))
+        .await
+        .map_err(|error| {
+            ErrorObject::new(
+                ErrorCode::Internal,
+                format!("Failed to run service start task: {error}."),
+            )
+        })?
+        .map_err(|error| service_error_to_object(scope, &state_dir, error))?;
+
+    let status = wait_for_daemon_started(scope, &state_dir, SERVICE_READY_TIMEOUT).await?;
+    let enable_command =
+        tokio::task::spawn_blocking(move || sys::service::boot_disabled_enable_command(scope))
+            .await
+            .ok()
+            .flatten();
+
+    if json {
+        let mut payload = json!({
+            "started": true,
+            "scope": scope_name(scope),
+            "state_dir": state_dir.display().to_string(),
+            "running": true,
+            "node": status.node,
+            "start_at_boot": enable_command.is_none(),
+        });
+        if let Some(cmd) = enable_command {
+            payload["enable_command"] = json!(cmd);
+        }
+        print_json(&payload);
+    } else {
+        println!("started {} ({})", service_label(scope), state_dir.display());
+        if let Some(cmd) = enable_command {
+            println!(
+                "This service is disabled and will not start at boot. To enable it, run: {cmd}"
+            );
+        }
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
 /// Refuses an implicit `latchet up` / `latchet login` when another daemon is
 /// already running in another standard state directory (for example the system
 /// service in `/var/lib/latchet` while running bare `latchet up` as root, which
@@ -3377,6 +3645,165 @@ async fn list_access_requests(
             ask().await
         }
         answer => answer,
+    }
+}
+
+// --- nc ---------------------------------------------------------------------
+
+async fn nc(state_dir: &Path, host: String, port: u16) -> Result<(), ErrorObject> {
+    if port == 0 {
+        return Err(
+            ErrorObject::new(ErrorCode::InvalidArgument, "Port 0 is not a valid port.")
+                .with_hint("Use a port from 1 to 65535."),
+        );
+    }
+    let host = host.trim();
+    if host.is_empty() {
+        return Err(
+            ErrorObject::new(ErrorCode::InvalidName, "The target host cannot be empty.")
+                .with_hint("Specify a peer name, custom name, or node ID."),
+        );
+    }
+
+    let (_result, stream) = protocol::dial_stream(state_dir, host, port).await?;
+    let (mut ipc_read, mut ipc_write) = stream.into_split();
+
+    // Read stdin on a dedicated OS thread (outside Tokio's blocking pool) so
+    // exiting after remote EOF never hangs `drop(runtime)` when stdin is still
+    // open (for example, an interactive terminal).
+    let (stdin_tx, mut stdin_rx) = tokio::sync::mpsc::channel::<std::io::Result<Vec<u8>>>(8);
+    std::thread::spawn(move || {
+        use std::io::Read;
+        let mut stdin = std::io::stdin().lock();
+        let mut buf = vec![0u8; 32 * 1024];
+        loop {
+            match stdin.read(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => {
+                    if stdin_tx.blocking_send(Ok(buf[..n].to_vec())).is_err() {
+                        break;
+                    }
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(error) => {
+                    let _ = stdin_tx.blocking_send(Err(error));
+                    break;
+                }
+            }
+        }
+    });
+
+    // Write stdout on a dedicated OS thread and wait for it to drain and flush
+    // before returning on clean remote EOF.
+    let (stdout_tx, mut stdout_rx) = tokio::sync::mpsc::channel::<Vec<u8>>(8);
+    let (stdout_done_tx, stdout_done_rx) = tokio::sync::oneshot::channel::<std::io::Result<()>>();
+    std::thread::spawn(move || {
+        use std::io::Write;
+        let mut stdout = std::io::stdout().lock();
+        let result = (|| -> std::io::Result<()> {
+            while let Some(chunk) = stdout_rx.blocking_recv() {
+                stdout.write_all(&chunk)?;
+                stdout.flush()?;
+            }
+            stdout.flush()
+        })();
+        let _ = stdout_done_tx.send(result);
+    });
+
+    let mut stdin_to_ipc = Box::pin(async move {
+        while let Some(item) = stdin_rx.recv().await {
+            let chunk = item?;
+            protocol::write_stream_chunk(&mut ipc_write, &chunk).await?;
+        }
+        protocol::write_stream_eof(&mut ipc_write).await?;
+        Ok::<_, std::io::Error>(ipc_write)
+    });
+
+    let mut ipc_to_stdout = Box::pin(async move {
+        let mut buf = Vec::new();
+        let mut saw_remote_eof = true;
+        while let Some(n) = protocol::read_stream_chunk(&mut ipc_read, &mut buf).await? {
+            if stdout_tx.send(buf[..n].to_vec()).await.is_err() {
+                saw_remote_eof = false;
+                break;
+            }
+        }
+        drop(stdout_tx);
+        if let Ok(result) = stdout_done_rx.await {
+            result?;
+        }
+        Ok::<_, std::io::Error>((ipc_read, saw_remote_eof))
+    });
+
+    let io_result = tokio::select! {
+        res = &mut stdin_to_ipc => {
+            match res {
+                // Local stdin reached EOF and write EOF was propagated: keep
+                // `ipc_write` alive (so OwnedWriteHalf::drop does not send
+                // SHUT_WR prematurely) while reading remaining peer bytes and
+                // waiting for the daemon to finish flushing to the peer.
+                Ok(_ipc_write) => match ipc_to_stdout.await {
+                    Ok((mut ipc_read, true)) => wait_for_daemon_close(&mut ipc_read).await,
+                    Ok((_, false)) => Ok(()),
+                    Err(error) => Err(error),
+                },
+                // If IPC write failed because the peer already closed cleanly,
+                // finish draining any remaining remote bytes and EOF frame.
+                Err(write_err) => match ipc_to_stdout.await {
+                    Ok(_) => Ok(()),
+                    Err(_) => Err(write_err),
+                },
+            }
+        }
+        res = &mut ipc_to_stdout => {
+            match res {
+                // Peer closed its write half cleanly: finish sending all
+                // remaining stdin bytes while watching IPC in case the daemon
+                // or peer closes the connection completely. Once stdin finishes,
+                // wait for the daemon to close IPC after flushing the final
+                // upload bytes and shutdown to the peer.
+                Ok((mut ipc_read, true)) => {
+                    tokio::select! {
+                        res = &mut stdin_to_ipc => match res {
+                            Ok(_ipc_write) => wait_for_daemon_close(&mut ipc_read).await,
+                            Err(error) => Err(error),
+                        },
+                        closed = wait_for_daemon_close(&mut ipc_read) => closed,
+                    }
+                }
+                Ok((_, false)) => Ok(()),
+                Err(read_err) => Err(read_err),
+            }
+        }
+    };
+
+    io_result.map_err(|error| {
+        ErrorObject::new(
+            ErrorCode::IoError,
+            format!("The stream to {host}:{port} failed: {error}."),
+        )
+        .with_hint("Check that the peer and daemon are still running, then retry.")
+    })
+}
+
+async fn wait_for_daemon_close(ipc_read: &mut crate::sys::socket::ReadHalf) -> std::io::Result<()> {
+    use tokio::io::AsyncReadExt;
+    let mut probe = [0u8; 1];
+    match ipc_read.read(&mut probe).await {
+        Ok(0) => Ok(()),
+        Ok(_) => Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "unexpected bytes after IPC stream EOF",
+        )),
+        Err(error)
+            if matches!(
+                error.kind(),
+                std::io::ErrorKind::ConnectionReset | std::io::ErrorKind::BrokenPipe
+            ) =>
+        {
+            Ok(())
+        }
+        Err(error) => Err(error),
     }
 }
 
@@ -4778,6 +5205,336 @@ async fn wait_for_daemon_exit(state_dir: &Path) -> bool {
     true
 }
 
+/// Reads saved control server endpoints (`(network_id, control_endpoint)`) from
+/// `state_dir` and any joined further networks under `networks/`.
+fn saved_control_servers(state_dir: &Path) -> Vec<(String, String)> {
+    let mut servers = Vec::new();
+    let mut read_dir = |dir: &Path| {
+        let location = StateLocation::directory(dir.to_path_buf());
+        if let Ok(Some(saved)) = state::load(&location) {
+            if !saved.control.is_empty() {
+                servers.push((saved.network.id.to_string(), saved.control));
+            }
+        }
+    };
+    read_dir(state_dir);
+    if let Ok(joined) = latchet_tun::joined::Joined::load(state_dir) {
+        for further in joined.networks {
+            read_dir(&further.path(state_dir));
+        }
+    }
+    servers
+}
+
+fn unanswered_servers(
+    state_dir: &Path,
+    networks: &[crate::daemon::view::NetworkStateView],
+) -> Vec<String> {
+    let saved = saved_control_servers(state_dir);
+    let mut servers: Vec<String> = networks
+        .iter()
+        .filter(|net| !net.running)
+        .filter_map(|net| {
+            saved
+                .iter()
+                .find(|(id, _)| id == &net.network.id)
+                .map(|(_, server)| server.clone())
+        })
+        .collect();
+    if servers.is_empty() {
+        servers = saved.into_iter().map(|(_, server)| server).collect();
+    }
+    let mut seen = std::collections::HashSet::new();
+    servers.retain(|server| seen.insert(server.clone()));
+    servers
+}
+
+fn still_connecting_timeout_error(
+    scope: sys::state_dir::InstalledScope,
+    state_dir: &Path,
+    networks: &[crate::daemon::view::NetworkStateView],
+) -> ErrorObject {
+    let label = service_label(scope);
+    let servers = unanswered_servers(state_dir, networks);
+    let (message, hint) = match servers.as_slice() {
+        [] => (
+            format!("The {label} is running and still connecting, but the server does not answer."),
+            "It connects on its own as soon as the server answers. Run `latchet status` to check.",
+        ),
+        [server] => (
+            format!(
+                "The {label} is running and still connecting, but the server at {server} does not answer."
+            ),
+            "It connects on its own as soon as the server answers. Run `latchet status` to check.",
+        ),
+        many => (
+            format!(
+                "The {label} is running and still connecting, but these servers do not answer: {}.",
+                many.join(", ")
+            ),
+            "It connects on its own as soon as a server answers. Run `latchet status` to check.",
+        ),
+    };
+    ErrorObject::new(ErrorCode::Timeout, message).with_hint(hint)
+}
+
+fn status_terminal_error(
+    scope: sys::state_dir::InstalledScope,
+    state_dir: &Path,
+    status: &StatusView,
+) -> Option<ErrorObject> {
+    match status.control.state.as_str() {
+        "failed" => Some(status.control.error.clone().unwrap_or_else(|| {
+            ErrorObject::new(
+                ErrorCode::ControlUnavailable,
+                format!(
+                    "The {} at {} failed to start.",
+                    service_label(scope),
+                    state_dir.display()
+                ),
+            )
+            .with_hint(sys::service::service_logs_hint(scope))
+        })),
+        "waiting" => Some(
+            ErrorObject::new(
+                ErrorCode::NotRunning,
+                format!(
+                    "The {} at {} started, but it is waiting for a join key.",
+                    service_label(scope),
+                    state_dir.display()
+                ),
+            )
+            .with_hint(sys::state_dir::rejoin_hint(Some(scope), state_dir)),
+        ),
+        "stopped" => Some(
+            ErrorObject::new(
+                ErrorCode::NotRunning,
+                format!(
+                    "The {} at {} stopped before the node became ready.",
+                    service_label(scope),
+                    state_dir.display()
+                ),
+            )
+            .with_hint(sys::service::service_logs_hint(scope)),
+        ),
+        _ => None,
+    }
+}
+
+fn is_connected_status(status: &StatusView) -> bool {
+    matches!(
+        status.control.state.as_str(),
+        "registered" | "reconnecting" | "paused"
+    ) && !status.node.is_empty()
+}
+
+/// Waits until the newly started daemon has at least one connected network (not
+/// just an open socket while `Node::start` is still running and could still
+/// fail and exit).
+async fn wait_for_daemon_started(
+    scope: sys::state_dir::InstalledScope,
+    state_dir: &Path,
+    timeout: Duration,
+) -> Result<StatusView, ErrorObject> {
+    wait_for_daemon_started_with(
+        scope,
+        state_dir,
+        timeout,
+        Duration::from_millis(100),
+        Duration::from_millis(500),
+        |dir| {
+            let dir = dir.to_path_buf();
+            async move { network_report::list(&dir).await }
+        },
+        |dir, network| {
+            let dir = dir.to_path_buf();
+            async move {
+                let params = network_report::for_network(json!({}), network.as_deref());
+                protocol::call_typed_once::<StatusView>(&dir, Method::Status, params).await
+            }
+        },
+        sys::state_dir::removal_reason,
+        move || tokio::task::spawn_blocking(move || sys::service::is_active(scope)),
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn wait_for_daemon_started_with<N, NFut, F, Fut, A, AFut>(
+    scope: sys::state_dir::InstalledScope,
+    state_dir: &Path,
+    timeout: Duration,
+    poll_interval: Duration,
+    exit_check_grace: Duration,
+    mut query_networks: N,
+    mut query_status: F,
+    mut removal_reason: impl FnMut(&Path) -> Option<String>,
+    mut check_service_active: A,
+) -> Result<StatusView, ErrorObject>
+where
+    N: FnMut(&Path) -> NFut,
+    NFut: std::future::Future<
+        Output = Result<Vec<crate::daemon::view::NetworkStateView>, ErrorObject>,
+    >,
+    F: FnMut(&Path, Option<String>) -> Fut,
+    Fut: std::future::Future<Output = Result<StatusView, ErrorObject>>,
+    A: FnMut() -> AFut,
+    AFut: std::future::Future<Output = Result<Option<bool>, tokio::task::JoinError>>,
+{
+    let started = Instant::now();
+    let mut saw_socket = false;
+    let mut still_connecting = false;
+    let mut last_networks: Vec<crate::daemon::view::NetworkStateView> = Vec::new();
+    let mut last_error: Option<ErrorObject> = None;
+
+    loop {
+        let poll_error = match query_networks(state_dir).await {
+            Ok(networks) => {
+                saw_socket = true;
+                last_error = None;
+                if networks.is_empty() {
+                    match query_status(state_dir, None).await {
+                        Ok(status) => {
+                            if let Some(error) = status_terminal_error(scope, state_dir, &status) {
+                                return Err(error);
+                            }
+                            if is_connected_status(&status) {
+                                return Ok(status);
+                            }
+                            still_connecting = true;
+                            if let Some(error) = status.control.error {
+                                last_error = Some(error);
+                            }
+                            None
+                        }
+                        Err(error) => Some(error),
+                    }
+                } else {
+                    let mut all_terminal = true;
+                    let mut first_terminal: Option<ErrorObject> = None;
+                    let mut transport_error: Option<ErrorObject> = None;
+
+                    for network in &networks {
+                        if !network.running {
+                            all_terminal = false;
+                            if let Some(error) = &network.error {
+                                last_error = Some(error.clone());
+                            }
+                            continue;
+                        }
+                        match query_status(state_dir, Some(network.network.id.clone())).await {
+                            Ok(status) => {
+                                if is_connected_status(&status) {
+                                    return Ok(status);
+                                }
+                                if let Some(error) =
+                                    status_terminal_error(scope, state_dir, &status)
+                                {
+                                    if first_terminal.is_none() {
+                                        first_terminal = Some(error.clone());
+                                    }
+                                    last_error = Some(error);
+                                } else {
+                                    all_terminal = false;
+                                    if let Some(error) = status.control.error {
+                                        last_error = Some(error);
+                                    }
+                                }
+                            }
+                            Err(error)
+                                if matches!(
+                                    error.code,
+                                    ErrorCode::PermissionDenied | ErrorCode::NotRunning
+                                ) =>
+                            {
+                                transport_error = Some(error);
+                                break;
+                            }
+                            Err(error) => {
+                                all_terminal = false;
+                                last_error = Some(error);
+                            }
+                        }
+                    }
+
+                    if let Some(error) = transport_error {
+                        Some(error)
+                    } else if let Some(error) = first_terminal.filter(|_| all_terminal) {
+                        return Err(error);
+                    } else {
+                        still_connecting = true;
+                        last_networks = networks;
+                        None
+                    }
+                }
+            }
+            Err(error) => Some(error),
+        };
+
+        if let Some(error) = poll_error {
+            if error.code == ErrorCode::PermissionDenied {
+                return Err(error);
+            }
+            if let Some(reason) = removal_reason(state_dir) {
+                return Err(ErrorObject::new(
+                    ErrorCode::NodeRemoved,
+                    format!("{reason} This machine is not logged in."),
+                )
+                .with_hint(sys::state_dir::rejoin_hint(Some(scope), state_dir)));
+            }
+            if error.code == ErrorCode::NotRunning {
+                let exited_after_socket = saw_socket;
+                let manager_stopped = started.elapsed() >= exit_check_grace
+                    && check_service_active().await.ok().flatten() == Some(false);
+                if exited_after_socket || manager_stopped {
+                    return Err(last_error.unwrap_or_else(|| {
+                        ErrorObject::new(
+                            ErrorCode::NotRunning,
+                            format!(
+                                "Started the {}, but the daemon exited before the node was ready.",
+                                service_label(scope)
+                            ),
+                        )
+                        .with_hint(sys::service::service_logs_hint(scope))
+                    }));
+                }
+            } else {
+                last_error = Some(error);
+            }
+        }
+
+        if started.elapsed() >= timeout {
+            if let Some(reason) = removal_reason(state_dir) {
+                return Err(ErrorObject::new(
+                    ErrorCode::NodeRemoved,
+                    format!("{reason} This machine is not logged in."),
+                )
+                .with_hint(sys::state_dir::rejoin_hint(Some(scope), state_dir)));
+            }
+            if let Some(error) = last_error {
+                return Err(error);
+            }
+            if still_connecting {
+                return Err(still_connecting_timeout_error(
+                    scope,
+                    state_dir,
+                    &last_networks,
+                ));
+            }
+            return Err(ErrorObject::new(
+                ErrorCode::Timeout,
+                format!(
+                    "Started the {}, but the node at {} did not become ready in time.",
+                    service_label(scope),
+                    state_dir.display()
+                ),
+            )
+            .with_hint(sys::service::service_logs_hint(scope)));
+        }
+        tokio::time::sleep(poll_interval).await;
+    }
+}
+
 /// Waits before the files of a daemon that does not answer are changed: one
 /// that starts has the networks in memory already.
 async fn wait_until_stopped(state_dir: &Path) -> Result<(), ErrorObject> {
@@ -5886,7 +6643,7 @@ fn print_routes(routes: &[RouteView]) {
 /// Largest policy draft file or stdin payload accepted by `latchet policy draft-check`.
 const MAX_POLICY_DRAFT_BYTES: usize = 1024 * 1024;
 
-fn read_policy_draft_input(file: Option<&Path>) -> Result<Value, ErrorObject> {
+fn read_policy_draft_bytes(file: Option<&Path>) -> Result<Vec<u8>, ErrorObject> {
     use std::io::Read as _;
 
     let from_stdin = file.is_none() || file == Some(Path::new("-"));
@@ -5923,10 +6680,11 @@ fn read_policy_draft_input(file: Option<&Path>) -> Result<Value, ErrorObject> {
                 .with_hint("Check that the path is a readable file.")
             })?;
     }
-    parse_policy_draft_bytes(&bytes)
+    validate_policy_draft_raw_bytes(&bytes)?;
+    Ok(bytes)
 }
 
-fn parse_policy_draft_bytes(bytes: &[u8]) -> Result<Value, ErrorObject> {
+fn validate_policy_draft_raw_bytes(bytes: &[u8]) -> Result<(), ErrorObject> {
     if bytes.len() > MAX_POLICY_DRAFT_BYTES {
         return Err(ErrorObject::new(
             ErrorCode::InvalidArgument,
@@ -5944,6 +6702,16 @@ fn parse_policy_draft_bytes(bytes: &[u8]) -> Result<Value, ErrorObject> {
         )
         .with_hint("Pass a JSON policy draft file or pipe JSON to standard input."));
     }
+    Ok(())
+}
+
+fn read_policy_draft_input(file: Option<&Path>) -> Result<Value, ErrorObject> {
+    let bytes = read_policy_draft_bytes(file)?;
+    parse_policy_draft_bytes(&bytes)
+}
+
+fn parse_policy_draft_bytes(bytes: &[u8]) -> Result<Value, ErrorObject> {
+    validate_policy_draft_raw_bytes(bytes)?;
     serde_json::from_slice::<Value>(bytes).map_err(|error| {
         ErrorObject::new(
             ErrorCode::InvalidArgument,
@@ -5951,6 +6719,45 @@ fn parse_policy_draft_bytes(bytes: &[u8]) -> Result<Value, ErrorObject> {
         )
         .with_hint("Fix the JSON syntax and run `latchet policy draft-check` again.")
     })
+}
+
+fn read_offline_nodes_input(path: &Path) -> Result<Vec<crate::policy::OfflineNode>, ErrorObject> {
+    use std::io::Read as _;
+
+    let handle = std::fs::File::open(path).map_err(|error| {
+        ErrorObject::new(
+            ErrorCode::IoError,
+            format!("Could not open {}: {error}.", path.display()),
+        )
+        .with_hint("Check the --nodes fixture file path and permissions.")
+    })?;
+    let mut bytes = Vec::new();
+    let limit = (MAX_POLICY_DRAFT_BYTES as u64) + 1;
+    handle
+        .take(limit)
+        .read_to_end(&mut bytes)
+        .map_err(|error| {
+            ErrorObject::new(
+                ErrorCode::IoError,
+                format!("Could not read {}: {error}.", path.display()),
+            )
+            .with_hint("Check that the --nodes path is a readable file.")
+        })?;
+    parse_offline_nodes_bytes(&bytes)
+}
+
+fn parse_offline_nodes_bytes(bytes: &[u8]) -> Result<Vec<crate::policy::OfflineNode>, ErrorObject> {
+    if bytes.len() > MAX_POLICY_DRAFT_BYTES {
+        return Err(ErrorObject::new(
+            ErrorCode::InvalidArgument,
+            format!(
+                "The offline nodes fixture is larger than the {} byte limit.",
+                MAX_POLICY_DRAFT_BYTES
+            ),
+        )
+        .with_hint("Pass a smaller JSON nodes fixture file."));
+    }
+    crate::policy::parse_offline_nodes(bytes)
 }
 
 fn format_policy_explain(view: &crate::policy::ExplainView) -> String {
@@ -7735,9 +8542,16 @@ mod tests {
         assert!(draft_file.json);
         match draft_file.command {
             Command::Policy {
-                action: PolicyCommand::DraftCheck { file },
+                action:
+                    PolicyCommand::DraftCheck {
+                        file,
+                        offline,
+                        nodes,
+                    },
             } => {
                 assert_eq!(file.as_deref(), Some(Path::new("latchet-policy.json")));
+                assert!(!offline);
+                assert!(nodes.is_none());
             }
             other => panic!("unexpected command: {other:?}"),
         }
@@ -7746,9 +8560,16 @@ mod tests {
             Cli::try_parse_from(["latchet", "policy", "draft-check", "-"]).expect("dash stdin");
         match draft_dash.command {
             Command::Policy {
-                action: PolicyCommand::DraftCheck { file },
+                action:
+                    PolicyCommand::DraftCheck {
+                        file,
+                        offline,
+                        nodes,
+                    },
             } => {
                 assert_eq!(file.as_deref(), Some(Path::new("-")));
+                assert!(!offline);
+                assert!(nodes.is_none());
             }
             other => panic!("unexpected command: {other:?}"),
         }
@@ -7757,12 +8578,75 @@ mod tests {
             Cli::try_parse_from(["latchet", "policy", "draft-check"]).expect("omitted stdin");
         match draft_stdin.command {
             Command::Policy {
-                action: PolicyCommand::DraftCheck { file },
+                action:
+                    PolicyCommand::DraftCheck {
+                        file,
+                        offline,
+                        nodes,
+                    },
             } => {
                 assert!(file.is_none());
+                assert!(!offline);
+                assert!(nodes.is_none());
             }
             other => panic!("unexpected command: {other:?}"),
         }
+
+        let draft_offline = Cli::try_parse_from([
+            "latchet",
+            "policy",
+            "draft-check",
+            "--offline",
+            "--nodes",
+            "nodes.json",
+            "latchet-policy.json",
+            "--json",
+        ])
+        .expect("offline draft-check with nodes");
+        assert!(draft_offline.json);
+        match draft_offline.command {
+            Command::Policy {
+                action:
+                    PolicyCommand::DraftCheck {
+                        file,
+                        offline,
+                        nodes,
+                    },
+            } => {
+                assert_eq!(file.as_deref(), Some(Path::new("latchet-policy.json")));
+                assert!(offline);
+                assert_eq!(nodes.as_deref(), Some(Path::new("nodes.json")));
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+
+        let nodes_without_offline = Cli::try_parse_from([
+            "latchet",
+            "policy",
+            "draft-check",
+            "--nodes",
+            "nodes.json",
+            "latchet-policy.json",
+        ]);
+        assert!(
+            nodes_without_offline.is_err(),
+            "--nodes must require --offline"
+        );
+    }
+
+    #[test]
+    fn offline_nodes_bytes_enforces_size_limit_and_schema() {
+        let valid =
+            parse_offline_nodes_bytes(br#"[{"name":"api","tags":["app"]}]"#).expect("valid nodes");
+        assert_eq!(valid.len(), 1);
+        assert_eq!(valid[0].name.as_str(), "api");
+
+        let oversized = vec![b' '; MAX_POLICY_DRAFT_BYTES + 1];
+        let err = parse_offline_nodes_bytes(&oversized).expect_err("oversized nodes");
+        assert_eq!(err.code, ErrorCode::InvalidArgument);
+
+        let invalid = parse_offline_nodes_bytes(br#"{"not":"an-array"}"#).expect_err("invalid");
+        assert_eq!(invalid.code, ErrorCode::InvalidArgument);
     }
 
     #[test]
@@ -7950,7 +8834,7 @@ mod tests {
             }
         }
         assert_eq!(registered, grouped, "SUBCOMMAND_GROUPS must match Command");
-        assert_eq!(registered.len(), 25);
+        assert_eq!(registered.len(), 26);
 
         // Subcommand --help still renders normal clap help, with `--join` visible on `up` and `doctor`
         // and hidden on unrelated subcommands.
@@ -8966,6 +9850,575 @@ mod tests {
         assert!(styled.contains("\x1b[1mcustomer signature:\x1b[0m \x1b[32mvalid\x1b[0m"));
         assert!(styled.contains("\x1b[1mvendor signature:\x1b[0m \x1b[1;31minvalid\x1b[0m"));
         assert_eq!(strip_ansi(&styled), plain);
+    }
+
+    #[test]
+    fn decide_installed_up_handles_stopped_unjoined_running_privilege_and_foreground_flags() {
+        use sys::state_dir::{InstalledDaemon, InstalledScope, InstalledState};
+
+        let stopped_registered = InstalledDaemon {
+            scope: InstalledScope::System,
+            state_dir: PathBuf::from("/var/lib/latchet"),
+            state: InstalledState::Stopped,
+            registered: Some(true),
+            service_installed: true,
+        };
+        assert_eq!(
+            decide_installed_up(&stopped_registered, None, &UpArgs::default(), None),
+            InstalledUpDecision::StartService
+        );
+
+        let stopped_unknown_reg = InstalledDaemon {
+            registered: None,
+            ..stopped_registered.clone()
+        };
+        assert_eq!(
+            decide_installed_up(&stopped_unknown_reg, None, &UpArgs::default(), None),
+            InstalledUpDecision::StartService
+        );
+
+        let stopped_unjoined = InstalledDaemon {
+            registered: Some(false),
+            ..stopped_registered.clone()
+        };
+        assert_eq!(
+            decide_installed_up(&stopped_unjoined, None, &UpArgs::default(), None),
+            InstalledUpDecision::InstalledError
+        );
+        let unjoined_err = installed_daemon_error(&stopped_unjoined);
+        assert_eq!(unjoined_err.code, ErrorCode::NotRunning);
+
+        let stopped_no_service = InstalledDaemon {
+            service_installed: false,
+            ..stopped_registered.clone()
+        };
+        assert_eq!(
+            decide_installed_up(&stopped_no_service, None, &UpArgs::default(), None),
+            InstalledUpDecision::InstalledError
+        );
+
+        let running = InstalledDaemon {
+            state: InstalledState::Running,
+            ..stopped_registered.clone()
+        };
+        assert_eq!(
+            decide_installed_up(&running, None, &UpArgs::default(), None),
+            InstalledUpDecision::InstalledError
+        );
+
+        // Without root on Linux, /var/lib/latchet returns PermissionDenied even when stopped.
+        let denied = InstalledDaemon {
+            state: InstalledState::PermissionDenied,
+            registered: None,
+            ..stopped_registered.clone()
+        };
+        assert_eq!(
+            decide_installed_up(&denied, Some(false), &UpArgs::default(), None),
+            InstalledUpDecision::StoppedNeedsPrivilege
+        );
+        let priv_err = stopped_needs_privilege_error(&denied);
+        assert_eq!(priv_err.code, ErrorCode::PermissionDenied);
+        assert!(priv_err.message.contains("stopped"));
+        assert!(priv_err.hint.contains("up"));
+
+        assert_eq!(
+            decide_installed_up(&denied, Some(true), &UpArgs::default(), None),
+            InstalledUpDecision::InstalledError
+        );
+        assert_eq!(
+            decide_installed_up(&denied, None, &UpArgs::default(), None),
+            InstalledUpDecision::InstalledError
+        );
+
+        // Foreground-only flags must be rejected unless `--state-dir` is explicit.
+        assert_eq!(
+            decide_installed_up(&stopped_registered, None, &UpArgs::default(), Some("KEY")),
+            InstalledUpDecision::RefuseForegroundFlags
+        );
+        for args in [
+            UpArgs {
+                ephemeral: true,
+                ..UpArgs::default()
+            },
+            UpArgs {
+                config: Some(PathBuf::from("/tmp/latchet.conf")),
+                ..UpArgs::default()
+            },
+            UpArgs {
+                expose: vec![String::from("8080")],
+                ..UpArgs::default()
+            },
+            UpArgs {
+                forward: vec![String::from("8080 db:8080")],
+                ..UpArgs::default()
+            },
+        ] {
+            assert_eq!(
+                decide_installed_up(&stopped_registered, None, &args, None),
+                InstalledUpDecision::RefuseForegroundFlags
+            );
+            assert_eq!(
+                decide_installed_up(&denied, Some(false), &args, None),
+                InstalledUpDecision::RefuseForegroundFlags
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn wait_for_daemon_started_waits_for_real_node_state_and_detects_failures() {
+        use sys::state_dir::InstalledScope;
+
+        let make_status = |node: &str, state: &str, error: Option<ErrorObject>| {
+            let mut view = minimal_status_view(ControlView {
+                state: state.to_owned(),
+                attempt: None,
+                delay_ms: None,
+                code: error.as_ref().map(|e| e.code.as_str().to_owned()),
+                error,
+            });
+            view.node = node.to_owned();
+            view
+        };
+
+        // Connecting with empty node id must keep polling until registered with a real node id.
+        let calls = std::cell::Cell::new(0usize);
+        let started = wait_for_daemon_started_with(
+            InstalledScope::System,
+            Path::new("/tmp/test-started"),
+            Duration::from_secs(1),
+            Duration::from_millis(5),
+            Duration::from_millis(50),
+            |_| {
+                let n = calls.get() + 1;
+                calls.set(n);
+                let response = if n == 1 {
+                    Err(ErrorObject::from_code(ErrorCode::NotRunning))
+                } else {
+                    Ok(Vec::new())
+                };
+                async move { response }
+            },
+            |_, _| {
+                let n = calls.get();
+                let response = if n == 2 {
+                    Ok(make_status("", "connecting", None))
+                } else {
+                    Ok(make_status("node-123", "registered", None))
+                };
+                async move { response }
+            },
+            |_| None,
+            || async { Ok(Some(true)) },
+        )
+        .await
+        .expect("node registered");
+        assert_eq!(started.node, "node-123");
+        assert_eq!(calls.get(), 3);
+
+        // Daemon opens socket while starting, then node is removed and daemon exits.
+        let mut removed_calls = 0usize;
+        let removed = wait_for_daemon_started_with(
+            InstalledScope::System,
+            Path::new("/tmp/test-removed"),
+            Duration::from_secs(1),
+            Duration::from_millis(5),
+            Duration::from_millis(50),
+            |_| {
+                removed_calls += 1;
+                let response = if removed_calls == 1 {
+                    Ok(Vec::new())
+                } else {
+                    Err(ErrorObject::from_code(ErrorCode::NotRunning))
+                };
+                async move { response }
+            },
+            |_, _| {
+                let view = make_status("", "connecting", None);
+                async move { Ok(view) }
+            },
+            |_| Some(String::from("This node was removed from the network.")),
+            || async { Ok(Some(false)) },
+        )
+        .await
+        .expect_err("removed node must fail");
+        assert_eq!(removed.code, ErrorCode::NodeRemoved);
+        assert!(removed.message.contains("removed"));
+
+        // Daemon opens socket while starting, then exits without removal file.
+        let mut exit_calls = 0usize;
+        let exited = wait_for_daemon_started_with(
+            InstalledScope::System,
+            Path::new("/tmp/test-exited"),
+            Duration::from_secs(1),
+            Duration::from_millis(5),
+            Duration::from_millis(50),
+            |_| {
+                exit_calls += 1;
+                let response = if exit_calls == 1 {
+                    Ok(Vec::new())
+                } else {
+                    Err(ErrorObject::from_code(ErrorCode::NotRunning))
+                };
+                async move { response }
+            },
+            |_, _| {
+                let view = make_status("", "connecting", None);
+                async move { Ok(view) }
+            },
+            |_| None,
+            || async { Ok(Some(false)) },
+        )
+        .await
+        .expect_err("early daemon exit must fail");
+        assert_eq!(exited.code, ErrorCode::NotRunning);
+
+        // Daemon never opens socket (e.g. unusable state directory) and service manager reports stopped.
+        let died_early = wait_for_daemon_started_with(
+            InstalledScope::System,
+            Path::new("/tmp/test-unusable"),
+            Duration::from_secs(1),
+            Duration::from_millis(5),
+            Duration::from_millis(10),
+            |_| async { Err(ErrorObject::from_code(ErrorCode::NotRunning)) },
+            |_, _| async { Err(ErrorObject::from_code(ErrorCode::NotRunning)) },
+            |_| None,
+            || async { Ok(Some(false)) },
+        )
+        .await
+        .expect_err("service exiting before socket bind must fail");
+        assert_eq!(died_early.code, ErrorCode::NotRunning);
+
+        // Daemon reports permanent control failure.
+        let failed = wait_for_daemon_started_with(
+            InstalledScope::System,
+            Path::new("/tmp/test-failed"),
+            Duration::from_secs(1),
+            Duration::from_millis(5),
+            Duration::from_millis(50),
+            |_| async { Ok(Vec::new()) },
+            |_, _| {
+                let err = ErrorObject::new(ErrorCode::NodeRemoved, "Node was removed.");
+                let view = make_status("node-123", "failed", Some(err));
+                async move { Ok(view) }
+            },
+            |_| None,
+            || async { Ok(Some(true)) },
+        )
+        .await
+        .expect_err("failed control state must fail");
+        assert_eq!(failed.code, ErrorCode::NodeRemoved);
+
+        // Timeout while stuck connecting says the service is running and still connecting.
+        let timed_out = wait_for_daemon_started_with(
+            InstalledScope::System,
+            Path::new("/tmp/test-timeout"),
+            Duration::from_millis(20),
+            Duration::from_millis(5),
+            Duration::from_millis(50),
+            |_| async { Ok(Vec::new()) },
+            |_, _| {
+                let view = make_status("", "connecting", None);
+                async move { Ok(view) }
+            },
+            |_| None,
+            || async { Ok(Some(true)) },
+        )
+        .await
+        .expect_err("stuck connecting must time out");
+        assert_eq!(timed_out.code, ErrorCode::Timeout);
+        assert!(timed_out.message.contains("running and still connecting"));
+    }
+
+    #[tokio::test]
+    async fn wait_for_daemon_started_handles_two_networks() {
+        use latchet_proto::identity::NetworkId;
+        use latchet_tun::joined::{Further, Joined};
+        use sys::state_dir::InstalledScope;
+
+        let make_status = |node: &str, state: &str| {
+            let mut view = minimal_status_view(ControlView {
+                state: state.to_owned(),
+                attempt: None,
+                delay_ms: None,
+                code: None,
+                error: None,
+            });
+            view.node = node.to_owned();
+            view
+        };
+
+        let first_id = NetworkId::from_bytes([1; 16]);
+        let second_id = NetworkId::from_bytes([2; 16]);
+        let make_network =
+            |id: NetworkId, suffix: &str, running: bool| crate::daemon::view::NetworkStateView {
+                network: crate::daemon::view::NetworkView {
+                    id: id.to_string(),
+                    suffix: suffix.to_owned(),
+                },
+                running,
+                exit: false,
+                error: None,
+            };
+
+        let dir =
+            std::env::temp_dir().join(format!("latchet-wait-two-networks-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let further = Further {
+            id: second_id,
+            dir: String::from("2"),
+        };
+        std::fs::create_dir_all(further.path(&dir)).unwrap();
+        let write_state = |path: &Path, id: NetworkId, suffix: &str, control: &str| {
+            let state = json!({
+                "version": 1,
+                "node_id": "11".repeat(32),
+                "name": "box",
+                "control": control,
+                "server_key": "22".repeat(32),
+                "network": {
+                    "id": id.to_string(),
+                    "suffix": suffix,
+                },
+            });
+            std::fs::write(path.join(naming::STATE_FILE), state.to_string()).unwrap();
+        };
+        write_state(&dir, first_id, "first.latchet", "first.example:443");
+        write_state(
+            &further.path(&dir),
+            second_id,
+            "second.latchet",
+            "second.example:443",
+        );
+        let mut list = Joined::default();
+        list.networks.push(further);
+        list.save(&dir).unwrap();
+
+        // First network cannot reach its server, while the second network connects.
+        let mut polls = 0usize;
+        let started = wait_for_daemon_started_with(
+            InstalledScope::System,
+            &dir,
+            Duration::from_secs(1),
+            Duration::from_millis(5),
+            Duration::from_millis(50),
+            |_| {
+                polls += 1;
+                let nets = if polls == 1 {
+                    vec![
+                        make_network(first_id, "first.latchet", false),
+                        make_network(second_id, "second.latchet", false),
+                    ]
+                } else {
+                    vec![
+                        make_network(first_id, "first.latchet", false),
+                        make_network(second_id, "second.latchet", true),
+                    ]
+                };
+                async move { Ok(nets) }
+            },
+            |_, network| {
+                let view = if network.as_deref() == Some(&second_id.to_string()) {
+                    make_status("node-second", "registered")
+                } else {
+                    make_status("node-first", "connecting")
+                };
+                async move { Ok(view) }
+            },
+            |_| None,
+            || async { Ok(Some(true)) },
+        )
+        .await
+        .expect("connected second network counts as started");
+        assert_eq!(started.node, "node-second");
+        assert_eq!(polls, 2);
+
+        // Neither network connects: timeout says the service runs and is still connecting,
+        // and names the servers that do not answer.
+        let timed_out = wait_for_daemon_started_with(
+            InstalledScope::System,
+            &dir,
+            Duration::from_millis(20),
+            Duration::from_millis(5),
+            Duration::from_millis(50),
+            |_| {
+                let nets = vec![
+                    make_network(first_id, "first.latchet", false),
+                    make_network(second_id, "second.latchet", false),
+                ];
+                async move { Ok(nets) }
+            },
+            |_, _| {
+                let view = make_status("", "connecting");
+                async move { Ok(view) }
+            },
+            |_| None,
+            || async { Ok(Some(true)) },
+        )
+        .await
+        .expect_err("unconnected networks must time out");
+        assert_eq!(timed_out.code, ErrorCode::Timeout);
+        assert!(
+            timed_out.message.contains("running and still connecting"),
+            "unexpected message: {}",
+            timed_out.message
+        );
+        assert!(
+            timed_out.message.contains("first.example:443")
+                && timed_out.message.contains("second.example:443"),
+            "expected both unanswered servers in message: {}",
+            timed_out.message
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn wait_for_daemon_started_preserves_known_network_error_at_timeout() {
+        use latchet_proto::identity::NetworkId;
+        use sys::state_dir::InstalledScope;
+
+        let make_status = |node: &str, state: &str, error: Option<ErrorObject>| {
+            let mut view = minimal_status_view(ControlView {
+                state: state.to_owned(),
+                attempt: None,
+                delay_ms: None,
+                code: error.as_ref().map(|e| e.code.as_str().to_owned()),
+                error,
+            });
+            view.node = node.to_owned();
+            view
+        };
+
+        // A network in Method::Networks with a changed server key must keep its own
+        // error message and hint at timeout instead of saying the server does not answer.
+        let key_error = ErrorObject::from_code(ErrorCode::ServerKeyChanged);
+        let net_id = NetworkId::from_bytes([7; 16]);
+        let key_err_for_poll = key_error.clone();
+        let timed_out = wait_for_daemon_started_with(
+            InstalledScope::System,
+            Path::new("/tmp/test-server-key-changed"),
+            Duration::from_millis(20),
+            Duration::from_millis(5),
+            Duration::from_millis(50),
+            move |_| {
+                let nets = vec![crate::daemon::view::NetworkStateView {
+                    network: crate::daemon::view::NetworkView {
+                        id: net_id.to_string(),
+                        suffix: String::from("corp.latchet"),
+                    },
+                    running: false,
+                    exit: false,
+                    error: Some(key_err_for_poll.clone()),
+                }];
+                async move { Ok(nets) }
+            },
+            |_, _| {
+                let view = make_status("", "connecting", None);
+                async move { Ok(view) }
+            },
+            |_| None,
+            || async { Ok(Some(true)) },
+        )
+        .await
+        .expect_err("server key mismatch must fail at timeout");
+        assert_eq!(timed_out.code, ErrorCode::ServerKeyChanged);
+        assert_eq!(timed_out.message, key_error.message);
+        assert_eq!(timed_out.hint, key_error.hint);
+        assert!(!timed_out.message.contains("does not answer"));
+        assert!(!timed_out.hint.contains("connects on its own"));
+
+        // A TLS failure reported on StatusView.control.error while connecting must
+        // likewise be shown with its own message and hint at timeout.
+        let tls_error = ErrorObject::from_code(ErrorCode::TlsInvalid);
+        let tls_err_for_poll = tls_error.clone();
+        let timed_out_tls = wait_for_daemon_started_with(
+            InstalledScope::System,
+            Path::new("/tmp/test-tls-failure"),
+            Duration::from_millis(20),
+            Duration::from_millis(5),
+            Duration::from_millis(50),
+            |_| async { Ok(Vec::new()) },
+            move |_, _| {
+                let view = make_status("", "connecting", Some(tls_err_for_poll.clone()));
+                async move { Ok(view) }
+            },
+            |_| None,
+            || async { Ok(Some(true)) },
+        )
+        .await
+        .expect_err("TLS failure must fail at timeout");
+        assert_eq!(timed_out_tls.code, ErrorCode::TlsInvalid);
+        assert_eq!(timed_out_tls.message, tls_error.message);
+        assert_eq!(timed_out_tls.hint, tls_error.hint);
+        assert!(!timed_out_tls.message.contains("does not answer"));
+        assert!(!timed_out_tls.hint.contains("connects on its own"));
+
+        // A transient error on an early poll (e.g. socket timeout once) that is gone
+        // on later daemon answers must not mask "still connecting" at timeout.
+        let mut transient_poll = 0usize;
+        let cleared_poll_err = wait_for_daemon_started_with(
+            InstalledScope::System,
+            Path::new("/tmp/test-transient-poll-error"),
+            Duration::from_millis(30),
+            Duration::from_millis(5),
+            Duration::from_millis(50),
+            |_| {
+                transient_poll += 1;
+                let response = if transient_poll == 1 {
+                    Err(ErrorObject::new(
+                        ErrorCode::Internal,
+                        "socket timed out once",
+                    ))
+                } else {
+                    Ok(Vec::new())
+                };
+                async move { response }
+            },
+            |_, _| {
+                let view = make_status("", "connecting", None);
+                async move { Ok(view) }
+            },
+            |_| None,
+            || async { Ok(Some(true)) },
+        )
+        .await
+        .expect_err("stuck connecting after transient poll error must time out");
+        assert!(transient_poll >= 2);
+        assert_eq!(cleared_poll_err.code, ErrorCode::Timeout);
+        assert!(cleared_poll_err
+            .message
+            .contains("running and still connecting"));
+
+        // A control error reported on an earlier poll that later disappears must also
+        // fall back to "still connecting" at timeout.
+        let mut transient_ctrl_poll = 0usize;
+        let cleared_ctrl_err = wait_for_daemon_started_with(
+            InstalledScope::System,
+            Path::new("/tmp/test-transient-control-error"),
+            Duration::from_millis(30),
+            Duration::from_millis(5),
+            Duration::from_millis(50),
+            |_| async { Ok(Vec::new()) },
+            |_, _| {
+                transient_ctrl_poll += 1;
+                let err = if transient_ctrl_poll == 1 {
+                    Some(ErrorObject::from_code(ErrorCode::TlsInvalid))
+                } else {
+                    None
+                };
+                let view = make_status("", "connecting", err);
+                async move { Ok(view) }
+            },
+            |_| None,
+            || async { Ok(Some(true)) },
+        )
+        .await
+        .expect_err("stuck connecting after cleared control error must time out");
+        assert!(transient_ctrl_poll >= 2);
+        assert_eq!(cleared_ctrl_err.code, ErrorCode::Timeout);
+        assert!(cleared_ctrl_err
+            .message
+            .contains("running and still connecting"));
     }
 
     #[test]
