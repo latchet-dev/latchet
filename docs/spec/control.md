@@ -371,8 +371,8 @@ Result:
 Minted tokens admit `ephemeral`, non-delegable nodes whose membership ends when
 the parent is removed or expires.
 
-Rate limit: a burst of 256 per connection (the largest child limit), then 1 per
-second.
+Rate limit: a burst of 256 per node across reconnects (the largest child limit),
+then 1 per second.
 
 Errors: `delegation_denied`, `delegation_tag_denied`, `delegation_ttl_denied`,
 `delegation_limit`, `unauthorized`, `node_expired`, `invalid_params`,
@@ -578,8 +578,8 @@ Result: `{}`.
 * Revoking an already-revoked child key is idempotent and returns `{}`.
 * An older server answers `unknown_method` and keeps the connection open.
 
-Rate limit: a burst of 256 per connection (the largest child limit), then 1 per
-second.
+Rate limit: a burst of 256 per node across reconnects (the largest child limit),
+then 1 per second.
 
 Errors: `invalid_params`, `unauthorized`, `node_expired`, `not_found`,
 `rate_limited`, `unsupported`, `unknown_method` (from older servers),

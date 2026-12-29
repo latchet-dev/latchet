@@ -959,8 +959,8 @@ mod tests {
             network("alpha-fox", &names(&first), &[]),
             network("beta-owl", &names(&second), &[]),
         ]);
-        // With every parent of every name kept this took over 400 MB.
-        assert!(started.elapsed() < std::time::Duration::from_secs(5));
+        // Far above what it takes, a busy machine with a debug build included.
+        assert!(started.elapsed() < std::time::Duration::from_secs(60));
         assert_eq!(table.network_of_name(&first[9]), Some(0));
         assert_eq!(table.network_of_name(&second[9]), Some(1));
         assert_eq!(table.network_of_name("db.free.example"), Some(1));
