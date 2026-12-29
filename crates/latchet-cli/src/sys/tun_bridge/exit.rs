@@ -3811,7 +3811,7 @@ Idx     Met         MTU          State                Name
             ..Recorder::default()
         };
         let mut exit = ExitNode {
-            switch: Arc::new(ExitSwitch::new(true)),
+            switch: Arc::new(ExitSwitch::new(ExitMode::Auto)),
             rules: ExitRules::with_tool(
                 RouteTool::Netsh,
                 "latchet0",
