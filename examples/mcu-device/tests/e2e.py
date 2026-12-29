@@ -14,6 +14,7 @@ import os
 import socket
 import ssl
 import stat
+import struct
 import subprocess
 import sys
 import tempfile
@@ -450,6 +451,29 @@ class Streams(Base):
         self.assertEqual((result.returncode, result.stdout), (2, b"half"), result.stderr)
         self.assertEqual(self.device(gateway, "dial", "nas", "22").returncode, 3)
         self.assertEqual(self.device(gateway, "accept", "22", "--once").returncode, 3)
+
+    def test_socket_failure_after_the_gateway_finished(self):
+        gateway = self.gateway()
+
+        def handler(gateway, connection):
+            connection.request()
+            connection.send(b"\x00hi")
+            connection.close_notify()
+            time.sleep(0.5)
+            connection.sock.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0))
+            connection.sock.close()  # a reset
+
+        gateway.handlers.append(handler)
+        # Standard input stays open, so only the socket can end the program.
+        process = subprocess.Popen([BINARY, "--state", self.state, "--gateway", gateway.address,
+                                    "dial", "nas", "22"], stdin=subprocess.PIPE,
+                                   stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        try:
+            self.assertEqual(process.wait(10), 2)
+            self.assertEqual(process.stdout.read(), b"hi")
+        finally:
+            process.kill()
+            process.communicate()
 
     def test_oversized_record(self):
         gateway = self.gateway()

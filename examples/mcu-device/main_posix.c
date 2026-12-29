@@ -366,6 +366,10 @@ static latchet_mcu_error relay(latchet_mcu_session *session, int sock, int in, i
         if (poll(fds, 2, ready ? 0 : -1) < 0 && errno != EINTR) {
             return LATCHET_MCU_ERR_IO;
         }
+        /* With nothing left to read or send, no call would report this. */
+        if (down_done && (fds[0].revents & (POLLERR | POLLHUP))) {
+            return LATCHET_MCU_ERR_IO;
+        }
         if (want_down && (ready || (fds[0].revents & (POLLIN | POLLHUP | POLLERR)))) {
             error = latchet_mcu_read(session, down, sizeof(down), &n, 0);
             if (error == LATCHET_MCU_END) {
