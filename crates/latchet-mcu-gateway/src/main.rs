@@ -10,6 +10,7 @@ use serde_json::json;
 
 use latchet_mcu_gateway::code::fingerprint;
 use latchet_mcu_gateway::gateway::{link_identity, Gateway};
+use latchet_mcu_gateway::limits::OPEN_FILES_NEEDED;
 use latchet_mcu_gateway::local::{self, Answer, Command, Failure};
 use latchet_mcu_gateway::sys;
 
@@ -131,13 +132,17 @@ fn print(answer: &Answer, json: bool) {
             println!("Approved:");
             for device in &devices.approved {
                 println!(
-                    "  {}  fingerprint {}  code {}  tags {}  ports {:?}  {}",
+                    "  {}  fingerprint {}  code {}  tags {}  ports {:?}  {}{}",
                     device.name,
                     device.fingerprint,
                     device.code,
                     device.tags.join(","),
                     device.publish,
-                    device.state
+                    device.state,
+                    device
+                        .error
+                        .as_ref()
+                        .map_or(String::new(), |code| format!(" ({code})"))
                 );
             }
             println!("Waiting:");
@@ -174,6 +179,15 @@ async fn run(
             "Check the state directory and that no other gateway uses it.",
         )
     };
+    if let Some(limit) = latchet_core::sys::raise_open_file_limit() {
+        if limit < OPEN_FILES_NEEDED {
+            tracing::warn!(
+                limit,
+                needed = OPEN_FILES_NEEDED,
+                "the open file limit is too low to serve the maximum number of devices"
+            );
+        }
+    }
     let gateway =
         Gateway::open(state_dir).map_err(|e| failed("The state directory could not be used", e))?;
     let devices = tokio::net::TcpListener::bind(listen)

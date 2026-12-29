@@ -1,26 +1,32 @@
-//! The device link against a real rustls client, without a control plane:
-//! everything up to the point where a child node takes over.
+//! The device link against a real rustls client, without a control plane: a
+//! stand-in for its control channel is used where a test needs running nodes.
 
-use std::net::SocketAddr;
+mod fake_control;
+
+use std::net::{IpAddr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use fake_control::FakeControl;
 use latchet_mcu_gateway::cert::{generate_key, subject_public_key, LinkIdentity};
 use latchet_mcu_gateway::code::claim_code;
 use latchet_mcu_gateway::gateway::{link_identity, Gateway};
-use latchet_mcu_gateway::limits::{MAX_HANDSHAKES_PER_ADDRESS, MAX_RECORD_PLAINTEXT};
-use latchet_mcu_gateway::local::{self, Answer, Command, Devices};
+use latchet_mcu_gateway::limits::{
+    MAX_HANDSHAKES, MAX_HANDSHAKES_PER_ADDRESS, MAX_RECORD_PLAINTEXT,
+};
+use latchet_mcu_gateway::local::{self, Answer, ApprovedDevice, Command, Devices};
 use latchet_mcu_gateway::store::{device_id, Record, Status, Store};
 use latchet_mcu_gateway::sys;
 use latchet_mcu_gateway::tls::{server_config, Admission, ALPN};
+use latchet_proto::errors::ErrorCode;
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
 use rustls::client::Resumption;
 use rustls::crypto::ring as provider;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer, ServerName, UnixTime};
 use rustls::{ClientConfig, DigitallySignedStruct, HandshakeKind, SignatureScheme};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::TcpStream;
+use tokio::net::{TcpSocket, TcpStream};
 use tokio_rustls::client::TlsStream;
 use tokio_rustls::TlsConnector;
 
@@ -133,19 +139,25 @@ async fn gateway(name: &str, approved: usize) -> Fixture {
     for (index, device) in devices.iter().enumerate() {
         approve_on_disk(&dir, &device.spki, &format!("sensor-{index}"), &[80]);
     }
+    serve(dir, devices).await.1
+}
+
+/// Serves a state directory that is already prepared.
+async fn serve(dir: PathBuf, devices: Vec<LinkIdentity>) -> (Arc<Gateway>, Fixture) {
     let gateway = Gateway::open(&dir).unwrap();
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
     let socket = sys::bind_local(&local::socket_path(&dir)).unwrap();
     tokio::spawn(local::serve(gateway.clone(), socket));
-    tokio::spawn(gateway.serve_devices(listener));
+    tokio::spawn(gateway.clone().serve_devices(listener));
     let spki = link_identity(&dir, false).unwrap().unwrap().spki;
-    Fixture {
+    let fixture = Fixture {
         dir,
         address,
         spki,
         devices,
-    }
+    };
+    (gateway, fixture)
 }
 
 async fn connect(
@@ -486,23 +498,66 @@ async fn a_slow_request_is_cut_off() {
     );
 }
 
+/// True once the gateway has ended a connection that never said anything.
+async fn is_ended(connection: &mut TcpStream) -> bool {
+    let mut byte = [0; 1];
+    let read = connection.read(&mut byte);
+    tokio::time::timeout(Duration::from_secs(2), read)
+        .await
+        .is_ok_and(|read| read.unwrap_or(0) == 0)
+}
+
 #[tokio::test]
-async fn one_address_holds_a_limited_number_of_handshakes() {
-    let fixture = gateway("flood", 1).await;
+async fn an_address_at_its_handshake_cap_replaces_its_own_oldest() {
+    let fixture = gateway("cap", 1).await;
     let mut stalled = Vec::new();
     for _ in 0..MAX_HANDSHAKES_PER_ADDRESS {
         stalled.push(TcpStream::connect(fixture.address).await.unwrap());
     }
     tokio::time::sleep(Duration::from_millis(200)).await;
-    assert!(fixture.session(&fixture.devices[0]).await.is_err());
-    // The stalled ones are dropped at the handshake timeout.
-    let started = Instant::now();
-    let mut byte = [0; 1];
-    assert_eq!(stalled[0].read(&mut byte).await.unwrap_or(0), 0);
-    assert!(started.elapsed() < Duration::from_secs(13));
-    tokio::time::sleep(Duration::from_millis(300)).await;
     let got = answer(fixture.session(&fixture.devices[0]).await, ACCEPT_81).await;
     assert_eq!(got.unwrap(), [0x02]);
+    assert!(is_ended(&mut stalled[0]).await);
+    assert!(!is_ended(&mut stalled[1]).await);
+    // The others are dropped at the handshake timeout.
+    let started = Instant::now();
+    let mut byte = [0; 1];
+    assert_eq!(stalled[2].read(&mut byte).await.unwrap_or(0), 0);
+    assert!(started.elapsed() < Duration::from_secs(13));
+}
+
+#[tokio::test]
+async fn an_approved_device_connects_while_many_addresses_stall() {
+    let fixture = gateway("many", 1).await;
+    let device = &fixture.devices[0];
+    // The gateway learns where the device connects from.
+    let first = answer(fixture.session(device).await, ACCEPT_81).await;
+    assert_eq!(first.unwrap(), [0x02]);
+
+    let addresses = MAX_HANDSHAKES / MAX_HANDSHAKES_PER_ADDRESS + 16;
+    let mut silent = tokio::task::JoinSet::new();
+    for index in 0..addresses * MAX_HANDSHAKES_PER_ADDRESS {
+        let last = 1 + (index / MAX_HANDSHAKES_PER_ADDRESS) as u8;
+        let from = SocketAddr::new(IpAddr::from([127, 0, 1, last]), 0);
+        let to = fixture.address;
+        silent.spawn(async move {
+            loop {
+                let socket = TcpSocket::new_v4().unwrap();
+                socket.bind(from).unwrap();
+                if let Ok(mut stream) = socket.connect(to).await {
+                    let mut byte = [0; 1];
+                    let _ = stream.read(&mut byte).await;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        });
+    }
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    for round in 0..20 {
+        let got = answer(fixture.session(device).await, ACCEPT_81).await;
+        assert_eq!(got.ok().as_deref(), Some(&[0x02][..]), "round {round}");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
 }
 
 struct Everyone;
@@ -596,4 +651,148 @@ async fn forgetting_a_device_ends_its_sessions_and_deletes_its_files() {
         .join(device_id(&device.spki))
         .exists());
     assert!(answer(fixture.session(device).await, CLAIM).await.is_err());
+}
+
+async fn wait_for(fixture: &Fixture, what: &str, wanted: impl Fn(&ApprovedDevice) -> bool) {
+    let deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        let approved = fixture.devices().await.approved;
+        if approved.first().is_some_and(&wanted) {
+            return;
+        }
+        assert!(Instant::now() < deadline, "no {what}: {approved:?}");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+}
+
+fn forgotten(answer: Result<Answer, local::Failure>) -> String {
+    match answer {
+        Ok(Answer::Forgotten {
+            remove_node_command,
+            ..
+        }) => remove_node_command,
+        other => panic!("{other:?}"),
+    }
+}
+
+async fn forget(fixture: &Fixture, name: &str) -> String {
+    let command = Command::Forget {
+        name: name.to_owned(),
+    };
+    forgotten(local::call(&fixture.dir, &command).await)
+}
+
+#[tokio::test]
+async fn a_key_approved_while_its_session_was_open_is_not_listed_again() {
+    let control = FakeControl::start().await;
+    let dir = temporary("again");
+    sys::create_private_dir(&dir).unwrap();
+    control.member(&dir.join("parent"), "gateway");
+    let device = identity();
+    let store = Store::open(&dir).unwrap();
+    // A child that has joined already, so the approval needs no join key.
+    let child = control.member(&store.node_dir(&device_id(&device.spki)), "late");
+    let (running, fixture) = serve(dir, Vec::new()).await;
+    running.start_parent(None).await.unwrap();
+    fixture.open_claims().await;
+
+    let early = fixture.session(&device).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let claimed = answer(fixture.session(&device).await, CLAIM).await;
+    assert_eq!(claimed.unwrap(), [0x01]);
+    let approve = Command::Approve {
+        code: claim_code(&device.spki, &fixture.spki),
+        name: "late".to_owned(),
+        tags: vec!["device".to_owned()],
+        ports: vec![80],
+    };
+    let deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        match local::call(&fixture.dir, &approve).await {
+            Ok(_) => break,
+            Err(failure) => assert_eq!(failure.code, "gateway_not_ready"),
+        }
+        assert!(Instant::now() < deadline);
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    wait_for(&fixture, "ready device", |d| d.state == "ready").await;
+
+    // The session that was open before the approval learns of it.
+    assert_eq!(answer(Ok(early), CLAIM).await.unwrap(), [0x00]);
+    assert!(fixture.devices().await.pending.is_empty());
+    assert!(local::call(&fixture.dir, &approve).await.is_err());
+
+    let mut waiting = fixture.session(&device).await.unwrap();
+    waiting.write_all(ACCEPT_80).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    forget(&fixture, "late").await;
+    let mut reply = Vec::new();
+    let ended = tokio::time::timeout(Duration::from_secs(5), waiting.read_to_end(&mut reply));
+    let _ = ended.await.expect("the session ends");
+    assert!(reply.is_empty());
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert_eq!(control.live(child), 0, "the child node is gone");
+}
+
+#[tokio::test]
+async fn a_child_node_that_stops_is_shown_and_built_again() {
+    let control = FakeControl::start().await;
+    let dir = temporary("child");
+    sys::create_private_dir(&dir).unwrap();
+    let device = identity();
+    approve_on_disk(&dir, &device.spki, "sensor", &[80]);
+    let store = Store::open(&dir).unwrap();
+    // The server knows the child under another name than the record.
+    let child = control.member(&store.node_dir(&device_id(&device.spki)), "sensor-2");
+    let (running, fixture) = serve(dir, vec![device]).await;
+    running.start_children();
+
+    wait_for(&fixture, "ready device", |d| d.state == "ready").await;
+    wait_for(&fixture, "assigned name", |d| d.name == "sensor-2").await;
+    let records = Store::open(&fixture.dir).unwrap().recover().unwrap();
+    assert_eq!(records.devices[0].name, "sensor-2");
+
+    control.refuse(Some(ErrorCode::VersionUnsupported));
+    control.drop_connections();
+    wait_for(&fixture, "failed device", |d| {
+        d.state == "failed" && d.error.as_deref() == Some("version_unsupported")
+    })
+    .await;
+    control.refuse(None);
+    wait_for(&fixture, "device ready again", |d| {
+        d.state == "ready" && d.error.is_none()
+    })
+    .await;
+    assert_eq!(control.live(child), 1);
+
+    control.change_key();
+    control.drop_connections();
+    let changed = |d: &ApprovedDevice| {
+        d.state == "failed" && d.error.as_deref() == Some("server_key_changed")
+    };
+    wait_for(&fixture, "changed key", changed).await;
+    tokio::time::sleep(Duration::from_secs(5)).await;
+    wait_for(&fixture, "changed key", changed).await;
+
+    assert_eq!(
+        forget(&fixture, "sensor-2").await,
+        "latchet-server admin node remove sensor-2"
+    );
+}
+
+#[tokio::test]
+async fn forget_names_the_node_as_its_own_state_does() {
+    let control = FakeControl::start().await;
+    let dir = temporary("named");
+    sys::create_private_dir(&dir).unwrap();
+    let device = identity();
+    approve_on_disk(&dir, &device.spki, "sensor", &[80]);
+    let store = Store::open(&dir).unwrap();
+    control.member(&store.node_dir(&device_id(&device.spki)), "sensor-2");
+    // No child node is started, as after a crash and before the next start.
+    let (_, fixture) = serve(dir, vec![device]).await;
+    assert_eq!(
+        forget(&fixture, "sensor").await,
+        "latchet-server admin node remove sensor-2"
+    );
 }

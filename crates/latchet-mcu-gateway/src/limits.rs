@@ -6,6 +6,8 @@ use std::time::Duration;
 pub const MAX_DEVICES: usize = 256;
 /// Claims that wait for a person.
 pub const MAX_PENDING_CLAIMS: usize = 16;
+/// Claims that wait for a person from one source address.
+pub const MAX_PENDING_CLAIMS_PER_ADDRESS: usize = 4;
 /// How long a pending claim lives after the last claim request.
 pub const PENDING_LIFETIME: Duration = Duration::from_secs(600);
 /// Longest time claim mode stays open.
@@ -15,7 +17,7 @@ pub const CLAIM_INTERVAL: Duration = Duration::from_secs(5);
 /// Sessions one device holds at a time.
 pub const SESSIONS_PER_DEVICE: usize = 2;
 /// TLS handshakes in progress on the whole gateway.
-pub const MAX_HANDSHAKES: usize = 32;
+pub const MAX_HANDSHAKES: usize = 128;
 /// TLS handshakes in progress from one source address.
 pub const MAX_HANDSHAKES_PER_ADDRESS: usize = 4;
 /// Time a TLS handshake may take.
@@ -36,6 +38,9 @@ pub const KEEPALIVE_IDLE: Duration = Duration::from_secs(60);
 pub const KEEPALIVE_INTERVAL: Duration = Duration::from_secs(10);
 /// Unanswered probes before the connection is dropped.
 pub const KEEPALIVE_PROBES: u32 = 3;
+/// Time sent bytes may stay unacknowledged before the connection is dropped,
+/// which keepalive alone does not notice while there is data to send.
+pub const USER_TIMEOUT: Duration = Duration::from_secs(90);
 /// How often a relaying session looks for a failed socket it is not reading.
 pub const SOCKET_CHECK_INTERVAL: Duration = Duration::from_secs(5);
 /// Time the child node's dial may take. A device waits at least
@@ -59,6 +64,10 @@ pub const MAX_LOCAL_CONNECTIONS: usize = 8;
 pub const LOCAL_REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
 /// Largest device record file.
 pub const MAX_RECORD_FILE: usize = 4096;
+/// Open files the gateway needs when it serves as many devices as it can:
+/// about 16 for each device's node and sessions, two for each unfinished
+/// handshake, and its own.
+pub const OPEN_FILES_NEEDED: u64 = (MAX_DEVICES * 16 + MAX_HANDSHAKES * 2 + 64) as u64;
 
 // The gateway answers a dial well before the device stops waiting.
 const _: () = assert!(DIAL_TIMEOUT.as_secs() * 2 <= MIN_DEVICE_DIAL_WAIT.as_secs());
