@@ -1206,14 +1206,9 @@ mod tests {
 
     #[tokio::test]
     async fn call_typed_once_with_timeout_honors_short_timeout() {
-        let dir = std::env::temp_dir().join(format!(
-            "latchet-ipc-timeout-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .expect("clock")
-                .as_nanos()
-        ));
+        // Short on purpose: a socket path is limited to about 100 bytes, and the
+        // temporary directory on macOS already takes half of that.
+        let dir = std::env::temp_dir().join(format!("lt{}", std::process::id()));
         std::fs::create_dir_all(&dir).expect("create state dir");
         let mut listener = socket::Listener::bind(&dir).expect("bind test socket");
         let server = tokio::spawn(async move {
