@@ -274,6 +274,8 @@ pub struct PeerStatus {
     pub path: Option<PathInfo>,
     /// Key exchange group of the live session with the peer, when there is one.
     pub kx: Option<String>,
+    /// Ports the peer published, in netmap order.
+    pub services: Vec<Service>,
 }
 
 /// A snapshot of the node, cheap to build and safe to hold.
@@ -1762,6 +1764,7 @@ impl Node {
                             .as_ref()
                             .and_then(|session| session.path_info(peer.key))
                             .and_then(|path| path.kx),
+                        services: peer.services.clone(),
                     })
                     .collect()
             })

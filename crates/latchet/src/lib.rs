@@ -100,7 +100,8 @@ pub use io::{
 pub use types::{
     ChildKey, ConnectionEvent, ConnectionState, Error, ErrorCode, EventResult, FallbackReason,
     IngressConnection, IngressResult, NetworkInfo, NodeEvent, NodeId, NodeStats, PathInfo,
-    PathKind, PeerInfo, PeerStatus, PowerMode, Protocol, RouteInfo, Status, Target, UdpDropReason,
+    PathKind, PeerInfo, PeerService, PeerStatus, PowerMode, Protocol, RouteInfo, Status, Target,
+    UdpDropReason,
 };
 
 /// The environment variable a node reads its join key from.

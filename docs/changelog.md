@@ -18,7 +18,8 @@ What changed for users, newest release first. [What is stable](stability.md) say
   line.
 - `latchet cross-org draft`, `inspect` and `revoke` write, show and withdraw
   authorizations for cross-organization access.
-- `latchet ping <node> -c N` repeats the ping `N` times.
+- `latchet ping <node> -c N` repeats the ping `N` times, `--until-direct` stops
+  once the connection is direct, and `--timeout` limits each ping.
 - `latchet doctor` lists every relay with its reachability and round trip.
 - The installer shows download progress and says when the node starts.
 - Commands that only read, such as `latchet status`, run again through `sudo`
@@ -28,6 +29,8 @@ What changed for users, newest release first. [What is stable](stability.md) say
   Go).
 - SDKs: a node can revoke a join key it made for a child node. This needs a
   server of the same version.
+- Kotlin and the C ABI can ping another node, and Rust and Kotlin list the ports
+  each peer published.
 - Packet mode: IPv6 between nodes, a choice of exit node, and several networks on
   one interface.
 - `latchet exit-node list` shows the exit nodes you may use, and

@@ -101,6 +101,7 @@ node.name();                  // Option<String>
 node.network();               // Option<NetworkInfo>
 node.peers();                 // Vec<PeerInfo> { key, name, tags, ip6, shared }
 node.status();                // Status { state, node_id, name, ip6, network, map_version, peers }
+node.status().peers[0].services.clone(); // PeerStatus::services: the ports it published
 node.whois(source_addr)?;     // peer behind a local address of an exposed stream
 latchet::version();           // product version string
 latchet::commit();            // short build commit
@@ -938,6 +939,8 @@ val name = node.name()              // assigned node name (may carry a -2 suffix
 val status = node.status()          // state, node id, name, ip6, peers with path and rtt
 node.peers()
 val routes = node.routes()          // List<RouteInfo> { name, via, targets, ports, standby }
+status.peers.map { it.services }    // PeerStatus.services: the ports each peer published
+node.ping("db")                     // session round trip, needs no published port
 node.whois("127.0.0.1:51234")       // the member behind a connection an exposed service saw
 Latchet.version
 Latchet.commit
@@ -2006,6 +2009,8 @@ optional `decided_at`.
 ```sh
 latchet ping api --json
 latchet ping api -c 5
+latchet ping api --until-direct
+latchet ping api --timeout 2s
 latchet events --json
 latchet events --count 50 --json
 latchet events --network beta-owl --count 20
@@ -2018,10 +2023,17 @@ latchet doctor --report -
 ```
 
 `ping` sends one request by default; pass `-c N` (`--count N`) to repeat it `N`
-times, one second apart. With `--json`, the default single ping prints one JSON
-object and `-c N` prints one JSON object per line. `-c N` stops at the first
-request that fails. `ping` of a node that is offline fails with
-`peer_unreachable`, and `ping` of this node itself fails with `invalid_argument`.
+times, one second apart. Pass `--until-direct` to stop as soon as a reply
+arrives over a `direct` path; `--until-direct` defaults to 10 pings when `-c` is
+omitted and exits 1 with `timeout` if none of the pings is direct (Ctrl-C exits
+0). Pass `--timeout <DURATION>` (`ms`, `s`, or `m` suffix, such as `500ms`,
+`5s`, or `1m`) to bound each ping. In human output, when more than one ping
+runs, `ping` prints a trailing summary line
+(`N replies, rtt min/avg/max = min/avg/max ms`). With `--json`, the default
+single ping prints one JSON object and multi-ping runs print one JSON object per
+line with no summary line. Multi-ping runs stop at the first request that fails.
+`ping` of a node that is offline fails with `peer_unreachable`, and `ping` of
+this node itself fails with `invalid_argument`.
 
 In `events`, a connection has `direction`: `outbound` when this node opened it
 and `inbound` when the peer did. On a multi-network host, text output prefixes

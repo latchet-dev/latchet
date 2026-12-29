@@ -70,4 +70,27 @@ class NativeTest {
             }.code,
         )
     }
+
+    @Test
+    fun nativePingReportsUnknownNodeAndInvalidArguments() {
+        val unknown = 0x7fff_fff0L
+        val error = assertFailsWith<LatchetException> {
+            Native.ping(unknown, "db".toByteArray(), 50)
+        }
+        assertEquals("invalid_argument", error.code)
+        assertTrue(error.hint.isNotEmpty(), "every error carries a hint")
+
+        assertEquals(
+            "invalid_argument",
+            assertFailsWith<LatchetException> {
+                Native.ping(unknown, "".toByteArray(), 50)
+            }.code,
+        )
+        assertEquals(
+            "invalid_argument",
+            assertFailsWith<LatchetException> {
+                Native.ping(unknown, "db".toByteArray(), -1)
+            }.code,
+        )
+    }
 }
