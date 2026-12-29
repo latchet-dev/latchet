@@ -14,7 +14,7 @@ use std::path::{Path, PathBuf};
 
 use latchet_core::state::{self, StateLocation, NETWORK_FILES};
 use latchet_proto::errors::{ErrorCode, ErrorObject};
-use latchet_proto::identity::NetworkId;
+use latchet_proto::identity::{NetworkId, NodeId};
 use latchet_proto::naming::{NETWORKS_DIR, NETWORKS_FILE, STATE_FILE};
 use serde::{Deserialize, Serialize};
 
@@ -50,6 +50,10 @@ pub struct Joined {
     /// of the first, which nobody chose.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub exit: Option<NetworkId>,
+    /// Pinned exit router node key when a specific exit node is chosen on a
+    /// further network (`exit` is `Some(id)` and not `NO_EXIT`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exit_peer: Option<NodeId>,
     /// The further networks, in the order they were joined.
     pub networks: Vec<Further>,
 }
@@ -59,6 +63,7 @@ impl Default for Joined {
         Self {
             version: VERSION,
             exit: None,
+            exit_peer: None,
             networks: Vec::new(),
         }
     }
@@ -125,7 +130,9 @@ impl Joined {
     /// Forgets that the exit node of a further network is in use.
     pub fn forget_exit(state_dir: &Path) -> Result<(), ErrorObject> {
         let mut list = Self::load(state_dir)?;
-        if list.exit.take().is_some() {
+        let cleared_exit = list.exit.take().is_some();
+        let cleared_peer = list.exit_peer.take().is_some();
+        if cleared_exit || cleared_peer {
             list.save(state_dir)?;
         }
         Ok(())
@@ -422,5 +429,28 @@ mod tests {
             Some("real.example")
         );
         assert_eq!(state(None).as_deref(), Some("db.corp.example"));
+    }
+
+    #[test]
+    fn further_exit_peer_round_trips_and_clears_on_forget() {
+        let root = TempDir::new();
+        let mut list = Joined::default();
+        let net = network(2);
+        add(root.path(), &mut list, net, "b");
+        let peer = NodeId::from_bytes([0x42; 32]);
+        list.exit = Some(net);
+        list.exit_peer = Some(peer);
+        list.save(root.path()).unwrap();
+
+        let loaded = Joined::load(root.path()).unwrap();
+        assert_eq!(loaded.exit, Some(net));
+        assert_eq!(loaded.exit_peer, Some(peer));
+        assert!(loaded.exit_on());
+
+        Joined::forget_exit(root.path()).unwrap();
+        let cleared = Joined::load(root.path()).unwrap();
+        assert_eq!(cleared.exit, None);
+        assert_eq!(cleared.exit_peer, None);
+        assert!(!cleared.exit_on());
     }
 }

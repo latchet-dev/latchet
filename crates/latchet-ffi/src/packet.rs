@@ -115,7 +115,8 @@ use latchet_proto::ip::Ipv4Cidr;
 use latchet_proto::netmap::Netmap;
 use latchet_proto::policy::Proto;
 use latchet_proto::routes::{
-    check_host_icmp_dial, check_ip_dial, check_ip_icmp_dial, HostPattern, RouteOut, RouteTarget,
+    check_host_icmp_dial, decide_outside_route, FlowKind, HostPattern, OutsideRoute, RouteOut,
+    RouteTarget,
 };
 use latchet_tun::block::{self, HostAddress, HostFacts, LocalBlock};
 use latchet_tun::dns::Records;
@@ -2139,32 +2140,6 @@ async fn pump_flows(
     flows.shutdown().await;
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum FlowKind {
-    Tcp(u16),
-    Udp(u16),
-    Icmp,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-enum OutsideRoute {
-    /// Covered by a narrower (non-default) route. Carries only that route's
-    /// own routers, stays open across exit changes, and does not fall back to
-    /// the default route's routers.
-    Specific(Vec<ProtoNodeId>),
-    /// Default-route traffic, which closes when the exit choice changes: the
-    /// chosen router alone, or every exit router in turn when none is chosen.
-    Exit(Vec<ProtoNodeId>),
-}
-
-impl OutsideRoute {
-    fn routers(&self) -> &[ProtoNodeId] {
-        match self {
-            Self::Specific(routers) | Self::Exit(routers) => routers,
-        }
-    }
-}
-
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum FlowDecision {
     Node(String),
@@ -2180,37 +2155,6 @@ enum FlowDecision {
 impl FlowDecision {
     fn is_exit(&self) -> bool {
         matches!(self, Self::Outside(OutsideRoute::Exit(_)))
-    }
-}
-
-fn is_default_route(route: &RouteOut) -> bool {
-    route
-        .targets
-        .iter()
-        .any(|target| matches!(target, RouteTarget::Cidr(cidr) if cidr.prefix() == 0))
-}
-
-fn narrowed_route(route: &RouteOut) -> Option<RouteOut> {
-    let targets: Vec<RouteTarget> = route
-        .targets
-        .iter()
-        .filter(|target| !matches!(target, RouteTarget::Cidr(cidr) if cidr.prefix() == 0))
-        .cloned()
-        .collect();
-    if targets.is_empty() {
-        return None;
-    }
-    let mut narrowed = route.clone();
-    narrowed.targets = targets;
-    Some(narrowed)
-}
-
-fn route_allows(route: &RouteOut, router: ProtoNodeId, address: Ipv4Addr, kind: FlowKind) -> bool {
-    let one = std::slice::from_ref(route);
-    match kind {
-        FlowKind::Tcp(port) => check_ip_dial(one, router, address, Proto::Tcp, port).is_ok(),
-        FlowKind::Udp(port) => check_ip_dial(one, router, address, Proto::Udp, port).is_ok(),
-        FlowKind::Icmp => check_ip_icmp_dial(one, router, address).is_ok(),
     }
 }
 
@@ -2275,63 +2219,6 @@ fn hostname_route_routers(
             primary.map(|_| routers)
         }
     }
-}
-
-/// Decides once per flow how an outside IPv4 destination is routed.
-///
-/// A narrower (non-default) route takes precedence when it allows the flow's
-/// protocol and port, and carries only its own routers so it never fails over
-/// to a default route's routers. Two such routes through different routers may
-/// lead to different private networks that use the same addresses, so the flow
-/// is refused instead of guessing. Every exit router reaches the same
-/// internet, so with no exit chosen the default routes' routers are tried in
-/// the order the network lists them. With an exit chosen, the flow uses only
-/// that router (failing closed if unavailable or disallowed).
-fn decide_outside_route(
-    map: Option<&Netmap>,
-    routes: &[RouteOut],
-    address: Ipv4Addr,
-    kind: FlowKind,
-    pinned: Option<ProtoNodeId>,
-) -> Option<OutsideRoute> {
-    let mut specific_primary: Option<ProtoNodeId> = None;
-    let mut specific_routers: Vec<ProtoNodeId> = Vec::new();
-    for route in routes {
-        let Some(narrowed) = narrowed_route(route) else {
-            continue;
-        };
-        if !route_allows(&narrowed, narrowed.via, address, kind) {
-            continue;
-        }
-        if specific_primary.is_some_and(|via| via != narrowed.via) {
-            return None;
-        }
-        specific_primary = Some(narrowed.via);
-        for router in narrowed.routers() {
-            if !specific_routers.contains(&router) {
-                specific_routers.push(router);
-            }
-        }
-    }
-    if specific_primary.is_some() {
-        return Some(OutsideRoute::Specific(specific_routers));
-    }
-
-    let mut exits: Vec<ProtoNodeId> = Vec::new();
-    for route in routes.iter().filter(|route| is_default_route(route)) {
-        for router in route.routers() {
-            if !exits.contains(&router) && route_allows(route, router, address, kind) {
-                exits.push(router);
-            }
-        }
-    }
-    if let Some(key) = pinned {
-        let online = map
-            .and_then(|map| map.peers.iter().find(|peer| peer.key == key))
-            .is_some_and(|peer| peer.online && !peer.paused);
-        exits.retain(|router| online && *router == key);
-    }
-    (!exits.is_empty()).then_some(OutsideRoute::Exit(exits))
 }
 
 /// The one router whose routes allow ICMP to a host name. Two candidates are

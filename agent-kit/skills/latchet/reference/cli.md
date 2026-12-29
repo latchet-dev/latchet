@@ -242,6 +242,11 @@ latchet set relay off                                 # stop peer-relay hosting 
 latchet set relay on                                  # re-enable peer-relay hosting
 latchet set tun on
 latchet set exit-node on                              # this machine's traffic through an exit node
+latchet set exit-node <peer>                          # pin this machine's traffic to one exit node
+latchet set exit-node auto                            # return to automatic exit node selection
+latchet set exit-node <peer> --network <suffix>       # use an exit node from another joined network
+latchet exit-node list                                # list approved exit nodes and their status
+latchet exit-node list --network <suffix>             # list approved exit nodes in another joined network
 latchet set gateway on
 latchet set local-proxy on                            # or off, or 127.0.0.1:<port>
 ```
@@ -262,7 +267,18 @@ started. With no daemon running, `latchet set` saves the setting for the next st
 
 `exit-node` sends the traffic of this machine that no more specific route claims
 through the router of an approved route to `0.0.0.0/0`. It is off until you turn
-it on, needs TUN mode, and works on Linux and macOS. While it is on, `latchet
+it on, needs TUN mode, and works on Linux and macOS. Pass `on` or `auto` for
+automatic selection (following policy order across approved exit routes), or pass
+a peer name or node ID to pin a specific exit node. When the device is in
+several networks, pass `--network <suffix>` (or network ID) to choose or list
+exit nodes from that network; the machine still uses at most one exit at a time.
+Run `latchet exit-node list` to see the approved exit nodes, whether each is
+online and forwarding, and which one is active or pinned. When a specific exit
+node is chosen, the daemon keeps the exit rules installed if that router goes
+offline, stops forwarding, or loses its route so public traffic is blocked
+instead of failing over or leaving directly (on macOS, IPv6 is not covered; if
+TUN mode or socket marking fails at start, traffic goes out directly). `latchet
+proxy` also honors the chosen exit node. While `exit-node` is on, `latchet
 status` shows an `exit` line that names the router, or says why the exit node
 does not work. While it is off and such a route exists, `latchet routes` prints
 the command that turns it on. See
@@ -301,8 +317,8 @@ and opens the local proxy instead; `latchet status` says why. Pass `--dns` with 
 DNS answerer to the system, so every program resolves the network's names (`--dns=resolv-conf` where split DNS is unavailable,
 `--dns-listen <address>:<port>` for containers on the host; neither on Windows),
 `--tun-userspace` for the userspace packet stack (always used on Windows), and
-`--exit-node` (Linux and macOS) to send the traffic no more specific route claims
-through an approved exit route (see
+`--exit-node[=<peer>]` (Linux and macOS) to send the traffic no more specific route claims
+through an approved exit route, either automatically or pinned to `<peer>` (see
 [TUN, DNS and declarative node config](<DOCS_URL>/operator/node-networking.md) and
 [Recipe: send all of a machine's traffic through an exit node](recipe-full-tunnel-linux.md)).
 
@@ -396,7 +412,10 @@ a `notice` line. It is absent when there is nothing to say.
 `off`; `active` when this machine's traffic goes through `router`; `partial` when
 another VPN or proxy app takes some of it; `no_route` when no approved exit route
 names this node; `not_working` otherwise. `reason` says why for the last three.
-With `off`, `router` names the exit node this machine could use, if there is one.
+`exit_node.mode` is `"off"`, `"auto"`, or `"pinned"`, and when pinned,
+`exit_node.pinned_key` carries the pinned router's node ID while `exit_node.router`
+names it. With `off`, `router` names the exit node this machine could use, if
+there is one.
 
 `ready` is `true` once the node is registered and has the network's list of
 peers, which is when it can reach them. Check it instead of the state word.

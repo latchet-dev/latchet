@@ -1675,6 +1675,175 @@ async fn public_ipv6_packets_are_rejected_immediately_with_adm_prohibited() {
     assert!(collect(&mut engine, 1_003).is_empty());
 }
 
+#[tokio::test]
+async fn close_exit_flows_drops_only_default_route_flows() {
+    struct MixedExitHost;
+    impl RewriteHost for MixedExitHost {
+        fn resolve(&self, address: IpAddr, _port: u16, _proto: Proto) -> Option<RewriteTarget> {
+            match address {
+                IpAddr::V4(v4) if v4 == Ipv4Addr::new(1, 1, 1, 1) => {
+                    Some(RewriteTarget::ViaRouters {
+                        routers: vec![latchet_proto::identity::NodeId::from_bytes([0x11; 32])],
+                        target: v4.to_string(),
+                        exit: true,
+                    })
+                }
+                IpAddr::V4(v4) if v4 == Ipv4Addr::new(10, 20, 0, 5) => {
+                    Some(RewriteTarget::ViaRouters {
+                        routers: vec![latchet_proto::identity::NodeId::from_bytes([0x22; 32])],
+                        target: v4.to_string(),
+                        exit: false,
+                    })
+                }
+                other => Some(RewriteTarget::Address(other)),
+            }
+        }
+        fn dial_tcp(&self, _target: RewriteTarget, _port: u16) -> PeerFuture<Box<dyn PeerStream>> {
+            Box::pin(std::future::pending())
+        }
+        fn open_udp(&self, _target: RewriteTarget, _port: u16) -> PeerFuture<UdpAssociation> {
+            Box::pin(std::future::pending())
+        }
+    }
+
+    let mut config = RewriteConfig::new(NIC);
+    config.listen_address = Ipv4Addr::LOCALHOST;
+    let mut engine = RewriteTerminator::new(
+        config,
+        Arc::new(MixedExitHost),
+        tokio::runtime::Handle::current(),
+    )
+    .expect("rewrite config");
+
+    // 1. Default-route TCP SYN (exit = true)
+    let exit_syn = ipv4_tcp(
+        SocketAddr::from((NIC, 41001)),
+        SocketAddr::from((Ipv4Addr::new(1, 1, 1, 1), 443)),
+        TCP_SYN,
+        1,
+        0,
+        &[],
+    );
+    engine.ingest(&exit_syn, 1_000);
+
+    // 2. Default-route UDP datagram (exit = true)
+    let exit_udp = build_udp_packet(
+        SocketAddr::from((NIC, 41002)),
+        SocketAddr::from((Ipv4Addr::new(1, 1, 1, 1), 53)),
+        b"dns",
+    )
+    .expect("exit udp");
+    engine.ingest(&exit_udp, 1_000);
+
+    // 3. Narrower subnet-route TCP SYN (exit = false)
+    let subnet_syn = ipv4_tcp(
+        SocketAddr::from((NIC, 41003)),
+        SocketAddr::from((Ipv4Addr::new(10, 20, 0, 5), 5432)),
+        TCP_SYN,
+        2,
+        0,
+        &[],
+    );
+    engine.ingest(&subnet_syn, 1_000);
+
+    // 4. Direct peer TCP SYN (exit = false)
+    let direct_syn = ipv4_tcp(
+        SocketAddr::from((NIC, 41004)),
+        SocketAddr::from((REMOTE, REMOTE_PORT)),
+        TCP_SYN,
+        3,
+        0,
+        &[],
+    );
+    engine.ingest(&direct_syn, 1_000);
+
+    assert_eq!(engine.active_flows(), 4);
+    let closed = engine.close_exit_flows();
+    assert_eq!(closed, 2, "only the 2 default-route flows should close");
+    assert_eq!(
+        engine.active_flows(),
+        2,
+        "subnet and direct peer flows must remain active"
+    );
+    // The opening exit TCP flow must receive a TCP RST|ACK answering its SYN,
+    // while subnet and direct peer flows receive nothing.
+    let resets = collect(&mut engine, 1_001);
+    assert_eq!(resets.len(), 1);
+    let (header, segment) = parse(&resets[0]);
+    let tcp = TcpHeader::parse(&segment).expect("TCP");
+    assert_eq!(
+        (header.source, tcp.source_port),
+        (Ipv4Addr::new(1, 1, 1, 1), 443)
+    );
+    assert_eq!((header.destination, tcp.destination_port), (NIC, 41001));
+    assert_eq!(tcp.flags, TCP_RST | TCP_ACK);
+    assert_eq!(u32::from_be_bytes(tcp.ack), 2);
+    assert_valid_tcp(&resets[0]);
+}
+
+#[tokio::test]
+async fn close_exit_flows_resets_established_exit_tcp_flow_before_route_goes() {
+    struct ExitAndDirectHost;
+    impl RewriteHost for ExitAndDirectHost {
+        fn resolve(&self, address: IpAddr, _port: u16, _proto: Proto) -> Option<RewriteTarget> {
+            if address == IpAddr::V4(REMOTE) {
+                Some(RewriteTarget::ViaRouters {
+                    routers: vec![latchet_proto::identity::NodeId::from_bytes([0x11; 32])],
+                    target: REMOTE.to_string(),
+                    exit: true,
+                })
+            } else {
+                Some(RewriteTarget::Address(address))
+            }
+        }
+        fn dial_tcp(&self, _target: RewriteTarget, _port: u16) -> PeerFuture<Box<dyn PeerStream>> {
+            Box::pin(async {
+                let (a, _b) = tokio::io::duplex(64);
+                Ok(Box::new(a) as Box<dyn PeerStream>)
+            })
+        }
+        fn open_udp(&self, _target: RewriteTarget, _port: u16) -> PeerFuture<UdpAssociation> {
+            Box::pin(std::future::pending())
+        }
+    }
+
+    let mut config = RewriteConfig::new(NIC);
+    config.listen_address = Ipv4Addr::LOCALHOST;
+    let mut engine = RewriteTerminator::new(
+        config,
+        Arc::new(ExitAndDirectHost),
+        tokio::runtime::Handle::current(),
+    )
+    .expect("rewrite config");
+
+    // Established/half-closed default-route TCP flow (seq 5000..5006).
+    half_closed_flow(&mut engine).await;
+
+    // A direct peer flow that must stay open when exit flows are closed.
+    let direct_peer = Ipv4Addr::new(100, 64, 0, 99);
+    engine.ingest(
+        &ipv4_tcp(
+            SocketAddr::from((NIC, 42001)),
+            SocketAddr::from((direct_peer, 8080)),
+            TCP_SYN,
+            10,
+            0,
+            &[],
+        ),
+        1_002,
+    );
+    let _ = wait_for_echo(&mut engine).await;
+    assert_eq!(engine.active_flows(), 2);
+
+    assert_eq!(engine.close_exit_flows(), 1);
+    assert_reset(&collect(&mut engine, 1_003));
+    assert_eq!(
+        engine.active_flows(),
+        1,
+        "direct peer flow must remain active"
+    );
+}
+
 /// The host picks the network of a flow while the engine takes the packet in.
 /// Later the name behind the address can belong to another network.
 #[tokio::test]

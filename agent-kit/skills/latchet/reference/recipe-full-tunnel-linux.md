@@ -21,12 +21,24 @@ instead (see [The proxy address](cli.md#the-proxy-address)).
 
 ## Steps
 
-An approved exit route alone changes nothing. Turn the exit node on, on the
-machine whose traffic should use it:
+An approved exit route alone changes nothing. To see which exit nodes are
+available, run:
 
 ```sh
-sudo latchet set exit-node on
+sudo latchet exit-node list
 ```
+
+Turn the exit node on, on the machine whose traffic should use it:
+
+```sh
+sudo latchet set exit-node on         # automatic: pick an available exit in policy order
+sudo latchet set exit-node gateway1   # pin to a specific exit node by name or node ID
+sudo latchet set exit-node auto       # return to automatic selection
+```
+
+When the device is in several networks, pass `--network <suffix>` (or network
+ID) to `latchet exit-node list` or `latchet set exit-node` to inspect or select
+an exit node from that network; the machine uses at most one exit at a time.
 
 It takes effect at once, without closing the daemon's connections, and is saved
 for the next start. Turn it off with `sudo latchet set exit-node off`; the
@@ -39,9 +51,26 @@ The exit node needs TUN mode. If the command says that TUN mode is off, run
 `sudo latchet set tun on` first.
 
 To turn it on while signing in, run
-`sudo latchet login --tun --exit-node --name laptop`. Without a service,
-`sudo latchet up --tun --exit-node --name laptop` does the same as the setting
-and saves it.
+`sudo latchet login --tun --exit-node --name laptop` (or `--exit-node=gateway1`
+to choose a specific router). Without a service,
+`sudo latchet up --tun --exit-node --name laptop` (or `--exit-node=gateway1`)
+does the same as the setting and saves it.
+
+**Automatic mode vs. choosing a specific exit node.**
+
+- In automatic mode (`on` or `auto`), more specific routes still win over
+  `0.0.0.0/0`, multiple approved `0.0.0.0/0` routes fail over in policy order,
+  and overlapping narrower routes remain ambiguous. If no exit route is
+  approved, the daemon removes the exit rules and traffic uses the machine's
+  normal default route.
+- When you choose a specific exit node (`<peer>`), only that router is used for
+  `0.0.0.0/0` traffic (more specific routes to other routers still work, and
+  `latchet proxy` honors the chosen exit too). If the chosen router goes
+  offline, stops forwarding, or loses its approved exit route, the daemon keeps
+  the exit rules installed so public traffic is blocked instead of failing over
+  to another exit or leaving directly. On macOS, IPv6 is not covered. If TUN
+  mode or socket marking fails at start, the exit rules cannot be installed,
+  traffic goes out directly, and `latchet status` says so.
 
 Check it with `latchet status`:
 
@@ -56,10 +85,11 @@ shows it as `exit-node`.
 
 ## On Linux
 
-While the exit node is on and the exit route is approved, the daemon adds these
+While the exit node is on and the exit route is approved (or while a specific
+exit node is chosen), the daemon adds these
 policy routing rules for IPv4, plus matching `ip -6` rules when IPv6 is enabled.
-It removes them when you turn the exit node off, the route goes away or the
-daemon stops:
+It removes them when you turn the exit node off, when the daemon stops, or (in
+automatic mode) when no exit route is approved:
 
 ```text
 32700:  from all lookup main suppress_prefixlength 0
@@ -198,7 +228,8 @@ route -n get 203.0.113.9          # interface: utunN
 curl https://example.com/         # the router's address, not yours
 ```
 
-When you turn the exit node off, the route goes away or the daemon stops, it
+When you turn the exit node off, when the daemon stops, or (in automatic mode)
+when the route goes away, it
 removes these routes. If the daemon is killed, the ones into the device go with it, and the
 next start removes the others, which it recorded in `/var/run/latchet-exit-routes`.
 When you move to another network, the daemon follows to the new

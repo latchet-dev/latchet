@@ -125,6 +125,12 @@ pub fn exit_available() -> bool {
     cfg!(any(target_os = "linux", target_os = "macos"))
 }
 
+/// True when exit routing on this platform also covers IPv6 (Linux policy
+/// routing); macOS only installs IPv4 half-space routes.
+pub fn exit_covers_ipv6() -> bool {
+    cfg!(target_os = "linux")
+}
+
 /// True when the exit node keeps the daemon's traffic out of the tunnel with a
 /// socket mark (Linux); macOS has no marks and uses host routes instead.
 pub fn exit_uses_mark() -> bool {

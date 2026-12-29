@@ -126,6 +126,8 @@ pub enum Method {
     ForwardVia,
     /// The routes this node may use.
     Routes,
+    /// Approved `0.0.0.0/0` exit routers and current exit selection state.
+    ExitNodes,
     /// Change one saved setting of this node.
     Set,
     /// The saved settings of this node, what declares them, and the last
@@ -179,6 +181,7 @@ impl Method {
             Method::ForwardPorts => "forward_ports",
             Method::ForwardVia => "forward_via",
             Method::Routes => "routes",
+            Method::ExitNodes => "exit_nodes",
             Method::Set => "set",
             Method::Settings => "settings",
             Method::Proxy => "proxy",
@@ -215,6 +218,7 @@ impl Method {
             "forward_ports" => Method::ForwardPorts,
             "forward_via" => Method::ForwardVia,
             "routes" => Method::Routes,
+            "exit_nodes" => Method::ExitNodes,
             "set" => Method::Set,
             "settings" => Method::Settings,
             "proxy" => Method::Proxy,
