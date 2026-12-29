@@ -95,9 +95,6 @@ const FLAG_EPHEMERAL: u32 = 0x1;
 /// `latchet_options.flags`: serve the public ingress entries the network map
 /// assigns.
 const FLAG_GATEWAY: u32 = 0x2;
-/// `latchet_options.flags`: serve routed requests to external targets when the
-/// network policy approves routes through this node.
-const FLAG_ROUTER: u32 = 0x4;
 /// Largest `latchet_options.size` accepted. A caller compiled against a newer
 /// header may pass a longer structure; anything beyond this is a mistake.
 const MAX_OPTIONS_SIZE: usize = 4096;
@@ -784,7 +781,7 @@ pub unsafe extern "C" fn latchet_up(
         let directory = unsafe { optional_string_in(options.state_dir, "state_dir")? };
         let requested_name = unsafe { optional_string_in(options.name, "name")? };
         let flags = options.flags;
-        if flags & !(FLAG_EPHEMERAL | FLAG_GATEWAY | FLAG_ROUTER) != 0 {
+        if flags & !(FLAG_EPHEMERAL | FLAG_GATEWAY) != 0 {
             return Err(FfiError::argument(
                 format!("Unknown node flags 0x{flags:x}."),
                 "Pass only the documented LATCHET_FLAG_* values.",
@@ -824,19 +821,6 @@ pub unsafe extern "C" fn latchet_up(
         }
         if flags & FLAG_GATEWAY != 0 {
             builder = builder.gateway(true);
-        }
-        if flags & FLAG_ROUTER != 0 {
-            #[cfg(feature = "router")]
-            {
-                builder = builder.router(true);
-            }
-            #[cfg(not(feature = "router"))]
-            {
-                return Err(FfiError::unsupported(
-                    "The router role is not enabled in this build.",
-                    "Rebuild latchet-ffi with the router feature to serve subnet routes.",
-                ));
-            }
         }
         if options.shutdown_timeout_ms > 0 {
             builder =
@@ -2019,72 +2003,6 @@ pub unsafe extern "C" fn latchet_set_power_mode(
         };
         let node = node_of(node)?;
         node.set_power_mode(mode);
-        Ok(())
-    })
-}
-
-/// Switches the router role on or off while the node runs.
-///
-/// Pass a non-zero `enabled` value to serve routed requests or zero to refuse
-/// them from the next request on. This is the node's own opt-in; an
-/// administrator-approved route through this node is still required before any
-/// traffic is forwarded. Returns `LATCHET_UNSUPPORTED` when the library was
-/// built without the `router` feature and `enabled` is non-zero.
-///
-/// # Safety
-///
-/// The handle must be a value returned by `latchet_up` or zero. `out_error`
-/// may be null or point to a writable `char *`.
-#[no_mangle]
-pub unsafe extern "C" fn latchet_set_router(
-    node: LatchetNode,
-    enabled: i32,
-    out_error: *mut *mut c_char,
-) -> i32 {
-    call(out_error, || {
-        let node = node_of(node)?;
-        let enabled = enabled != 0;
-        #[cfg(feature = "router")]
-        {
-            node.set_router(enabled).map_err(FfiError::protocol)?;
-            Ok(())
-        }
-        #[cfg(not(feature = "router"))]
-        {
-            if enabled {
-                return Err(FfiError::unsupported(
-                    "The router role is not enabled in this build.",
-                    "Rebuild latchet-ffi with the router feature to serve subnet routes.",
-                ));
-            }
-            let _ = node;
-            Ok(())
-        }
-    })
-}
-
-/// Reports whether this node currently has the router role enabled.
-///
-/// Writes `1` to `out_enabled` when the router role is enabled and `0`
-/// otherwise.
-///
-/// # Safety
-///
-/// The handle must be a value returned by `latchet_up` or zero. `out_enabled`
-/// must be writable for one `int32_t`. `out_error` may be null or point to a
-/// writable `char *`.
-#[no_mangle]
-pub unsafe extern "C" fn latchet_is_router(
-    node: LatchetNode,
-    out_enabled: *mut i32,
-    out_error: *mut *mut c_char,
-) -> i32 {
-    call(out_error, || {
-        require_out(out_enabled, "out_enabled")?;
-        let node = node_of(node)?;
-        let enabled = i32::from(node.is_router());
-        // SAFETY: the out parameter was checked against null above.
-        unsafe { write_out(out_enabled, enabled, "out_enabled")? };
         Ok(())
     })
 }

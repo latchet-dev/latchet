@@ -25,7 +25,7 @@ routed-icmp = ["latchet-proto/daemon"]
 # Enabled by latchet-cli, latchet-server, and fuzzers; omitted from language SDKs.
 daemon = ["routed-icmp", "router", "tun-state"]
 # Serving routed VIA requests (router role); enabled by default by the daemon
-# and the Rust, Python, and Node.js SDKs, and opt-in for latchet-ffi / Go (cgo).
+# and the Rust, Python, and Node.js SDKs, omitted from other language bindings.
 router = []
 # Local address block and peer name persistence for TUN and mobile packet mode.
 tun-state = []

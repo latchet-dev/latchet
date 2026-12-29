@@ -30,7 +30,6 @@ defer node.Close()
 | `Name` | requested on the first registration |
 | `Ephemeral` | keep the key in memory and write nothing to disk |
 | `Gateway` | serve the public ingress entries a self-hosted network assigns to a gateway node |
-| `Router` | serve as a subnet router for policy-approved routes (default `false`; requires cgo built with `bindings/go/build.sh --router`) |
 | `Timeout` | default deadline for control calls |
 | `ShutdownTimeout` | how long `Close` waits for peers to acknowledge in-flight data (default 2 s) |
 
@@ -134,16 +133,10 @@ Payloads above `latchet.MaxUDPPayload` (65,507 bytes) fail with
 db, err := node.DialVia(ctx, "connector1", "10.20.0.5", 5432)
 dns, err := node.DialUDPVia(ctx, "connector1", "10.20.0.7", 9300)
 routes, err := node.Routes()   // []RouteInfo { Name, Via, Targets, Ports, Standby }
-
-err = node.SetRouter(true)     // turn the router role on while running (requires cgo built with --router)
-active := node.IsRouter()
 ```
 
 A routed target is an IPv4 address or a host name, resolved once by the router.
-The router role is off by default; turn it on with `Options{Router: true}` or
-`node.SetRouter(true)`. With `StateDir`, `Router: true` is saved across
-restarts: a later start with `Router: false` keeps the role on; call
-`node.SetRouter(false)` to turn it off. See [Recipe: deploy a router node](recipe-router.md).
+See [Recipe: deploy a router node](recipe-router.md).
 
 ## Delegation
 
@@ -225,7 +218,6 @@ A build without cgo has these differences:
 - It refuses a [locked network](<DOCS_URL>/spec/lock.md): `Up` fails with `unsupported`,
   for a join key of a locked network and for a state directory that was used in one.
 - Packet mode (`-tags latchet_packet`) fails with `unsupported`.
-- Serving as a router (`Options.Router` or `SetRouter(true)`) fails with `unsupported`.
 - It cannot be [shared into another network](<DOCS_URL>/spec/sharing.md). It can
   reach a node that another network shares with its own.
 - `Version()` ends in `(go)`, and `Commit()` is the module's own commit, or

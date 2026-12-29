@@ -1,12 +1,11 @@
 #!/usr/bin/env bash
 # Builds the C library and header the Go binding links against.
 #
-# Usage: bindings/go/build.sh [--debug] [--packet] [--router] [--targets "OS/ARCH ..."] [--all]
+# Usage: bindings/go/build.sh [--debug] [--packet] [--targets "OS/ARCH ..."] [--all]
 #
 #   with no argument   builds for the host platform
 #   --packet           builds the packet variant (liblatchet_ffi_packet.a),
 #                      which a Go build selects with -tags latchet_packet
-#   --router           includes the subnet router role (latchet-ffi/router)
 #   --debug            builds without optimisation (slow; for debugging only)
 #   --targets "linux/amd64 linux/arm64 linux/riscv64"
 #                      builds the listed platforms; each needs its Rust target
@@ -74,9 +73,6 @@ while [ $# -gt 0 ]; do
         --packet)
             ARCHIVE_NAME=liblatchet_ffi_packet.a
             FEATURES+=(--features packet)
-            ;;
-        --router)
-            FEATURES+=(--features router)
             ;;
         --track-alloc)
             FEATURES+=(--features track-alloc)

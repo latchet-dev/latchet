@@ -85,10 +85,9 @@ connections come from [quic-go](https://github.com/quic-go/quic-go) and the
 cryptography from the Go standard library and `golang.org/x/crypto`. It shares the state directory format
 with the native library, so a program can change builds and keep its identity.
 
-Three things fail with the code `unsupported`: a locked network, because this
-build cannot check the network's signatures, packet mode
-(`-tags latchet_packet`), and the router role (`Options.Router` and
-`Node.SetRouter(true)`). In addition, a node built without cgo cannot be shared
+Two things fail with the code `unsupported`: a locked network, because this
+build cannot check the network's signatures, and packet mode
+(`-tags latchet_packet`). In addition, a node built without cgo cannot be shared
 into another network (`Peer.Shared` is always `false`), though it can reach a
 node that another network shares with its own.
 

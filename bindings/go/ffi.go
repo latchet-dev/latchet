@@ -617,31 +617,6 @@ func ffiSetPowerMode(node uint64, mode int32) *Error {
 	return nil
 }
 
-// ffiSetRouter switches the router role on or off while the node runs.
-func ffiSetRouter(node uint64, enabled bool) *Error {
-	var flag C.int32_t
-	if enabled {
-		flag = 1
-	}
-	var object *C.char
-	status := C.latchet_set_router(C.latchet_node(node), flag, &object)
-	if status != C.LATCHET_OK {
-		return takeError(status, object)
-	}
-	return nil
-}
-
-// ffiIsRouter reports whether the router role is enabled on the node.
-func ffiIsRouter(node uint64) (bool, *Error) {
-	var enabled C.int32_t
-	var object *C.char
-	status := C.latchet_is_router(C.latchet_node(node), &enabled, &object)
-	if status != C.LATCHET_OK {
-		return false, takeError(status, object)
-	}
-	return enabled != 0, nil
-}
-
 // ffiMintChildKey asks the node for a narrower join key and returns its JSON object.
 func ffiMintChildKey(node uint64, tags string, ttlSeconds, maxUses uint32, timeoutMS int32) (string, *Error) {
 	text, free := cText(tags)

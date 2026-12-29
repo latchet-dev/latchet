@@ -12,14 +12,14 @@ use latchet_ffi::{
     latchet_abi_version, latchet_accept, latchet_bind_udp, latchet_commit, latchet_dial,
     latchet_dial_udp, latchet_dial_udp_via, latchet_dial_via, latchet_events_close,
     latchet_events_free, latchet_events_next, latchet_events_subscribe, latchet_expose,
-    latchet_forward, latchet_is_router, latchet_listen, latchet_listener_free,
-    latchet_mint_child_key, latchet_mint_join_token, latchet_node_free, latchet_revoke_child_key,
-    latchet_routes_json, latchet_service_free, latchet_set_power_mode, latchet_set_router,
-    latchet_shutdown, latchet_status_json, latchet_stream_free, latchet_stream_wait_closed,
-    latchet_string_free, latchet_udp_listener_free, latchet_udp_recv, latchet_udp_recv_from,
-    latchet_udp_send, latchet_udp_send_to, latchet_udp_socket_free, latchet_up, latchet_version,
-    latchet_whois, LatchetEventStream, LatchetListener, LatchetNode, LatchetOptions,
-    LatchetService, LatchetStream, LatchetUdpListener, LatchetUdpSocket, LATCHET_ABI_VERSION,
+    latchet_forward, latchet_listen, latchet_listener_free, latchet_mint_child_key,
+    latchet_mint_join_token, latchet_node_free, latchet_revoke_child_key, latchet_routes_json,
+    latchet_service_free, latchet_set_power_mode, latchet_shutdown, latchet_status_json,
+    latchet_stream_free, latchet_stream_wait_closed, latchet_string_free,
+    latchet_udp_listener_free, latchet_udp_recv, latchet_udp_recv_from, latchet_udp_send,
+    latchet_udp_send_to, latchet_udp_socket_free, latchet_up, latchet_version, latchet_whois,
+    LatchetEventStream, LatchetListener, LatchetNode, LatchetOptions, LatchetService,
+    LatchetStream, LatchetUdpListener, LatchetUdpSocket, LATCHET_ABI_VERSION,
     LATCHET_POWER_BACKGROUND, LATCHET_POWER_FOREGROUND, LATCHET_POWER_SILENT,
     LATCHET_UDP_MAX_PAYLOAD,
 };
@@ -32,8 +32,6 @@ const UNSUPPORTED: i32 = 4;
 
 /// The `LATCHET_FLAG_EPHEMERAL` value of the header.
 const FLAG_EPHEMERAL: u32 = 0x1;
-/// The `LATCHET_FLAG_ROUTER` value of the header.
-const FLAG_ROUTER: u32 = 0x4;
 
 /// A handle that was never returned by this library.
 fn unknown_node() -> LatchetNode {
@@ -1070,59 +1068,5 @@ fn events_routes_and_dial_udp_via_reject_invalid_handles_and_arguments() {
         assert!(error.is_null());
         latchet_events_free(LatchetEventStream::from_raw(0));
         latchet_events_free(LatchetEventStream::from_raw(0xffff_ffff_ffff_fff0));
-    }
-}
-
-#[test]
-fn router_functions_validate_handles_and_flags() {
-    let header = include_str!("../include/latchet.h");
-    assert!(
-        header.contains("#define LATCHET_FLAG_ROUTER 0x4\n"),
-        "the header does not define LATCHET_FLAG_ROUTER as 0x4"
-    );
-
-    let mut error: *mut c_char = std::ptr::null_mut();
-    let mut enabled: i32 = -1;
-    // SAFETY: pointers are live locals or intentionally null for validation tests.
-    unsafe {
-        assert_eq!(
-            latchet_is_router(unknown_node(), std::ptr::null_mut(), &mut error),
-            INVALID_ARGUMENT
-        );
-        assert_eq!(error_of(&mut error)["code"], "invalid_argument");
-
-        assert_eq!(
-            latchet_is_router(unknown_node(), &mut enabled, &mut error),
-            INVALID_ARGUMENT
-        );
-        assert_eq!(error_of(&mut error)["code"], "invalid_argument");
-
-        assert_eq!(
-            latchet_set_router(unknown_node(), 1, &mut error),
-            INVALID_ARGUMENT
-        );
-        assert_eq!(error_of(&mut error)["code"], "invalid_argument");
-
-        assert_eq!(
-            latchet_set_router(unknown_node(), 0, &mut error),
-            INVALID_ARGUMENT
-        );
-        assert_eq!(error_of(&mut error)["code"], "invalid_argument");
-    }
-
-    #[cfg(not(feature = "router"))]
-    {
-        let mut options = LatchetOptions::zeroed();
-        options.flags = FLAG_EPHEMERAL | FLAG_ROUTER;
-        let mut node = LatchetNode::from_raw(0);
-        // SAFETY: options and out pointers are live locals.
-        let status = unsafe { latchet_up(&options, &mut node, &mut error) };
-        assert_eq!(status, UNSUPPORTED);
-        assert_eq!(node.raw(), 0);
-        assert_eq!(error_of(&mut error)["code"], "unsupported");
-    }
-    #[cfg(feature = "router")]
-    {
-        let _ = FLAG_ROUTER;
     }
 }

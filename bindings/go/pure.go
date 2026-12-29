@@ -159,14 +159,6 @@ type upOptions struct {
 }
 
 func ffiUp(options upOptions) (uint64, *Error) {
-	if options.flags&flagRouter != 0 {
-		return 0, &Error{
-			Status:  int(statusUnsupported),
-			Code:    wire.CodeUnsupported,
-			Message: "The router role is not supported in the pure-Go build.",
-			Hint:    "Build with cgo enabled (without -tags latchet_purego) to serve subnet routes.",
-		}
-	}
 	ephemeral := options.flags&flagEphemeral != 0
 	switch {
 	case ephemeral && options.stateDir != "":
@@ -611,28 +603,6 @@ func ffiSetPowerMode(id uint64, mode int32) *Error {
 	}
 	node.SetPowerMode(wanted)
 	return nil
-}
-
-func ffiSetRouter(id uint64, enabled bool) *Error {
-	if _, failure := nodeOf(id); failure != nil {
-		return failure
-	}
-	if enabled {
-		return &Error{
-			Status:  int(statusUnsupported),
-			Code:    wire.CodeUnsupported,
-			Message: "The router role is not supported in the pure-Go build.",
-			Hint:    "Build with cgo enabled (without -tags latchet_purego) to serve subnet routes.",
-		}
-	}
-	return nil
-}
-
-func ffiIsRouter(id uint64) (bool, *Error) {
-	if _, failure := nodeOf(id); failure != nil {
-		return false, failure
-	}
-	return false, nil
 }
 
 func ffiMintChildKey(id uint64, tagsJSON string, ttlSeconds, maxUses uint32, timeoutMS int32) (string, *Error) {

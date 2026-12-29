@@ -23,7 +23,6 @@ const (
 
 	flagEphemeral = 1
 	flagGateway   = 2
-	flagRouter    = 4
 )
 
 // Options configures Up.
@@ -46,12 +45,6 @@ type Options struct {
 	// gateway node. The join key decides the tag; this only says whether the
 	// process serves the entries.
 	Gateway bool
-	// Router opts this node into serving administrator-approved subnet routes.
-	// Defaults to false. With StateDir, turning it on persists across restarts
-	// even if a later start passes Router: false; call node.SetRouter(false) to
-	// turn it off. Only supported in cgo builds built with --router; other
-	// builds return an unsupported error when Router is true.
-	Router bool
 	// Timeout is the default deadline for control calls on this node.
 	Timeout time.Duration
 	// ShutdownTimeout bounds how long Close waits for the peers to acknowledge
@@ -169,10 +162,10 @@ type NodeEvent struct {
 	FallbackReason *string `json:"fallback_reason,omitempty"`
 
 	// connection, ingress
-	Proto  string  `json:"proto,omitempty"`
+	Proto  string `json:"proto,omitempty"`
 	Port   *uint16 `json:"port,omitempty"`
-	Result string  `json:"result,omitempty"`
-	TS     uint64  `json:"ts,omitempty"`
+	Result string `json:"result,omitempty"`
+	TS     uint64 `json:"ts,omitempty"`
 
 	// udp_drop
 	Reason string `json:"reason,omitempty"`
@@ -254,9 +247,6 @@ func Up(ctx context.Context, options Options) (*Node, error) {
 	}
 	if options.Gateway {
 		native.flags |= flagGateway
-	}
-	if options.Router {
-		native.flags |= flagRouter
 	}
 	if options.ShutdownTimeout < 0 {
 		return nil, invalidArgument("ShutdownTimeout must not be negative.", "Pass how long Close may wait for in-flight data, or zero for the default.")
@@ -733,34 +723,6 @@ func (n *Node) SetPowerMode(mode PowerMode) error {
 		return failure
 	}
 	return nil
-}
-
-// SetRouter switches the router role on or off while the node runs.
-//
-// This is this node's own opt-in; an administrator-approved route through this
-// node is still required before any traffic is forwarded. In a pure-Go build
-// (CGO_ENABLED=0 or -tags latchet_purego), enabling the router role returns an
-// unsupported error.
-func (n *Node) SetRouter(enabled bool) error {
-	if err := n.checkOpen(); err != nil {
-		return err
-	}
-	if failure := ffiSetRouter(n.handle, enabled); failure != nil {
-		return failure
-	}
-	return nil
-}
-
-// IsRouter reports whether this node currently has the router role enabled.
-func (n *Node) IsRouter() bool {
-	if n.closed.Load() {
-		return false
-	}
-	enabled, failure := ffiIsRouter(n.handle)
-	if failure != nil {
-		return false
-	}
-	return enabled
 }
 
 // Status returns a snapshot of the node.

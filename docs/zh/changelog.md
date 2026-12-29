@@ -1,4 +1,4 @@
-<!-- source-sha256: 06611922fa2ffca53e32be768f72bcb726bda52d2728bbb57946097b175df1be -->
+<!-- source-sha256: f2a5d4bdea632af3d79c7bfe9387f86d2f2021e8c69d35b49314ae98bede76c6 -->
 # 更新记录
 
 每个版本对使用者有什么变化，新版本在前。升级可能改变哪些接口，见[哪些接口是稳定的](stability.md)。
@@ -16,7 +16,7 @@
 - 安装脚本会显示下载进度，并说明节点何时启动。
 - 系统安装下，`latchet status` 这类只读命令权限不够时，会用 `sudo` 重新运行。
 - SDK：路径事件现在会说明流量为什么走中继（Node.js、Swift 和 Kotlin 里是 `fallbackReason`，Python 里是 `fallback_reason`，Go 里是 `FallbackReason`）。
-- SDK：Python、Node.js、Go（启用 cgo）和 C ABI 现可作为子网路由节点运行，并在运行中切换路由角色（`set_router` / `setRouter` / `SetRouter` / `latchet_set_router`）。
+- SDK：Python 和 Node.js 现可作为子网路由节点运行，并在运行中切换路由角色（`set_router` / `setRouter`）。
 - SDK：节点可以撤销它为子节点生成的加入密钥。服务端也要是同一版本。
 - Packet 模式：支持节点之间的 IPv6，可以选择出口节点，一个接口可以承载多个网络。
 - 用 Homebrew 或 WinGet 安装的，运行 `latchet update` 会给出对应包管理器的命令。

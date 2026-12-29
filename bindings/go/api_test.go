@@ -116,15 +116,6 @@ func TestUnknownHandleIsReported(t *testing.T) {
 	if err := node.SetPowerMode(PowerMode(7)); !errors.As(err, &failure) || !strings.Contains(failure.Message, "power mode") {
 		t.Fatalf("an unknown power mode was not refused: %v", err)
 	}
-	if err := node.SetRouter(true); !errors.As(err, &failure) || failure.Code != "invalid_argument" {
-		t.Fatalf("SetRouter(true) with an unknown handle: got %v", err)
-	}
-	if err := node.SetRouter(false); !errors.As(err, &failure) || failure.Code != "invalid_argument" {
-		t.Fatalf("SetRouter(false) with an unknown handle: got %v", err)
-	}
-	if node.IsRouter() {
-		t.Fatal("IsRouter with an unknown handle returned true")
-	}
 }
 
 // Forward used to accept local port 0 and let the operating system choose a
@@ -146,12 +137,6 @@ func TestClosedNodeIsClosed(t *testing.T) {
 	node.closed.Store(true)
 	if _, err := node.Listen(8000); !errors.Is(err, ErrClosed) {
 		t.Fatalf("expected ErrClosed, got %v", err)
-	}
-	if err := node.SetRouter(true); !errors.Is(err, ErrClosed) {
-		t.Fatalf("expected ErrClosed from SetRouter, got %v", err)
-	}
-	if node.IsRouter() {
-		t.Fatal("expected IsRouter() == false on a closed node")
 	}
 	if err := node.Close(); err != nil {
 		t.Fatalf("closing an empty node: %v", err)

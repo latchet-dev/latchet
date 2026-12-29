@@ -15,13 +15,11 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use latchet_control::{Config as ControlConfig, ControlServer, Handler, NetmapPush, NetmapRequest};
 use latchet_core::tls::{Identity, NodeKey};
 use latchet_ffi::{
-    latchet_dial_udp_via, latchet_dial_via, latchet_events_free, latchet_events_next,
-    latchet_events_subscribe, latchet_is_router, latchet_listen, latchet_listener_free,
-    latchet_mint_child_key, latchet_mint_join_token, latchet_node_free, latchet_revoke_child_key,
-    latchet_routes_json, latchet_set_router, latchet_shutdown, latchet_stream_free,
+    latchet_dial_udp_via, latchet_events_free, latchet_events_next, latchet_events_subscribe,
+    latchet_listen, latchet_listener_free, latchet_mint_child_key, latchet_mint_join_token,
+    latchet_node_free, latchet_revoke_child_key, latchet_routes_json, latchet_shutdown,
     latchet_string_free, latchet_udp_recv, latchet_udp_send, latchet_udp_socket_free, latchet_up,
-    LatchetEventStream, LatchetListener, LatchetNode, LatchetOptions, LatchetStream,
-    LatchetUdpSocket,
+    LatchetEventStream, LatchetListener, LatchetNode, LatchetOptions, LatchetUdpSocket,
 };
 #[cfg(feature = "packet")]
 use latchet_ffi::{
@@ -46,13 +44,8 @@ use tokio::net::{TcpListener, UdpSocket};
 use tokio::sync::watch;
 
 const STATUS_OK: i32 = 0;
-const STATUS_ERROR: i32 = 1;
 const STATUS_TIMEOUT: i32 = 3;
-#[cfg(not(feature = "router"))]
-const STATUS_UNSUPPORTED: i32 = 4;
 const FLAG_EPHEMERAL: u32 = 0x1;
-#[cfg(feature = "router")]
-const FLAG_ROUTER: u32 = 0x4;
 
 #[derive(Clone)]
 struct RegisteredNode {
@@ -79,7 +72,6 @@ struct MiniState {
 struct MiniControlHandler {
     network: Network,
     route_port: u16,
-    tcp_route_port: Option<u16>,
     signer: Arc<ring::signature::Ed25519KeyPair>,
     state: Arc<Mutex<MiniState>>,
     notify: watch::Sender<u64>,
@@ -96,7 +88,6 @@ impl MiniControlHandler {
                 suffix: "ffi-live.internal".to_owned(),
             },
             route_port,
-            tcp_route_port: None,
             signer: Arc::new(signer),
             state: Arc::new(Mutex::new(MiniState {
                 nodes: HashMap::new(),
@@ -106,11 +97,6 @@ impl MiniControlHandler {
             })),
             notify,
         }
-    }
-
-    fn with_tcp_route_port(mut self, port: u16) -> Self {
-        self.tcp_route_port = Some(port);
-        self
     }
 
     fn bump(&self) {
@@ -315,13 +301,10 @@ impl Handler for MiniControlHandler {
         peers.sort_by(|a, b| a.name.as_str().cmp(b.name.as_str()));
 
         let target = RouteTarget::parse("127.0.0.1/32").expect("route target");
-        let mut specs =
-            vec![PortSpec::parse(&format!("udp:{}", self.route_port)).expect("port spec")];
-        if let Some(tcp_port) = self.tcp_route_port {
-            specs.push(PortSpec::parse(&format!("tcp:{tcp_port}")).expect("tcp port spec"));
-        }
-        specs.sort();
-        let ports = AllowList::parse(specs).expect("allow list");
+        let ports = AllowList::parse(vec![
+            PortSpec::parse(&format!("udp:{}", self.route_port)).expect("port spec")
+        ])
+        .expect("allow list");
 
         let routes_out = if !me.is_router {
             router_id.map(|via| {
@@ -420,10 +403,6 @@ fn take_opt_error(ptr: *mut std::ffi::c_char) -> Option<String> {
 }
 
 fn ffi_up(join_token: &str, name: &str) -> LatchetNode {
-    ffi_up_with_flags(join_token, name, FLAG_EPHEMERAL)
-}
-
-fn ffi_up_with_flags(join_token: &str, name: &str, flags: u32) -> LatchetNode {
     let token_c = CString::new(join_token).unwrap();
     let name_c = CString::new(name).unwrap();
     let opts = LatchetOptions {
@@ -431,7 +410,7 @@ fn ffi_up_with_flags(join_token: &str, name: &str, flags: u32) -> LatchetNode {
         join_token: token_c.as_ptr(),
         state_dir: ptr::null(),
         name: name_c.as_ptr(),
-        flags,
+        flags: FLAG_EPHEMERAL,
         timeout_ms: 15_000,
         shutdown_timeout_ms: 2_000,
     };
@@ -1404,297 +1383,4 @@ mod packet_ipv6_tests {
             let _ = tokio::time::timeout(Duration::from_secs(5), control_task).await;
         });
     }
-}
-
-#[cfg(unix)]
-#[test]
-fn ffi_router_role_default_deny_and_runtime_toggle() {
-    use std::io::{Read, Write};
-    use std::os::unix::io::FromRawFd;
-
-    let rt = tokio::runtime::Builder::new_multi_thread()
-        .enable_all()
-        .build()
-        .unwrap();
-
-    // 1. Start local UDP and TCP echo targets on loopback.
-    let (udp_port, udp_task, tcp_port, tcp_task) = rt.block_on(async {
-        let udp_sock = UdpSocket::bind("127.0.0.1:0").await.unwrap();
-        let udp_port = udp_sock.local_addr().unwrap().port();
-        let udp_task = tokio::spawn(async move {
-            let mut buf = [0u8; 2048];
-            while let Ok((n, src)) = udp_sock.recv_from(&mut buf).await {
-                let _ = udp_sock.send_to(&buf[..n], src).await;
-            }
-        });
-
-        let tcp_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let tcp_port = tcp_listener.local_addr().unwrap().port();
-        let tcp_task = tokio::spawn(async move {
-            use tokio::io::{AsyncReadExt, AsyncWriteExt};
-            loop {
-                let Ok((mut stream, _)) = tcp_listener.accept().await else {
-                    break;
-                };
-                tokio::spawn(async move {
-                    let mut buf = [0u8; 1024];
-                    loop {
-                        match stream.read(&mut buf).await {
-                            Ok(0) | Err(_) => break,
-                            Ok(n) => {
-                                if stream.write_all(&buf[..n]).await.is_err() {
-                                    break;
-                                }
-                            }
-                        }
-                    }
-                });
-            }
-        });
-
-        (udp_port, udp_task, tcp_port, tcp_task)
-    });
-
-    // 2. Start in-process control server allowing both UDP and TCP echo targets.
-    let (token, shutdown_tx, control_task) = rt.block_on(async {
-        let identity = Arc::new(Identity::generate().expect("server identity"));
-        let server_key = NodeId::from_bytes(identity.node_key());
-        let handler =
-            Arc::new(MiniControlHandler::new(udp_port, &identity).with_tcp_route_port(tcp_port));
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let control_addr = listener.local_addr().unwrap();
-        let (tx, rx) = watch::channel(false);
-        let server = Arc::new(ControlServer::new(
-            move || Arc::clone(&identity),
-            handler,
-            ControlConfig::default(),
-        ));
-        let task = tokio::spawn(async move {
-            let _ = server.serve(listener, rx).await;
-        });
-        let endpoint = ControlEndpoint::parse(&control_addr.to_string()).unwrap();
-        let secret = JoinSecret::parse("5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a").unwrap();
-        let token = JoinToken::new(endpoint, server_key, secret).encode();
-        (token, tx, task)
-    });
-
-    // 3. Start a default-configured node named "router" (no LATCHET_FLAG_ROUTER).
-    let router_node = ffi_up(&token, "router");
-    let client_node = ffi_up(&token, "client");
-
-    let is_router = |node: LatchetNode| -> bool {
-        let mut enabled: i32 = -1;
-        let mut err: *mut std::ffi::c_char = ptr::null_mut();
-        let status = unsafe { latchet_is_router(node, &mut enabled, &mut err) };
-        assert_eq!(
-            status,
-            STATUS_OK,
-            "latchet_is_router failed: {:?}",
-            take_opt_error(err)
-        );
-        enabled != 0
-    };
-
-    assert!(!is_router(router_node), "router must default to false");
-
-    // Wait for client to receive the route through "router".
-    let deadline = Instant::now() + Duration::from_secs(10);
-    loop {
-        let mut json_ptr: *mut std::ffi::c_char = ptr::null_mut();
-        let mut err: *mut std::ffi::c_char = ptr::null_mut();
-        let status = unsafe { latchet_routes_json(client_node, &mut json_ptr, &mut err) };
-        assert_eq!(
-            status,
-            STATUS_OK,
-            "latchet_routes_json failed: {:?}",
-            take_opt_error(err)
-        );
-        let text = take_c_string(json_ptr);
-        let parsed: serde_json::Value = serde_json::from_str(&text).unwrap();
-        if parsed.as_array().is_some_and(|a| !a.is_empty()) {
-            break;
-        }
-        assert!(Instant::now() < deadline, "timed out waiting for route");
-        std::thread::sleep(Duration::from_millis(50));
-    }
-
-    let router_c = CString::new("router").unwrap();
-    let target_c = CString::new("127.0.0.1").unwrap();
-
-    // Helper: attempt routed TCP dial.
-    let dial_tcp = |client: LatchetNode| -> Result<String, serde_json::Value> {
-        let mut fd: i32 = -1;
-        let mut stream = LatchetStream::from_raw(0);
-        let mut err: *mut std::ffi::c_char = ptr::null_mut();
-        let status = unsafe {
-            latchet_dial_via(
-                client,
-                router_c.as_ptr(),
-                target_c.as_ptr(),
-                tcp_port,
-                10_000,
-                &mut stream,
-                &mut fd,
-                &mut err,
-            )
-        };
-        if status != STATUS_OK {
-            assert_eq!(status, STATUS_ERROR);
-            return Err(serde_json::from_str(&take_c_string(err)).unwrap());
-        }
-        let mut file = unsafe { std::fs::File::from_raw_fd(fd) };
-        file.write_all(b"tcp-via-ping").unwrap();
-        let mut buf = [0u8; 12];
-        file.read_exact(&mut buf).unwrap();
-        drop(file);
-        unsafe { latchet_stream_free(stream) };
-        Ok(String::from_utf8(buf.to_vec()).unwrap())
-    };
-
-    // Helper: attempt routed UDP dial.
-    let dial_udp = |client: LatchetNode| -> Result<String, serde_json::Value> {
-        let mut sock = LatchetUdpSocket::from_raw(0);
-        let mut err: *mut std::ffi::c_char = ptr::null_mut();
-        let status = unsafe {
-            latchet_dial_udp_via(
-                client,
-                router_c.as_ptr(),
-                target_c.as_ptr(),
-                udp_port,
-                10_000,
-                &mut sock,
-                &mut err,
-            )
-        };
-        if status != STATUS_OK {
-            assert_eq!(status, STATUS_ERROR);
-            return Err(serde_json::from_str(&take_c_string(err)).unwrap());
-        }
-        let payload = b"udp-via-ping";
-        let status = unsafe { latchet_udp_send(sock, payload.as_ptr(), payload.len(), &mut err) };
-        assert_eq!(
-            status,
-            STATUS_OK,
-            "latchet_udp_send failed: {:?}",
-            take_opt_error(err)
-        );
-        let mut reply = [0u8; 64];
-        let mut reply_len: usize = 0;
-        let mut closed: i32 = 0;
-        let status = unsafe {
-            latchet_udp_recv(
-                sock,
-                reply.as_mut_ptr(),
-                reply.len(),
-                5_000,
-                &mut reply_len,
-                &mut closed,
-                &mut err,
-            )
-        };
-        assert_eq!(
-            status,
-            STATUS_OK,
-            "latchet_udp_recv failed: {:?}",
-            take_opt_error(err)
-        );
-        assert_eq!(closed, 0, "unexpected UDP socket close");
-        unsafe { latchet_udp_socket_free(sock) };
-        Ok(String::from_utf8(reply[..reply_len].to_vec()).unwrap())
-    };
-
-    // 4. Default-deny: router=false refuses inbound VIA TCP and UDP with port_not_published.
-    let tcp_denied = dial_tcp(client_node).expect_err("default router=false must refuse TCP VIA");
-    assert_eq!(tcp_denied["code"], "port_not_published");
-    let udp_denied = dial_udp(client_node).expect_err("default router=false must refuse UDP VIA");
-    assert_eq!(udp_denied["code"], "port_not_published");
-
-    #[cfg(not(feature = "router"))]
-    {
-        let mut err: *mut std::ffi::c_char = ptr::null_mut();
-        let status = unsafe { latchet_set_router(router_node, 1, &mut err) };
-        assert_eq!(status, STATUS_UNSUPPORTED);
-        let parsed: serde_json::Value = serde_json::from_str(&take_c_string(err)).unwrap();
-        assert_eq!(parsed["code"], "unsupported");
-
-        let status = unsafe { latchet_set_router(router_node, 0, &mut err) };
-        assert_eq!(
-            status,
-            STATUS_OK,
-            "disabling router without feature failed: {:?}",
-            take_opt_error(err)
-        );
-        assert!(!is_router(router_node));
-    }
-
-    #[cfg(feature = "router")]
-    {
-        // 5. Enable router at runtime: TCP and UDP VIA now succeed.
-        let mut err: *mut std::ffi::c_char = ptr::null_mut();
-        let status = unsafe { latchet_set_router(router_node, 1, &mut err) };
-        assert_eq!(
-            status,
-            STATUS_OK,
-            "latchet_set_router(1) failed: {:?}",
-            take_opt_error(err)
-        );
-        assert!(is_router(router_node));
-
-        assert_eq!(
-            dial_tcp(client_node).expect("routed TCP echo"),
-            "tcp-via-ping"
-        );
-        assert_eq!(
-            dial_udp(client_node).expect("routed UDP echo"),
-            "udp-via-ping"
-        );
-
-        // 6. Disable router at runtime: new VIA requests are refused immediately.
-        let status = unsafe { latchet_set_router(router_node, 0, &mut err) };
-        assert_eq!(
-            status,
-            STATUS_OK,
-            "latchet_set_router(0) failed: {:?}",
-            take_opt_error(err)
-        );
-        assert!(!is_router(router_node));
-
-        let tcp_off = dial_tcp(client_node).expect_err("set_router(0) must refuse TCP VIA");
-        assert_eq!(tcp_off["code"], "port_not_published");
-        let udp_off = dial_udp(client_node).expect_err("set_router(0) must refuse UDP VIA");
-        assert_eq!(udp_off["code"], "port_not_published");
-
-        // 7. Re-enable at runtime and also test starting directly with LATCHET_FLAG_ROUTER.
-        let status = unsafe { latchet_set_router(router_node, 1, &mut err) };
-        assert_eq!(
-            status,
-            STATUS_OK,
-            "latchet_set_router(1) failed: {:?}",
-            take_opt_error(err)
-        );
-        assert!(is_router(router_node));
-        assert_eq!(
-            dial_tcp(client_node).expect("routed TCP echo after re-enable"),
-            "tcp-via-ping"
-        );
-
-        let flag_router = ffi_up_with_flags(&token, "router-startup", FLAG_EPHEMERAL | FLAG_ROUTER);
-        assert!(
-            is_router(flag_router),
-            "LATCHET_FLAG_ROUTER must enable router at startup"
-        );
-        unsafe { latchet_node_free(flag_router) };
-    }
-
-    unsafe {
-        latchet_node_free(client_node);
-        latchet_node_free(router_node);
-    }
-
-    rt.block_on(async {
-        tcp_task.abort();
-        udp_task.abort();
-        let _ = shutdown_tx.send(true);
-        let _ = tokio::time::timeout(Duration::from_secs(5), control_task).await;
-    });
 }

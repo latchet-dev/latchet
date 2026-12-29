@@ -22,9 +22,8 @@ What changed for users, newest release first. [What is stable](stability.md) say
 - SDKs: path events report why traffic goes through a relay (`fallbackReason` in
   Node.js, Swift, and Kotlin; `fallback_reason` in Python; `FallbackReason` in
   Go).
-- SDKs: Python, Node.js, Go (with cgo), and the C ABI can now serve as a subnet
-  router and toggle the router role while running (`set_router` / `setRouter` /
-  `SetRouter` / `latchet_set_router`).
+- SDKs: Python and Node.js can now serve as a subnet router and toggle the
+  router role while running (`set_router` / `setRouter`).
 - SDKs: a node can revoke a join key it made for a child node. This needs a
   server of the same version.
 - Packet mode: IPv6 between nodes, a choice of exit node, and several networks on

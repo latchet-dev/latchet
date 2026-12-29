@@ -217,17 +217,9 @@ Every build exports these symbols for a given `LATCHET_ABI_VERSION`:
 - `latchet_events_close`
 - `latchet_events_free`
 - `latchet_set_power_mode`
-- `latchet_set_router`
-- `latchet_is_router`
 - `latchet_mint_child_key`
 - `latchet_revoke_child_key`
 - `latchet_mint_join_token`
-
-Enabling the router role requires building `latchet-ffi` with the `router` Cargo
-feature (otherwise `LATCHET_FLAG_ROUTER` and `latchet_set_router(node, 1, &err)`
-return `LATCHET_UNSUPPORTED`). With a state directory, `LATCHET_FLAG_ROUTER` is
-saved across restarts and omitting the flag on a later start keeps the role on;
-call `latchet_set_router(node, 0, &err)` to turn it off.
 
 ## Packet symbols (experimental)
 
