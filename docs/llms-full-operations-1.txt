@@ -1542,6 +1542,8 @@ What changed for users, newest release first. [What is stable](stability.md) say
 
 ### Changed
 
+- Once a signed policy has expired, new streams on an open connection are refused
+  too.
 - On macOS with an exit node on, traffic of other programs to the addresses of
   the server, the relays and other nodes goes through the exit node too.
 - A node publishes at most 64 ports, TCP and UDP together. Before, saved TCP

@@ -1461,9 +1461,16 @@ async fn forward_events(sink: Arc<EventSink>, tx: mpsc::Sender<ConnectionEvent>)
     }
 }
 
-/// Pausing admission leaves the last applied map available to existing sessions.
+/// Pausing admission leaves the last applied map and verified deadlines
+/// available to existing sessions.
 #[derive(Debug, Default)]
-pub(crate) struct SessionAdmission(RwLock<Option<VerifiedSessionMap>>);
+struct AdmissionState {
+    paused: bool,
+    verified: Option<VerifiedSessionMap>,
+}
+
+#[derive(Debug, Default)]
+pub(crate) struct SessionAdmission(RwLock<AdmissionState>);
 
 #[derive(Debug)]
 struct VerifiedSessionMap {
@@ -1475,7 +1482,13 @@ struct VerifiedSessionMap {
 
 impl SessionAdmission {
     pub(crate) fn pause(&self) {
-        *write(&self.0) = None;
+        write(&self.0).paused = true;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn is_paused(&self) -> bool {
+        let s = read(&self.0);
+        s.paused || s.verified.is_none()
     }
 
     #[cfg(test)]
@@ -1484,7 +1497,9 @@ impl SessionAdmission {
     }
 
     pub(crate) fn resume_after(&self, version: u64, lock: &crate::lock::NetworkLock) {
-        *write(&self.0) = Some(VerifiedSessionMap {
+        let mut state = write(&self.0);
+        state.paused = false;
+        state.verified = Some(VerifiedSessionMap {
             version,
             own_not_after: lock.own_not_after(),
             policy_not_after: lock.policy_not_after(),
@@ -1493,13 +1508,36 @@ impl SessionAdmission {
     }
 
     fn check(&self, applied: &Netmap, peer: NodeId, now: u64) -> Result<(), SessionError> {
-        let verified = read(&self.0);
+        let state = read(&self.0);
+        if state.paused {
+            return Err(SessionError::LockPaused);
+        }
         // The session layer receives maps asynchronously. It must not use the
         // deadlines from a different map, even when admission was already open.
-        let verified = verified
+        let verified = state
+            .verified
             .as_ref()
             .filter(|verified| verified.version == applied.version)
             .ok_or(SessionError::LockPaused)?;
+        Self::check_deadlines(verified, applied.self_node.key, peer, now)
+    }
+
+    /// Checks only the last verified deadlines for a new stream on an existing
+    /// connection, ignoring the pause state and map version transitions.
+    fn check_stream(&self, self_key: NodeId, peer: NodeId, now: u64) -> Result<(), SessionError> {
+        let state = read(&self.0);
+        let Some(verified) = state.verified.as_ref() else {
+            return Ok(());
+        };
+        Self::check_deadlines(verified, self_key, peer, now)
+    }
+
+    fn check_deadlines(
+        verified: &VerifiedSessionMap,
+        self_key: NodeId,
+        peer: NodeId,
+        now: u64,
+    ) -> Result<(), SessionError> {
         if verified.policy_not_after.is_some_and(|until| now >= until) {
             return Err(SessionError::PolicyExpired);
         }
@@ -1507,7 +1545,7 @@ impl SessionAdmission {
             .own_not_after
             .is_some_and(|deadline| now >= deadline)
         {
-            return Err(SessionError::GrantExpired(applied.self_node.key));
+            return Err(SessionError::GrantExpired(self_key));
         }
         if verified
             .peer_not_after
@@ -1563,6 +1601,22 @@ impl NetmapView {
             if !applied.peers.iter().any(|entry| entry.key == peer) {
                 return Err(SessionError::PeerUnknown(peer));
             }
+        }
+        Ok(())
+    }
+
+    fn check_new_stream(
+        &self,
+        self_key: &NodeKey,
+        peer: &NodeKey,
+        now: u64,
+    ) -> Result<(), SessionError> {
+        if let Some(admission) = &self.admission {
+            admission.check_stream(
+                NodeId::from_bytes(*self_key),
+                NodeId::from_bytes(*peer),
+                now,
+            )?;
         }
         Ok(())
     }
@@ -3418,6 +3472,8 @@ impl Inner {
         }
         let called = Instant::now();
         if let Some(found) = self.live_connection_for_dial(&peer) {
+            self.netmap
+                .check_new_stream(&self.self_key, &peer, unix_now())?;
             return Ok(found);
         }
         self.netmap.check_new_session(&peer, unix_now())?;
@@ -4408,6 +4464,15 @@ impl Inner {
                 return;
             }
         };
+        if !matches!(header, StreamHeader::Ping { .. } | StreamHeader::ReservedL3)
+            && self
+                .netmap
+                .check_new_stream(&self.self_key, &conn.peer(), unix_now())
+                .is_err()
+        {
+            let _ = send.reset(VarInt::from_u32(STREAM_ERROR_NOT_ALLOWED));
+            return;
+        }
         match header {
             StreamHeader::TcpConnect { port } => {
                 self.accept_tcp(conn, state, port, (send, recv, place))

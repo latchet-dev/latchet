@@ -526,7 +526,9 @@ enum PolicyCommand {
         /// Network key file for reviewing a locked proposal locally.
         #[arg(long, value_name = "FILE")]
         network_key: Option<PathBuf>,
-        /// Signed policy expiry as a Unix timestamp.
+        /// Signed policy expiry as a Unix timestamp; after this time, nodes
+        /// refuse new peer sessions and new streams while already-open streams
+        /// continue until a newer map removes the peer or its access.
         #[arg(long, requires = "network_key")]
         not_after: Option<u64>,
         /// Reset node revocations and reject declarations issued before this Unix timestamp.
@@ -549,7 +551,9 @@ enum PolicyCommand {
         /// signature is what makes the change effective.
         #[arg(long, value_name = "FILE")]
         network_key: Option<PathBuf>,
-        /// Signed policy expiry as a Unix timestamp.
+        /// Signed policy expiry as a Unix timestamp; after this time, nodes
+        /// refuse new peer sessions and new streams while already-open streams
+        /// continue until a newer map removes the peer or its access.
         #[arg(long, requires = "network_key")]
         not_after: Option<u64>,
         /// Reset node revocations and reject declarations issued before this Unix timestamp.

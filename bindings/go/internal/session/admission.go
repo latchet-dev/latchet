@@ -79,12 +79,35 @@ func (a *Admission) Check(applied *wire.Netmap, peer wire.NodeID) *wire.Error {
 	if applied == nil || a.paused || a.version != applied.Version {
 		return wire.Errorf(wire.CodeNetmapInvalid, "New peer sessions are paused until a verified network map arrives.")
 	}
+	return a.checkDeadlinesLocked(applied, peer)
+}
+
+// CheckStream reports whether a new stream on an existing peer connection is
+// permitted under the last verified deadlines, ignoring the pause state and
+// map version transitions.
+func (a *Admission) CheckStream(applied *wire.Netmap, peer wire.NodeID) *wire.Error {
+	if a == nil {
+		return nil
+	}
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if a.version == 0 {
+		return nil
+	}
+	return a.checkDeadlinesLocked(applied, peer)
+}
+
+func (a *Admission) checkDeadlinesLocked(applied *wire.Netmap, peer wire.NodeID) *wire.Error {
 	now := a.now()
 	if a.policyNotAfter != nil && now >= *a.policyNotAfter {
 		return wire.Errorf(wire.CodePolicyDenied, "The signed network policy expired.")
 	}
 	if a.ownNotAfter != nil && now >= *a.ownNotAfter {
-		return wire.Errorf(wire.CodePolicyDenied, "The network-lock membership for node %s has expired.", applied.Self.Short())
+		self := "self"
+		if applied != nil {
+			self = applied.Self.Short()
+		}
+		return wire.Errorf(wire.CodePolicyDenied, "The network-lock membership for node %s has expired.", self)
 	}
 	if until, ok := a.peerNotAfter[peer]; ok && now >= until {
 		return wire.Errorf(wire.CodePolicyDenied, "The network-lock membership for node %s has expired.", peer.Short())
