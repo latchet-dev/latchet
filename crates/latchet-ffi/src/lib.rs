@@ -2007,6 +2007,43 @@ pub unsafe extern "C" fn latchet_set_power_mode(
     })
 }
 
+/// Round trips a small encrypted message to another member.
+///
+/// This opens the session to the peer if there is none, checking the path, the
+/// peer identity and that the peer answers without requiring a published port.
+/// `target` may be a member name, a suffixed name or a node id. A `timeout_ms`
+/// of zero uses the default deadline of 30 seconds.
+///
+/// # Safety
+///
+/// `target` must be NUL terminated UTF-8, and `out_error` must be null or
+/// writable for one string pointer.
+#[no_mangle]
+pub unsafe extern "C" fn latchet_ping(
+    node: LatchetNode,
+    target: *const c_char,
+    timeout_ms: i32,
+    out_error: *mut *mut c_char,
+) -> i32 {
+    call(out_error, || {
+        let node = node_of(node)?;
+        // SAFETY: the pointer contract is documented above.
+        let target = unsafe { string_in(target, "target")? };
+        if target.trim().is_empty() {
+            return Err(FfiError::argument(
+                "target must not be empty.",
+                "Pass a member name, a suffixed name or a node id.",
+            ));
+        }
+        block_on(
+            timeout_ms,
+            DEFAULT_TIMEOUT_MS,
+            "Pinging the member",
+            node.ping(Target::from(target.as_str())),
+        )
+    })
+}
+
 fn mint_child_key_inner(
     node: LatchetNode,
     tags_json: *const c_char,

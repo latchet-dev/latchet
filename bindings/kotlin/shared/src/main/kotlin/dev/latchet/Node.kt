@@ -403,6 +403,21 @@ class Node internal constructor(
     }
 
     /**
+     * Round trips a small encrypted message to another member.
+     *
+     * This opens the session to the peer if there is none, checking the path,
+     * the peer identity and that the peer answers without requiring a published
+     * port. [target] is a member name, a suffixed name or a node id.
+     */
+    suspend fun ping(target: String, timeout: Duration = DEFAULT_TIMEOUT) {
+        open()
+        requireTarget(target)
+        val bytes = target.toByteArray()
+        val deadline = timeoutMillis(timeout, MAX_TIMEOUT_MS)
+        blockingCall { Native.ping(handle, bytes, deadline) }
+    }
+
+    /**
      * Reports lifecycle changes for the node ([NodeEvent.StateChanged],
      * [NodeEvent.Reconnecting], [NodeEvent.Reconnected], [NodeEvent.Resumed],
      * [NodeEvent.PeerChanged]).
