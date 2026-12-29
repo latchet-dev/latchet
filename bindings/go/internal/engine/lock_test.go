@@ -5,6 +5,7 @@ import (
 	"encoding/asn1"
 	"net/netip"
 	"os"
+	"path/filepath"
 	"testing"
 
 	"latchet.dev/latchet/internal/control"
@@ -93,6 +94,7 @@ func TestNewNodeLockConsistencyAndApply(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	t.Cleanup(dir.Close)
 
 	// Build a valid locked join token.
 	var netSeed, admitSeed [ed25519.SeedSize]byte
@@ -235,12 +237,22 @@ func TestNewNodeLockConsistencyAndApply(t *testing.T) {
 	}
 
 	// Locked node must not proceed with registration when state.json cannot be saved.
-	if err := os.Chmod(dirPath, 0o500); err == nil {
-		t.Cleanup(func() { _ = os.Chmod(dirPath, 0o700) })
-		if err := n2.registered(reg); err == nil {
-			t.Fatal("expected locked node registration to fail when state.json cannot be saved")
-		}
-		_ = os.Chmod(dirPath, 0o700)
+	// Replacing state.json with a non-empty directory makes os.Rename fail on every OS, including Windows.
+	statePath := filepath.Join(dirPath, "state.json")
+	if err := os.Remove(statePath); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(statePath, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(statePath, "blocker"), []byte("x"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := n2.registered(reg); err == nil {
+		t.Fatal("expected locked node registration to fail when state.json cannot be saved")
+	}
+	if err := os.RemoveAll(statePath); err != nil {
+		t.Fatal(err)
 	}
 
 	// After a failed registration, handle must ignore any subsequent map arriving before Stop
@@ -262,7 +274,6 @@ func TestNewNodeLockConsistencyAndApply(t *testing.T) {
 	if err := n2.admission.Check(validMap, wire.NodeID{0x55}); err == nil || err.Code != wire.CodeNetmapInvalid {
 		t.Fatalf("expected admission to remain paused after failed registration, got %v", err)
 	}
-	dir.Close()
 }
 
 func TestJoinAnotherNetworkFromExistingStateDir(t *testing.T) {
