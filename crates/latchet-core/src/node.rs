@@ -922,6 +922,8 @@ struct Inner {
     sdk_lock: Mutex<Option<state::SdkProcessLock>>,
     #[cfg(feature = "transport-probe")]
     probe_transport: path::ProbeTransportMode,
+    #[cfg(test)]
+    persist_hook: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
 }
 
 impl Inner {
@@ -1582,6 +1584,8 @@ impl Node {
                 sdk_lock: Mutex::new(sdk_lock),
                 #[cfg(feature = "transport-probe")]
                 probe_transport,
+                #[cfg(test)]
+                persist_hook: Mutex::new(None),
             }),
         };
 
@@ -3583,11 +3587,12 @@ async fn dispatch_events(inner: &Arc<Inner>, mut events: mpsc::Receiver<ControlE
         let start = tokio::time::Instant::now();
         // Its time goes into writing the state file, and it comes once per connection.
         let registered = matches!(event, ControlEvent::Identity(_));
+        let mut io_wait = Duration::ZERO;
         match event {
             ControlEvent::State(state) => on_control_state(inner, state),
             ControlEvent::Endpoint(endpoint) => inner.join.promote(&endpoint),
             ControlEvent::Identity(result) => {
-                if let Err(error) = on_registered(inner, &result) {
+                if let Err(error) = on_registered(inner, &result).await {
                     if let Some(admission) = &inner.session_admission {
                         admission.pause();
                     }
@@ -3595,11 +3600,15 @@ async fn dispatch_events(inner: &Arc<Inner>, mut events: mpsc::Receiver<ControlE
                     return;
                 }
             }
-            ControlEvent::Netmap(map) => on_netmap(inner, map),
+            ControlEvent::Netmap(map) => {
+                io_wait = on_netmap(inner, map).await;
+            }
             ControlEvent::NetmapRejected(error) => {
                 on_netmap_rejected(inner, error);
             }
-            ControlEvent::ServerKeyPinned(key) => on_server_key_pinned(inner, key),
+            ControlEvent::ServerKeyPinned(key) => {
+                io_wait = on_server_key_pinned(inner, key).await;
+            }
             ControlEvent::KeyExchange(group) => *lock(&inner.control_kx) = group,
             ControlEvent::AccessRequestUpdate(update) => {
                 let update = *update;
@@ -3627,9 +3636,36 @@ async fn dispatch_events(inner: &Arc<Inner>, mut events: mpsc::Receiver<ControlE
             }
         }
         if !registered {
-            pace.count(start);
+            let cpu = start.elapsed().saturating_sub(io_wait);
+            pace.count_duration(cpu);
         }
     }
+}
+
+/// Runs a blocking disk operation on Tokio's blocking pool and returns its
+/// result alongside the wall-clock time spent waiting on the pool.
+async fn run_blocking_io<F, T>(
+    inner: &Inner,
+    work: F,
+) -> (Result<T, tokio::task::JoinError>, Duration)
+where
+    F: FnOnce() -> T + Send + 'static,
+    T: Send + 'static,
+{
+    #[cfg(test)]
+    let hook = lock(&inner.persist_hook).clone();
+    #[cfg(not(test))]
+    let _ = inner;
+    let start = tokio::time::Instant::now();
+    let result = tokio::task::spawn_blocking(move || {
+        #[cfg(test)]
+        if let Some(hook) = hook {
+            hook();
+        }
+        work()
+    })
+    .await;
+    (result, start.elapsed())
 }
 
 /// Records that the connection authenticated the announced next server key.
@@ -3637,25 +3673,33 @@ async fn dispatch_events(inner: &Arc<Inner>, mut events: mpsc::Receiver<ControlE
 /// The control client already pinned it in the shared trust state; this persists
 /// the pin so a restart trusts the new key without a new join key, and drops
 /// the now superfluous announcement file.
-fn on_server_key_pinned(inner: &Arc<Inner>, key: NodeId) {
+async fn on_server_key_pinned(inner: &Arc<Inner>, key: NodeId) -> Duration {
     debug!(server_key = %key.short(), "pinned the announced server key");
-    match state::load(&inner.location) {
-        Ok(Some(mut node_state)) => {
-            if node_state.server_key != key {
-                node_state.server_key = key;
-                if let Err(error) = state::save(&inner.location, &node_state) {
-                    warn!(%error, "the new server key could not be saved");
+    let location = inner.location.clone();
+    let (result, io_wait) = run_blocking_io(inner, move || {
+        match state::load(&location) {
+            Ok(Some(mut node_state)) => {
+                if node_state.server_key != key {
+                    node_state.server_key = key;
+                    if let Err(error) = state::save(&location, &node_state) {
+                        warn!(%error, "the new server key could not be saved");
+                    }
                 }
             }
+            Ok(None) => {}
+            Err(error) => {
+                warn!(%error, "the node state could not be read while pinning the server key")
+            }
         }
-        Ok(None) => {}
-        Err(error) => {
-            warn!(%error, "the node state could not be read while pinning the server key")
+        if let Err(error) = state::clear_server_key_next(&location) {
+            warn!(%error, "the announced server key file could not be removed");
         }
+    })
+    .await;
+    if let Err(error) = result {
+        warn!(%error, "the blocking task for pinning the server key failed");
     }
-    if let Err(error) = state::clear_server_key_next(&inner.location) {
-        warn!(%error, "the announced server key file could not be removed");
-    }
+    io_wait
 }
 
 fn on_control_state(inner: &Arc<Inner>, state: ControlState) {
@@ -3689,7 +3733,7 @@ fn on_control_state(inner: &Arc<Inner>, state: ControlState) {
     inner.emit(NodeEvent::Control(mapped));
 }
 
-fn on_registered(inner: &Arc<Inner>, result: &RegisterResult) -> Result<(), ErrorObject> {
+async fn on_registered(inner: &Arc<Inner>, result: &RegisterResult) -> Result<(), ErrorObject> {
     let known = read(&inner.registered)
         .as_ref()
         .map(|registered| registered.network.id)
@@ -3743,9 +3787,18 @@ fn on_registered(inner: &Arc<Inner>, result: &RegisterResult) -> Result<(), Erro
             }
         }
     }
-    state.lock_required = inner.session_admission.is_some();
-    if let Err(error) = state::save(&inner.location, &state) {
-        if state.lock_required {
+    let lock_required = inner.session_admission.is_some();
+    state.lock_required = lock_required;
+    let location = inner.location.clone();
+    let (save_result, _) = run_blocking_io(inner, move || state::save(&location, &state)).await;
+    let save_result = save_result.unwrap_or_else(|error| {
+        Err(ErrorObject::new(
+            ErrorCode::Internal,
+            format!("The assigned identity could not be saved: {error}."),
+        ))
+    });
+    if let Err(error) = save_result {
+        if lock_required {
             return Err(error);
         }
         warn!(%error, "the assigned identity could not be saved");
@@ -3772,6 +3825,7 @@ fn on_netmap_rejected(inner: &Inner, error: ErrorObject) {
     inner.emit(NodeEvent::NetmapRejected(error));
 }
 
+#[cfg(test)]
 pub(crate) fn verify_locked_netmap(
     lock: &mut crate::lock::NetworkLock,
     admission: &crate::session::SessionAdmission,
@@ -3791,14 +3845,34 @@ pub(crate) fn verify_locked_netmap(
     })
 }
 
-fn on_netmap(inner: &Arc<Inner>, mut map: Arc<Netmap>) {
+fn prepare_locked_netmap(
+    lock: &mut crate::lock::NetworkLock,
+    admission: &crate::session::SessionAdmission,
+    map: &mut Netmap,
+) -> Result<crate::lock::PrepareOutcome, ErrorObject> {
+    // The lock cannot vouch for a node that its admission key never signed.
+    if crate::foreign::has_foreign(map) {
+        admission.pause();
+        return Err(ErrorObject::new(
+            ErrorCode::NetmapInvalid,
+            "The network map of a locked network names a node of another network.",
+        ));
+    }
+    lock.prepare_map(map, unix_now()).map_err(|reject| {
+        admission.pause();
+        reject.to_error()
+    })
+}
+
+async fn on_netmap(inner: &Arc<Inner>, mut map: Arc<Netmap>) -> Duration {
+    let mut io_wait = Duration::ZERO;
     let version = map.version;
     let applied = inner.applied.load(Ordering::Acquire);
     // Foreign peers that were dropped come back with the next map, which has
     // the same version when nothing changed in the meantime.
     if version < applied || (version == applied && !inner.foreign.dropped()) {
         debug!(version, "ignoring a network map that is not newer");
-        return;
+        return io_wait;
     }
     // Only the suffix of a network can change. The id says which network this
     // is, so another one would take what a different network has here.
@@ -3806,30 +3880,80 @@ fn on_netmap(inner: &Arc<Inner>, mut map: Arc<Netmap>) {
         .as_ref()
         .map(|registered| registered.network.id);
     if id.is_some_and(|id| id != map.network.id) {
-        return on_netmap_rejected(
+        on_netmap_rejected(
             inner,
             ErrorObject::new(
                 ErrorCode::NetmapInvalid,
                 "The network map is of another network than the one this node joined.",
             ),
         );
+        return io_wait;
     }
     // A locked node verifies the signed policy and every peer proof chain and
     // replaces the control plane's compiled view with its own before anything
     // else sees the map. A map that fails verification is not applied at all.
-    let mut network_lock = write(&inner.lock);
-    if let Some((lock, admission)) = network_lock
+    // Verification runs in memory under `inner.lock`; the lock is released
+    // before any disk flush so outbound dials keep reading the previous map.
+    let mut outcome = if let Some(admission) = inner.session_admission.as_deref() {
+        let mut network_lock = write(&inner.lock);
+        if let Some(lock) = network_lock.as_mut() {
+            // The control view keeps the wire map as the base of the next delta, so
+            // the verified view is a separate copy only in a locked network.
+            match prepare_locked_netmap(lock, admission, Arc::make_mut(&mut map)) {
+                Ok(outcome) => Some(outcome),
+                Err(error) => {
+                    drop(network_lock);
+                    warn!(code = %error.code, %error, "the node rejected a network map under the network lock");
+                    inner.emit(NodeEvent::NetmapRejected(error));
+                    return io_wait;
+                }
+            }
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+    if let Some(pending_write) = outcome
         .as_mut()
-        .zip(inner.session_admission.as_deref())
+        .and_then(crate::lock::PrepareOutcome::take_pending_write)
     {
-        // The control view keeps the wire map as the base of the next delta, so
-        // the verified view is a separate copy only in a locked network.
-        if let Err(error) = verify_locked_netmap(lock, admission, Arc::make_mut(&mut map)) {
+        let (result, elapsed) = run_blocking_io(inner, move || pending_write.write()).await;
+        io_wait += elapsed;
+        let result = result.unwrap_or_else(|error| {
+            Err(ErrorObject::new(
+                ErrorCode::Internal,
+                format!("The network lock state could not be saved: {error}."),
+            ))
+        });
+        if let Err(error) = result {
+            if let Some(lock) = write(&inner.lock).as_mut() {
+                lock.mark_persist_failed();
+            }
+            if let Some(admission) = inner.session_admission.as_deref() {
+                admission.pause();
+            }
             warn!(code = %error.code, %error, "the node rejected a network map under the network lock");
             inner.emit(NodeEvent::NetmapRejected(error));
-            return;
+            return io_wait;
         }
     }
+    let prepared = match outcome {
+        Some(crate::lock::PrepareOutcome::OwnMembershipRevoked(commit)) => {
+            if let Some(lock) = write(&inner.lock).as_mut() {
+                lock.commit_policy_prepared(commit);
+            }
+            if let Some(admission) = inner.session_admission.as_deref() {
+                admission.pause();
+            }
+            let error = crate::lock::LockReject::OwnMembershipRevoked.to_error();
+            warn!(code = %error.code, %error, "the node rejected a network map under the network lock");
+            inner.emit(NodeEvent::NetmapRejected(error));
+            return io_wait;
+        }
+        Some(crate::lock::PrepareOutcome::Apply(prepared)) => Some(prepared),
+        None => None,
+    };
     // A rotation announcement is verified with the pinned key and kept for the
     // switch. A signature the pinned key did not make is ignored: the map is
     // still applied, because the announcement is optional and a bad one must not
@@ -3845,8 +3969,20 @@ fn on_netmap(inner: &Arc<Inner>, mut map: Arc<Netmap>) {
                     key: next.key,
                     at: next.at,
                 };
-                if let Err(error) = state::save_server_key_next(&inner.location, &record) {
-                    warn!(%error, "the announced server key could not be saved");
+                let location = inner.location.clone();
+                let (result, elapsed) = run_blocking_io(inner, move || {
+                    state::save_server_key_next(&location, &record)
+                })
+                .await;
+                io_wait += elapsed;
+                match result {
+                    Ok(Ok(())) => {}
+                    Ok(Err(error)) => {
+                        warn!(%error, "the announced server key could not be saved");
+                    }
+                    Err(error) => {
+                        warn!(%error, "the blocking task for saving the announced server key failed");
+                    }
                 }
                 debug!(
                     server_key = %next.key.short(),
@@ -3861,40 +3997,54 @@ fn on_netmap(inner: &Arc<Inner>, mut map: Arc<Netmap>) {
             );
         }
     }
-    let map = inner.foreign.admit(map);
-    feed_sinks(inner, &map);
-    // Keep cached registration metadata and saved node state in sync when a
-    // network-wide setting such as the domain suffix changes while online.
     let updated_registration = {
-        let mut guard = write(&inner.registered);
-        if let Some(registered) = guard.as_mut() {
-            if registered.network != map.network {
-                registered.network = map.network.clone();
-                Some(registered.clone())
+        let mut network_lock = write(&inner.lock);
+        if let (Some(lock), Some(prepared)) = (network_lock.as_mut(), prepared) {
+            lock.commit_prepared(prepared);
+        }
+        let map = inner.foreign.admit(map);
+        feed_sinks(inner, &map);
+        // Keep cached registration metadata and saved node state in sync when a
+        // network-wide setting such as the domain suffix changes while online.
+        let updated_registration = {
+            let mut guard = write(&inner.registered);
+            if let Some(registered) = guard.as_mut() {
+                if registered.network != map.network {
+                    registered.network = map.network.clone();
+                    Some(registered.clone())
+                } else {
+                    None
+                }
             } else {
                 None
             }
-        } else {
-            None
+        };
+        *write(&inner.netmap) = Some(map);
+        inner.applied.store(version, Ordering::Release);
+        if let Some((lock, admission)) = network_lock
+            .as_ref()
+            .zip(inner.session_admission.as_deref())
+        {
+            admission.resume_after(version, lock);
         }
+        updated_registration
     };
     if let Some(registered) = updated_registration {
         if !inner.is_stopped() {
+            let location = inner.location.clone();
+            let network = registered.network;
             let locked = inner.session_admission.is_some();
-            save_network(&inner.location, registered.network, locked);
+            let (result, elapsed) =
+                run_blocking_io(inner, move || save_network(&location, network, locked)).await;
+            io_wait += elapsed;
+            if let Err(error) = result {
+                warn!(%error, "the blocking task for saving the updated network suffix failed");
+            }
         }
     }
-    *write(&inner.netmap) = Some(map);
-    inner.applied.store(version, Ordering::Release);
-    if let Some((lock, admission)) = network_lock
-        .as_ref()
-        .zip(inner.session_admission.as_deref())
-    {
-        admission.resume_after(version, lock);
-    }
-    drop(network_lock);
     inner.map_version.send_replace(version);
     inner.emit(NodeEvent::NetmapApplied { version });
+    io_wait
 }
 
 /// Keeps what the server says about the network. The endpoint that proved to
@@ -5039,5 +5189,263 @@ mod tests {
             join.primary().as_ref().map(ToString::to_string).as_deref(),
             Some("c.example:7300")
         );
+    }
+
+    fn test_locked_node(dir: &std::path::Path, lock: crate::lock::NetworkLock) -> Node {
+        let identity = Arc::new(Identity::generate().unwrap());
+        let (connection, _) = watch::channel(ConnectionState::Registered);
+        let (map_version, _) = watch::channel(0u64);
+        let (silent, _) = watch::channel(false);
+        let (events, _) = broadcast::channel(64);
+        let (reports, _) = mpsc::channel(16);
+        let (dirty_services, _) = mpsc::channel(16);
+        let join = Join {
+            endpoints: Mutex::new(vec![endpoint("control.example:7300")]),
+            canonical: Mutex::new(vec![endpoint("control.example:7300")]),
+            token: None,
+        };
+        let server_keys = ServerKeyTrust::new(NodeId::from_bytes([0x99; 32]), None);
+        Node {
+            inner: Arc::new(Inner {
+                _map: crate::netmap_view::MapHolder::default(),
+                replicas: Mutex::default(),
+                identity,
+                location: StateLocation::directory(dir),
+                join,
+                server_keys,
+                requested_name: None,
+                hostname: None,
+                router: AtomicBool::new(false),
+                #[cfg(feature = "daemon")]
+                router_ranges: None,
+                #[cfg(feature = "router")]
+                router_enabler: None,
+                #[cfg(feature = "daemon")]
+                peer_relay_offer_host: AtomicBool::new(false),
+                peer_relay_server_supported: AtomicBool::new(true),
+                services_dirty: AtomicBool::new(false),
+                peer_relay_dirty: AtomicBool::new(false),
+                paths_report_dirty: AtomicBool::new(false),
+                paths_report_reset: AtomicBool::new(false),
+                peer_relay_wakes: Arc::new(Mutex::new(Vec::new())),
+                #[cfg(feature = "daemon")]
+                peer_relay_host: RwLock::new(None),
+                last_peer_relays: Mutex::new(None),
+                power_mode: Mutex::new(None),
+                silent,
+                cross_org_dir: None,
+                initial_secret: false,
+                joined: None,
+                connection,
+                registered: RwLock::new(None),
+                netmap: RwLock::new(None),
+                foreign: Arc::default(),
+                applied: AtomicU64::new(0),
+                map_version,
+                control: Mutex::new(None),
+                events,
+                control_kx: Mutex::new(None),
+                access_request_updates: Mutex::new(Vec::new()),
+                udp_drops: UdpDropCounters::default(),
+                reports,
+                services: Mutex::new(BTreeMap::new()),
+                dirty_services,
+                sinks: RwLock::new(Vec::new()),
+                network: RwLock::new(None),
+                path: RwLock::new(None),
+                path_shutdown: RwLock::new(None),
+                data_plane: RwLock::new(None),
+                data_plane_thread: false,
+                service_helpers: OnceLock::new(),
+                pinned_exit: RwLock::new(None),
+                gateway_stop: RwLock::new(None),
+                proxy: None,
+                session_admission: Some(Arc::default()),
+                lock: RwLock::new(Some(lock)),
+                stopped: AtomicBool::new(false),
+                stop_gate: crate::stop::StopGate::default(),
+                shutdown_timeout_ms: AtomicU64::new(1000),
+                tasks: Mutex::new(Vec::new()),
+                sdk_lock: Mutex::new(None),
+                #[cfg(feature = "transport-probe")]
+                probe_transport: path::ProbeTransportMode::UdpAndTcp,
+                persist_hook: Mutex::new(None),
+            }),
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn resolve_succeeds_while_on_netmap_awaits_lock_persistence() {
+        let dir =
+            std::env::temp_dir().join(format!("latchet-lock-flush-resolve-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let (net_lock, map_v1, map_v2, peer_key) =
+            crate::lock::tests::locked_policy_update_fixture(&dir);
+        let node = test_locked_node(&dir, net_lock);
+
+        on_netmap(&node.inner, Arc::new(map_v1)).await;
+        assert_eq!(node.map_version(), 1);
+        let target = Target::Name("db".to_owned());
+        assert_eq!(node.resolve(&target).unwrap(), peer_key);
+
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let entered_tx = Mutex::new(Some(entered_tx));
+        let release_rx = Mutex::new(Some(release_rx));
+        *lock(&node.inner.persist_hook) = Some(Arc::new(move || {
+            if let Some(tx) = lock(&entered_tx).take() {
+                let _ = tx.send(());
+            }
+            if let Some(rx) = lock(&release_rx).take() {
+                let _ = rx.recv();
+            }
+        }));
+
+        let mut events = node.inner.events.subscribe();
+        let inner = node.inner.clone();
+        let update_task = tokio::spawn(async move { on_netmap(&inner, Arc::new(map_v2)).await });
+
+        tokio::task::spawn_blocking(move || {
+            entered_rx
+                .recv_timeout(Duration::from_secs(5))
+                .expect("on_netmap should reach lock persistence");
+        })
+        .await
+        .unwrap();
+
+        // While lock.json persistence is blocked, Inner::lock must be released
+        // so outbound dials can resolve against the previously committed map.
+        assert!(
+            node.inner.lock.try_read().is_ok(),
+            "Inner::lock must not be held during disk persistence"
+        );
+        assert_eq!(node.resolve(&target).unwrap(), peer_key);
+        assert_eq!(node.map_version(), 1);
+
+        release_tx.send(()).unwrap();
+        update_task.await.unwrap();
+
+        assert_eq!(node.map_version(), 2);
+        let event = events.recv().await.unwrap();
+        assert!(matches!(event, NodeEvent::NetmapApplied { version: 2 }));
+        let saved: crate::lock::LockStateFile =
+            serde_json::from_slice(&std::fs::read(dir.join(crate::lock::LOCK_STATE_FILE)).unwrap())
+                .unwrap();
+        assert_eq!(saved.policy_version, 2);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn locked_netmap_rejects_and_pauses_admission_when_lock_persist_fails() {
+        let dir =
+            std::env::temp_dir().join(format!("latchet-lock-flush-fail-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let (net_lock, map_v1, map_v2, _) = crate::lock::tests::locked_policy_update_fixture(&dir);
+        let node = test_locked_node(&dir, net_lock);
+
+        on_netmap(&node.inner, Arc::new(map_v1)).await;
+        assert_eq!(node.map_version(), 1);
+        assert!(
+            !node.inner.session_admission.as_ref().unwrap().is_paused(),
+            "admission should be open after v1"
+        );
+
+        // Point lock state path under a regular file so write_atomic_private fails.
+        let blocker = dir.join("not-a-directory");
+        std::fs::write(&blocker, b"x").unwrap();
+        write(&node.inner.lock)
+            .as_mut()
+            .unwrap()
+            .set_state_path(blocker.join(crate::lock::LOCK_STATE_FILE));
+
+        let mut events = node.inner.events.subscribe();
+        on_netmap(&node.inner, Arc::new(map_v2)).await;
+
+        assert_eq!(node.map_version(), 1);
+        assert!(
+            node.inner.session_admission.as_ref().unwrap().is_paused(),
+            "admission must remain paused after lock persistence failure"
+        );
+        assert!(
+            read(&node.inner.lock)
+                .as_ref()
+                .unwrap()
+                .state_needs_commit(),
+            "lock state_needs_commit must be set after persistence failure"
+        );
+        let event = events.recv().await.unwrap();
+        assert!(matches!(event, NodeEvent::NetmapRejected(_)));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn slow_disk_flush_does_not_trigger_pace_backoff() {
+        let dir =
+            std::env::temp_dir().join(format!("latchet-lock-flush-pace-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let (net_lock, map_v1, map_v2, _) = crate::lock::tests::locked_policy_update_fixture(&dir);
+        let node = test_locked_node(&dir, net_lock);
+
+        on_netmap(&node.inner, Arc::new(map_v1)).await;
+        assert_eq!(node.map_version(), 1);
+
+        // Simulate a slow fsync (60ms) on every blocking persistence operation.
+        // Without excluding disk wait from Pace, two flushes would incur ~1080ms
+        // of 9x Pace throttling before the third event is processed.
+        *lock(&node.inner.persist_hook) = Some(Arc::new(|| {
+            std::thread::sleep(Duration::from_millis(60));
+        }));
+
+        let (tx, rx) = mpsc::channel(8);
+        let mut events = node.inner.events.subscribe();
+        let inner = node.inner.clone();
+        let dispatch = tokio::spawn(async move {
+            dispatch_events(&inner, rx).await;
+        });
+
+        let start = std::time::Instant::now();
+        tx.send(ControlEvent::Netmap(Arc::new(map_v2)))
+            .await
+            .unwrap();
+        tx.send(ControlEvent::ServerKeyPinned(NodeId::from_bytes(
+            [0x44; 32],
+        )))
+        .await
+        .unwrap();
+        tx.send(ControlEvent::State(ControlState::Connecting))
+            .await
+            .unwrap();
+        drop(tx);
+
+        let mut saw_applied = false;
+        let mut saw_control = false;
+        while !(saw_applied && saw_control) {
+            match tokio::time::timeout(Duration::from_secs(5), events.recv())
+                .await
+                .expect("events should arrive promptly")
+                .unwrap()
+            {
+                NodeEvent::NetmapApplied { version: 2 } => saw_applied = true,
+                NodeEvent::Control(ConnectionState::Connecting) => saw_control = true,
+                _ => {}
+            }
+        }
+        let elapsed = start.elapsed();
+        dispatch.await.unwrap();
+
+        assert!(
+            elapsed < Duration::from_millis(500),
+            "slow disk flushes should not trigger 9x Pace throttling (elapsed: {elapsed:?})"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -1478,6 +1478,11 @@ impl SessionAdmission {
         *write(&self.0) = None;
     }
 
+    #[cfg(test)]
+    pub(crate) fn is_paused(&self) -> bool {
+        read(&self.0).is_none()
+    }
+
     pub(crate) fn resume_after(&self, version: u64, lock: &crate::lock::NetworkLock) {
         *write(&self.0) = Some(VerifiedSessionMap {
             version,
