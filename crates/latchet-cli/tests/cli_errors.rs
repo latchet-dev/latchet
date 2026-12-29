@@ -665,6 +665,25 @@ fn completion_exits_cleanly_when_stdout_pipe_closes() {
 }
 
 #[test]
+fn a_closed_stdout_pipe_ends_a_command_without_a_panic_message() {
+    let mut child = Command::new(env!("CARGO_BIN_EXE_latchet"))
+        .arg("version")
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .expect("spawn latchet version");
+    drop(child.stdout.take());
+    let output = child.wait_with_output().expect("wait for child");
+    assert_eq!(
+        (
+            output.status.code(),
+            String::from_utf8_lossy(&output.stderr).as_ref()
+        ),
+        (Some(141), "")
+    );
+}
+
+#[test]
 fn cli_color_env_vars_and_json_behavior() {
     let directory = support::TempDir::new("color-env");
     let state_dir = directory.path().to_str().expect("path");
