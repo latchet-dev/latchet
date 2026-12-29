@@ -152,6 +152,15 @@ pub fn set_own_ipv6(addresses: Vec<std::net::Ipv6Addr>) {
     *OWN_IPV6.write().unwrap_or_else(|error| error.into_inner()) = addresses;
 }
 
+/// Whether this host's own TUN device has the address in one of its networks.
+#[cfg(feature = "daemon")]
+pub fn is_own_ipv6(ip: std::net::Ipv6Addr) -> bool {
+    OWN_IPV6
+        .read()
+        .unwrap_or_else(|error| error.into_inner())
+        .contains(&ip)
+}
+
 fn in_block(block: Ipv4Cidr, ip: IpAddr) -> bool {
     matches!(ip, IpAddr::V4(ip) if block.contains(ip))
 }

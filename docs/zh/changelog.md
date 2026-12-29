@@ -1,4 +1,4 @@
-<!-- source-sha256: d226435324aabcd93fc1a0708f6081ecb07278f8bcb444d19a72f05074577cf6 -->
+<!-- source-sha256: d048542eebe07be785a311aef802bc901dbefb1b6fb98fdf24aed57e2b82d9f0 -->
 # 更新记录
 
 每个版本对使用者有什么变化，新版本在前。升级可能改变哪些接口，见[哪些接口是稳定的](stability.md)。
@@ -7,6 +7,8 @@
 
 ### 新增
 
+- 装不了 Latchet 的机器（比如打印机）可以通过同一局域网里的节点使用网络里的某一个服务：`latchet forward add 10.0.1.10:5432 db:5432`。见 [Forwards for other machines](reference/cli.md#forwards-for-other-machines-on-the-local-network)。
+- `latchet-mcu-gateway`（需从源码构建）让局域网里的单片机各自成为一个节点，有自己的名字和访问规则。见 [MCU gateway](operator/mcu-gateway.md)。创建第一个带 `--delegable-persistent` 的密钥之后，服务端不能再退回 0.2.7，除非用在那之前做的备份恢复。核对记录了这类节点的审批日志导出，要用这个版本的 `latchet audit verify`。
 - `latchet status`、`peers`、`doctor` 等命令在终端里用颜色区分内容。设置 `NO_COLOR=1` 可以关掉。
 - `latchet policy draft-check --offline` 支持在没有运行守护进程时本地校验策略草案，可选 `--nodes <file>` 提供节点样例以运行自测。
 - 一台设备可以同时加入多个网络：再运行一次 `latchet login` 就会加入另一个。见 [Several networks](reference/cli.md#several-networks)。
@@ -17,6 +19,7 @@
 - `latchet doctor` 列出每个中继能不能连上，以及往返时间。
 - 安装脚本会显示下载进度，并说明节点何时启动。
 - 系统安装下，`latchet status` 这类只读命令权限不够时，会用 `sudo` 重新运行。
+- SDK：Node.js 新增 `node.socks5Proxy()`，与 `node.proxy()` 共用同一个缓存回环代理，直到 `shutdown()`。
 - SDK：路径事件现在会说明流量为什么走中继（Node.js、Swift 和 Kotlin 里是 `fallbackReason`，Python 里是 `fallback_reason`，Go 里是 `FallbackReason`）。
 - SDK：Python 和 Node.js 程序现在可以作为子网路由节点运行，并在运行中切换路由角色（`set_router` / `setRouter`）。
 - SDK：节点可以撤销它为子节点生成的加入密钥。服务端也要是同一版本。
@@ -30,6 +33,7 @@
 
 ### 变化
 
+- 签名策略过期后，已建立的连接上也会拒绝新建流。
 - macOS 上开着出口节点时，其他程序发往服务器、中继和其他节点地址的流量，现在也经过出口节点。
 - 一个节点最多发布 64 个端口，TCP 和 UDP 合在一起算。以前恢复已保存的 TCP 端口时，不计入启动参数或配置文件里的 UDP 端口。
 - 服务器的密钥和以前不同时，节点会继续重试，并在 `latchet status` 里说明。
@@ -38,10 +42,12 @@
 
 ### 修复
 
+- 程序停止一个节点后继续运行时，不再一直占着这个节点的 UDP 套接字和内存。
 - 自建服务端保存到一半遇到磁盘故障时，不会再用比磁盘上更旧的数据回答。
 - 经子网路由的连接，刚建立时或之后不会再停住几秒。以前路由节点自己的地址落在它转发的网段里时会这样。
 - 设备被网络移除后加入另一个网络时，不再带着原来保存的端口、转发、路由角色和出口设置。
 - 使用虚拟网卡时，撤掉通往路由节点后面私有网络的路由之前，会先断开走这条路由的 TCP 连接。对方已经关闭，或路由节点刚离开时也一样。
+- `latchet peers | head -1` 这类命令不再以 panic 信息结束。
 
 ### 升级前要知道
 
@@ -57,6 +63,7 @@
 - 用 `--exit-node` 启动的节点，现在也可以运行 `latchet set exit-node on`。它会保存设置，以后去掉启动参数，出口节点仍然开着。
 - 只替换程序文件时，要重启后台服务。重启之前，除 `latchet down` 外的命令会提示版本不一致。
 - macOS 上开着出口节点时，另一块网卡或另一个 VPN 后面的节点改走中继，不再直连。
+- 使用虚拟网卡时，节点只承载本机的流量。以前让别的机器经它转发的，请在那台机器上也安装 Latchet。由宿主机做地址伪装（masquerade）的容器不受影响，Docker 默认就是这样。
 - `latchet doctor --report` 只写文件，不再同时把报告打印出来。要打印请用 `latchet doctor --report -`。
 - `packet-extension` 构建最多接受 1 MiB 的网络地图，约 2,000 台设备；加入多个网络时由它们平分。超过时节点会停止，并报错 `netmap_too_large`。
 

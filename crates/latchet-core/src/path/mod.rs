@@ -789,6 +789,41 @@ impl PathLayer {
     }
 }
 
+/// The sending side the layer's own socket gets. The layer owns that socket, so
+/// a strong reference here would keep both, and the UDP socket, open for good.
+#[derive(Debug)]
+struct ToLayer(Weak<PathLayer>);
+
+impl Sender for ToLayer {
+    fn udp_payload_ceiling(&self, peer: PeerKey) -> Option<usize> {
+        self.0.upgrade()?.udp_payload_ceiling(peer)
+    }
+
+    fn send(&self, peer: PeerKey, datagram: &[u8]) {
+        if let Some(layer) = self.0.upgrade() {
+            layer.send(peer, datagram);
+        }
+    }
+
+    fn send_segmented(&self, peer: PeerKey, datagram: &[u8], segment_size: usize) {
+        if let Some(layer) = self.0.upgrade() {
+            layer.send_segmented(peer, datagram, segment_size);
+        }
+    }
+
+    fn connection_opened(&self, peer: PeerKey) {
+        if let Some(layer) = self.0.upgrade() {
+            layer.connection_opened(peer);
+        }
+    }
+
+    fn connection_closed(&self, peer: PeerKey) {
+        if let Some(layer) = self.0.upgrade() {
+            layer.connection_closed(peer);
+        }
+    }
+}
+
 impl Sender for PathLayer {
     fn udp_payload_ceiling(&self, peer: PeerKey) -> Option<usize> {
         if self.peer_relay_active.load(Ordering::Relaxed)
@@ -1086,7 +1121,11 @@ impl PathLayer {
             probe_transport,
         });
         let _ = layer.this.set(Arc::downgrade(&layer));
-        let peer_socket = PeerSocket::new(local_addr, layer.clone(), config.socket);
+        let peer_socket = PeerSocket::new(
+            local_addr,
+            Arc::new(ToLayer(Arc::downgrade(&layer))),
+            config.socket,
+        );
         layer
             .socket
             .set(peer_socket)
@@ -3838,7 +3877,7 @@ fn is_own_overlay(ip: IpAddr, own_ip6: Option<Ipv6Addr>) -> bool {
 }
 
 /// True for the address of a TUN adapter of ours, with its prefix length.
-fn is_tun_adapter(ip: IpAddr, prefix_len: u8) -> bool {
+pub(crate) fn is_tun_adapter(ip: IpAddr, prefix_len: u8) -> bool {
     match ip {
         IpAddr::V4(v4) => is_overlay_v4_interface(v4, prefix_len),
         IpAddr::V6(v6) => is_overlay_v6_interface(v6, prefix_len),
@@ -4416,6 +4455,29 @@ mod tests {
             before.actions.same_channel(&after.actions),
             "a read that finished while pausing restarted the relay clients"
         );
+    }
+
+    #[tokio::test]
+    async fn a_closed_layer_frees_its_udp_socket() {
+        let layer = layer_with_candidates();
+        let (stop, shutdown) = tokio::sync::watch::channel(false);
+        layer.clone().start(shutdown);
+        layer.update_netmap(netmap_with_one_relay());
+        let connection = layer.socket().hold([7; 32]);
+        let udp = Arc::downgrade(&layer.udp);
+
+        stop.send_replace(true);
+        layer.close();
+        // A connection may outlive the node that made it.
+        drop(layer);
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            while udp.strong_count() > 0 {
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("the UDP socket is still open");
+        drop(connection);
     }
 
     #[tokio::test]

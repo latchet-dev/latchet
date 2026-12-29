@@ -24,6 +24,7 @@ to be interpreted as described in RFC 2119.
 | [Approval log](approvals.md) | Approval log: append-only leaves, checkpoints, Merkle tree and verification |
 | [Cross-organization authorization](cross-org.md) | Cross-organization authorization: doubly signed grants, revocations, connector validation |
 | [Sharing a node](sharing.md) | Sharing one node into another network: the share, policy, network maps, names, relays, security |
+| [MCU gateway](mcu-gateway.md) | MCU gateway: device link over TLS 1.3 with pinned ECDSA P-256 keys, enrollment, revocation, limits, default deny at the gateway |
 | [Multi-replica services](multi-replica-services.md) | One service name backed by up to 8 independent nodes, health-aware selection and failover |
 | [Error codes](errors.md) | Complete wire error code table and numeric code mappings |
 

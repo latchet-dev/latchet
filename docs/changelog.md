@@ -6,6 +6,16 @@ What changed for users, newest release first. [What is stable](stability.md) say
 
 ### New
 
+- Machines that cannot run Latchet, such as printers, can use one service of the
+  network through a node on their local network:
+  `latchet forward add 10.0.1.10:5432 db:5432`. See
+  [Forwards for other machines](reference/cli.md#forwards-for-other-machines-on-the-local-network).
+- `latchet-mcu-gateway`, built from source, gives microcontrollers on your local
+  network their own nodes, names and access rules. See
+  [the MCU gateway](operator/mcu-gateway.md). After the first key with
+  `--delegable-persistent`, the server cannot go back to 0.2.7, except from a
+  backup made before. To check an approval log export that records one of these
+  nodes, use `latchet audit verify` from this version.
 - `latchet status`, `peers`, `doctor` and other commands use color in a terminal.
   Set `NO_COLOR=1` to turn it off.
 - `latchet policy draft-check --offline` validates policy drafts without a
@@ -24,6 +34,8 @@ What changed for users, newest release first. [What is stable](stability.md) say
 - The installer shows download progress and says when the node starts.
 - Commands that only read, such as `latchet status`, run again through `sudo`
   when a system install needs it.
+- SDKs: Node.js adds `node.socks5Proxy()`, sharing one cached loopback proxy
+  listener with `node.proxy()` until `shutdown()`.
 - SDKs: path events report why traffic goes through a relay (`fallbackReason` in
   Node.js, Swift, and Kotlin; `fallback_reason` in Python; `FallbackReason` in
   Go).
@@ -48,6 +60,8 @@ What changed for users, newest release first. [What is stable](stability.md) say
 
 ### Changed
 
+- Once a signed policy has expired, new streams on an open connection are refused
+  too.
 - On macOS with an exit node on, traffic of other programs to the addresses of
   the server, the relays and other nodes goes through the exit node too.
 - A node publishes at most 64 ports, TCP and UDP together. Before, saved TCP
@@ -65,6 +79,8 @@ What changed for users, newest release first. [What is stable](stability.md) say
 
 ### Fixed
 
+- A program that stops a node and goes on running no longer keeps the node's UDP
+  socket and memory.
 - A self-hosted server whose disk fails in the middle of a save no longer answers
   from older data than it has on disk.
 - A connection through a subnet route no longer stalls for a few seconds right
@@ -75,6 +91,7 @@ What changed for users, newest release first. [What is stable](stability.md) say
 - With the TUN device, TCP connections to a private network behind a router node
   end before the route to it is removed, also when the other side has already
   closed or the router node has just left.
+- `latchet peers | head -1` and similar pipes no longer end with a panic message.
 
 ### Before you upgrade
 
@@ -107,6 +124,9 @@ What changed for users, newest release first. [What is stable](stability.md) say
   commands other than `latchet down` report that its version differs.
 - On macOS, while an exit node is on, nodes behind another interface or another
   VPN are reached through a relay instead of directly.
+- With the TUN device, a node only carries traffic of the machine it runs on. If
+  another machine sent its traffic through it, install Latchet there too.
+  Containers that the host masquerades, the default of Docker, keep working.
 - `latchet doctor --report` no longer prints the report as well as writing the
   file. Use `latchet doctor --report -` to print it.
 - The `packet-extension` build takes a network map of up to 1 MiB, about 2,000

@@ -503,7 +503,8 @@ logged.
 const forwarded = await node.forward(15432, 'db', 5432)  // 127.0.0.1:15432
 forwarded.local
 
-const proxyUrl = await node.proxy()     // HTTP CONNECT URL with a token
+const proxyUrl = await node.proxy()        // HTTP CONNECT URL with a token
+const socksUrl = await node.socks5Proxy()  // SOCKS5 URL on the same loopback port
 
 node.whois('127.0.0.1', 53122)           // peer behind an exposed connection
 node.peers()                            // PeerInfo[]
@@ -513,6 +514,9 @@ for await (const event of node.events()) { /* 'connection', 'path_changed', ... 
 // and gets { type: 'lagged', missed } in their place: read node.status() then.
 await node.shutdown()
 ```
+
+`proxy()` and `socks5Proxy()` share one loopback proxy listener per node until
+`shutdown()`.
 
 The event stream is a discriminated union; `event.type` is one of
 `netmap_applied`, `netmap_rejected`, `control`, `path_changed`, `connection`,
@@ -1722,6 +1726,46 @@ replicas in total. UDP keeps the same replica while it remains eligible.
 Check `replicas` in `latchet status --json` for the last successful choice.
 A node name takes precedence over a service name. Only an administrator
 can bind a name on a self-hosted server.
+
+### Forwards for other machines on the local network
+
+A printer, or a program on a machine where Latchet cannot be installed, can use
+one service of the network through a node on its local network. Put an address of
+that node before the port:
+
+```sh
+latchet forward add 10.0.1.10:5432 db:5432
+latchet forward add 10.0.1.10:53 dns:53 --udp --from 10.0.1.20/32
+latchet forward add '[fd00::5]:5432' db:5432
+latchet forward del 10.0.1.10:5432
+```
+
+Machines that connect to `10.0.1.10:5432` use this node's access: the policy
+is checked for the node, and the other end sees the node, not the machine.
+
+- Without `--from`, only the subnet of the address can connect. `--from` replaces
+  that with the ranges given (repeatable, at most 16, of the same family as the
+  address). It is required for an address that is not private, or whose subnet is
+  that one address (`/32`, `/128`).
+- A member of the network with a route to the address through another router
+  counts as a machine of that local network and can use the forward, whatever the
+  policy lets it reach. Use `--from`, or keep the address out of the route.
+- The address must be one this machine has. `0.0.0.0`, `::`, link-local IPv6
+  (`fe80::/10`) and the node's own address inside the network are refused.
+- One source address can hold at most a quarter of a forward's connections or
+  UDP flows. A source that is not allowed is refused and logged.
+- If the address goes away (a new DHCP lease, another Wi-Fi), the daemon keeps
+  running, `forward list` says why the forward is not running, and it starts
+  again when the address is back. The default subnet follows the address.
+- `forward del`, an address that goes away and a subnet that no longer holds a
+  source also end the TCP connections and UDP flows that machine has open.
+  Forwards without an address keep open connections after `del`.
+- The same works in `--forward`, `LATCHET_FORWARD` and the config file (in
+  JSON, the `address` and `from` members). It cannot be combined with `--unix`.
+
+`--forward-bind` is different: it moves every forward without an address and
+limits no source. Use it only behind a firewall rule that does, as the
+Kubernetes operator does with a NetworkPolicy.
 
 ### Direct TCP stream (`nc`)
 

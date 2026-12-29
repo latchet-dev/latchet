@@ -19,7 +19,7 @@ use crate::daemon::view::{ExposeView, ForwardView};
 
 /// Largest published file the daemon reads; the entry limits keep a real file
 /// far below it.
-const MAX_BYTES: u64 = 64 * 1024;
+const MAX_BYTES: u64 = 128 * 1024;
 
 /// What the commands added, as the daemon reports it.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -277,11 +277,35 @@ mod tests {
             SavedPublications::load(&dir).unwrap_err().code,
             ErrorCode::StateCorrupt
         );
-        fs::write(dir.join(PUBLISHED_FILE), vec![b' '; 70_000]).expect("write");
+        fs::write(dir.join(PUBLISHED_FILE), vec![b' '; 140_000]).expect("write");
         assert_eq!(
             SavedPublications::load(&dir).unwrap_err().code,
             ErrorCode::StateCorrupt
         );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_saved_forward_keeps_its_address_and_ranges_and_an_older_entry_reads() {
+        let dir = std::env::temp_dir().join(format!("latchet-saved-lan-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("dir");
+        fs::write(
+            dir.join(PUBLISHED_FILE),
+            br#"{"forward":[{"local":"127.0.0.1:1","node":"db","port":2}]}"#,
+        )
+        .expect("write");
+        let mut saved = SavedPublications::load(&dir).expect("an entry without an address");
+        assert_eq!(saved.forward[0].address, None);
+        assert!(saved.forward[0].from.is_empty());
+        saved.forward.push(ForwardView {
+            local: String::from("10.0.1.10:1"),
+            address: Some("10.0.1.10".parse().unwrap()),
+            from: vec![String::from("10.0.1.20/32")],
+            ..saved.forward[0].clone()
+        });
+        saved.store(&dir).expect("store");
+        assert_eq!(SavedPublications::load(&dir).expect("load"), saved);
         let _ = fs::remove_dir_all(&dir);
     }
 }

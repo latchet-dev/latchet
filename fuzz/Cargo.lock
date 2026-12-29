@@ -355,6 +355,7 @@ dependencies = [
  "latchet",
  "latchet-audit",
  "latchet-core",
+ "latchet-policy",
  "latchet-proto",
  "latchet-relay-core",
  "latchet-tun",
@@ -369,6 +370,7 @@ dependencies = [
  "tracing-subscriber",
  "webpki-roots",
  "windows-sys 0.61.2",
+ "zeroize",
 ]
 
 [[package]]
@@ -436,6 +438,36 @@ dependencies = [
 ]
 
 [[package]]
+name = "latchet-mcu-gateway"
+version = "0.2.7"
+dependencies = [
+ "clap",
+ "hex",
+ "latchet",
+ "latchet-core",
+ "latchet-proto",
+ "ring",
+ "rustls",
+ "rustls-webpki",
+ "serde",
+ "serde_json",
+ "socket2",
+ "tokio",
+ "tokio-rustls",
+ "tracing",
+ "tracing-subscriber",
+ "zeroize",
+]
+
+[[package]]
+name = "latchet-policy"
+version = "0.2.7"
+dependencies = [
+ "latchet-proto",
+ "serde",
+]
+
+[[package]]
 name = "latchet-proto"
 version = "0.2.7"
 dependencies = [
@@ -456,6 +488,7 @@ dependencies = [
  "latchet-core",
  "latchet-ffi",
  "latchet-k8s-operator",
+ "latchet-mcu-gateway",
  "latchet-proto",
  "latchet-tun",
  "libfuzzer-sys",

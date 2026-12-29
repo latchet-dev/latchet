@@ -90,16 +90,16 @@
   },
   "release_artifacts": {
     "cli_binary_bytes": {
-      "x86_64-unknown-linux-gnu": 9920000,
+      "x86_64-unknown-linux-gnu": 10050000,
       "aarch64-unknown-linux-gnu": 7150000,
       "riscv64gc-unknown-linux-gnu": 6650000,
       "x86_64-unknown-linux-musl": 9120000,
       "aarch64-unknown-linux-musl": 6920000,
       "x86_64-pc-windows-msvc": 7850000,
-      "aarch64-pc-windows-msvc": 7790000
+      "aarch64-pc-windows-msvc": 7870000
     },
     "installer_archive_bytes": {
-      "latchet-linux-amd64.tar.gz": 4380000,
+      "latchet-linux-amd64.tar.gz": 4440000,
       "latchet-linux-arm64.tar.gz": 3910000,
       "latchet-linux-riscv64.tar.gz": 4000000,
       "latchet-linux-amd64-musl.tar.gz": 4220000,
@@ -108,7 +108,7 @@
       "latchet-darwin-arm64.tar.gz": 3850000,
       "latchet-windows-amd64.zip": 4100000,
       "latchet-windows-arm64.zip": 4000000,
-      "latchet-skill.tar.gz": 110000
+      "latchet-skill.tar.gz": 112000
     }
   },
   "sdk_idle_memory_kb": {

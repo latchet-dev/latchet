@@ -92,10 +92,9 @@ pub struct NetworkLock {
 
 /// How many verified signature pairs one node keeps.
 ///
-/// The cache exists to make the maps of a stable restricted network cheap; a
-/// network large enough to fill this is better served by clearing it than by
-/// growing it.
-const VERIFIED_CACHE_LIMIT: usize = 4096;
+/// Sized above `MAX_NETMAP_PEERS` (10,000) so a full-size locked network stays
+/// cached across map updates; if churn fills it, clearing it keeps memory bounded.
+const VERIFIED_CACHE_LIMIT: usize = 16_384;
 
 /// Digest of one peer's proof chain, the cache key for a repeated map.
 ///
@@ -503,19 +502,7 @@ impl NetworkLock {
     /// local policy pass consumes. A map that fails the policy check is
     /// rejected whole; a peer whose chain fails is dropped from the result,
     /// which makes the node ignore it (blocking sessions, dials, and accepts).
-    fn verify_map(
-        &mut self,
-        map: &Netmap,
-        now: u64,
-    ) -> Result<
-        (
-            PolicyDocument,
-            BTreeMap<NodeId, VerifiedPeer>,
-            SignedPolicy,
-            String,
-        ),
-        LockReject,
-    > {
+    fn verify_map(&mut self, map: &Netmap, now: u64) -> Result<VerifyMap, LockReject> {
         // The name is part of the signed identity: a map that renames this node
         // cannot be the map the node signed for, so it is refused whole.
         if map.self_node.name != self.name {
@@ -581,8 +568,9 @@ impl NetworkLock {
             revoked_before: policy.revoked_before,
         };
         if matches!(lock::check_chain_claims(&own_check), ChainStatus::Invalid) {
-            self.commit_policy(&policy, &digest)?;
-            return Err(LockReject::OwnMembershipRevoked);
+            return Ok(VerifyMap::OwnMembershipRevoked(
+                self.prepare_policy_commit(&policy, digest)?,
+            ));
         }
         let mut members = vec![(own_grant.id, self.node_key, own_grant.max_members)];
         let mut verified = BTreeMap::new();
@@ -677,7 +665,12 @@ impl NetworkLock {
                 "ignored peers with mismatched names"
             );
         }
-        Ok((document, verified, policy, digest))
+        Ok(VerifyMap::Verified {
+            document: Box::new(document),
+            verified,
+            policy: Box::new(policy),
+            digest,
+        })
     }
 
     /// The names this node must not resolve to any peer.
@@ -756,7 +749,53 @@ impl NetworkLock {
     /// decision after this call; a map that fails verification is not rewritten
     /// and must not be applied.
     pub fn apply_to_map(&mut self, map: &mut Netmap, now: u64) -> Result<(), LockReject> {
-        let (document, verified, policy, digest) = self.verify_map(map, now)?;
+        match self.prepare_map(map, now)? {
+            PrepareOutcome::Apply(mut prepared) => {
+                if let Some(write) = prepared.take_pending_write() {
+                    if let Err(error) = write.write() {
+                        self.mark_persist_failed();
+                        return Err(LockReject::PersistPolicy(error));
+                    }
+                }
+                self.commit_prepared(prepared);
+                Ok(())
+            }
+            PrepareOutcome::OwnMembershipRevoked(mut commit) => {
+                if let Some(write) = commit.take_pending_write() {
+                    if let Err(error) = write.write() {
+                        self.mark_persist_failed();
+                        return Err(LockReject::PersistPolicy(error));
+                    }
+                }
+                self.commit_policy_prepared(commit);
+                Err(LockReject::OwnMembershipRevoked)
+            }
+        }
+    }
+
+    /// Verifies and rewrites `map` in memory without performing disk I/O.
+    ///
+    /// Callers holding a lock around [`NetworkLock`] can release it while
+    /// persisting [`PrepareOutcome::take_pending_write`],
+    /// then re-acquire the lock to call [`NetworkLock::commit_prepared`] or
+    /// [`NetworkLock::commit_policy_prepared`] on success, or
+    /// [`NetworkLock::mark_persist_failed`] on failure.
+    pub(crate) fn prepare_map(
+        &mut self,
+        map: &mut Netmap,
+        now: u64,
+    ) -> Result<PrepareOutcome, LockReject> {
+        let (document, verified, policy, digest) = match self.verify_map(map, now)? {
+            VerifyMap::Verified {
+                document,
+                verified,
+                policy,
+                digest,
+            } => (*document, verified, *policy, digest),
+            VerifyMap::OwnMembershipRevoked(commit) => {
+                return Ok(PrepareOutcome::OwnMembershipRevoked(commit));
+            }
+        };
         let self_key = map.self_node.key;
         // verify_map refused any map that renames this node, so this is the name
         // the node signed and the one every node: selector resolves against.
@@ -931,12 +970,86 @@ impl NetworkLock {
         sort_by(&mut names, |a, b| a.name.cmp(&b.name));
         map.names = (!names.is_empty()).then_some(names);
         map.validate().map_err(|_| LockReject::UnusableMap)?;
-        self.commit_policy(&policy, &digest)?;
-        self.policy_not_after = policy.not_after;
-        self.warn_if_policy_expiring(now);
-        self.verified = verified;
-        self.poisoned = poisoned;
-        Ok(())
+        let policy_commit = self.prepare_policy_commit(&policy, digest)?;
+        Ok(PrepareOutcome::Apply(PreparedMap {
+            policy: policy_commit,
+            policy_not_after: policy.not_after,
+            now,
+            verified,
+            poisoned,
+        }))
+    }
+
+    fn prepare_policy_commit(
+        &mut self,
+        policy: &SignedPolicy,
+        digest: String,
+    ) -> Result<PreparedPolicyCommit, LockReject> {
+        let needs_policy_commit = self.state_needs_commit
+            || policy.version > self.policy_version
+            || self.policy_sha256.is_empty()
+            || self.revoked_grants != policy.revoked_grants
+            || self.revoked_nodes != policy.revoked_nodes
+            || self.revoked_before != policy.revoked_before;
+        let pending_write = if needs_policy_commit {
+            match self.prepare_persist(
+                policy.version,
+                &digest,
+                &policy.revoked_grants,
+                &policy.revoked_nodes,
+                policy.revoked_before,
+            ) {
+                Ok(write) => write,
+                Err(error) => {
+                    self.state_needs_commit = true;
+                    return Err(LockReject::PersistPolicy(error));
+                }
+            }
+        } else {
+            None
+        };
+        Ok(PreparedPolicyCommit {
+            needs_policy_commit,
+            policy_version: policy.version,
+            policy_sha256: digest,
+            revoked_grants: policy.revoked_grants.clone(),
+            revoked_nodes: policy.revoked_nodes.clone(),
+            revoked_before: policy.revoked_before,
+            pending_write,
+        })
+    }
+
+    pub(crate) fn commit_policy_prepared(&mut self, prepared: PreparedPolicyCommit) {
+        if prepared.needs_policy_commit {
+            self.state_needs_commit = false;
+            self.policy_version = prepared.policy_version;
+            self.policy_sha256 = prepared.policy_sha256;
+            self.revoked_grants = prepared.revoked_grants;
+            self.revoked_nodes = prepared.revoked_nodes;
+            self.revoked_before = prepared.revoked_before;
+        }
+    }
+
+    pub(crate) fn commit_prepared(&mut self, prepared: PreparedMap) {
+        self.commit_policy_prepared(prepared.policy);
+        self.policy_not_after = prepared.policy_not_after;
+        self.warn_if_policy_expiring(prepared.now);
+        self.verified = prepared.verified;
+        self.poisoned = prepared.poisoned;
+    }
+
+    pub(crate) fn mark_persist_failed(&mut self) {
+        self.state_needs_commit = true;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn state_needs_commit(&self) -> bool {
+        self.state_needs_commit
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_state_path(&mut self, path: PathBuf) {
+        self.state_path = Some(path);
     }
 
     pub(crate) fn warn_if_policy_expiring(&mut self, now: u64) {
@@ -952,34 +1065,6 @@ impl NetworkLock {
         }
     }
 
-    fn commit_policy(&mut self, policy: &SignedPolicy, digest: &str) -> Result<(), LockReject> {
-        if self.state_needs_commit
-            || policy.version > self.policy_version
-            || self.policy_sha256.is_empty()
-            || self.revoked_grants != policy.revoked_grants
-            || self.revoked_nodes != policy.revoked_nodes
-            || self.revoked_before != policy.revoked_before
-        {
-            if let Err(error) = self.persist(
-                policy.version,
-                digest,
-                &policy.revoked_grants,
-                &policy.revoked_nodes,
-                policy.revoked_before,
-            ) {
-                self.state_needs_commit = true;
-                return Err(LockReject::PersistPolicy(error));
-            }
-            self.state_needs_commit = false;
-            self.policy_version = policy.version;
-            self.policy_sha256 = digest.to_owned();
-            self.revoked_grants.clone_from(&policy.revoked_grants);
-            self.revoked_nodes.clone_from(&policy.revoked_nodes);
-            self.revoked_before = policy.revoked_before;
-        }
-        Ok(())
-    }
-
     fn persist(
         &self,
         policy_version: u64,
@@ -988,8 +1073,28 @@ impl NetworkLock {
         revoked_nodes: &[NodeId],
         revoked_before: u64,
     ) -> Result<(), ErrorObject> {
+        if let Some(write) = self.prepare_persist(
+            policy_version,
+            policy_sha256,
+            revoked_grants,
+            revoked_nodes,
+            revoked_before,
+        )? {
+            write.write()?;
+        }
+        Ok(())
+    }
+
+    fn prepare_persist(
+        &self,
+        policy_version: u64,
+        policy_sha256: &str,
+        revoked_grants: &[[u8; lock::GRANT_ID_LEN]],
+        revoked_nodes: &[NodeId],
+        revoked_before: u64,
+    ) -> Result<Option<PendingLockWrite>, ErrorObject> {
         let Some(path) = &self.state_path else {
-            return Ok(());
+            return Ok(None);
         };
         let saved = LockStateFile {
             required: true,
@@ -1008,7 +1113,81 @@ impl NetworkLock {
                 "The network lock state could not be encoded.",
             )
         })?;
-        crate::sys::write_atomic_private(path, &bytes).map_err(|error| {
+        Ok(Some(PendingLockWrite {
+            path: path.clone(),
+            bytes,
+        }))
+    }
+}
+
+enum VerifyMap {
+    Verified {
+        document: Box<PolicyDocument>,
+        verified: BTreeMap<NodeId, VerifiedPeer>,
+        policy: Box<SignedPolicy>,
+        digest: String,
+    },
+    OwnMembershipRevoked(PreparedPolicyCommit),
+}
+
+/// Outcome of [`NetworkLock::prepare_map`], deferring any disk flush until the
+/// caller releases its lock.
+pub(crate) enum PrepareOutcome {
+    Apply(PreparedMap),
+    OwnMembershipRevoked(PreparedPolicyCommit),
+}
+
+impl PrepareOutcome {
+    pub(crate) fn take_pending_write(&mut self) -> Option<PendingLockWrite> {
+        match self {
+            PrepareOutcome::Apply(prepared) => prepared.take_pending_write(),
+            PrepareOutcome::OwnMembershipRevoked(commit) => commit.take_pending_write(),
+        }
+    }
+}
+
+/// Policy floor and revocation state ready to commit once persisted to disk.
+pub(crate) struct PreparedPolicyCommit {
+    needs_policy_commit: bool,
+    policy_version: u64,
+    policy_sha256: String,
+    revoked_grants: Vec<[u8; lock::GRANT_ID_LEN]>,
+    revoked_nodes: Vec<NodeId>,
+    revoked_before: u64,
+    pending_write: Option<PendingLockWrite>,
+}
+
+impl PreparedPolicyCommit {
+    pub(crate) fn take_pending_write(&mut self) -> Option<PendingLockWrite> {
+        self.pending_write.take()
+    }
+}
+
+/// Verified map state prepared in memory, ready to commit once any pending lock
+/// state file write has been persisted to disk.
+pub(crate) struct PreparedMap {
+    policy: PreparedPolicyCommit,
+    policy_not_after: Option<u64>,
+    now: u64,
+    verified: BTreeMap<NodeId, VerifiedPeer>,
+    poisoned: std::collections::BTreeSet<NodeName>,
+}
+
+impl PreparedMap {
+    pub(crate) fn take_pending_write(&mut self) -> Option<PendingLockWrite> {
+        self.policy.take_pending_write()
+    }
+}
+
+/// Serialized `lock.json` payload awaiting atomic disk persistence.
+pub(crate) struct PendingLockWrite {
+    path: PathBuf,
+    bytes: Vec<u8>,
+}
+
+impl PendingLockWrite {
+    pub(crate) fn write(self) -> Result<(), ErrorObject> {
+        crate::sys::write_atomic_private(&self.path, &self.bytes).map_err(|error| {
             ErrorObject::new(
                 ErrorCode::IoError,
                 format!("The network lock state could not be saved: {error}."),
@@ -1334,6 +1513,38 @@ pub(crate) mod tests {
             vec![peer_entry(0x22, "db", &[], Some(proof))],
         );
         (lock, map, key)
+    }
+
+    pub(crate) fn locked_policy_update_fixture() -> (
+        latchet_proto::identity::LockMaterial,
+        Netmap,
+        Netmap,
+        NodeId,
+    ) {
+        let (admission, admission_key) = key_pair();
+        let (network, _) = key_pair();
+        let token = locked_token_with(&admission, &network, admission_key, 1, Some("api"), None);
+        let lock_material = token.lock().expect("locked token").clone();
+        let key = NodeId::from_bytes([0x22; 32]);
+        let proof = peer_lock(&network, &admission, key, "db", &["db"], 9);
+        let make_map = |version: u64, port: u16| {
+            let policy = SignedPolicy {
+                version,
+                policy_bytes: policy_json("agent", "db", port),
+                revoked_grants: vec![],
+                revoked_nodes: vec![],
+                revoked_before: 0,
+                not_after: None,
+            };
+            let signature = sign_with(&network, &policy.sign_bytes());
+            let mut map = test_map(
+                latchet_proto::b64::encode(&policy.encode_signed(&signature).unwrap()),
+                vec![peer_entry(0x22, "db", &[], Some(proof.clone()))],
+            );
+            map.version = version;
+            map
+        };
+        (lock_material, make_map(1, 80), make_map(2, 443), key)
     }
     use latchet_proto::identity::{ControlEndpoint, JoinSecret};
     use latchet_proto::lock::{verify_chain, Grant, GRANT_ID_LEN};
@@ -2644,5 +2855,78 @@ pub(crate) mod tests {
             );
         }
         assert_eq!(map.self_node.name, test_name());
+    }
+
+    #[test]
+    fn verified_cache_holds_5000_peers() {
+        const PEER_COUNT: usize = 5_000;
+        let now = 1_760_000_000;
+        let (self_admission, self_admission_key) = key_pair();
+        let (network_document, _) = key_pair();
+        let (peer_admission, peer_admission_key) = key_pair();
+        let token = locked_token(&self_admission, &network_document, self_admission_key);
+        let mut lock =
+            NetworkLock::from_token(&token, NodeId::from_bytes([0x11; 32]), test_name(), now)
+                .expect("token")
+                .expect("locked");
+
+        let grant = Grant {
+            id: [0x20; lock::GRANT_ID_LEN],
+            tags: vec![Tag::parse("worker").expect("tag")],
+            ephemeral: false,
+            admit_until: None,
+            max_members: PEER_COUNT as u16,
+            grant_pub: peer_admission_key,
+            policy_version: 1,
+            name: None,
+        };
+        let grant_encoded = grant.encode_signed(&sign_with(&network_document, &grant.sign_bytes()));
+        let admit_pair = Ed25519KeyPair::from_pkcs8(&peer_admission).expect("admission key");
+        let net_id =
+            latchet_proto::identity::NetworkId::parse("u7Ql2mYb9Xe4Tz1pRc3aBw").expect("net");
+
+        let mut peers = Vec::with_capacity(PEER_COUNT);
+        for i in 0..PEER_COUNT {
+            let mut raw = [0u8; 32];
+            raw[0] = (i >> 8) as u8;
+            raw[1] = i as u8;
+            raw[2] = 0x55;
+            let key = NodeId::from_bytes(raw);
+            let name = NodeName::parse(&format!("p-{i:05}")).expect("name");
+            let member = MemberDeclaration {
+                node_key: key,
+                grant_id: grant.id,
+                name: name.clone(),
+                issued_at: now,
+                member_until: None,
+            };
+            let mut member_sig = [0u8; lock::SIGNATURE_LEN];
+            member_sig.copy_from_slice(admit_pair.sign(&member.sign_bytes()).as_ref());
+            let proof = latchet_proto::netmap::PeerLock::new(
+                &grant_encoded,
+                &member.encode_signed(&member_sig),
+            );
+            peers.push(latchet_proto::netmap::Peer {
+                ip6: latchet_proto::names::node_ip6(&net_id, &key),
+                key,
+                name,
+                tags: vec![],
+                online: true,
+                paused: false,
+                endpoints: vec![],
+                home_relay: None,
+                services: vec![],
+                allow_in: Default::default(),
+                allow_out: Default::default(),
+                lock: Some(proof),
+                offers: Default::default(),
+                shared: false,
+            });
+        }
+
+        let policy = signed_policy(&network_document, 1, policy_json("agent", "worker", 443));
+        let mut map = test_map(policy, peers);
+        lock.apply_to_map(&mut map, now + 1).expect("apply");
+        assert_eq!(lock.verified_cache.len(), PEER_COUNT);
     }
 }

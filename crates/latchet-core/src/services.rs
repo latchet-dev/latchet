@@ -309,6 +309,55 @@ impl Services {
         target: impl Into<Target>,
         port: u16,
     ) -> Result<ForwardHandle, ErrorObject> {
+        self.start_forward_tcp(
+            listen,
+            ForwardTarget::Direct(target.into()),
+            port,
+            #[cfg(feature = "daemon")]
+            None,
+        )
+        .await
+    }
+
+    /// Like [`forward_tcp`](Self::forward_tcp); with `sources`, for a listener
+    /// that other machines reach: only they may use it.
+    #[cfg(feature = "daemon")]
+    pub async fn forward_tcp_from(
+        self: &Arc<Self>,
+        listen: SocketAddr,
+        target: impl Into<Target>,
+        port: u16,
+        sources: Option<Arc<crate::lan::Sources>>,
+    ) -> Result<ForwardHandle, ErrorObject> {
+        let target = ForwardTarget::Direct(target.into());
+        self.start_forward_tcp(listen, target, port, sources).await
+    }
+
+    /// Listens on a local address and forwards every connection through a router
+    /// node to an external target.
+    ///
+    /// The router applies its own route checks; this side only refuses locally
+    /// what it already knows is outside its route list.
+    #[cfg(feature = "daemon")]
+    pub async fn forward_tcp_via(
+        self: &Arc<Self>,
+        listen: SocketAddr,
+        router: NodeId,
+        target: ViaTarget,
+        port: u16,
+        sources: Option<Arc<crate::lan::Sources>>,
+    ) -> Result<ForwardHandle, ErrorObject> {
+        let target = ForwardTarget::Via { router, target };
+        self.start_forward_tcp(listen, target, port, sources).await
+    }
+
+    async fn start_forward_tcp(
+        self: &Arc<Self>,
+        listen: SocketAddr,
+        target: ForwardTarget,
+        port: u16,
+        #[cfg(feature = "daemon")] sources: Option<Arc<crate::lan::Sources>>,
+    ) -> Result<ForwardHandle, ErrorObject> {
         if port == 0 {
             return Err(ErrorObject::new(
                 ErrorCode::InvalidArgument,
@@ -324,47 +373,12 @@ impl Services {
         let accepting = forward_loop(
             self.host.clone(),
             listener,
-            target.into(),
+            target,
             port,
+            #[cfg(feature = "daemon")]
+            sources,
             shutdown_rx,
         );
-        let task = tokio::spawn(async move {
-            let _own = own;
-            accepting.await;
-        });
-        Ok(ForwardHandle {
-            local,
-            shutdown,
-            task,
-        })
-    }
-
-    /// Listens on a local address and forwards every connection through a router
-    /// node to an external target.
-    ///
-    /// The router applies its own route checks; this side only refuses locally
-    /// what it already knows is outside its route list.
-    #[cfg(feature = "daemon")]
-    pub async fn forward_tcp_via(
-        self: &Arc<Self>,
-        listen: SocketAddr,
-        router: NodeId,
-        target: ViaTarget,
-        port: u16,
-    ) -> Result<ForwardHandle, ErrorObject> {
-        if port == 0 {
-            return Err(ErrorObject::new(
-                ErrorCode::InvalidArgument,
-                "Port 0 is not a valid destination.",
-            ));
-        }
-        let named = OwnPort::claim(Proto::Tcp, listen);
-        let listener = bind_forward(listen).await?;
-        let local = local_forward_addr(&listener)?;
-        let own = (named, OwnPort::claim(Proto::Tcp, local));
-        let session = self.host.session()?;
-        let (shutdown, shutdown_rx) = watch::channel(false);
-        let accepting = forward_loop_via(session, listener, router, target, port, shutdown_rx);
         let task = tokio::spawn(async move {
             let _own = own;
             accepting.await;
@@ -1104,54 +1118,64 @@ pub(crate) async fn accept_failed(error: std::io::Error) {
     tokio::time::sleep(Duration::from_millis(100)).await;
 }
 
-async fn forward_loop(
-    host: Arc<dyn ServiceHost>,
-    listener: tokio::net::TcpListener,
-    target: Target,
-    port: u16,
-    mut shutdown: watch::Receiver<bool>,
-) {
-    let permits = Arc::new(Semaphore::new(FORWARD_CONNECTIONS));
-    loop {
-        tokio::select! {
-            _ = shutdown.changed() => return,
-            accepted = listener.accept() => {
-                let (local, _addr) = match accepted {
-                    Ok(accepted) => accepted,
-                    Err(error) => { accept_failed(error).await; continue }
+/// Where a local TCP forward listener sends accepted connections.
+#[derive(Clone)]
+enum ForwardTarget {
+    Direct(Target),
+    #[cfg(feature = "daemon")]
+    Via {
+        router: NodeId,
+        target: ViaTarget,
+    },
+}
+
+impl ForwardTarget {
+    fn log_limit_reached(&self) {
+        match self {
+            Self::Direct(target) => debug!(%target, "forward connection limit reached"),
+            #[cfg(feature = "daemon")]
+            Self::Via { router, .. } => {
+                debug!(router = %router.short(), "forward via connection limit reached");
+            }
+        }
+    }
+
+    async fn dial(self, host: &dyn ServiceHost, port: u16) -> Option<session::TcpStream> {
+        match self {
+            Self::Direct(target) => match open_target(host, &target, port).await {
+                Ok(stream) => Some(stream),
+                Err(error) => {
+                    debug!(%error, %target, "forward: the dial failed");
+                    None
+                }
+            },
+            #[cfg(feature = "daemon")]
+            Self::Via { router, target } => {
+                let session = match host.session() {
+                    Ok(session) => session,
+                    Err(error) => {
+                        debug!(%error, router = %router.short(), "forward via: the dial failed");
+                        return None;
+                    }
                 };
-                let Ok(permit) = permits.clone().try_acquire_owned() else {
-                    debug!(%target, "forward connection limit reached");
-                    continue;
-                };
-                let host=host.clone(); let target=target.clone();
-                // The connection is not owned by the listener handle: dropping
-                // the handle only stops new ones.
-                tokio::spawn(async move {
-                    let _permit = permit;
-                    let mut local = local;
-                    let mut remote = match open_target(host.as_ref(),&target,port).await {
-                        Ok(stream) => stream,
-                        Err(error) => {
-                            debug!(%error, %target, "forward: the dial failed");
-                            return;
-                        }
-                    };
-                    let _ = tokio::io::copy_bidirectional(&mut local, &mut remote).await;
-                });
+                match session.dial_tcp_via(router, target, port).await {
+                    Ok(stream) => Some(stream),
+                    Err(error) => {
+                        debug!(%error, router = %router.short(), "forward via: the dial failed");
+                        None
+                    }
+                }
             }
         }
     }
 }
 
-/// One local forwarding loop that reaches its target through a router node.
-#[cfg(feature = "daemon")]
-async fn forward_loop_via(
-    session: Arc<SessionLayer>,
+async fn forward_loop(
+    host: Arc<dyn ServiceHost>,
     listener: tokio::net::TcpListener,
-    router: NodeId,
-    target: ViaTarget,
+    target: ForwardTarget,
     port: u16,
+    #[cfg(feature = "daemon")] sources: Option<Arc<crate::lan::Sources>>,
     mut shutdown: watch::Receiver<bool>,
 ) {
     let permits = Arc::new(Semaphore::new(FORWARD_CONNECTIONS));
@@ -1159,27 +1183,48 @@ async fn forward_loop_via(
         tokio::select! {
             _ = shutdown.changed() => return,
             accepted = listener.accept() => {
-                let (local, _addr) = match accepted {
+                let (local, addr) = match accepted {
                     Ok(accepted) => accepted,
                     Err(error) => { accept_failed(error).await; continue }
                 };
+                #[cfg(not(feature = "daemon"))]
+                let _ = addr;
+                #[cfg(feature = "daemon")]
+                let place = match &sources {
+                    // Refused before anything is sent into the network.
+                    Some(sources) => match sources.admit(addr.ip()) {
+                        Some(place) => Some(place),
+                        None => continue,
+                    },
+                    None => None,
+                };
                 let Ok(permit) = permits.clone().try_acquire_owned() else {
-                    debug!(router = %router.short(), "forward via connection limit reached");
+                    target.log_limit_reached();
                     continue;
                 };
-                let session = session.clone();
+                let host = host.clone();
                 let target = target.clone();
+                // The connection is not owned by the listener handle: dropping
+                // the handle only stops new ones.
                 tokio::spawn(async move {
                     let _permit = permit;
-                    let mut local = local;
-                    let mut remote = match session.dial_tcp_via(router, target, port).await {
-                        Ok(stream) => stream,
-                        Err(error) => {
-                            debug!(%error, router = %router.short(), "forward via: the dial failed");
+                    let carry = async move {
+                        let mut local = local;
+                        let Some(mut remote) = target.dial(host.as_ref(), port).await else {
                             return;
-                        }
+                        };
+                        let _ = tokio::io::copy_bidirectional(&mut local, &mut remote).await;
                     };
-                    let _ = tokio::io::copy_bidirectional(&mut local, &mut remote).await;
+                    // Both ends close once the source loses the right.
+                    #[cfg(feature = "daemon")]
+                    if let Some(place) = place {
+                        tokio::select! {
+                            () = place.revoked() => {}
+                            () = carry => {}
+                        }
+                        return;
+                    }
+                    carry.await;
                 });
             }
         }

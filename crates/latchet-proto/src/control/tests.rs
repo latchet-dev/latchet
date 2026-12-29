@@ -194,6 +194,7 @@ fn mint_child_key_parameters_are_bounded() {
         tags: vec![tag("agent")],
         ttl: 600,
         max_uses: 1,
+        persistent: false,
     };
     good.validate().unwrap();
     for tags in [vec![], vec![tag("agent"), tag("agent")]] {
@@ -201,6 +202,7 @@ fn mint_child_key_parameters_are_bounded() {
             tags,
             ttl: 600,
             max_uses: 1,
+            persistent: false,
         };
         assert_eq!(
             params.validate().unwrap_err().code,
@@ -213,6 +215,7 @@ fn mint_child_key_parameters_are_bounded() {
             .collect(),
         ttl: 600,
         max_uses: 1,
+        persistent: false,
     };
     assert_eq!(
         too_many.validate().unwrap_err().code,
@@ -228,6 +231,7 @@ fn mint_child_key_parameters_are_bounded() {
             tags: vec![tag("agent")],
             ttl,
             max_uses,
+            persistent: false,
         };
         assert_eq!(
             params.validate().unwrap_err().code,
@@ -235,6 +239,28 @@ fn mint_child_key_parameters_are_bounded() {
             "ttl {ttl} uses {max_uses}"
         );
     }
+    let persistent = MintChildKeyParams {
+        tags: vec![tag("device")],
+        ttl: 600,
+        max_uses: 1,
+        persistent: true,
+    };
+    persistent.validate().unwrap();
+    let shared = MintChildKeyParams {
+        max_uses: 2,
+        ..persistent.clone()
+    };
+    assert_eq!(
+        shared.validate().unwrap_err().code,
+        ErrorCode::InvalidParams
+    );
+    // An ephemeral request serializes exactly as before the member existed.
+    let text = serde_json::to_string(&MintChildKeyParams {
+        persistent: false,
+        ..persistent
+    })
+    .unwrap();
+    assert!(!text.contains("persistent"));
 }
 
 #[test]

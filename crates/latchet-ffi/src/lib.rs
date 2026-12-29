@@ -69,7 +69,8 @@ pub use packet::{
     latchet_packet_add, latchet_packet_attach, latchet_packet_can_forward, latchet_packet_changed,
     latchet_packet_choose_exit, latchet_packet_config_json, latchet_packet_describe,
     latchet_packet_detach, latchet_packet_input, latchet_packet_may_forward, latchet_packet_open,
-    latchet_packet_release, latchet_packet_remove, latchet_packet_reserve, latchet_packet_set_exit,
+    latchet_packet_release, latchet_packet_remove, latchet_packet_reserve,
+    latchet_packet_reset_all, latchet_packet_reset_routes, latchet_packet_set_exit,
     latchet_packet_wait, LatchetPacket, LatchetPacketWrite,
 };
 

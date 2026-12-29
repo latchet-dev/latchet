@@ -1461,9 +1461,16 @@ async fn forward_events(sink: Arc<EventSink>, tx: mpsc::Sender<ConnectionEvent>)
     }
 }
 
-/// Pausing admission leaves the last applied map available to existing sessions.
+/// Pausing admission leaves the last applied map and verified deadlines
+/// available to existing sessions.
 #[derive(Debug, Default)]
-pub(crate) struct SessionAdmission(RwLock<Option<VerifiedSessionMap>>);
+struct AdmissionState {
+    paused: bool,
+    verified: Option<VerifiedSessionMap>,
+}
+
+#[derive(Debug, Default)]
+pub(crate) struct SessionAdmission(RwLock<AdmissionState>);
 
 #[derive(Debug)]
 struct VerifiedSessionMap {
@@ -1475,11 +1482,19 @@ struct VerifiedSessionMap {
 
 impl SessionAdmission {
     pub(crate) fn pause(&self) {
-        *write(&self.0) = None;
+        write(&self.0).paused = true;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn is_paused(&self) -> bool {
+        let s = read(&self.0);
+        s.paused || s.verified.is_none()
     }
 
     pub(crate) fn resume_after(&self, version: u64, lock: &crate::lock::NetworkLock) {
-        *write(&self.0) = Some(VerifiedSessionMap {
+        let mut state = write(&self.0);
+        state.paused = false;
+        state.verified = Some(VerifiedSessionMap {
             version,
             own_not_after: lock.own_not_after(),
             policy_not_after: lock.policy_not_after(),
@@ -1488,13 +1503,36 @@ impl SessionAdmission {
     }
 
     fn check(&self, applied: &Netmap, peer: NodeId, now: u64) -> Result<(), SessionError> {
-        let verified = read(&self.0);
+        let state = read(&self.0);
+        if state.paused {
+            return Err(SessionError::LockPaused);
+        }
         // The session layer receives maps asynchronously. It must not use the
         // deadlines from a different map, even when admission was already open.
-        let verified = verified
+        let verified = state
+            .verified
             .as_ref()
             .filter(|verified| verified.version == applied.version)
             .ok_or(SessionError::LockPaused)?;
+        Self::check_deadlines(verified, applied.self_node.key, peer, now)
+    }
+
+    /// Checks only the last verified deadlines for a new stream on an existing
+    /// connection, ignoring the pause state and map version transitions.
+    fn check_stream(&self, self_key: NodeId, peer: NodeId, now: u64) -> Result<(), SessionError> {
+        let state = read(&self.0);
+        let Some(verified) = state.verified.as_ref() else {
+            return Ok(());
+        };
+        Self::check_deadlines(verified, self_key, peer, now)
+    }
+
+    fn check_deadlines(
+        verified: &VerifiedSessionMap,
+        self_key: NodeId,
+        peer: NodeId,
+        now: u64,
+    ) -> Result<(), SessionError> {
         if verified.policy_not_after.is_some_and(|until| now >= until) {
             return Err(SessionError::PolicyExpired);
         }
@@ -1502,7 +1540,7 @@ impl SessionAdmission {
             .own_not_after
             .is_some_and(|deadline| now >= deadline)
         {
-            return Err(SessionError::GrantExpired(applied.self_node.key));
+            return Err(SessionError::GrantExpired(self_key));
         }
         if verified
             .peer_not_after
@@ -1558,6 +1596,22 @@ impl NetmapView {
             if !applied.peers.iter().any(|entry| entry.key == peer) {
                 return Err(SessionError::PeerUnknown(peer));
             }
+        }
+        Ok(())
+    }
+
+    fn check_new_stream(
+        &self,
+        self_key: &NodeKey,
+        peer: &NodeKey,
+        now: u64,
+    ) -> Result<(), SessionError> {
+        if let Some(admission) = &self.admission {
+            admission.check_stream(
+                NodeId::from_bytes(*self_key),
+                NodeId::from_bytes(*peer),
+                now,
+            )?;
         }
         Ok(())
     }
@@ -2423,7 +2477,7 @@ impl SessionLayer {
         }
         let entries: Vec<ConnEntry> = {
             let mut connections = lock(&self.inner.connections);
-            let drained: Vec<ConnEntry> = connections.drain().map(|(_, entry)| entry).collect();
+            let drained = connections.drain_live();
             crate::shrink_map_if_sparse(&mut connections, 16);
             drained
         };
@@ -2579,10 +2633,15 @@ impl Inner {
             }
             if !departed_keys.is_empty() {
                 departed.reserve(departed_keys.len());
+                let mut needs_settle = false;
                 for key in departed_keys {
-                    if let Some(entry) = connections.end(&key) {
+                    if let Some((entry, had_receive_window)) = connections.end_deferred(&key) {
+                        needs_settle |= had_receive_window;
                         departed.insert(key, (entry, Vec::new()));
                     }
+                }
+                if needs_settle {
+                    connections.settle();
                 }
                 crate::shrink_map_if_sparse(&mut connections, 16);
             }
@@ -3173,13 +3232,7 @@ impl Inner {
         }
         let Some(peer) = state.peer else { return };
         let mut connections = lock(&self.connections);
-        // A connection that was replaced meanwhile is about to close.
-        if connections
-            .get(peer.as_bytes())
-            .is_some_and(|entry| Arc::ptr_eq(&entry.state, state))
-        {
-            connections.share_windows();
-        }
+        connections.widen_peer(*peer.as_bytes(), state);
     }
 
     /// Keeps an active connection alive with the session PING the protocol
@@ -3227,7 +3280,7 @@ impl Inner {
                     failures = 0;
                     continue;
                 }
-                lock(&inner.connections).share_windows();
+                lock(&inner.connections).share_windows_if_due();
                 let received_before = conn.connection().stats().udp_rx.datagrams;
                 let failed = match tokio::time::timeout(KEEPALIVE_TIMEOUT, ping(&conn)).await {
                     Ok(Ok(())) => None,
@@ -3414,6 +3467,8 @@ impl Inner {
         }
         let called = Instant::now();
         if let Some(found) = self.live_connection_for_dial(&peer) {
+            self.netmap
+                .check_new_stream(&self.self_key, &peer, unix_now())?;
             return Ok(found);
         }
         self.netmap.check_new_session(&peer, unix_now())?;
@@ -4404,6 +4459,15 @@ impl Inner {
                 return;
             }
         };
+        if !matches!(header, StreamHeader::Ping { .. } | StreamHeader::ReservedL3)
+            && self
+                .netmap
+                .check_new_stream(&self.self_key, &conn.peer(), unix_now())
+                .is_err()
+        {
+            let _ = send.reset(VarInt::from_u32(STREAM_ERROR_NOT_ALLOWED));
+            return;
+        }
         match header {
             StreamHeader::TcpConnect { port } => {
                 self.accept_tcp(conn, state, port, (send, recv, place))
@@ -5116,7 +5180,7 @@ impl Inner {
         }
         let entries: Vec<ConnEntry> = {
             let mut connections = lock(&self.connections);
-            connections.drain().map(|(_, entry)| entry).collect()
+            connections.drain_live()
         };
         for entry in entries {
             entry.conn.close(CLOSE_NO_ERROR, b"");
@@ -6152,6 +6216,17 @@ struct Connections {
     live: HashMap<NodeKey, ConnEntry>,
     /// The peers with a receive window, in the order they got one.
     receivers: Vec<Receiver>,
+    /// Maps each peer in `receivers` to its slot index for O(1) lookup.
+    receiver_index: HashMap<NodeKey, usize>,
+    /// Number of live connections currently counted as wide senders.
+    live_senders: usize,
+    /// Number of receivers with non-empty `ended` whose live connection (if any)
+    /// is not currently counted as a wide sender.
+    ended_only_senders: usize,
+    /// Power-of-two sender bucket last applied to live wide connections' send windows.
+    applied_send_bucket: u64,
+    /// When `share_windows` last ran via `share_windows_if_due`.
+    last_shared: Option<Instant>,
 }
 
 /// A peer that can have sent data nobody has read yet.
@@ -6176,7 +6251,117 @@ impl std::ops::DerefMut for Connections {
     }
 }
 
+fn sender_bucket(senders: usize) -> u64 {
+    (senders.max(1) as u64).next_power_of_two()
+}
+
+fn prune_ended(ended: &mut Vec<Weak<ConnectionState>>) {
+    ended.retain(|state| {
+        state.upgrade().is_some_and(|state| {
+            // An open that is under way becomes a stream.
+            state.pending_dials.load(Ordering::SeqCst) > 0
+                || state.active_streams.load(Ordering::SeqCst) > 0
+        })
+    });
+}
+
 impl Connections {
+    /// Rebalances windows unless a pass already ran within half a keepalive
+    /// interval. Returns `true` when a pass ran.
+    fn share_windows_if_due(&mut self) -> bool {
+        self.share_windows_if_due_at(Instant::now())
+    }
+
+    fn share_windows_if_due_at(&mut self, now: Instant) -> bool {
+        if self
+            .last_shared
+            .is_some_and(|last| now.saturating_duration_since(last) < KEEPALIVE_INTERVAL / 2)
+        {
+            return false;
+        }
+        self.last_shared = Some(now);
+        self.share_windows();
+        true
+    }
+
+    /// Drains all live connections and settles receiver accounting.
+    fn drain_live(&mut self) -> Vec<ConnEntry> {
+        self.live_senders = 0;
+        self.applied_send_bucket = 0;
+        let drained = self.live.drain().map(|(_, entry)| entry).collect();
+        if !self.receivers.is_empty() {
+            self.settle();
+        }
+        drained
+    }
+
+    /// Registers a newly widened peer in O(1), and only rescans all live send
+    /// windows when the total sender count crosses a power-of-two boundary.
+    fn widen_peer(&mut self, peer: NodeKey, state: &Arc<ConnectionState>) {
+        let Some(entry) = self.live.get_mut(&peer) else {
+            return;
+        };
+        // A connection that was replaced meanwhile is about to close.
+        if !Arc::ptr_eq(&entry.state, state) {
+            return;
+        }
+        // Periodic `share_windows` may have already withdrawn `wide` after all
+        // streams closed, or already widened this connection before we locked.
+        if !entry.state.wide.load(Ordering::SeqCst) || entry.send_window.is_some() {
+            return;
+        }
+
+        let idx = if let Some(&idx) = self.receiver_index.get(&peer) {
+            let known = &mut self.receivers[idx];
+            let was_ended_only = !known.ended.is_empty();
+            prune_ended(&mut known.ended);
+            if was_ended_only {
+                self.ended_only_senders = self.ended_only_senders.saturating_sub(1);
+            }
+            entry.held = known.ended.len();
+            idx
+        } else {
+            let idx = self.receivers.len();
+            self.receivers.push(Receiver {
+                peer,
+                ended: Vec::new(),
+            });
+            self.receiver_index.insert(peer, idx);
+            entry.held = 0;
+            idx
+        };
+
+        let receive_window = crate::transport::shared_window(idx + 1, entry.held);
+        if entry
+            .receive_window
+            .is_none_or(|given| given < receive_window)
+        {
+            entry.receive_window = Some(receive_window);
+            entry.conn.set_receive_window(receive_window);
+        }
+
+        self.live_senders += 1;
+        let senders = self.live_senders + self.ended_only_senders;
+        let new_bucket = sender_bucket(senders);
+        let send = Some(crate::transport::shared_window(senders, entry.held));
+        entry.send_window = send;
+        entry.conn.set_send_window(send);
+
+        if self.applied_send_bucket != new_bucket && self.live_senders > 1 {
+            for entry in self.live.values_mut() {
+                if entry.send_window.is_none() {
+                    continue;
+                }
+                let send = Some(crate::transport::shared_window(senders, entry.held));
+                if entry.send_window != send {
+                    entry.send_window = send;
+                    entry.conn.set_send_window(send);
+                }
+            }
+        }
+        self.applied_send_bucket = new_bucket;
+    }
+
     /// Divides the windows of a node between its connections.
     ///
     /// What a stream sends and the application does not read stays in memory up
@@ -6190,69 +6375,88 @@ impl Connections {
     /// how many peers came before, keeps it until it ends, and only gets more
     /// when something before it ends.
     fn share_windows(&mut self) {
-        let mut senders = 0;
+        let mut live_senders = 0;
         for (peer, entry) in &mut self.live {
             if !entry.state.wide.load(Ordering::SeqCst) {
+                if entry.send_window.take().is_some() {
+                    entry.conn.set_send_window(None);
+                }
                 continue;
             }
             // Withdrawn before looking: a stream that is registered meanwhile
             // either shows here or finds the share gone and asks again.
             entry.state.wide.store(false, Ordering::SeqCst);
             if entry.state.active_streams.load(Ordering::SeqCst) == 0 {
+                if entry.send_window.take().is_some() {
+                    entry.conn.set_send_window(None);
+                }
                 continue;
             }
             entry.state.wide.store(true, Ordering::SeqCst);
-            senders += 1;
+            live_senders += 1;
+            entry.send_window.get_or_insert(0);
             if entry.receive_window.is_none() {
                 entry.receive_window = Some(0);
-                if !self.receivers.iter().any(|known| known.peer == *peer) {
+                if !self.receiver_index.contains_key(peer) {
+                    let idx = self.receivers.len();
                     self.receivers.push(Receiver {
                         peer: *peer,
                         ended: Vec::new(),
                     });
+                    self.receiver_index.insert(*peer, idx);
                 }
             }
         }
         self.settle();
-        // What an ended connection had not sent yet is still there as well.
-        let live = &self.live;
-        senders += self
-            .receivers
-            .iter()
-            .filter(|known| {
-                let sends = |entry: &ConnEntry| entry.state.wide.load(Ordering::SeqCst);
-                !known.ended.is_empty() && !live.get(&known.peer).is_some_and(sends)
-            })
-            .count();
+        let senders = live_senders + self.ended_only_senders;
         for entry in self.live.values_mut() {
-            let wide = entry.state.wide.load(Ordering::SeqCst);
-            let send = wide.then(|| crate::transport::shared_window(senders, entry.held));
+            if entry.send_window.is_none() {
+                continue;
+            }
+            let send = Some(crate::transport::shared_window(senders, entry.held));
             if entry.send_window != send {
                 entry.send_window = send;
                 entry.conn.set_send_window(send);
             }
         }
+        self.live_senders = live_senders;
+        self.applied_send_bucket = if live_senders > 0 {
+            sender_bucket(senders)
+        } else {
+            0
+        };
     }
 
     /// Forgets the peers that hold nothing any more, and gives the others the
     /// receive window of their place.
     fn settle(&mut self) {
         let live = &mut self.live;
+        let receiver_index = &mut self.receiver_index;
+        let mut compacted = false;
         self.receivers.retain_mut(|known| {
-            known.ended.retain(|state| {
-                state.upgrade().is_some_and(|state| {
-                    // An open that is under way becomes a stream.
-                    state.pending_dials.load(Ordering::SeqCst) > 0
-                        || state.active_streams.load(Ordering::SeqCst) > 0
-                })
-            });
+            prune_ended(&mut known.ended);
             let receives = |entry: &ConnEntry| entry.receive_window.is_some();
-            !known.ended.is_empty() || live.get(&known.peer).is_some_and(receives)
+            let keep = !known.ended.is_empty() || live.get(&known.peer).is_some_and(receives);
+            if !keep {
+                receiver_index.remove(&known.peer);
+                compacted = true;
+            }
+            keep
         });
+        let mut ended_only_senders = 0;
         for (before, known) in self.receivers.iter().enumerate() {
+            if compacted {
+                receiver_index.insert(known.peer, before);
+            }
             let Some(entry) = live.get_mut(&known.peer) else {
+                if !known.ended.is_empty() {
+                    ended_only_senders += 1;
+                }
                 continue;
             };
+            if !known.ended.is_empty() && entry.send_window.is_none() {
+                ended_only_senders += 1;
+            }
             entry.held = known.ended.len();
             let window = crate::transport::shared_window(before + 1, entry.held);
             if entry.receive_window.is_some_and(|given| given < window) {
@@ -6260,15 +6464,36 @@ impl Connections {
                 entry.conn.set_receive_window(window);
             }
         }
+        self.ended_only_senders = ended_only_senders;
+        if compacted {
+            crate::shrink_map_if_sparse(receiver_index, 16);
+        }
+    }
+
+    /// Takes out a connection that ends without running `settle`.
+    /// Returns the removed entry and whether it held a receive window, so
+    /// batch callers can defer `settle` until after removing all departed peers.
+    fn end_deferred(&mut self, peer: &NodeKey) -> Option<(ConnEntry, bool)> {
+        let entry = self.live.remove(peer)?;
+        if entry.send_window.is_some() {
+            self.live_senders = self.live_senders.saturating_sub(1);
+            if self.live_senders == 0 {
+                self.applied_send_bucket = 0;
+            }
+        }
+        let had_receive_window = entry.receive_window.is_some();
+        if had_receive_window {
+            if let Some(&idx) = self.receiver_index.get(peer) {
+                self.receivers[idx].ended.push(Arc::downgrade(&entry.state));
+            }
+        }
+        Some((entry, had_receive_window))
     }
 
     /// Takes out a connection that ends.
     fn end(&mut self, peer: &NodeKey) -> Option<ConnEntry> {
-        let entry = self.live.remove(peer)?;
-        if entry.receive_window.is_some() {
-            if let Some(known) = self.receivers.iter_mut().find(|known| known.peer == *peer) {
-                known.ended.push(Arc::downgrade(&entry.state));
-            }
+        let (entry, had_receive_window) = self.end_deferred(peer)?;
+        if had_receive_window {
             self.settle();
         }
         Some(entry)
@@ -6713,7 +6938,8 @@ mod tests {
     #[test]
     fn rejected_map_pauses_tls_admission_until_the_verified_replacement_is_applied() {
         use crate::lock::tests::locked_session_fixture;
-        use crate::node::verify_locked_netmap;
+        use crate::lock::PrepareOutcome;
+        use crate::node::prepare_locked_netmap;
 
         let (mut lock, map, key) = locked_session_fixture(None, None, None);
         let admission = Arc::new(SessionAdmission::default());
@@ -6722,7 +6948,12 @@ mod tests {
             ..NetmapView::default()
         };
         let mut verified = map.clone();
-        verify_locked_netmap(&mut lock, &admission, &mut verified).unwrap();
+        let Ok(PrepareOutcome::Apply(prepared)) =
+            prepare_locked_netmap(&mut lock, &admission, &mut verified)
+        else {
+            panic!("expected verified map to prepare for apply");
+        };
+        lock.commit_prepared(prepared);
         view.store(Arc::new(verified));
         admission.resume_after(map.version, &lock);
         assert!(PeerFilter::allows(&view, key.as_bytes()));
@@ -6730,7 +6961,9 @@ mod tests {
         let mut rejected = map.clone();
         rejected.version += 1;
         rejected.lock_policy = None;
-        let error = verify_locked_netmap(&mut lock, &admission, &mut rejected).unwrap_err();
+        let Err(error) = prepare_locked_netmap(&mut lock, &admission, &mut rejected) else {
+            panic!("expected map without lock policy to be rejected");
+        };
         assert_eq!(error.code, ErrorCode::NetmapInvalid);
         assert!(!PeerFilter::allows(&view, key.as_bytes()));
         let retained = view.peer(key.as_bytes()).unwrap();
@@ -6740,13 +6973,20 @@ mod tests {
         let mut foreign = map.clone();
         foreign.version += 1;
         foreign.peers[0].shared = true;
-        let error = verify_locked_netmap(&mut lock, &admission, &mut foreign).unwrap_err();
+        let Err(error) = prepare_locked_netmap(&mut lock, &admission, &mut foreign) else {
+            panic!("expected foreign peer in locked map to be rejected");
+        };
         assert_eq!(error.code, ErrorCode::NetmapInvalid);
         assert!(!PeerFilter::allows(&view, key.as_bytes()));
 
         let mut replacement = map;
         replacement.version += 2;
-        verify_locked_netmap(&mut lock, &admission, &mut replacement).unwrap();
+        let Ok(PrepareOutcome::Apply(prepared)) =
+            prepare_locked_netmap(&mut lock, &admission, &mut replacement)
+        else {
+            panic!("expected replacement map to prepare for apply");
+        };
+        lock.commit_prepared(prepared);
         admission.resume_after(replacement.version, &lock);
         assert!(!PeerFilter::allows(&view, key.as_bytes()));
         view.store(Arc::new(replacement));

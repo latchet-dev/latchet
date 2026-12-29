@@ -29,6 +29,7 @@ to be interpreted as described in RFC 2119.
 | [Approval log](spec/approvals.md) | Approval log: append-only leaves, checkpoints, Merkle tree and verification |
 | [Cross-organization authorization](spec/cross-org.md) | Cross-organization authorization: doubly signed grants, revocations, connector validation |
 | [Sharing a node](spec/sharing.md) | Sharing one node into another network: the share, policy, network maps, names, relays, security |
+| [MCU gateway](spec/mcu-gateway.md) | MCU gateway: device link over TLS 1.3 with pinned ECDSA P-256 keys, enrollment, revocation, limits, default deny at the gateway |
 | [Multi-replica services](spec/multi-replica-services.md) | One service name backed by up to 8 independent nodes, health-aware selection and failover |
 | [Error codes](spec/errors.md) | Complete wire error code table and numeric code mappings |
 
@@ -445,14 +446,19 @@ encodes to the 213-character token shown at the top of section 6.1. Nodes dial
 * Servers store only `SHA-256(decoded secret)` and verify in constant time.
 * A join key fixes `tags`, `ephemeral`, `ttl`, `max_uses` (`1` when
   non-reusable), and an optional `delegable` scope (`tags`, `max_ttl`,
-  `max_children`).
+  `max_children`, and `persistent`, which also allows persistent children and
+  cannot be combined with `ephemeral`).
 * `ttl` is the key's lifetime from creation. A node the key admits expires at
   `first_registration + ttl`.
 * Only new NodeId registrations consume a use (`ephemeral: true` in `register` is
   advisory; server policy determines ephemerality).
 * Delegated tokens minted via `mint_child_key` ([Control channel](spec/control.md) section
-  6.8) are one level deep, always `ephemeral`, never delegable, and revoked when
-  the parent expires or is removed.
+  6.8) are one level deep, never delegable, and revoked when the parent expires
+  or is removed. They are `ephemeral` unless the parent's scope allows
+  persistent children and the request asks for one: a persistent child token
+  admits exactly one node, which is not ephemeral and has no expiry of its own,
+  and which an administrator can remove on its own without touching the parent
+  or its other children. A locked network supports neither kind.
 
 Errors: `join_secret_invalid`, `join_secret_expired`, `join_secret_revoked`,
 `join_secret_exhausted`, `delegation_denied`, `delegation_tag_denied`,
@@ -939,18 +945,31 @@ Parameters:
 |---|---|---|---|
 | `tags` | array of string | required | 1..16 unique tags inside caller's delegation scope |
 | `ttl` | integer | required | `1..2592000` seconds, within caller scope's `max_ttl` |
-| `max_uses` | integer | optional | `1..1024`, default `1`, within caller scope's `max_children` |
+| `max_uses` | integer | optional | `1..1024`, default `1`, within caller scope's `max_children`; exactly `1` when `persistent` is true |
+| `persistent` | bool | optional | Default `false`. When true the token admits one persistent child; the caller's scope must allow persistent children. A client omits the member when it is false |
 
 Result:
 
 | Member | Type | Meaning |
 |---|---|---|
 | `token` | string | Complete join key ([Identity and credentials](spec/identity.md) section 6.1) |
-| `expires_at` | integer or null | UNIX seconds of child expiry, capped at the parent's `expires_at` |
+| `expires_at` | integer or null | UNIX seconds of child expiry, capped at the parent's `expires_at`; for a persistent child, the parent's `expires_at` |
 | `key_id` | string | Optional. Parent-scoped identifier for the minted child join key (`k<u64>`), for passing to `revoke_child_key` (section 6.16); omitted by older servers |
 
-Minted tokens admit `ephemeral`, non-delegable nodes whose membership ends when
-the parent is removed or expires.
+Minted tokens admit non-delegable nodes whose membership ends when the parent is
+removed or expires. Without `persistent` the node is `ephemeral` and expires
+`ttl` seconds after the mint, capped at the parent's expiry. With `persistent`
+the node is not ephemeral and has no expiry of its own: it stays a member
+across disconnects and restarts until an administrator removes it or its
+parent, or the parent expires. `ttl` then bounds only how long the token admits
+a node. A persistent request without a persistent scope fails with
+`delegation_denied`. The server records the admission of every persistent
+child, and its removal alone or with its parent, in the approval log
+([Approval log](spec/approvals.md) section 2). When that log is half full, `register`
+refuses a new persistent child with `resource_limit`
+([Approval log](spec/approvals.md) section 7).
+Persistent and ephemeral children count toward the same `max_children` limit,
+at most 256.
 
 Rate limit: a burst of 256 per node across reconnects (the largest child limit),
 then 1 per second.
@@ -1627,10 +1646,14 @@ again ([Sharing a node](spec/sharing.md) section 7.1).
 
 Before applying a map, a node MUST verify all checks below. If any check fails,
 the node MUST NOT apply the rejected map, MUST retain its previous valid map
-for established connections while keeping the control channel open to receive a
-replacement map, MUST report the failure (`netmap_invalid`), and in a locked
+for established connections (which may keep opening streams until their last
+verified lock deadlines expire; keepalive `PING` is still answered, and
+already-open streams continue until a newer map removes the peer or its access,
+which closes the connection) while keeping the control channel open to receive
+a replacement map, MUST report the failure (`netmap_invalid`), and in a locked
 network MUST refuse new inbound and outbound peer sessions until a verified
-higher-version map is applied ([Network lock (experimental)](spec/lock.md) section 5):
+higher-version map is applied ([Network lock (experimental)](spec/lock.md) section
+5):
 
 1. Object schema matches sections 1–3 with all bounds, sorting, uniqueness, and
    string grammars enforced.

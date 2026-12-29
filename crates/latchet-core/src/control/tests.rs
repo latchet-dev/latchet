@@ -371,6 +371,9 @@ struct Behaviour {
     register_error: Option<ErrorCode>,
     pause_error: Option<ErrorCode>,
     push_netmap: bool,
+    /// Optional custom initial netmap pushed on WatchNetmap (self_node key,
+    /// ip6, and relay_ticket are stamped for the connecting peer).
+    netmap: Option<Netmap>,
     /// Push a map with this many peers, and then changes to it without end.
     push_changes_to: usize,
     close_immediately: bool,
@@ -532,6 +535,11 @@ async fn serve_test_connection(
                         map.version += 1;
                         push_event(&mut write_half, PushEvent::Delta(Box::new(delta))).await?;
                     }
+                } else if let Some(mut map) = behaviour.netmap.clone() {
+                    map.self_node.key = peer_key;
+                    map.self_node.ip6 = latchet_proto::names::node_ip6(&map.network.id, &peer_key);
+                    map.relay_ticket = signed_ticket(peer_key, 1_760_003_600);
+                    push_event(&mut write_half, PushEvent::Netmap(Box::new(map))).await?;
                 } else if behaviour.push_netmap {
                     push_event(
                         &mut write_half,
@@ -647,6 +655,36 @@ async fn next_event(receiver: &mut mpsc::Receiver<ControlEvent>) -> ControlEvent
         .await
         .expect("an event within ten seconds")
         .expect("the event channel stays open")
+}
+
+/// Starts a real `Node` against a local test control server.
+pub(crate) async fn start_test_node(
+    location: crate::state::StateLocation,
+    lock_material: Option<latchet_proto::identity::LockMaterial>,
+    initial_netmap: Option<Netmap>,
+) -> crate::node::Node {
+    let behaviour = Arc::new(Behaviour {
+        push_netmap: initial_netmap.is_none(),
+        netmap: initial_netmap,
+        ..Behaviour::default()
+    });
+    let address = spawn_server(Arc::clone(&behaviour)).await;
+    let config = test_config(address);
+    let mut token = JoinToken::new(config.endpoint, server_key(), config.join_secret.unwrap());
+    if let Some(material) = lock_material {
+        token = token.with_lock_material(material);
+    }
+    tokio::time::timeout(
+        Duration::from_secs(10),
+        crate::node::Node::start(
+            crate::node::NodeConfig::new(location)
+                .with_token(token)
+                .with_name(NodeName::parse("api").expect("name")),
+        ),
+    )
+    .await
+    .expect("registration deadline")
+    .expect("node joins")
 }
 
 #[tokio::test]
@@ -1497,6 +1535,26 @@ async fn a_permanent_registration_error_stops_the_client() {
         .expect("the task is not cancelled")
     {
         ControlEnd::Failed(error) => assert_eq!(error.code, ErrorCode::JoinSecretInvalid),
+        other => panic!("unexpected end: {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn a_join_refused_for_lack_of_room_reports_that_reason() {
+    let behaviour = Arc::new(Behaviour {
+        register_error: Some(ErrorCode::ResourceLimit),
+        ..Behaviour::default()
+    });
+    let address = spawn_server(Arc::clone(&behaviour)).await;
+    let (events, _received) = mpsc::channel(8);
+    let config = test_config(address);
+    assert!(config.join_secret.is_some());
+    let (_handle, task) = ControlClient::new(config).start(events);
+    match tokio::time::timeout(Duration::from_secs(5), task)
+        .await
+        .expect("the client stops")
+    {
+        ControlEnd::Failed(error) => assert_eq!(error.code, ErrorCode::ResourceLimit),
         other => panic!("unexpected end: {other:?}"),
     }
 }

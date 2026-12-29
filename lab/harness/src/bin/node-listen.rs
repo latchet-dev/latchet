@@ -133,6 +133,8 @@ async fn main() -> ExitCode {
             let mut stream = stream;
             let mut buffer = vec![0u8; BUFFER];
             let mut bytes = 0u64;
+            // True when the stream failed instead of ending.
+            let mut failed = false;
             loop {
                 match stream.read(&mut buffer).await {
                     Ok(0) => break,
@@ -142,7 +144,10 @@ async fn main() -> ExitCode {
                         }
                         bytes += read as u64;
                     }
-                    Err(_) => break,
+                    Err(_) => {
+                        failed = true;
+                        break;
+                    }
                 }
             }
             let _ = stream.shutdown().await;
@@ -150,6 +155,7 @@ async fn main() -> ExitCode {
                 "event": "echoed",
                 "peer": peer_text,
                 "bytes": bytes,
+                "failed": failed,
             }));
         });
         // Reap finished connection tasks as the loop goes. A `JoinSet` keeps a

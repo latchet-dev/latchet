@@ -311,6 +311,9 @@ pub struct UpArgs {
     pub forward: Vec<String>,
     /// Bind address for TCP and UDP forwards instead of 127.0.0.1.
     ///
+    /// Forwards on it take connections from any source; to open one forward to
+    /// a local network, give its address to latchet forward add instead.
+    ///
     /// Intended for Kubernetes operator egress proxies that listen on their pod IP
     /// behind a NetworkPolicy. Unspecified (0.0.0.0 / ::), multicast, and broadcast
     /// addresses are refused.
@@ -827,15 +830,21 @@ pub enum ForwardAction {
     /// With a local port the listener is 127.0.0.1:PORT, reachable by every
     /// local user. With --unix it is a socket file only its owner can use.
     ///
+    /// An address before the port, as in 10.0.1.10:5432, opens that one
+    /// forward to other machines: by default to the subnet of the address,
+    /// with --from to the ranges given. They use this node's access.
+    ///
     /// The local port may also be a list or range such as 47984,47989,48010 or
     /// 47998-48000 (at most 64). Then NODE alone reaches the same ports on the
     /// node, and NODE:PORTS maps them in order to other ports; the counts must
     /// match. Either every port is forwarded or none is. A list cannot be
     /// combined with --unix or --via.
     Add {
-        /// Local loopback port to listen on, or a list or range of ports. With
-        /// --unix the socket path goes to --unix and this is the target NODE:PORT.
-        #[arg(value_name = "LOCAL_PORT")]
+        /// Local port to listen on, or a list or range of ports, optionally
+        /// after an address of this machine (10.0.1.10:5432, [fd00::5]:5432);
+        /// without one, 127.0.0.1. With --unix the socket path goes to --unix
+        /// and this is the target NODE:PORT.
+        #[arg(value_name = "[ADDRESS:]PORT")]
         local_port: String,
         /// Target inside the network as NODE:PORT, or HOST:PORT with --via; with
         /// a list of ports, NODE or NODE:PORTS.
@@ -852,6 +861,11 @@ pub enum ForwardAction {
         /// Forward UDP datagrams instead of TCP connections.
         #[arg(long)]
         udp: bool,
+        /// Who may connect to a forward with an address, as ADDRESS/BITS.
+        /// Repeat for more (at most 16); they replace the default, the subnet
+        /// of the address. Required when the address is not private.
+        #[arg(long, value_name = "CIDR")]
+        from: Vec<String>,
     },
     /// List the forwards of this node; the same as forward with no subcommand.
     #[command(visible_alias = "ls")]
@@ -865,8 +879,9 @@ pub enum ForwardAction {
     /// there instead.
     #[command(visible_aliases = ["rm", "remove"])]
     Del {
-        /// Local loopback port, or a list or range of ports.
-        #[arg(value_name = "LOCAL_PORT", required_unless_present = "unix")]
+        /// Local port, or a list or range of ports; after the address when the
+        /// forward has one.
+        #[arg(value_name = "[ADDRESS:]PORT", required_unless_present = "unix")]
         local_port: Option<String>,
         /// Stop the forward on the Unix socket at PATH.
         #[arg(long, value_name = "PATH", conflicts_with_all = ["local_port", "udp"])]
@@ -1280,7 +1295,8 @@ pub fn main() -> ExitCode {
         sys::malloc::limit_arenas(1);
         // The networks share the room for open files, so the peers of one get a
         // quarter of it at most.
-        let share = sys::open_files::raise_limit().map_or(usize::MAX, |limit| limit as usize / 4);
+        let share = latchet_core::sys::raise_open_file_limit()
+            .map_or(usize::MAX, |limit| limit as usize / 4);
         latchet_core::session::limit_local_sockets(share.min(MAX_LOCAL_SOCKETS));
         // They share the memory too, and a connection can take half a megabyte.
         let room = sys::malloc::machine_memory().map_or(u64::MAX, |bytes| bytes / (512 * 1024));
@@ -1415,12 +1431,35 @@ pub const EXIT_PANIC: i32 = 101;
 /// holds the node key and the session keys that were in memory. An ordinary
 /// exit leaves neither. The status is neither 0 nor 78, so the service manager
 /// starts the node again.
+///
+/// Printing to a pipe whose reader has left, as in `latchet peers | head -1`,
+/// also arrives here. That is no bug, so it ends quietly.
 fn exit_on_panic() {
     let print = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
+        let message = info.payload().downcast_ref::<String>();
+        if message.is_some_and(|message| output_pipe_closed(message)) {
+            std::process::exit(EXIT_PIPE_CLOSED);
+        }
         print(info);
         std::process::exit(EXIT_PANIC);
     }));
+}
+
+/// Exit status when the reader of the output has left, the one a shell reports
+/// for a tool that the closed pipe ended.
+const EXIT_PIPE_CLOSED: i32 = 141;
+
+/// Whether this is the message `println!` or `eprintln!` panics with when the
+/// other end of the pipe is closed.
+fn output_pipe_closed(message: &str) -> bool {
+    message.starts_with("failed printing to std")
+        && message
+            .rsplit_once("(os error ")
+            .and_then(|(_, code)| code.strip_suffix(')')?.parse().ok())
+            .is_some_and(|code| {
+                std::io::Error::from_raw_os_error(code).kind() == std::io::ErrorKind::BrokenPipe
+            })
 }
 
 /// Exit status of `latchet up` when starting again cannot help (`EX_CONFIG`).
@@ -1594,7 +1633,7 @@ fn parse_mark(text: &str) -> Result<u32, String> {
 ///
 /// Unspecified (`0.0.0.0`, `::`), multicast, and IPv4 broadcast addresses are
 /// refused so operator-managed proxies bind only to a concrete pod or loopback IP.
-fn parse_forward_bind(text: &str) -> Result<std::net::IpAddr, String> {
+pub(crate) fn parse_forward_bind(text: &str) -> Result<std::net::IpAddr, String> {
     let trimmed = text.trim();
     let ip: std::net::IpAddr = trimmed.parse().map_err(|_| {
         "write a literal IPv4 or IPv6 address such as 127.0.0.1 or a pod IP".to_owned()
@@ -2225,12 +2264,30 @@ async fn run(cli: Cli) -> Result<ExitCode, ErrorObject> {
                     unix,
                     via,
                     udp,
+                    from,
                 }),
             network: NetworkArg { network },
         } => {
             let network = network.as_deref();
+            // The first word of a Unix forward is its target, not a listener.
+            let (address, local_port) = match unix {
+                Some(_) => (None, local_port.as_str()),
+                None => crate::config::split_local(&local_port)?,
+            };
+            crate::config::lan_sources(address, &from)?;
+            // Only sent when asked for, so a daemon without these members
+            // never has to understand them.
+            let with_listener = |mut params: Value| {
+                if let Some(address) = address {
+                    params["address"] = json!(address);
+                }
+                if !from.is_empty() {
+                    params["from"] = json!(from);
+                }
+                for_network(params, network)
+            };
             let plan = forward_plan(
-                &local_port,
+                local_port,
                 target.as_deref(),
                 unix.as_deref(),
                 via.as_deref(),
@@ -2244,7 +2301,7 @@ async fn run(cli: Cli) -> Result<ExitCode, ErrorObject> {
                 let views: Vec<Added<ForwardView>> = protocol::call_typed_once(
                     &state_dir,
                     Method::ForwardPorts,
-                    for_network(json!({ "node": node, "ports": ports, "udp": udp }), network),
+                    with_listener(json!({ "node": node, "ports": ports, "udp": udp })),
                 )
                 .await?;
                 print_forward_many(json, &views);
@@ -2260,7 +2317,7 @@ async fn run(cli: Cli) -> Result<ExitCode, ErrorObject> {
                     protocol::call_typed_once(
                         &state_dir,
                         Method::Forward,
-                        for_network(json!({ "local_port": local_port, "node": node, "port": port }), network),
+                        with_listener(json!({ "local_port": local_port, "node": node, "port": port })),
                     )
                     .await?
                 }
@@ -2271,7 +2328,7 @@ async fn run(cli: Cli) -> Result<ExitCode, ErrorObject> {
                 } => protocol::call_typed_once(
                     &state_dir,
                     Method::Forward,
-                    for_network(json!({ "local_port": local_port, "node": node, "port": port, "udp": true }), network),
+                    with_listener(json!({ "local_port": local_port, "node": node, "port": port, "udp": true })),
                 )
                 .await?,
                 ForwardPlan::Via {
@@ -2283,12 +2340,12 @@ async fn run(cli: Cli) -> Result<ExitCode, ErrorObject> {
                     protocol::call_typed_once(
                         &state_dir,
                         Method::ForwardVia,
-                        for_network(json!({
+                        with_listener(json!({
                             "local_port": local_port,
                             "node": node,
                             "host": host,
                             "port": port,
-                        }), network),
+                        })),
                     )
                     .await?
                 }
@@ -2297,7 +2354,7 @@ async fn run(cli: Cli) -> Result<ExitCode, ErrorObject> {
                     protocol::call_typed_once(
                         &state_dir,
                         Method::Forward,
-                        for_network(json!({ "unix": path, "node": node, "port": port }), network),
+                        with_listener(json!({ "unix": path, "node": node, "port": port })),
                     )
                     .await?
                 }
@@ -2366,8 +2423,13 @@ async fn run(cli: Cli) -> Result<ExitCode, ErrorObject> {
         } => {
             let params = match (&local_port, &unix) {
                 (_, Some(path)) => json!({ "unix": absolute_forward_path(path)? }),
-                (Some(ports), None) => {
-                    json!({ "ports": parse_port_list(ports)?, "udp": udp })
+                (Some(local), None) => {
+                    let (address, ports) = crate::config::split_local(local)?;
+                    let mut params = json!({ "ports": parse_port_list(ports)?, "udp": udp });
+                    if let Some(address) = address {
+                        params["address"] = json!(address);
+                    }
+                    params
                 }
                 (None, None) => unreachable!("clap requires a port or --unix"),
             };
@@ -5963,12 +6025,33 @@ fn print_forward_line(forward: &ForwardView) {
     } else {
         forward.local.clone()
     };
+    let state = match &forward.not_running {
+        Some(why) => format!("  (not running: {why})"),
+        None if forward.sources.is_empty() => String::new(),
+        None => format!("  from {}", forward.sources.join(", ")),
+    };
     match (&forward.via, &forward.target) {
         (Some(via), Some(target)) => {
-            println!("{listener} -> {via} -> {target}:{}", forward.port)
+            println!("{listener} -> {via} -> {target}:{}{state}", forward.port)
         }
-        _ => println!("{listener} -> {}:{}", forward.node, forward.port),
+        _ => println!("{listener} -> {}:{}{state}", forward.node, forward.port),
     }
+}
+
+/// Says who can now connect to a forward that other machines reach.
+fn lan_line(forward: &ForwardView) -> Option<String> {
+    if forward.sources.is_empty() {
+        return None;
+    }
+    let target = match (&forward.via, &forward.target) {
+        (Some(via), Some(target)) => format!("{target}:{} through {via}", forward.port),
+        _ => format!("{}:{}", forward.node, forward.port),
+    };
+    Some(format!(
+        "Machines in {} can reach {target} at {}. They use this node's access.",
+        forward.sources.join(", "),
+        forward.local
+    ))
 }
 
 #[cfg(test)]
@@ -6875,6 +6958,9 @@ fn print_forward(json: bool, added: &Added<ForwardView>) {
             view.port,
             added.where_text()
         ),
+    }
+    if let Some(line) = lan_line(view) {
+        println!("{line}");
     }
 }
 
@@ -8484,6 +8570,7 @@ mod tests {
                     unix,
                     via,
                     udp,
+                    from: _,
                 }),
             ..
         } = command

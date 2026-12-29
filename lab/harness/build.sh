@@ -9,4 +9,4 @@ source "$(dirname "$0")/../lib.sh"
 bash "$ROOT_DIR/scripts/build-release.sh" --build-linux x86_64-unknown-linux-gnu \
   --manifest-path lab/harness/Cargo.toml
 bash "$ROOT_DIR/scripts/build-release.sh" --build-linux x86_64-unknown-linux-gnu \
-  --manifest-path lab/harness/Cargo.toml --bin node-memory --features track-alloc --config lab/memory-profile.toml
+  --manifest-path lab/harness/Cargo.toml --bin node-memory --bin node-fleet --features track-alloc --config lab/memory-profile.toml

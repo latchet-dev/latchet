@@ -788,6 +788,14 @@ async fn a_process_local_datagram_is_answered_without_a_flow() {
     let mut engine = RewriteTerminator::new(config, host, tokio::runtime::Handle::current())
         .expect("rewrite config");
     let dns: Ipv4Addr = Ipv4Addr::new(100, 127, 255, 53);
+    let (sources, _) = crate::source::tests::host(&[NIC.into()], &[]);
+    engine.set_sources(sources);
+    let neighbour = SocketAddr::from((NEIGHBOUR[0], APP_PORT));
+    engine.ingest(
+        &ipv4_udp(neighbour, SocketAddr::from((dns, 53)), b"query"),
+        1_000,
+    );
+    assert!(collect(&mut engine, 1_000).is_empty(), "not of this host");
     engine.ingest(
         &ipv4_udp(app(), SocketAddr::from((dns, 53)), b"query"),
         1_000,
@@ -1876,4 +1884,137 @@ async fn a_flow_goes_to_the_network_that_had_the_address_when_it_began() {
     assert_eq!(picked(), 1);
     engine.ingest(&ipv4_udp(app(), remote(), b"x"), 1_000);
     assert_eq!(picked(), 2);
+}
+
+/// An engine whose host has one address besides those of the device, and the
+/// list of the others.
+fn engine_with_sources(
+    host: MockHost,
+    others: &[IpAddr],
+) -> (RewriteTerminator, crate::source::tests::Interfaces) {
+    let mut engine = dual_engine(Arc::new(host));
+    let (sources, interfaces) = crate::source::tests::host(&[NIC.into(), NIC6.into()], others);
+    engine.set_sources(sources);
+    (engine, interfaces)
+}
+
+/// What starts something new, from `source`: a connection, the middle of an
+/// unknown one, a datagram and an echo request.
+fn first_packets(source: IpAddr) -> Vec<Vec<u8>> {
+    let from = SocketAddr::from((source, APP_PORT));
+    match source {
+        IpAddr::V4(source) => vec![
+            ipv4_tcp(from, remote(), TCP_SYN, 1000, 0, &[]),
+            ipv4_tcp(from, remote(), TCP_ACK, 2000, 3000, &[]),
+            ipv4_udp(from, remote(), b"x"),
+            ipv4_echo(source, REMOTE, 7, 9, b"ping"),
+        ],
+        IpAddr::V6(source) => vec![
+            ipv6_tcp(from, remote6(), TCP_SYN, 1000, 0, &[]),
+            ipv6_tcp(from, remote6(), TCP_ACK, 2000, 3000, &[]),
+            build_udp_packet(from, remote6(), b"x").expect("udp6"),
+            ipv6_echo(source, REMOTE6, 64, 7, 9, b"ping"),
+        ],
+    }
+}
+
+const LAN: [IpAddr; 2] = [
+    IpAddr::V4(Ipv4Addr::new(192, 0, 2, 10)),
+    IpAddr::V6(Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, 0x10)),
+];
+const NEIGHBOUR: [IpAddr; 2] = [
+    IpAddr::V4(Ipv4Addr::new(192, 0, 2, 11)),
+    IpAddr::V6(Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, 0x11)),
+];
+
+#[tokio::test]
+async fn only_the_addresses_of_the_host_start_anything() {
+    let host = || MockHost {
+        ping_ok: true,
+        ..MockHost::default()
+    };
+    for source in NEIGHBOUR {
+        let (mut engine, _) = engine_with_sources(host(), &LAN);
+        crate::source::tests::listed().await;
+        for (index, packet) in first_packets(source).iter().enumerate() {
+            engine.ingest(packet, 1_000);
+            assert!(!engine.has_pending_work(), "{source} {index}");
+            assert!(collect(&mut engine, 1_000).is_empty(), "{source} {index}");
+            assert_eq!(engine.dropped, index as u64 + 1);
+        }
+    }
+    for source in LAN.into_iter().chain([NIC.into(), NIC6.into()]) {
+        let (mut engine, _) = engine_with_sources(host(), &LAN);
+        crate::source::tests::listed().await;
+        for packet in first_packets(source) {
+            engine.ingest(&packet, 1_000);
+        }
+        assert_eq!(engine.active_flows(), 2, "{source}");
+        assert_eq!(engine.probe_slots.in_flight(), 1, "{source}");
+        assert_eq!(engine.dropped, 0, "{source}");
+    }
+}
+
+#[tokio::test]
+async fn a_probe_from_another_machine_is_not_answered() {
+    let relayed = MockHost {
+        ping_ok: true,
+        route: Some(relay_route()),
+        ..MockHost::default()
+    };
+    let (mut engine, _) = engine_with_sources(relayed, &LAN);
+    crate::source::tests::listed().await;
+    for source in NEIGHBOUR {
+        for hop_limit in [1, 2] {
+            for mut packet in first_packets(source) {
+                match source {
+                    IpAddr::V4(_) => packet = with_ttl(packet, hop_limit),
+                    IpAddr::V6(_) => packet[7] = hop_limit,
+                }
+                engine.ingest(&packet, 1_000);
+            }
+        }
+    }
+    assert!(!engine.has_pending_work());
+    assert!(collect(&mut engine, 1_000).is_empty());
+
+    let routed = MockHost {
+        exit_ping_ok: true,
+        routed_path: Some(RoutedIcmpPath {
+            router_ip: Some(REMOTE),
+            relay: Some(latchet_proto::netmap::RelayId::parse("relay-a").expect("relay id")),
+        }),
+        ..MockHost::default()
+    };
+    let ttls = Arc::clone(&routed.routed_probe_ttls);
+    let (mut engine, _) = engine_with_sources(routed, &LAN);
+    crate::source::tests::listed().await;
+    for ttl in 1..=4 {
+        for packet in first_packets(NEIGHBOUR[0]) {
+            engine.ingest(&with_ttl(packet, ttl), 1_000);
+        }
+    }
+    assert!(!engine.has_pending_work());
+    assert!(collect(&mut engine, 1_000).is_empty());
+    assert!(ttls.lock().expect("lock").is_empty());
+}
+
+/// A roaming host: the flows from the address it gave up go on, and those from
+/// its new one are taken after the packet that showed it.
+#[tokio::test]
+async fn the_addresses_of_the_host_may_change() {
+    for (old, new) in LAN.into_iter().zip(NEIGHBOUR) {
+        let (mut engine, interfaces) = engine_with_sources(MockHost::default(), &[old]);
+        crate::source::tests::listed().await;
+        let datagram = |source| first_packets(source).swap_remove(2);
+        engine.ingest(&datagram(old), 1_000);
+        assert_eq!(engine.active_flows(), 1);
+        *interfaces.lock().expect("interfaces") = vec![new];
+        engine.ingest(&datagram(new), 1_000);
+        assert_eq!((engine.active_flows(), engine.dropped), (1, 1));
+        crate::source::tests::listed().await;
+        engine.ingest(&datagram(new), 1_000);
+        engine.ingest(&datagram(old), 1_000);
+        assert_eq!((engine.active_flows(), engine.dropped), (2, 1));
+    }
 }

@@ -233,6 +233,14 @@ func (s *Session) admitPeer(peer wire.NodeID) *wire.Error {
 	return a.Check(s.netmap.Load(), peer)
 }
 
+func (s *Session) admitStream(peer wire.NodeID) *wire.Error {
+	a := s.admission.Load()
+	if a == nil {
+		return nil
+	}
+	return a.CheckStream(s.netmap.Load(), peer)
+}
+
 // known accepts the keys of the current map, before anything else is sent.
 func (s *Session) known(key wire.NodeID) error {
 	if key == s.identity.ID || s.netmap.Load().Peer(key) == nil || s.admitPeer(key) != nil {
