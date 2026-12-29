@@ -5268,7 +5268,7 @@ mod tests {
                 tasks: Mutex::new(Vec::new()),
                 sdk_lock: Mutex::new(None),
                 #[cfg(feature = "transport-probe")]
-                probe_transport: path::ProbeTransportMode::UdpAndTcp,
+                probe_transport: path::ProbeTransportMode::Auto,
                 persist_hook: Mutex::new(None),
             }),
         }
