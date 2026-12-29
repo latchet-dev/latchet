@@ -262,10 +262,12 @@ again ([Sharing a node](sharing.md) section 7.1).
 
 Before applying a map, a node MUST verify all checks below. If any check fails,
 the node MUST NOT apply the rejected map, MUST retain its previous valid map
-for established connections while keeping the control channel open to receive a
-replacement map, MUST report the failure (`netmap_invalid`), and in a locked
-network MUST refuse new inbound and outbound peer sessions until a verified
-higher-version map is applied ([Network lock (experimental)](lock.md) section 5):
+for established connections (which may keep opening streams until their last
+verified lock deadlines expire, while already-open streams run to their end)
+while keeping the control channel open to receive a replacement map, MUST
+report the failure (`netmap_invalid`), and in a locked network MUST refuse new
+inbound and outbound peer sessions until a verified higher-version map is
+applied ([Network lock (experimental)](lock.md) section 5):
 
 1. Object schema matches sections 1–3 with all bounds, sorting, uniqueness, and
    string grammars enforced.

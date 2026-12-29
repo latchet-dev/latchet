@@ -54,11 +54,11 @@ func (s *Session) connection(ctx context.Context, peer wire.NodeID) (c *conn, re
 			return nil, false, err
 		}
 		s.mu.Lock()
-		if err := s.admitPeer(peer); err != nil {
-			s.mu.Unlock()
-			return nil, false, err
-		}
 		if c := s.conns[peer]; c != nil && !c.closed.Load() {
+			if err := s.admitStream(peer); err != nil {
+				s.mu.Unlock()
+				return nil, false, err
+			}
 			c.dials++
 			s.mu.Unlock()
 			return c, attempt == 0, nil
@@ -66,6 +66,10 @@ func (s *Session) connection(ctx context.Context, peer wire.NodeID) (c *conn, re
 		if attempt > 1 {
 			s.mu.Unlock()
 			return nil, false, wire.NewError(wire.CodePeerUnreachable)
+		}
+		if err := s.admitPeer(peer); err != nil {
+			s.mu.Unlock()
+			return nil, false, err
 		}
 		r := s.rounds[peer]
 		if r == nil && !s.stopping {

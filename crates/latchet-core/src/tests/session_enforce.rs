@@ -543,21 +543,18 @@ fn install_test_deadlines(
     own_not_after: Option<u64>,
     peer_not_after: BTreeMap<NodeId, u64>,
 ) {
-    {
-        let mut state = write(&admission.state);
-        state.paused = false;
-        state.verified = Some(VerifiedSessionMap {
-            version,
-            own_not_after,
-            policy_not_after,
-            peer_not_after,
-        });
-    }
-    admission.notify.notify_one();
+    let mut state = write(&admission.0);
+    state.paused = false;
+    state.verified = Some(VerifiedSessionMap {
+        version,
+        own_not_after,
+        policy_not_after,
+        peer_not_after,
+    });
 }
 
 #[tokio::test]
-async fn locked_live_session_enforces_deadlines_on_streams_and_evicts_by_timer() {
+async fn locked_live_session_refuses_new_streams_after_deadline_while_open_streams_finish() {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     let a_id = Arc::new(Identity::generate().unwrap());
@@ -593,7 +590,7 @@ async fn locked_live_session_enforces_deadlines_on_streams_and_evicts_by_timer()
     let mut a_tcp = a.listen_tcp(8080).unwrap();
     let mut a_udp = a.listen_udp(9090).unwrap();
 
-    // Establish live QUIC connection and verify TCP + UDP streams before deadline.
+    // Establish a live QUIC connection with an open TCP stream and UDP association.
     let (dial_res, accept_res) = tokio::join!(a.dial_tcp(b_node, 8080), b_tcp.accept());
     let mut client = dial_res.expect("initial tcp dial");
     let mut server = accept_res.expect("initial tcp accept").0;
@@ -603,15 +600,17 @@ async fn locked_live_session_enforces_deadlines_on_streams_and_evicts_by_timer()
     assert_eq!(&buf, b"hi");
 
     let (udp_dial, udp_accept) = tokio::join!(a.associate_udp(b_node, 9090), b_udp.accept());
-    let _udp_c = udp_dial.expect("initial udp dial");
-    let _udp_s = udp_accept.expect("initial udp accept");
+    let udp_c = udp_dial.expect("initial udp dial");
+    let udp_s = udp_accept.expect("initial udp accept").0;
+    udp_c.send(b"d1").unwrap();
+    assert_eq!(udp_s.recv().await.unwrap(), b"d1");
 
     // Wait until `deadline` passes without sending any netmap update.
     while unix_now() < deadline {
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
 
-    // 1. Outbound TCP and UDP dials on the already-open QUIC connection fail immediately.
+    // 1. Outbound TCP and UDP dials on the existing live QUIC connection fail immediately.
     assert!(matches!(
         a.dial_tcp(b_node, 8080).await,
         Err(SessionError::GrantExpired(expired)) if expired == b_node
@@ -621,8 +620,13 @@ async fn locked_live_session_enforces_deadlines_on_streams_and_evicts_by_timer()
         Err(SessionError::GrantExpired(expired)) if expired == b_node
     ));
 
-    // 2. Inbound TCP and UDP streams opened by peer `b` (whose own clock has not expired)
-    //    must be rejected by `a` and never delivered to `a`'s listeners.
+    // 2. The QUIC connection itself stays live; inbound TCP and UDP streams opened
+    //    by peer `b` on that existing connection must be reset by `a`'s handle_stream
+    //    and never delivered to `a`'s listeners.
+    assert!(
+        a.inner.live_connection(b_node.as_bytes()).is_some(),
+        "live connection must stay open after deadline"
+    );
     let b_dial_tcp = tokio::time::timeout(Duration::from_millis(500), b.dial_tcp(a_node, 8080))
         .await
         .expect("b tcp dial finishes");
@@ -646,21 +650,23 @@ async fn locked_live_session_enforces_deadlines_on_streams_and_evicts_by_timer()
         "expired inbound UDP stream must not be delivered"
     );
 
-    // 3. Within DEPARTED_PEER_GRACE (1500 ms + small slack), the single expiry timer
-    //    evicts and closes the expired QUIC connection and revokes its open stream.
-    let eviction_deadline = Instant::now() + DEPARTED_PEER_GRACE + Duration::from_millis(800);
-    loop {
-        if a.inner.live_connection(b_node.as_bytes()).is_none()
-            && client.write_all(b"after").await.is_err()
-        {
-            break;
-        }
-        assert!(
-            Instant::now() < eviction_deadline,
-            "expired connection and stream were not evicted within grace window"
-        );
-        tokio::time::sleep(Duration::from_millis(50)).await;
-    }
+    // 3. PING on the existing connection still succeeds.
+    b.ping(a_node)
+        .await
+        .expect("peer ping on existing connection still succeeds after deadline");
+
+    // 4. Already-open TCP stream and UDP association continue running to their end.
+    client.write_all(b"go").await.unwrap();
+    server.read_exact(&mut buf).await.unwrap();
+    assert_eq!(&buf, b"go");
+    server.write_all(b"ok").await.unwrap();
+    client.read_exact(&mut buf).await.unwrap();
+    assert_eq!(&buf, b"ok");
+
+    udp_s.send(b"d2").unwrap();
+    assert_eq!(udp_c.recv().await.unwrap(), b"d2");
+    udp_c.send(b"d3").unwrap();
+    assert_eq!(udp_s.recv().await.unwrap(), b"d3");
 
     a.close();
     b.close();
@@ -670,63 +676,145 @@ async fn locked_live_session_enforces_deadlines_on_streams_and_evicts_by_timer()
 }
 
 #[tokio::test]
-async fn unverified_map_preserves_established_session_and_verified_revocation_closes_immediately() {
-    use crate::lock::LockReject;
+async fn stream_checks_ignore_version_mismatch_and_pause_while_new_sessions_enforce_them() {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
-
-    // LockReject::revokes_sessions distinguishes verified revocation/expiry from unverified errors.
-    assert!(LockReject::OwnMembershipRevoked.revokes_sessions());
-    assert!(LockReject::PolicyExpired.revokes_sessions());
-    assert!(!LockReject::NoPolicy.revokes_sessions());
-    assert!(!LockReject::BadPolicy.revokes_sessions());
-    assert!(!LockReject::OldPolicy {
-        offered: 1,
-        accepted: 2,
-    }
-    .revokes_sessions());
-    assert!(!LockReject::PolicyChanged.revokes_sessions());
-    assert!(!LockReject::MissingRevocations.revokes_sessions());
-    assert!(!LockReject::BadPolicyDocument.revokes_sessions());
-    assert!(!LockReject::UnusableMap.revokes_sessions());
 
     let a_id = Arc::new(Identity::generate().unwrap());
     let b_id = Arc::new(Identity::generate().unwrap());
     let b_node = NodeId::from_bytes(b_id.node_key());
+    let a_node = NodeId::from_bytes(a_id.node_key());
     let (a_map, b_map) = pair_netmaps(&a_id, &b_id, 1, 8080, 9090);
 
+    let policy_deadline = unix_now() + 3;
     let a_adm = Arc::new(SessionAdmission::default());
-    install_test_deadlines(&a_adm, 1, Some(unix_now() + 30), None, BTreeMap::new());
+    install_test_deadlines(&a_adm, 1, Some(policy_deadline), None, BTreeMap::new());
 
     let (a, b, _a_tx, _b_tx, fwd) =
         locked_session_pair(a_id, b_id, a_map, b_map, Some(a_adm.clone()), None).await;
 
     let mut b_tcp = b.listen_tcp(8080).unwrap();
-    let (dial_res, accept_res) = tokio::join!(a.dial_tcp(b_node, 8080), b_tcp.accept());
-    let mut client = dial_res.expect("tcp dial");
-    let mut server = accept_res.expect("tcp accept").0;
+    let mut b_udp = b.listen_udp(9090).unwrap();
+    let mut a_tcp = a.listen_tcp(8080).unwrap();
 
-    // Simulating an unverified/forged/rolled-back map pauses admission without
-    // closing the established verified QUIC connection or its open stream.
-    a_adm.pause();
-    assert!(a.inner.live_connection(b_node.as_bytes()).is_some());
+    // Establish live QUIC connection and an open UDP association.
+    let (udp_dial, udp_accept) = tokio::join!(a.associate_udp(b_node, 9090), b_udp.accept());
+    let udp_c = udp_dial.expect("initial udp dial");
+    let udp_s = udp_accept.expect("initial udp accept").0;
+
+    // 1. Simulate map update in flight: verified version (2) is ahead of applied version (1).
+    //    New connections must be refused (LockPaused), but new streams on the existing
+    //    connection must succeed in both directions.
+    install_test_deadlines(&a_adm, 2, Some(policy_deadline), None, BTreeMap::new());
     assert!(matches!(
-        a.dial_tcp(b_node, 8080).await,
+        a.inner
+            .netmap
+            .check_new_session(b_node.as_bytes(), unix_now()),
         Err(SessionError::LockPaused)
     ));
-    client.write_all(b"ok").await.unwrap();
+    let (out_dial, out_accept) = tokio::join!(a.dial_tcp(b_node, 8080), b_tcp.accept());
+    let mut out_c = out_dial.expect("outbound stream during version mismatch");
+    let mut out_s = out_accept.expect("outbound stream accepted").0;
+    out_c.write_all(b"v2").await.unwrap();
     let mut buf = [0u8; 2];
-    server.read_exact(&mut buf).await.unwrap();
+    out_s.read_exact(&mut buf).await.unwrap();
+    assert_eq!(&buf, b"v2");
+
+    let (in_dial, in_accept) = tokio::join!(b.dial_tcp(a_node, 8080), a_tcp.accept());
+    let mut in_c = in_dial.expect("inbound stream during version mismatch");
+    let mut in_s = in_accept.expect("inbound stream accepted").0;
+    in_c.write_all(b"in").await.unwrap();
+    in_s.read_exact(&mut buf).await.unwrap();
+    assert_eq!(&buf, b"in");
+
+    // 2. Simulate a rejected map calling pause() while the verified deadline has not passed.
+    //    New connections remain refused, while existing connections still allow new streams,
+    //    open UDP associations keep receiving, and peer PING succeeds.
+    a_adm.pause();
+    assert!(matches!(
+        a.inner
+            .netmap
+            .check_new_session(b_node.as_bytes(), unix_now()),
+        Err(SessionError::LockPaused)
+    ));
+    let (p_dial, p_accept) = tokio::join!(a.dial_tcp(b_node, 8080), b_tcp.accept());
+    let mut p_c = p_dial.expect("outbound stream while paused before deadline");
+    let mut p_s = p_accept.expect("paused stream accepted").0;
+    p_c.write_all(b"pa").await.unwrap();
+    p_s.read_exact(&mut buf).await.unwrap();
+    assert_eq!(&buf, b"pa");
+
+    udp_s.send(b"u1").unwrap();
+    assert_eq!(udp_c.recv().await.unwrap(), b"u1");
+    b.ping(a_node)
+        .await
+        .expect("peer ping succeeds while paused");
+
+    // 3. Once the last verified deadline passes while still paused, new streams are refused
+    //    while already-open streams continue.
+    while unix_now() < policy_deadline {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(matches!(
+        a.dial_tcp(b_node, 8080).await,
+        Err(SessionError::PolicyExpired)
+    ));
+    let expired_in = tokio::time::timeout(Duration::from_millis(500), b.dial_tcp(a_node, 8080))
+        .await
+        .expect("expired inbound dial finishes");
+    assert!(
+        expired_in.is_err(),
+        "inbound stream after deadline while paused must fail"
+    );
+    p_c.write_all(b"ok").await.unwrap();
+    p_s.read_exact(&mut buf).await.unwrap();
     assert_eq!(&buf, b"ok");
 
-    // Simulating a verified OwnMembershipRevoked or PolicyExpired rejection
-    // immediately tears down all live peer QUIC connections and revokes streams.
-    a.revoke_all_sessions();
-    assert!(a.inner.live_connection(b_node.as_bytes()).is_none());
-    let read_res = tokio::time::timeout(Duration::from_millis(500), server.read(&mut buf)).await;
-    assert!(
-        matches!(read_res, Ok(Ok(0)) | Ok(Err(_))),
-        "revoked stream should close immediately, got {read_res:?}"
+    a.close();
+    b.close();
+    for task in fwd {
+        task.abort();
+    }
+}
+
+#[tokio::test]
+async fn u64_max_deadlines_do_not_panic_or_expire() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let a_id = Arc::new(Identity::generate().unwrap());
+    let b_id = Arc::new(Identity::generate().unwrap());
+    let b_node = NodeId::from_bytes(b_id.node_key());
+    let a_node = NodeId::from_bytes(a_id.node_key());
+    let (a_map, b_map) = pair_netmaps(&a_id, &b_id, 1, 8080, 9090);
+
+    let a_adm = Arc::new(SessionAdmission::default());
+    install_test_deadlines(
+        &a_adm,
+        1,
+        Some(u64::MAX),
+        Some(u64::MAX),
+        BTreeMap::from([(b_node, u64::MAX)]),
     );
+
+    let (a, b, _a_tx, _b_tx, fwd) =
+        locked_session_pair(a_id, b_id, a_map, b_map, Some(a_adm.clone()), None).await;
+
+    let mut b_tcp = b.listen_tcp(8080).unwrap();
+    let mut a_tcp = a.listen_tcp(8080).unwrap();
+
+    let (dial_res, accept_res) = tokio::join!(a.dial_tcp(b_node, 8080), b_tcp.accept());
+    let mut c = dial_res.expect("outbound dial with u64::MAX deadlines");
+    let mut s = accept_res.expect("outbound accept").0;
+    c.write_all(b"mx").await.unwrap();
+    let mut buf = [0u8; 2];
+    s.read_exact(&mut buf).await.unwrap();
+    assert_eq!(&buf, b"mx");
+
+    let (in_dial, in_accept) = tokio::join!(b.dial_tcp(a_node, 8080), a_tcp.accept());
+    let mut ic = in_dial.expect("inbound dial with u64::MAX deadlines");
+    let mut is = in_accept.expect("inbound accept").0;
+    ic.write_all(b"ok").await.unwrap();
+    is.read_exact(&mut buf).await.unwrap();
+    assert_eq!(&buf, b"ok");
 
     a.close();
     b.close();

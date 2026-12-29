@@ -3,6 +3,7 @@ package session
 import (
 	"context"
 	"io"
+	"math"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -87,7 +88,7 @@ func TestAdmissionGatingAndExpiry(t *testing.T) {
 	}
 }
 
-func TestLiveSessionStreamExpiryAndTimerEviction(t *testing.T) {
+func TestLiveSessionStreamExpiryLeavesOpenStreamsRunning(t *testing.T) {
 	f := newFabric(t)
 	a := f.node()
 	b := f.node()
@@ -136,10 +137,12 @@ func TestLiveSessionStreamExpiryAndTimerEviction(t *testing.T) {
 	if werr != nil {
 		t.Fatalf("initial DialTCP failed: %v", werr)
 	}
+	defer client.Close()
 	server := <-acceptedCh
 	if server == nil {
 		t.Fatal("initial TCP accept returned nil")
 	}
+	defer server.Stream.Close()
 	if _, err := client.Write([]byte("hi")); err != nil {
 		t.Fatal(err)
 	}
@@ -158,13 +161,20 @@ func TestLiveSessionStreamExpiryAndTimerEviction(t *testing.T) {
 		t.Fatalf("initial DialUDP failed: %v", werr)
 	}
 	defer assoc.Close()
-	if inUDP := <-udpAccepted; inUDP.Association != nil {
-		defer inUDP.Association.Close()
+	inUDP := <-udpAccepted
+	if inUDP.Association == nil {
+		t.Fatal("initial UDP accept returned nil")
+	}
+	defer inUDP.Association.Close()
+	if err := assoc.Send([]byte("d1")); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := inUDP.Association.Receive(time.After(time.Second)); err != nil || string(got) != "d1" {
+		t.Fatalf("initial UDP recv failed: %q err=%v", got, err)
 	}
 
 	// Advance clock to peer expiry without applying any new netmap.
 	now.Store(peerExp)
-	admA.SetClock(now.Load)
 
 	// 1. Outbound TCP and UDP dials on the live QUIC connection fail immediately.
 	if _, werr := a.DialTCP(ctx, b.id.ID, 80, true); werr == nil || werr.Code != wire.CodePolicyDenied {
@@ -174,7 +184,11 @@ func TestLiveSessionStreamExpiryAndTimerEviction(t *testing.T) {
 		t.Fatalf("expected outbound DialUDP to fail with policy_denied after expiry, got %v", werr)
 	}
 
-	// 2. Inbound TCP and UDP streams opened by b on the live QUIC connection are reset by a.
+	// 2. The QUIC connection stays live, while inbound TCP and UDP streams opened
+	//    by b on the existing connection are reset by a's handle().
+	if _, _, connected := a.Peer(b.id.ID); !connected {
+		t.Fatal("live connection closed after deadline")
+	}
 	shortCtx, cancel := context.WithTimeout(ctx, 500*time.Millisecond)
 	defer cancel()
 	if s, werr := b.DialTCP(shortCtx, a.id.ID, 80, true); werr == nil {
@@ -186,33 +200,40 @@ func TestLiveSessionStreamExpiryAndTimerEviction(t *testing.T) {
 		t.Fatal("expected inbound UDP stream on expired peer connection to be rejected")
 	}
 
-	// 3. Within departedGrace (1500 ms + small slack), the single expiry timer
-	//    evicts and closes the expired QUIC connection and its open stream.
-	deadline := time.Now().Add(departedGrace + 800*time.Millisecond)
-	for {
-		_, _, connected := a.Peer(b.id.ID)
-		_, writeErr := client.Write([]byte("x"))
-		if !connected && writeErr != nil {
-			break
-		}
-		if time.Now().After(deadline) {
-			t.Fatalf("expired connection not evicted within grace window (connected=%v writeErr=%v)", connected, writeErr)
-		}
-		time.Sleep(50 * time.Millisecond)
+	// 3. Peer PING on the existing connection still succeeds.
+	if werr := b.ping(shortCtx, a.id.ID); werr != nil {
+		t.Fatalf("expected peer PING on existing connection to succeed after deadline, got %v", werr)
+	}
+
+	// 4. Already-open TCP stream and UDP association continue running to their end.
+	if _, err := client.Write([]byte("go")); err != nil {
+		t.Fatalf("open TCP write after expiry failed: %v", err)
+	}
+	if _, err := io.ReadFull(server.Stream, buf); err != nil || string(buf) != "go" {
+		t.Fatalf("open TCP read after expiry failed: %q err=%v", buf, err)
+	}
+	if err := inUDP.Association.Send([]byte("d2")); err != nil {
+		t.Fatalf("open UDP send after expiry failed: %v", err)
+	}
+	if got, err := assoc.Receive(time.After(500 * time.Millisecond)); err != nil || string(got) != "d2" {
+		t.Fatalf("open UDP recv after expiry failed: %q err=%v", got, err)
 	}
 }
 
-func TestPausedAdmissionPreservesSessionUntilExpiryAndRevokeAllClosesImmediately(t *testing.T) {
+func TestStreamChecksIgnoreVersionMismatchAndPauseWhileNewSessionsEnforceThem(t *testing.T) {
 	f := newFabric(t)
 	a := f.node()
 	b := f.node()
 	c := f.node()
-	a.allow(b, access{in: []string{"tcp:80"}, out: []string{"tcp:80"}})
-	b.allow(a, access{in: []string{"tcp:80"}, out: []string{"tcp:80"}})
+	d := f.node()
+	a.allow(b, access{in: []string{"tcp:80", "udp:53"}, out: []string{"tcp:80", "udp:53"}})
+	b.allow(a, access{in: []string{"tcp:80", "udp:53"}, out: []string{"tcp:80", "udp:53"}})
 	c.allow(a, access{in: []string{"tcp:80"}, out: []string{"tcp:80"}})
+	d.allow(b, access{in: []string{"tcp:80"}, out: []string{"tcp:80"}})
 	a.start()
 	b.start()
 	c.start()
+	d.start()
 
 	var now atomic.Uint64
 	now.Store(1000)
@@ -222,44 +243,130 @@ func TestPausedAdmissionPreservesSessionUntilExpiryAndRevokeAllClosesImmediately
 	policyExp := uint64(2000)
 	admA.ResumeAfter(a.Netmap().Version, &policyExp, nil, nil)
 
-	b.echo(80)
-	ctx := context.Background()
-	stream, werr := a.DialTCP(ctx, b.id.ID, 80, true)
-	if werr != nil {
-		t.Fatalf("DialTCP failed: %v", werr)
-	}
-	defer stream.Close()
+	admD := NewAdmission()
+	admD.SetClock(now.Load)
+	d.SetAdmission(admD)
+	admD.ResumeAfter(d.Netmap().Version+1, &policyExp, nil, nil)
 
-	// Simulating an unverified/forged/rolled-back map pauses new handshakes and
-	// streams while keeping established verified connections alive.
+	b.echo(80)
+	a.echo(80)
+	bUDP, err := b.ListenUDP(53)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { bUDP.Close() })
+
+	ctx := context.Background()
+	udpAccepted := make(chan IncomingUDP, 1)
+	go func() {
+		in, _ := bUDP.Accept()
+		udpAccepted <- in
+	}()
+	assoc, werr := a.DialUDP(ctx, b.id.ID, 53)
+	if werr != nil {
+		t.Fatalf("initial DialUDP failed: %v", werr)
+	}
+	defer assoc.Close()
+	inUDP := <-udpAccepted
+	if inUDP.Association == nil {
+		t.Fatal("initial UDP accept returned nil")
+	}
+	defer inUDP.Association.Close()
+
+	// 1. Simulate map update in flight: verified version is ahead of applied version.
+	//    New streams on the existing connection must succeed; new connections fail.
+	admA.ResumeAfter(a.Netmap().Version+1, &policyExp, nil, nil)
+	s1, werr := a.DialTCP(ctx, b.id.ID, 80, true)
+	if werr != nil {
+		t.Fatalf("outbound stream during version mismatch failed: %v", werr)
+	}
+	s1.Close()
+	s2, werr := b.DialTCP(ctx, a.id.ID, 80, true)
+	if werr != nil {
+		t.Fatalf("inbound stream during version mismatch failed: %v", werr)
+	}
+	s2.Close()
+	if _, werr := d.DialTCP(ctx, b.id.ID, 80, true); werr == nil || werr.Code != wire.CodeNetmapInvalid {
+		t.Fatalf("expected new outbound connection during version mismatch to fail with netmap_invalid, got %v", werr)
+	}
+
+	// 2. Simulate a rejected map calling Pause() while deadlines have not expired.
+	//    New streams on the existing connection, open UDP datagrams, and peer PING
+	//    all keep working; new connections to c remain refused.
 	admA.Pause()
-	if _, _, connected := a.Peer(b.id.ID); !connected {
-		t.Fatal("established connection closed when admission was paused")
+	s3, werr := a.DialTCP(ctx, b.id.ID, 80, true)
+	if werr != nil {
+		t.Fatalf("outbound stream while paused before deadline failed: %v", werr)
 	}
-	if _, err := stream.Write([]byte("ping")); err != nil {
-		t.Fatalf("established stream write failed while paused: %v", err)
+	defer s3.Close()
+	s4, werr := b.DialTCP(ctx, a.id.ID, 80, true)
+	if werr != nil {
+		t.Fatalf("inbound stream while paused before deadline failed: %v", werr)
 	}
-	buf := make([]byte, 4)
-	if _, err := io.ReadFull(stream, buf); err != nil || string(buf) != "ping" {
-		t.Fatalf("established stream read failed while paused: %q err=%v", buf, err)
-	}
-	if _, werr := a.DialTCP(ctx, b.id.ID, 80, true); werr == nil || werr.Code != wire.CodeNetmapInvalid {
-		t.Fatalf("expected new stream on live conn to fail with netmap_invalid while paused, got %v", werr)
-	}
+	s4.Close()
+
 	shortCtx, cancel := context.WithTimeout(ctx, 500*time.Millisecond)
 	defer cancel()
+	if err := inUDP.Association.Send([]byte("u1")); err != nil {
+		t.Fatalf("UDP send while paused failed: %v", err)
+	}
+	if got, err := assoc.Receive(time.After(500 * time.Millisecond)); err != nil || string(got) != "u1" {
+		t.Fatalf("open UDP association stopped receiving after Pause(): %q err=%v", got, err)
+	}
+	if werr := b.ping(shortCtx, a.id.ID); werr != nil {
+		t.Fatalf("peer PING failed after Pause(): %v", werr)
+	}
 	if s, werr := c.DialTCP(shortCtx, a.id.ID, 80, true); werr == nil {
 		s.Close()
-		t.Fatal("expected new inbound handshake to fail while paused")
+		t.Fatal("expected new inbound handshake from c to fail while paused")
 	}
 
-	// Simulating a verified OwnMembershipRevoked or PolicyExpired rejection
-	// immediately tears down all live peer QUIC connections and revokes streams.
-	a.RevokeAll()
-	if _, _, connected := a.Peer(b.id.ID); connected {
-		t.Fatal("expected RevokeAll to close active peer connection immediately")
+	// 3. Once the last verified deadline passes while still paused, new streams
+	//    are refused while already-open streams continue.
+	now.Store(policyExp)
+	if _, werr := a.DialTCP(ctx, b.id.ID, 80, true); werr == nil || werr.Code != wire.CodePolicyDenied {
+		t.Fatalf("expected outbound stream after deadline while paused to fail with policy_denied, got %v", werr)
 	}
-	if _, err := stream.Write([]byte("after")); err == nil {
-		t.Fatal("expected RevokeAll to revoke active stream immediately")
+	if s, werr := b.DialTCP(shortCtx, a.id.ID, 80, true); werr == nil {
+		s.Close()
+		t.Fatal("expected inbound stream after deadline while paused to fail")
 	}
+	if _, err := s3.Write([]byte("ok")); err != nil {
+		t.Fatalf("already-open stream write failed after deadline: %v", err)
+	}
+	buf := make([]byte, 2)
+	if _, err := io.ReadFull(s3, buf); err != nil || string(buf) != "ok" {
+		t.Fatalf("already-open stream read failed after deadline: %q err=%v", buf, err)
+	}
+}
+
+func TestMaxUint64DeadlinesDoNotOverflowOrExpire(t *testing.T) {
+	f := newFabric(t)
+	a := f.node()
+	b := f.node()
+	a.allow(b, access{in: []string{"tcp:80"}, out: []string{"tcp:80"}})
+	b.allow(a, access{in: []string{"tcp:80"}, out: []string{"tcp:80"}})
+	a.start()
+	b.start()
+
+	maxExp := uint64(math.MaxUint64)
+	admA := NewAdmission()
+	a.SetAdmission(admA)
+	admA.ResumeAfter(a.Netmap().Version, &maxExp, &maxExp, map[wire.NodeID]uint64{b.id.ID: maxExp})
+
+	b.echo(80)
+	a.echo(80)
+	ctx := context.Background()
+
+	s1, werr := a.DialTCP(ctx, b.id.ID, 80, true)
+	if werr != nil {
+		t.Fatalf("outbound dial with MaxUint64 deadlines failed: %v", werr)
+	}
+	s1.Close()
+
+	s2, werr := b.DialTCP(ctx, a.id.ID, 80, true)
+	if werr != nil {
+		t.Fatalf("inbound dial with MaxUint64 deadlines failed: %v", werr)
+	}
+	s2.Close()
 }

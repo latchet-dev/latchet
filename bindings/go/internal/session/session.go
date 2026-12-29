@@ -137,9 +137,8 @@ type Session struct {
 	finishing  map[*Stream]bool
 	tcp        map[uint16]*TCPListener
 	udp        map[uint16]*UDPListener
-	handshakes  map[wire.NodeID]*admission
-	expiryTimer *time.Timer
-	failed      []failedRouter
+	handshakes map[wire.NodeID]*admission
+	failed     []failedRouter
 	firstMap   uint64
 	paused     bool
 	stopping   bool
@@ -223,99 +222,7 @@ func (s *Session) run(f func()) {
 // SetAdmission installs the network-lock session admission gate. Passing nil
 // disables admission gating (for unlocked networks).
 func (s *Session) SetAdmission(a *Admission) {
-	if prev := s.admission.Swap(a); prev != nil {
-		prev.setOnUpdate(nil)
-	}
-	if a != nil {
-		a.setOnUpdate(s.scheduleExpiry)
-	}
-	s.scheduleExpiry()
-}
-
-// scheduleExpiry recomputes the earliest verified Network Lock deadline across
-// connected peers and arms the single session-level eviction timer.
-func (s *Session) scheduleExpiry() {
-	s.mu.Lock()
-	s.scheduleExpiryLocked()
-	s.mu.Unlock()
-}
-
-func (s *Session) scheduleExpiryLocked() {
-	if s.expiryTimer != nil {
-		s.expiryTimer.Stop()
-		s.expiryTimer = nil
-	}
-	if s.stopping {
-		return
-	}
-	a := s.admission.Load()
-	if a == nil || len(s.conns) == 0 {
-		return
-	}
-	expiredKeys, nextWait, hasNext := a.classifyDeadlines(s.conns)
-	if len(expiredKeys) > 0 {
-		s.expiryTimer = time.AfterFunc(0, s.evictExpired)
-		return
-	}
-	if hasNext {
-		s.expiryTimer = time.AfterFunc(nextWait, s.evictExpired)
-	}
-}
-
-func (s *Session) evictExpired() {
-	var draining []*conn
-	s.mu.Lock()
-	if s.stopping {
-		s.mu.Unlock()
-		return
-	}
-	a := s.admission.Load()
-	if a != nil && len(s.conns) > 0 {
-		expiredKeys, _, _ := a.classifyDeadlines(s.conns)
-		for _, key := range expiredKeys {
-			if c := s.conns[key]; c != nil {
-				c.gone = true
-				delete(s.conns, key)
-				s.draining[c] = true
-				draining = append(draining, c)
-			}
-		}
-		s.scheduleExpiryLocked()
-	}
-	s.mu.Unlock()
-	for _, c := range draining {
-		conn := c
-		time.AfterFunc(departedGrace, func() { conn.close(wire.ClosePeerUnknown) })
-	}
-}
-
-// RevokeAll immediately revokes all active streams and closes every peer QUIC
-// connection when a cryptographically verified policy revokes this node or has
-// expired.
-func (s *Session) RevokeAll() {
-	s.mu.Lock()
-	if s.expiryTimer != nil {
-		s.expiryTimer.Stop()
-		s.expiryTimer = nil
-	}
-	all := s.connections()
-	for key := range s.conns {
-		delete(s.conns, key)
-	}
-	for _, c := range all {
-		c.gone = true
-	}
-	var revoked []*flow
-	for f := range s.flows {
-		revoked = append(revoked, f)
-	}
-	s.mu.Unlock()
-	for _, f := range revoked {
-		f.revoke(wire.NewError(wire.CodePolicyDenied))
-	}
-	for _, c := range all {
-		c.close(wire.ClosePeerUnknown)
-	}
+	s.admission.Store(a)
 }
 
 func (s *Session) admitPeer(peer wire.NodeID) *wire.Error {
@@ -324,6 +231,14 @@ func (s *Session) admitPeer(peer wire.NodeID) *wire.Error {
 		return nil
 	}
 	return a.Check(s.netmap.Load(), peer)
+}
+
+func (s *Session) admitStream(peer wire.NodeID) *wire.Error {
+	a := s.admission.Load()
+	if a == nil {
+		return nil
+	}
+	return a.CheckStream(s.netmap.Load(), peer)
 }
 
 // known accepts the keys of the current map, before anything else is sent.
@@ -517,14 +432,6 @@ func (s *Session) open(f *flow) *wire.Error {
 	if f.conn.gone || peer == nil {
 		return wire.NewError(wire.CodePeerUnreachable)
 	}
-	if err := s.admitPeer(f.peer); err != nil {
-		if f.dialed {
-			return err
-		}
-		// Inbound stream admission refusal resets with wire.ResetNotAllowed
-		// via c.admits(), rather than answering StatusDenied.
-		return wire.NewError(wire.CodePeerUnreachable)
-	}
 	if !f.permitted(netmap) || !f.dialed && peer.Paused {
 		return wire.NewError(wire.CodePolicyDenied)
 	}
@@ -671,10 +578,6 @@ func (s *Session) connections() []*conn {
 func (s *Session) close() {
 	s.mu.Lock()
 	s.stopping = true
-	if s.expiryTimer != nil {
-		s.expiryTimer.Stop()
-		s.expiryTimer = nil
-	}
 	all := s.connections()
 	var listeners []interface{ Close() }
 	for _, l := range s.tcp {

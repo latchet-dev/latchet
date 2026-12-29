@@ -249,18 +249,9 @@ func (l *NetworkLock) DialName(peer wire.NodeID) (string, bool) {
 // the resulting map, and atomically persists any updated policy floor or
 // revocations before admitting the new state.
 func (l *NetworkLock) ApplyToMap(m *wire.Netmap, now uint64) *wire.Error {
-	_, err := l.ApplyToMapDetailed(m, now)
-	return err
-}
-
-// ApplyToMapDetailed behaves like ApplyToMap and also reports whether a
-// rejection came from a cryptographically verified signed policy that revokes
-// this node's membership or has expired (so active peer sessions must be torn
-// down), as opposed to an unverified, forged, rolled-back, or malformed map.
-func (l *NetworkLock) ApplyToMapDetailed(m *wire.Netmap, now uint64) (revokeSessions bool, err *wire.Error) {
-	doc, verified, policy, digest, revoke, err := l.verifyMap(m, now)
+	doc, verified, policy, digest, err := l.verifyMap(m, now)
 	if err != nil {
-		return revoke, err
+		return err
 	}
 	selfKey := m.Self
 	selfName := l.name
@@ -374,19 +365,19 @@ func (l *NetworkLock) ApplyToMapDetailed(m *wire.Netmap, now uint64) (revokeSess
 	var names []wire.NameEntry
 	services := wire.SignedServiceTags(doc, m.Suffix)
 	if len(services) > wire.MaxNames {
-		return false, unusableMap()
+		return unusableMap()
 	}
 	for _, svc := range services {
 		if _, ok := wire.ParseCustomName(svc.Name); !ok {
-			return false, unusableMap()
+			return unusableMap()
 		}
 		label, _, _ := strings.Cut(svc.Name, ".")
 		if selfName == label {
-			return false, unusableMap()
+			return unusableMap()
 		}
 		for _, vp := range verified {
 			if vp.Name == label {
-				return false, unusableMap()
+				return unusableMap()
 			}
 		}
 		var keys []wire.NodeID
@@ -438,57 +429,57 @@ func (l *NetworkLock) ApplyToMapDetailed(m *wire.Netmap, now uint64) (revokeSess
 	}
 
 	if err := m.Validate(); err != nil {
-		return false, unusableMap()
+		return unusableMap()
 	}
 	if err := l.commitPolicy(policy, digest); err != nil {
-		return false, err
+		return err
 	}
 	l.policyNotAfter = policy.NotAfter
 	l.verified = verified
 	l.poisoned = poisoned
-	return false, nil
+	return nil
 }
 
-func (l *NetworkLock) verifyMap(m *wire.Netmap, now uint64) (*wire.PolicyDocument, map[wire.NodeID]VerifiedPeer, wire.LockPolicy, string, bool, *wire.Error) {
+func (l *NetworkLock) verifyMap(m *wire.Netmap, now uint64) (*wire.PolicyDocument, map[wire.NodeID]VerifiedPeer, wire.LockPolicy, string, *wire.Error) {
 	var zeroPolicy wire.LockPolicy
 	if m.SelfName != l.name {
-		return nil, nil, zeroPolicy, "", false, wire.Errorf(
+		return nil, nil, zeroPolicy, "", wire.Errorf(
 			wire.CodeNetmapInvalid,
 			"A locked network's map assigns the name %s to a node that signed the name %s.", m.SelfName, l.name,
 		).WithHint("The control plane changed the name this node is admitted under. The last verified map stays in force.")
 	}
 	if m.LockPolicy == nil {
-		return nil, nil, zeroPolicy, "", false, wire.Errorf(
+		return nil, nil, zeroPolicy, "", wire.Errorf(
 			wire.CodeNetmapInvalid,
 			"A locked network's map arrived without a signed policy.",
 		).WithHint("The control plane did not send the signed policy. The last verified policy stays in force.")
 	}
 	raw, err := wire.DecodeBase64(*m.LockPolicy, wire.MaxLockPolicyObject)
 	if err != nil {
-		return nil, nil, zeroPolicy, "", false, badPolicy()
+		return nil, nil, zeroPolicy, "", badPolicy()
 	}
 	policy, sig, err := wire.DecodeSignedPolicy(raw)
 	if err != nil {
-		return nil, nil, zeroPolicy, "", false, badPolicy()
+		return nil, nil, zeroPolicy, "", badPolicy()
 	}
 	if !wire.VerifyPolicy(policy, sig, l.networkKey) {
-		return nil, nil, zeroPolicy, "", false, badPolicy()
+		return nil, nil, zeroPolicy, "", badPolicy()
 	}
 	if policy.Version < l.policyVersion {
-		return nil, nil, zeroPolicy, "", false, wire.Errorf(
+		return nil, nil, zeroPolicy, "", wire.Errorf(
 			wire.CodeNetmapInvalid,
 			"The offered policy version %d is older than the applied %d.", policy.Version, l.policyVersion,
 		).WithHint("A signed policy may only move forward. The last verified policy stays in force.")
 	}
 	digest := sha256Hex(policy.SignBytes())
 	if policy.Version == l.policyVersion && l.policySHA256 != "" && l.policySHA256 != digest {
-		return nil, nil, zeroPolicy, "", false, wire.Errorf(
+		return nil, nil, zeroPolicy, "", wire.Errorf(
 			wire.CodeNetmapInvalid,
 			"The signed policy differs from the policy already accepted at this version.",
 		).WithHint("Publish the policy under a new version.")
 	}
 	if policy.NotAfter != nil && now >= *policy.NotAfter {
-		return nil, nil, zeroPolicy, "", true, wire.Errorf(
+		return nil, nil, zeroPolicy, "", wire.Errorf(
 			wire.CodeNetmapInvalid,
 			"The signed policy expired.",
 		).WithHint("Publish a newer signed policy to resume new sessions.")
@@ -496,14 +487,14 @@ func (l *NetworkLock) verifyMap(m *wire.Netmap, now uint64) (*wire.PolicyDocumen
 	if policy.RevokedBefore < l.revokedBefore ||
 		!containsAll(policy.RevokedGrants, l.revokedGrants, wire.GrantID.Compare) ||
 		(policy.RevokedBefore == l.revokedBefore && !containsAll(policy.RevokedNodes, l.revokedNodes, wire.NodeID.Compare)) {
-		return nil, nil, zeroPolicy, "", false, wire.Errorf(
+		return nil, nil, zeroPolicy, "", wire.Errorf(
 			wire.CodeNetmapInvalid,
 			"The signed policy omits a previously accepted revocation.",
 		).WithHint("Publish a signed policy with all prior revocations.")
 	}
 	doc, err := wire.ParsePolicyDocument(policy.PolicyBytes)
 	if err != nil {
-		return nil, nil, zeroPolicy, "", false, wire.Errorf(
+		return nil, nil, zeroPolicy, "", wire.Errorf(
 			wire.CodeNetmapInvalid,
 			"The signed policy's document is not a valid policy.",
 		).WithHint("The signature verified but the document inside is not usable. The last verified policy stays in force.")
@@ -511,7 +502,7 @@ func (l *NetworkLock) verifyMap(m *wire.Netmap, now uint64) (*wire.PolicyDocumen
 
 	ownGrant, ownGrantSig, ownMember, ownMemberSig, err := l.proof.Decode()
 	if err != nil {
-		return nil, nil, zeroPolicy, "", true, ownMembershipRevoked()
+		return nil, nil, zeroPolicy, "", ownMembershipRevoked()
 	}
 	ownCheck := wire.ChainCheck{
 		Grant:           ownGrant,
@@ -526,9 +517,9 @@ func (l *NetworkLock) verifyMap(m *wire.Netmap, now uint64) (*wire.PolicyDocumen
 	}
 	if _, ok := wire.CheckChainClaims(ownCheck); !ok {
 		if werr := l.commitPolicy(policy, digest); werr != nil {
-			return nil, nil, zeroPolicy, "", false, werr
+			return nil, nil, zeroPolicy, "", werr
 		}
-		return nil, nil, zeroPolicy, "", true, ownMembershipRevoked()
+		return nil, nil, zeroPolicy, "", ownMembershipRevoked()
 	}
 
 	members := []wire.GrantMemberEntry{{
@@ -585,14 +576,14 @@ func (l *NetworkLock) verifyMap(m *wire.Netmap, now uint64) (*wire.PolicyDocumen
 
 	overcommitted := wire.OvercommittedGrants(members)
 	if overcommitted[ownGrant.ID] {
-		return nil, nil, zeroPolicy, "", true, ownMembershipRevoked()
+		return nil, nil, zeroPolicy, "", ownMembershipRevoked()
 	}
 	for k, vp := range verified {
 		if overcommitted[vp.GrantID] {
 			delete(verified, k)
 		}
 	}
-	return doc, verified, policy, digest, false, nil
+	return doc, verified, policy, digest, nil
 }
 
 func (l *NetworkLock) poisonedNames(verified map[wire.NodeID]VerifiedPeer) map[string]bool {

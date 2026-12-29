@@ -168,13 +168,6 @@ pub enum LockReject {
 }
 
 impl LockReject {
-    /// True when this rejection comes from a cryptographically verified signed
-    /// policy that revokes this node's membership or has expired, rather than
-    /// an unverified, forged, rolled-back, or malformed map.
-    pub fn revokes_sessions(&self) -> bool {
-        matches!(self, Self::OwnMembershipRevoked | Self::PolicyExpired)
-    }
-
     /// The error object the node reports for this rejection.
     pub fn to_error(&self) -> ErrorObject {
         match self {
