@@ -5154,6 +5154,22 @@ mod tests {
         (node, map_v2, peer_key)
     }
 
+    // The control connection reports its own state changes on the same channel.
+    async fn next_netmap_event(
+        events: &mut tokio::sync::broadcast::Receiver<NodeEvent>,
+    ) -> NodeEvent {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                match events.recv().await.unwrap() {
+                    NodeEvent::Control(_) => {}
+                    event => return event,
+                }
+            }
+        })
+        .await
+        .expect("a network map event")
+    }
+
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn resolve_succeeds_while_on_netmap_awaits_lock_persistence() {
         let dir =
@@ -5204,7 +5220,7 @@ mod tests {
         update_task.await.unwrap();
 
         assert_eq!(node.map_version(), 2);
-        let event = events.recv().await.unwrap();
+        let event = next_netmap_event(&mut events).await;
         assert!(matches!(event, NodeEvent::NetmapApplied { version: 2 }));
         let saved: crate::lock::LockStateFile =
             serde_json::from_slice(&std::fs::read(dir.join(crate::lock::LOCK_STATE_FILE)).unwrap())
@@ -5252,7 +5268,7 @@ mod tests {
                 .state_needs_commit(),
             "lock state_needs_commit must be set after persistence failure"
         );
-        let event = events.recv().await.unwrap();
+        let event = next_netmap_event(&mut events).await;
         assert!(matches!(event, NodeEvent::NetmapRejected(_)));
 
         let _ = node.shutdown().await;
