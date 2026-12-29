@@ -6,6 +6,8 @@ use std::time::Duration;
 pub const MAX_DEVICES: usize = 256;
 /// Claims that wait for a person.
 pub const MAX_PENDING_CLAIMS: usize = 16;
+/// Claims that wait for a person from one source address.
+pub const MAX_PENDING_CLAIMS_PER_ADDRESS: usize = 4;
 /// How long a pending claim lives after the last claim request.
 pub const PENDING_LIFETIME: Duration = Duration::from_secs(600);
 /// Longest time claim mode stays open.

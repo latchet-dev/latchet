@@ -3,7 +3,10 @@
 use std::net::IpAddr;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use crate::limits::{CLAIM_INTERVAL, MAX_CLAIM_MODE, MAX_PENDING_CLAIMS, PENDING_LIFETIME};
+use crate::limits::{
+    CLAIM_INTERVAL, MAX_CLAIM_MODE, MAX_PENDING_CLAIMS, MAX_PENDING_CLAIMS_PER_ADDRESS,
+    PENDING_LIFETIME,
+};
 
 /// One claim that waits for approval.
 #[derive(Debug, Clone)]
@@ -37,9 +40,10 @@ fn unix_now() -> u64 {
 }
 
 impl Claims {
-    /// Opens claim mode, never for longer than the limit.
+    /// Opens claim mode, never for longer than the limit, with an empty list.
     pub fn open(&mut self, now: Instant, duration: Duration) -> Duration {
         let duration = duration.min(MAX_CLAIM_MODE);
+        self.pending.clear();
         self.open_until = Some(now + duration);
         duration
     }
@@ -62,6 +66,7 @@ impl Claims {
 
     pub fn claim(&mut self, now: Instant, spki: &[u8], address: IpAddr) -> Claimed {
         self.expire(now);
+        let address = address.to_canonical();
         if self.remaining(now).is_none() {
             return Claimed::Silent;
         }
@@ -74,7 +79,8 @@ impl Claims {
             entry.address = address;
             return Claimed::Pending;
         }
-        if self.pending.len() >= MAX_PENDING_CLAIMS {
+        let same = self.pending.iter().filter(|e| e.address == address).count();
+        if self.pending.len() >= MAX_PENDING_CLAIMS || same >= MAX_PENDING_CLAIMS_PER_ADDRESS {
             return Claimed::Full;
         }
         let seen_at = unix_now();
@@ -141,8 +147,9 @@ mod tests {
         let mut claims = Claims::default();
         claims.open(start, MAX_CLAIM_MODE);
         for index in 0..MAX_PENDING_CLAIMS {
+            let address = IpAddr::from([192, 0, 2, index as u8]);
             assert_eq!(
-                claims.claim(start, &[index as u8], ADDRESS),
+                claims.claim(start, &[index as u8], address),
                 Claimed::Pending
             );
         }
@@ -153,5 +160,26 @@ mod tests {
             MAX_PENDING_CLAIMS
         );
         assert!(claims.pending(start + PENDING_LIFETIME).is_empty());
+    }
+
+    #[test]
+    fn one_address_takes_part_of_the_list_and_opening_empties_it() {
+        let start = Instant::now();
+        let mut claims = Claims::default();
+        claims.open(start, MAX_CLAIM_MODE);
+        for index in 0..MAX_PENDING_CLAIMS_PER_ADDRESS {
+            assert_eq!(
+                claims.claim(start, &[index as u8], ADDRESS),
+                Claimed::Pending
+            );
+        }
+        // The IPv4-mapped form is the same source.
+        let mapped = "::ffff:127.0.0.1".parse().unwrap();
+        assert_eq!(claims.claim(start, b"one more", mapped), Claimed::Full);
+        let other = IpAddr::from([192, 0, 2, 1]);
+        assert_eq!(claims.claim(start, b"elsewhere", other), Claimed::Pending);
+        claims.open(start, MAX_CLAIM_MODE);
+        assert!(claims.pending(start).is_empty());
+        assert_eq!(claims.claim(start, b"one more", ADDRESS), Claimed::Pending);
     }
 }

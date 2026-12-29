@@ -131,7 +131,7 @@ without a byte.
 
 `claim` (`kind` 3) has no fields. The gateway answers one byte and closes:
 `0x00` approved, `0x01` pending, `0x03` refused because the pending list is
-full. These claim answers are not the stream status bytes. Section 3 defines
+full, as a whole or for this source address. These claim answers are not the stream status bytes. Section 3 defines
 when each is sent. A claim that follows the device's previous one in less than
 5 seconds is closed without an answer, as is one that arrives after claim mode
 closed.
@@ -176,8 +176,8 @@ platform; there, NVS with flash encryption is one form of protected storage.
 
 1. The device boots without an approval and repeatedly opens a session and
    sends `claim`, at most once every 5 seconds.
-2. A person opens claim mode on the gateway host, for at most 10 minutes. Outside
-   claim mode an unknown device key fails the handshake. An unknown key may send
+2. A person opens claim mode on the gateway host, for at most 10 minutes. Opening
+   it empties the pending list. Outside claim mode an unknown device key fails the handshake. An unknown key may send
    only a claim, and its session counts as a handshake in progress until the
    request has arrived.
 3. In claim mode the gateway records the claim as pending: the device's public
@@ -249,7 +249,7 @@ The admission and the removal of every persistent child are entries in the
 | Limit | Value |
 |---|---|
 | devices per gateway | 256 (the delegation's `max_children`, at most 256) |
-| pending claims | 16; a claim beyond them is answered `0x03` and closed |
+| pending claims | 16, 4 per source address; a claim beyond them is answered `0x03` and closed |
 | pending claim lifetime | 10 minutes after the last claim |
 | claim mode | at most 10 minutes per opening |
 | claim requests per device | 1 per 5 seconds |
