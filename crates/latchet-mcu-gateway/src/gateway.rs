@@ -120,8 +120,6 @@ struct Device {
     sessions: Sessions,
     waiters: Mutex<HashMap<u16, VecDeque<oneshot::Sender<Inbound>>>>,
     claimed_at: Mutex<Option<Instant>>,
-    /// Where the device last connected from.
-    address: Mutex<Option<IpAddr>>,
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -138,7 +136,6 @@ impl Device {
             sessions: Sessions::default(),
             waiters: Mutex::default(),
             claimed_at: Mutex::new(None),
-            address: Mutex::new(None),
         })
     }
 
@@ -486,6 +483,16 @@ impl Gateway {
         });
     }
 
+    /// Records where a device connected from. An approval that is not finished
+    /// writes its record itself.
+    fn keep_address(&self, device: &Device, address: IpAddr) {
+        self.update_record(device, |record| {
+            let changed = record.address != Some(address);
+            record.address = Some(address);
+            changed && record.status == Status::Active
+        });
+    }
+
     /// Unpins a device so that no new session of it can start, and ends the
     /// ones it has. Only one caller gets the device.
     fn take(&self, spki: &[u8]) -> Option<Arc<Device>> {
@@ -717,6 +724,7 @@ impl Gateway {
             ports: ports.to_vec(),
             status: Status::Joining,
             key_id: None,
+            address: None,
         };
         let device = Device::new(spki.clone(), record.clone());
         self.store.save(&device.id, &record).map_err(Failure::io)?;
@@ -787,7 +795,7 @@ impl Gateway {
         let assigned = node.as_ref().and_then(Node::name);
         self.run_child(device.clone(), node);
         // The child may have learned its name already, so only that is taken
-        // from here.
+        // from here. Written again: the device may have moved meanwhile.
         self.update_record(&device, |current| {
             current.status = record.status;
             current.key_id = None;
@@ -945,7 +953,7 @@ impl Gateway {
         let registry = self.registry();
         let devices = registry.devices.values();
         devices
-            .filter_map(|device| *lock(&device.address))
+            .filter_map(|device| lock(&device.record).address)
             .collect()
     }
 
@@ -1009,7 +1017,7 @@ impl Gateway {
             close(tls).await;
             return None;
         };
-        *lock(&device.address) = Some(address.ip().to_canonical());
+        self.keep_address(&device, address.ip().to_canonical());
         let Some(session) = device.sessions.enter() else {
             debug!(device = %device.name(), address = %address, code = "session_limit", "a session was refused");
             // Refused sessions close under the handshake slot, which bounds them.
@@ -1223,6 +1231,7 @@ mod tests {
                 ports: Vec::new(),
                 status: Status::Active,
                 key_id: None,
+                address: None,
             };
             let device = Device::new(spki.clone(), record);
             gateway.registry().devices.insert(spki, device);

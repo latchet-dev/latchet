@@ -125,6 +125,7 @@ fn approve_on_disk(dir: &Path, spki: &[u8], name: &str, ports: &[u16]) {
         ports: ports.to_vec(),
         status: Status::Active,
         key_id: None,
+        address: None,
     };
     store.save(&id, &record).unwrap();
     sys::create_private_dir(&store.node_dir(&id)).unwrap();
@@ -533,6 +534,10 @@ async fn an_approved_device_connects_while_many_addresses_stall() {
     // The gateway learns where the device connects from.
     let first = answer(fixture.session(device).await, ACCEPT_81).await;
     assert_eq!(first.unwrap(), [0x02]);
+    // Kept on disk for the next start.
+    let record = fixture.dir.join("devices").join(device_id(&device.spki));
+    let record = std::fs::read_to_string(record.join("device.json")).unwrap();
+    assert!(record.contains(r#""address":"127.0.0.1""#), "{record}");
 
     let addresses = MAX_HANDSHAKES / MAX_HANDSHAKES_PER_ADDRESS + 16;
     let mut silent = tokio::task::JoinSet::new();
@@ -553,10 +558,16 @@ async fn an_approved_device_connects_while_many_addresses_stall() {
         });
     }
     tokio::time::sleep(Duration::from_millis(500)).await;
-    for round in 0..20 {
-        let got = answer(fixture.session(device).await, ACCEPT_81).await;
+    // A slow device: its handshake starts a second after it connects, and
+    // many newer connections arrive meanwhile.
+    for round in 0..5 {
+        let tcp = TcpStream::connect(fixture.address).await.unwrap();
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        let session = TlsConnector::from(Arc::new(fixture.config(device)))
+            .connect(ServerName::try_from("gateway").unwrap(), tcp)
+            .await;
+        let got = answer(session, ACCEPT_81).await;
         assert_eq!(got.ok().as_deref(), Some(&[0x02][..]), "round {round}");
-        tokio::time::sleep(Duration::from_millis(100)).await;
     }
 }
 

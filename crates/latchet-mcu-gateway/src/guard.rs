@@ -6,11 +6,12 @@ use std::net::IpAddr;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
+use ring::rand::{SecureRandom, SystemRandom};
 use tokio::sync::oneshot;
 
 use crate::limits::{MAX_HANDSHAKES, MAX_HANDSHAKES_PER_ADDRESS, SESSIONS_PER_DEVICE};
 
-/// TLS handshakes in progress. When there is no room for a new one, an older one
+/// TLS handshakes in progress. When there is no room for a new one, another one
 /// ends and the new one takes its place.
 #[derive(Debug, Default, Clone)]
 pub(crate) struct Handshakes(Arc<Mutex<Unfinished>>);
@@ -44,7 +45,9 @@ impl Handshakes {
     }
 
     /// `approved` lists the addresses of approved devices. Their handshakes are
-    /// the last to make room when the gateway as a whole is full.
+    /// the last to make room when the gateway as a whole is full. Which of the
+    /// others ends is random, so a slow one has a chance at any rate of new
+    /// connections.
     pub fn enter(
         &self,
         address: IpAddr,
@@ -58,8 +61,13 @@ impl Handshakes {
             held.iter().position(|h| h.address == address)
         } else if held.len() >= MAX_HANDSHAKES {
             let approved = approved();
-            let other = held.iter().position(|h| !approved.contains(&h.address));
-            Some(other.unwrap_or(0))
+            let mut from: Vec<usize> = (0..held.len())
+                .filter(|&index| !approved.contains(&held[index].address))
+                .collect();
+            if from.is_empty() {
+                from = (0..held.len()).collect();
+            }
+            from.get(random_below(from.len())).copied()
         } else {
             None
         };
@@ -80,6 +88,16 @@ impl Handshakes {
             ended,
         }
     }
+}
+
+/// A number below `limit`, which is small enough that the bias does not matter.
+fn random_below(limit: usize) -> usize {
+    let mut bytes = [0; 8];
+    // Without randomness the first candidate goes.
+    if SystemRandom::new().fill(&mut bytes).is_err() {
+        return 0;
+    }
+    (u64::from_le_bytes(bytes) % limit.max(1) as u64) as usize
 }
 
 impl Drop for HandshakeSlot {
@@ -148,20 +166,34 @@ mod tests {
     }
 
     #[test]
-    fn a_full_gateway_ends_the_oldest_handshake_of_an_unapproved_address_first() {
-        let handshakes = Handshakes::default();
+    fn a_full_gateway_ends_a_random_handshake_of_an_unapproved_address() {
         let approved = || HashSet::from([address(1)]);
+        let mut picked = HashSet::new();
+        for _ in 0..50 {
+            let handshakes = Handshakes::default();
+            let mut held: Vec<_> = (0..MAX_HANDSHAKES)
+                .map(|index| handshakes.enter(address(1 + index as u8), approved))
+                .collect();
+            let mut new = handshakes.enter(address(200), approved);
+            let gone: Vec<_> = (0..held.len()).filter(|&i| ended(&mut held[i])).collect();
+            assert_eq!(gone.len(), 1);
+            assert_ne!(gone[0], 0, "the approved address stays");
+            assert!(!ended(&mut new));
+            assert_eq!(handshakes.lock().held.len(), MAX_HANDSHAKES);
+            picked.insert(gone[0]);
+        }
+        assert!(picked.len() > 1, "not always the same one");
+    }
+
+    #[test]
+    fn a_gateway_full_of_approved_addresses_still_makes_room() {
+        let handshakes = Handshakes::default();
+        let approved = || (0..=255).map(address).collect();
         let mut held: Vec<_> = (0..MAX_HANDSHAKES)
-            .map(|index| handshakes.enter(address(1 + index as u8), approved))
+            .map(|index| handshakes.enter(address(index as u8), approved))
             .collect();
-        held.push(handshakes.enter(address(200), approved));
-        assert!(!ended(&mut held[0]), "the approved address stays");
-        assert!(ended(&mut held[1]));
-        assert!(!ended(&mut held[2]));
-        assert_eq!(handshakes.lock().held.len(), MAX_HANDSHAKES);
-        // With nothing but approved addresses the oldest one goes.
-        held.push(handshakes.enter(address(201), || (0..=255).map(address).collect()));
-        assert!(ended(&mut held[0]));
+        let _new = handshakes.enter(address(200), approved);
+        assert_eq!(held.iter_mut().map(ended).filter(|gone| *gone).count(), 1);
         assert_eq!(handshakes.lock().held.len(), MAX_HANDSHAKES);
     }
 

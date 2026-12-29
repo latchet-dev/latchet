@@ -6,6 +6,7 @@
 //! has one child state and never two.
 
 use std::io;
+use std::net::IpAddr;
 use std::path::{Path, PathBuf};
 
 use latchet_core::state::StateLocation;
@@ -41,6 +42,9 @@ pub struct Record {
     /// The child join key minted for this approval, to revoke it if unused.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub key_id: Option<String>,
+    /// Where the device last connected from.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub address: Option<IpAddr>,
 }
 
 /// The directory name of a device.
@@ -193,6 +197,7 @@ mod tests {
             ports: vec![80],
             status,
             key_id: Some(format!("k-{name}")),
+            address: None,
         }
     }
 
