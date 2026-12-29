@@ -201,7 +201,7 @@ pub struct UpArgs {
     )]
     pub local_proxy: Option<std::net::SocketAddr>,
     /// Send this machine's traffic through an exit node, and keep doing so at
-    /// the next start (Linux and macOS, needs TUN mode).
+    /// the next start (Linux, macOS and Windows, needs TUN mode).
     ///
     /// Pass `--exit-node` (or `--exit-node=auto`) to pick an approved exit
     /// router automatically, or `--exit-node=<peer>` to pin a specific exit
@@ -212,7 +212,8 @@ pub struct UpArgs {
     /// the local network, other VPNs and the daemon's own connections keep
     /// their path. Exit routes carry IPv4. On Linux, other IPv6 traffic is
     /// blocked while the exit node is on if the kernel supports IPv6 policy
-    /// routing; on macOS, IPv6 is not covered. In automatic mode, exit routing
+    /// routing; on Windows, public IPv6 is rejected through the TUN adapter
+    /// while IPv6 is active on it; on macOS, IPv6 is not covered. In automatic mode, exit routing
     /// is removed when no approved exit route remains. When a specific exit
     /// router is chosen, exit routing stays in place if that router goes
     /// offline or loses its exit route, blocking public IPv4 traffic (and
@@ -520,7 +521,7 @@ pub enum Command {
     /// stops. Pass --tun, --gateway or --local-proxy when starting it.
     ///
     /// exit-node sends this machine's traffic through the router of an approved
-    /// route to 0.0.0.0/0. It needs TUN mode and works on Linux and macOS.
+    /// route to 0.0.0.0/0. It needs TUN mode and works on Linux, macOS and Windows.
     ///
     /// router, exit-node and relay switch at once; the others start the node
     /// again inside the daemon, which takes a few seconds and keeps its

@@ -5,6 +5,7 @@
 
 pub mod browser;
 pub mod docker;
+#[cfg_attr(windows, allow(unsafe_code))]
 pub mod host_net;
 pub mod local_dns;
 pub mod local_forward;

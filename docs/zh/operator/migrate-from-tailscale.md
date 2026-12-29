@@ -1,4 +1,4 @@
-<!-- source-sha256: e38aba50d9400810f7d7332443566e815afc525146054748cf57991357ae4188 -->
+<!-- source-sha256: 41647af711d117288f11b32315888ba79b8811c48752dd5834edf45712e2ea59 -->
 # 从 Tailscale 迁移
 
 你可以在同一台主机上并行运行 Latchet 和 Tailscale，按服务逐个切换。修改应用连接地址会重新建立连接，所以在每个服务验证通过前请保留 Tailscale。
@@ -16,7 +16,7 @@
 | `tailscale serve <port>` | `sudo latchet expose add <port>` | `tailscale serve` 是带自动证书的 HTTPS 代理；`latchet expose` 只转发原始 TCP 或 UDP 到本机端口。 |
 | `tailscale funnel <port>` | **Public ingress**、`--gateway` 或[自己的 nginx](../reference/recipe-public-tcp-udp.md) | 托管服务的公网入口仅支持 HTTPS，在 **Public ingress** 配置；自建服务端使用 `--gateway` 和策略中的 `endpoints`。 |
 | `--advertise-routes=<cidr>` | `sudo latchet set router on` + 策略 `routes` | 路由节点角色和已批准的策略路由缺一不可。 |
-| 出口节点 | 在出口节点运行 `sudo latchet set router on` + 策略 `0.0.0.0/0` 路由，再在客户端运行 `sudo latchet set exit-node on`（或从 `sudo latchet exit-node list` 选定 `<peer>`） | 仅承载 IPv4，支持 Linux 和 macOS。选定具体 `<peer>` 后，该节点离线时会阻断公网流量（macOS 不覆盖 IPv6）。 |
+| 出口节点 | 在出口节点运行 `sudo latchet set router on` + 策略 `0.0.0.0/0` 路由，再在客户端运行 `sudo latchet set exit-node on`（或从 `sudo latchet exit-node list` 选定 `<peer>`） | 仅承载 IPv4，支持 Linux、macOS 和 Windows。选定具体 `<peer>` 后，该节点离线时会阻断公网流量（macOS 不覆盖 IPv6）。 |
 | `tailscale down` / `logout` | `sudo latchet down` / `sudo latchet logout` | `down` 暂停守护进程但保留本地状态；运行 `sudo latchet up`（或见[回退](#回退)）可重新启动服务。 |
 | MagicDNS | 私有域名（`<node>.<suffix>`、**Names**） | 节点没有共享 IPv4；TUN 会把域名映射到本机专用地址段。见[给私网服务起名字](../reference/recipe-split-domain.md)。 |
 | `tsnet` | [Latchet SDK](../reference/install-sdk.md) | 支持 Rust、Go、Python、Node.js、Kotlin、Swift。 |
@@ -30,7 +30,7 @@
 - **策略里没有用户和分组。** 和 Tailscale 一样，Latchet 策略也是默认拒绝、没有 deny 规则，并且支持策略测试。但选择器只有 `*`、`tag:<name>` 和 `node:<name>`，而且访问同时需要匹配规则和 `latchet expose add` 发布端口。
 - **已发布服务默认转发到 `127.0.0.1`，且看到的来源地址也是 `127.0.0.1`。** `latchet expose add <port>` 未指定 `--target <host:port>` 时会转发到 `127.0.0.1:<port>`，因此仅监听 Tailscale 地址的服务在 `expose add` 后无法访问，需让服务同时监听 `127.0.0.1` 或传入 `--target`。如果 `--target` 指向 Tailscale 地址，停用 Tailscale 后会失效：停用前需先让服务监听 `127.0.0.1`，再运行 `sudo latchet expose del <port>` 和 `sudo latchet expose add <port>`。此外，服务看到的来源地址是 `127.0.0.1`，会影响 `pg_hba.conf`、IP 白名单和访问日志；如果服务支持 PROXY protocol v2，可加上 `--proxy-protocol`（见 [PROXY protocol 示例](../reference/recipe-proxy-protocol.md)）。
 - **只转发 TCP、UDP 和 ping，不支持 site-to-site。** 路由节点后面的机器无法主动向 Latchet 网络内发起连接。
-- **出口节点仅承载 IPv4，仅支持 Linux 和 macOS。**
+- **出口节点仅承载 IPv4，支持 Linux、macOS 和 Windows。**
 - **自建服务端需要自行放行端口。** 普通节点只发起出站连接，但自建 `latchet-server` 需要在防火墙开放 TCP 7300 和 UDP/TCP 7301（见[运维控制服务端](server.md)）。
 
 ## 改写策略

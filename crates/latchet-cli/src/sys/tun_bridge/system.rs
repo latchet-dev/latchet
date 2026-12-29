@@ -191,6 +191,7 @@ impl RouteState {
 
     fn withdraw_ipv6(&mut self, view: &View) {
         self.resets.reset(|address| address.is_ipv6());
+        self.exit.withdraw_ipv6(self.runner.as_ref());
         self.routes.retain(|plan| {
             if plan.is_v6() {
                 if let Err(error) = plan.remove(self.runner.as_ref()) {
@@ -545,6 +546,7 @@ pub async fn start_system(
     let exit = ExitNode::new(
         exit,
         &device_name,
+        address_v6.is_some(),
         runner.as_ref(),
         &networks,
         block,

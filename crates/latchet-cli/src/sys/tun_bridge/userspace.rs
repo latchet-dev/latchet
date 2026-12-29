@@ -211,6 +211,7 @@ pub async fn start(
     let exit = ExitNode::new(
         exit,
         bridge.device_name(),
+        ip6,
         &SystemRunner,
         &networks,
         block,
@@ -304,6 +305,7 @@ impl Attached {
     /// the address and the IPv6 routes go, and the names stop carrying IPv6
     /// addresses.
     fn withdraw_ipv6(&mut self, reason: &str) {
+        self.exit.withdraw_ipv6(&SystemRunner);
         self.bridge.withdraw_ipv6();
         self.names.withdraw_ipv6();
         lock_files(&self.bridge.name_files()).withdraw_ipv6(reason);

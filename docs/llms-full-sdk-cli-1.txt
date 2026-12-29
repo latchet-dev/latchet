@@ -1469,7 +1469,7 @@ started. With no daemon running, `latchet set` saves the setting for the next st
 
 `exit-node` sends the traffic of this machine that no more specific route claims
 through the router of an approved route to `0.0.0.0/0`. It is off until you turn
-it on, needs TUN mode, and works on Linux and macOS. Pass `on` or `auto` for
+it on, needs TUN mode, and works on Linux, macOS and Windows. Pass `on` or `auto` for
 automatic selection (following policy order across approved exit routes), or pass
 a peer name or node ID to pin a specific exit node. When the device is in
 several networks, pass `--network <suffix>` (or network ID) to choose or list
@@ -1519,7 +1519,7 @@ and opens the local proxy instead; `latchet status` says why. Pass `--dns` with 
 DNS answerer to the system, so every program resolves the network's names (`--dns=resolv-conf` where split DNS is unavailable,
 `--dns-listen <address>:<port>` for containers on the host; neither on Windows),
 `--tun-userspace` for the userspace packet stack (always used on Windows), and
-`--exit-node[=<peer>]` (Linux and macOS) to send the traffic no more specific route claims
+`--exit-node[=<peer>]` (Linux, macOS and Windows) to send the traffic no more specific route claims
 through an approved exit route, either automatically or pinned to `<peer>` (see
 [TUN, DNS and declarative node config](operator/node-networking.md) and
 [Recipe: send all of a machine's traffic through an exit node](reference/recipe-full-tunnel-linux.md)).

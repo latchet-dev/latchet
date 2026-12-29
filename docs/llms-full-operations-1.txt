@@ -1518,6 +1518,14 @@ What changed for users, newest release first. [What is stable](stability.md) say
   server of the same version.
 - Packet mode: IPv6 between nodes, a choice of exit node, and several networks on
   one interface.
+- `latchet exit-node list` shows the exit nodes you may use, and
+  `latchet set exit-node <name>` keeps to one of them. While that one is offline,
+  internet traffic is blocked instead of leaving directly.
+- Windows devices can use an exit node too. IPv6 traffic to the internet is
+  blocked while it is on.
+- `latchet nc <node> <port>` connects standard input and output to a port of a
+  node, for example as the `ProxyCommand` of SSH.
+- `latchet up` starts the installed service again after `latchet down`.
 - `latchet update` on an installation made by Homebrew or WinGet shows the command
   of that package manager.
 
