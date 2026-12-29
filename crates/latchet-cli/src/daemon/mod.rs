@@ -1967,17 +1967,34 @@ impl EventBus {
     }
 
     /// Returns the events after `after`, or the most recent ones when it is 0.
-    fn query(&self, after: u64, limit: usize) -> EventsView {
+    ///
+    /// When `network` is set, only events belonging to that network id are
+    /// returned before `limit` is applied, while `last_seq` still tracks the
+    /// daemon bus so `--follow` polling stays synchronized.
+    fn query(&self, after: u64, limit: usize, network: Option<&str>) -> EventsView {
         let buffer = self.buffer.lock().expect("event buffer");
         let limit = limit.clamp(1, EVENT_MAX);
+        let matches_network = |event: &&EventView| match network {
+            Some(id) => event.network.as_deref() == Some(id),
+            None => true,
+        };
         let events: Vec<EventView> = if after == 0 {
-            let skip = buffer.items.len().saturating_sub(limit);
-            buffer.items.iter().skip(skip).cloned().collect()
+            let mut matched: Vec<EventView> = buffer
+                .items
+                .iter()
+                .rev()
+                .filter(matches_network)
+                .take(limit)
+                .cloned()
+                .collect();
+            matched.reverse();
+            matched
         } else {
             buffer
                 .items
                 .iter()
                 .filter(|event| event.seq > after)
+                .filter(matches_network)
                 .take(limit)
                 .cloned()
                 .collect()
@@ -4654,6 +4671,63 @@ mod tests {
         .expect("local_proxy view");
         assert_eq!(local_proxy["enabled"], false);
         drop(shutdown_rx);
+    }
+
+    #[test]
+    fn event_bus_filters_by_network_before_limit_and_preserves_last_seq() {
+        let bus = EventBus::default();
+        let make = |name: &str, net: &str| EventView {
+            seq: 0,
+            ts: 100,
+            kind: String::from("connection"),
+            node: None,
+            name: Some(name.to_owned()),
+            proto: String::from("tcp"),
+            port: Some(5432),
+            result: String::from("allowed"),
+            direction: Some(String::from("outbound")),
+            ingress: None,
+            source: None,
+            message: None,
+            network: Some(net.to_owned()),
+        };
+
+        // Interleave events across two networks; net-1 has the latest seq (6).
+        bus.push(make("a1", "net-1")); // seq 1
+        bus.push(make("b1", "net-2")); // seq 2
+        bus.push(make("a2", "net-1")); // seq 3
+        bus.push(make("b2", "net-2")); // seq 4
+        bus.push(make("b3", "net-2")); // seq 5
+        bus.push(make("a3", "net-1")); // seq 6
+
+        // Requesting count=2 for net-2 must return the last 2 net-2 events in ascending order,
+        // while keeping last_seq anchored to the shared bus (6).
+        let page = bus.query(0, 2, Some("net-2"));
+        assert_eq!(page.last_seq, 6);
+        let names: Vec<&str> = page
+            .events
+            .iter()
+            .filter_map(|e| e.name.as_deref())
+            .collect();
+        assert_eq!(names, vec!["b2", "b3"]);
+
+        // Pushing another net-1 event advances last_seq without returning stale net-2 events.
+        bus.push(make("a4", "net-1")); // seq 7
+        let follow_empty = bus.query(page.last_seq, 10, Some("net-2"));
+        assert!(follow_empty.events.is_empty());
+        assert_eq!(follow_empty.last_seq, 7);
+
+        // Pushing a net-2 event after seq 7 is returned cleanly on the next poll.
+        bus.push(make("b4", "net-2")); // seq 8
+        let follow_next = bus.query(follow_empty.last_seq, 10, Some("net-2"));
+        assert_eq!(follow_next.last_seq, 8);
+        assert_eq!(follow_next.events.len(), 1);
+        assert_eq!(follow_next.events[0].name.as_deref(), Some("b4"));
+
+        // Unfiltered queries for other clients are completely unaffected.
+        let all = bus.query(0, 10, None);
+        assert_eq!(all.events.len(), 8);
+        assert_eq!(all.last_seq, 8);
     }
 
     #[test]

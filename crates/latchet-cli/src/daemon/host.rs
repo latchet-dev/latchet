@@ -1129,6 +1129,7 @@ impl Host {
                     // One network keeps the wording it had for every name.
                     _ if self.entries().len() == 1 => first,
                     Method::Unforward => self.network_of_forward(params).or(first),
+                    Method::PolicyExplain => self.network_of_policy_explain(params).or(first),
                     _ => target
                         .and_then(|target| self.network_of_target(target))
                         .or(first),
@@ -1154,6 +1155,18 @@ impl Host {
             )
             .with_hint("It connects on its own as soon as its server answers. latchet status shows every network.")
         })
+    }
+
+    /// The network named by a qualified `src` or `dst` in `policy_explain`.
+    fn network_of_policy_explain(&self, params: &Value) -> Option<NetworkId> {
+        params["src"]
+            .as_str()
+            .and_then(|src| self.network_of_target(src))
+            .or_else(|| {
+                params["dst"]
+                    .as_str()
+                    .and_then(|dst| self.network_of_target(dst))
+            })
     }
 
     /// The network whose forward uses the local port or socket of a request.
@@ -1207,12 +1220,7 @@ impl Host {
         };
         let whole_device = matches!(
             method,
-            Method::Networks
-                | Method::Join
-                | Method::Events
-                | Method::Settings
-                | Method::LocalProxy
-                | Method::Down
+            Method::Networks | Method::Join | Method::Settings | Method::LocalProxy | Method::Down
         );
         if let (true, Some(_)) = (whole_device, &named) {
             return Err(ErrorObject::new(
@@ -1226,7 +1234,14 @@ impl Host {
             Method::Join => self.join(decode(params)?).await,
             Method::Events => {
                 let params: EventsParams = decode(params)?;
-                let mut events = machine.bus.query(params.after, params.limit as usize);
+                let filter = named
+                    .as_deref()
+                    .map(|text| self.find(text).map(|id| id.to_string()))
+                    .transpose()?;
+                let mut events =
+                    machine
+                        .bus
+                        .query(params.after, params.limit as usize, filter.as_deref());
                 if self.entries().len() == 1 {
                     for event in &mut events.events {
                         event.network = None;
@@ -1287,7 +1302,10 @@ impl Host {
             _ => {
                 let unit = self.choose(method, named.as_deref(), &params)?;
                 let mut answer = unit.execute(method, params).await?;
-                if changes_ports(method) && self.entries().len() > 1 {
+                if (changes_ports(method)
+                    || matches!(method, Method::PolicyExplain | Method::PolicyDraftCheck))
+                    && self.entries().len() > 1
+                {
                     self.name_network(&unit, &mut answer);
                 }
                 Ok(answer)
@@ -2229,5 +2247,42 @@ mod tests {
         assert_eq!(Joined::load(&root).unwrap().networks.len(), 1);
         assert_eq!(cut_short(&root).unwrap(), [root.join("networks/2")]);
         std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn find_place_resolves_network_by_id_or_suffix() {
+        let first_id = NetworkId::from_bytes([1; 16]);
+        let second_id = NetworkId::from_bytes([2; 16]);
+        let places = vec![
+            Place {
+                id: first_id,
+                path: PathBuf::from("/tmp/n1"),
+                root: true,
+            },
+            Place {
+                id: second_id,
+                path: PathBuf::from("/tmp/n2"),
+                root: false,
+            },
+        ];
+        let suffix_of = |place: &Place| {
+            if place.id == first_id {
+                Some(String::from("prod"))
+            } else {
+                Some(String::from("staging"))
+            }
+        };
+        assert_eq!(
+            find_place(&places, "staging", suffix_of).unwrap(),
+            second_id
+        );
+        assert_eq!(
+            find_place(&places, &second_id.to_string(), suffix_of).unwrap(),
+            second_id
+        );
+        assert_eq!(
+            find_place(&places, "unknown", suffix_of).unwrap_err().code,
+            ErrorCode::NotFound
+        );
     }
 }

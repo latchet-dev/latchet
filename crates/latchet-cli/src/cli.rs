@@ -514,6 +514,8 @@ pub enum Command {
     Policy {
         #[command(subcommand)]
         action: PolicyCommand,
+        #[command(flatten)]
+        network: NetworkArg,
     },
     /// Change a setting of this node: router, tun, exit-node, gateway, local-proxy or relay.
     ///
@@ -626,6 +628,8 @@ pub enum Command {
         /// Show status for one request ID.
         #[arg(long, value_name = "ID")]
         id: Option<String>,
+        #[command(flatten)]
+        network: NetworkArg,
     },
     /// Log out of the network, delete the saved identity and stop the daemon.
     ///
@@ -687,6 +691,8 @@ pub enum Command {
     Admin {
         #[command(subcommand)]
         command: AdminCommand,
+        #[command(flatten)]
+        network: NetworkArg,
     },
     /// Show recent local events.
     Events {
@@ -696,6 +702,8 @@ pub enum Command {
         /// How many events to show.
         #[arg(long, value_name = "N")]
         count: Option<u32>,
+        #[command(flatten)]
+        network: NetworkArg,
     },
     /// Check this node and the network it joins.
     Doctor {
@@ -1347,6 +1355,7 @@ fn can_retry_with_sudo(cli: &Cli) -> bool {
         | Command::Events { .. }
         | Command::Admin {
             command: AdminCommand::Stats,
+            ..
         } => true,
         Command::Doctor { report, .. } => {
             report.is_none() || report.as_deref() == Some(Path::new("-"))
@@ -2559,6 +2568,7 @@ async fn run(cli: Cli) -> Result<ExitCode, ErrorObject> {
             udp,
             list,
             id,
+            network,
         } => {
             let mode = parse_request_args(
                 target.as_deref(),
@@ -2577,60 +2587,36 @@ async fn run(cli: Cli) -> Result<ExitCode, ErrorObject> {
                     let view: AccessRequestSubmitView = protocol::call_typed_once(
                         &state_dir,
                         Method::RequestAccess,
-                        json!({
-                            "target": target,
-                            "proto": proto,
-                            "port": port,
-                            "reason": reason,
-                        }),
+                        network_report::for_network(
+                            json!({
+                                "target": target,
+                                "proto": proto,
+                                "port": port,
+                                "reason": reason,
+                            }),
+                            network.network.as_deref(),
+                        ),
                     )
                     .await?;
                     print_access_request_submit(json, &view);
                 }
                 RequestAction::List { id } => {
-                    let networks = network_report::list(&state_dir).await?;
-                    let view = if networks.len() < 2 {
-                        list_access_requests(&state_dir, None).await?
-                    } else {
-                        // A network that is not connected has nothing to add.
-                        let mut all = AccessRequestsView {
-                            requests: Vec::new(),
-                        };
-                        let (mut answered, mut failed) = (false, None);
-                        for network in networks.iter().filter(|network| network.running) {
-                            let id = &network.network.id;
-                            match list_access_requests(&state_dir, Some(id)).await {
-                                Ok(view) => {
-                                    answered = true;
-                                    all.requests.extend(view.requests);
-                                }
-                                // One network does not hide those of the others.
-                                Err(error) => {
-                                    eprintln!("{}: {}", network.network.suffix, error.message);
-                                    failed = Some(error);
-                                }
-                            }
-                        }
-                        if let Some(error) = failed.filter(|_| !answered) {
-                            return Err(error);
-                        }
-                        all
-                    };
+                    let asked: Asked<AccessRequestsView> = network_report::ask(
+                        &state_dir,
+                        Method::ListAccessRequests,
+                        network.network.as_deref(),
+                    )
+                    .await?;
                     if let Some(wanted_id) = id {
-                        let item = view
-                            .requests
-                            .into_iter()
-                            .find(|item| item.id == wanted_id)
-                            .ok_or_else(|| {
-                                ErrorObject::new(
-                                    ErrorCode::NotFound,
-                                    format!("No access request with id {wanted_id} was found for this node."),
-                                )
-                                .with_hint("Run `latchet request --list` to see this node's access requests.")
-                            })?;
-                        print_access_request_item(json, &item);
+                        let (item, found_network) = find_access_request(asked, &wanted_id)?;
+                        print_access_request_item(json, &item, found_network.as_ref());
                     } else {
-                        print_access_requests(json, &view);
+                        network_report::print(
+                            asked,
+                            json,
+                            |view| json!(view),
+                            print_access_requests,
+                        );
                     }
                 }
             }
@@ -2783,23 +2769,19 @@ async fn run(cli: Cli) -> Result<ExitCode, ErrorObject> {
         }
         Command::Admin {
             command: AdminCommand::Stats,
+            network,
         } => {
-            let stats: NodeStats =
-                protocol::call_typed_once(&state_dir, Method::Stats, json!({})).await?;
-            if json {
-                print_json(&stats);
-            } else {
-                println!("UDP datagrams dropped");
-                println!("  Reassembly timed out: {}", stats.udp_reassembly_timeout);
-                println!("  Reassembly limit reached: {}", stats.udp_reassembly_limit);
-                println!("  Invalid fragments: {}", stats.udp_invalid_fragment);
-                println!("  Send failed: {}", stats.udp_send_dropped);
-                println!("  Delivery failed: {}", stats.udp_receive_dropped);
-            }
+            let stats: Asked<NodeStats> =
+                network_report::ask(&state_dir, Method::Stats, network.network.as_deref()).await?;
+            network_report::print(stats, json, |stats| json!(stats), print_stats);
             Ok(ExitCode::SUCCESS)
         }
-        Command::Events { follow, count } => {
-            events(&state_dir, follow, count, json).await?;
+        Command::Events {
+            follow,
+            count,
+            network,
+        } => {
+            events(&state_dir, follow, count, network.network.as_deref(), json).await?;
             Ok(ExitCode::SUCCESS)
         }
         Command::Doctor { connect, report } => {
@@ -2818,12 +2800,15 @@ async fn run(cli: Cli) -> Result<ExitCode, ErrorObject> {
                 ExitCode::FAILURE
             })
         }
-        Command::Policy { action } => match action {
+        Command::Policy { action, network } => match action {
             PolicyCommand::Explain { src, dst, port } => {
                 let view: crate::policy::ExplainView = protocol::call_typed_once(
                     &state_dir,
                     Method::PolicyExplain,
-                    json!({ "src": src, "dst": dst, "port": port }),
+                    network_report::for_network(
+                        json!({ "src": src, "dst": dst, "port": port }),
+                        network.network.as_deref(),
+                    ),
                 )
                 .await?;
                 print_policy_explain(json, &view);
@@ -2835,6 +2820,15 @@ async fn run(cli: Cli) -> Result<ExitCode, ErrorObject> {
                 nodes,
             } => {
                 let view: crate::policy::DraftCheckView = if offline {
+                    if network.network.is_some() {
+                        return Err(ErrorObject::new(
+                            ErrorCode::InvalidArgument,
+                            "Cannot combine --network with --offline.",
+                        )
+                        .with_hint(
+                            "Omit --network for offline validation, or omit --offline to check against a running network.",
+                        ));
+                    }
                     let bytes = read_policy_draft_bytes(file.as_deref())?;
                     let fixture_nodes = match nodes.as_deref() {
                         Some(path) => Some(read_offline_nodes_input(path)?),
@@ -2846,7 +2840,10 @@ async fn run(cli: Cli) -> Result<ExitCode, ErrorObject> {
                     protocol::call_typed_once(
                         &state_dir,
                         Method::PolicyDraftCheck,
-                        json!({ "policy": policy }),
+                        network_report::for_network(
+                            json!({ "policy": policy }),
+                            network.network.as_deref(),
+                        ),
                     )
                     .await?
                 };
@@ -3677,28 +3674,6 @@ async fn refuse_unnamed_logout(state_dir: &Path) -> Result<(), ErrorObject> {
     .with_hint("Run latchet logout --all to leave every one."))
 }
 
-/// The control server takes one listing a second from a node, so a command
-/// run right after another waits that long and asks once more.
-async fn list_access_requests(
-    state_dir: &Path,
-    network: Option<&str>,
-) -> Result<AccessRequestsView, ErrorObject> {
-    let ask = || {
-        protocol::call_typed_once::<AccessRequestsView>(
-            state_dir,
-            Method::ListAccessRequests,
-            network_report::for_network(json!({}), network),
-        )
-    };
-    match ask().await {
-        Err(error) if error.code == ErrorCode::RateLimited => {
-            tokio::time::sleep(Duration::from_millis(1100)).await;
-            ask().await
-        }
-        answer => answer,
-    }
-}
-
 // --- nc ---------------------------------------------------------------------
 
 async fn nc(state_dir: &Path, host: String, port: u16) -> Result<(), ErrorObject> {
@@ -3905,38 +3880,74 @@ async fn events(
     state_dir: &Path,
     follow: bool,
     count: Option<u32>,
+    network: Option<&str>,
     json: bool,
 ) -> Result<(), ErrorObject> {
     let count = count.unwrap_or(EVENTS_DEFAULT).clamp(1, EVENTS_MAX);
+    let mut labels = std::collections::HashMap::new();
     if !follow {
-        let view: EventsView =
-            protocol::call_typed_once(state_dir, Method::Events, json!({ "limit": count })).await?;
-        print_events(json, &view);
+        let view: EventsView = protocol::call_typed_once(
+            state_dir,
+            Method::Events,
+            network_report::for_network(json!({ "limit": count }), network),
+        )
+        .await?;
+        if !json {
+            refresh_network_labels(state_dir, &view.events, &mut labels).await;
+        }
+        print_events(json, &view, &labels);
         return Ok(());
     }
     let mut last = 0u64;
     let mut first = true;
     loop {
+        let params = if first {
+            json!({ "limit": count })
+        } else {
+            json!({ "after": last, "limit": EVENTS_MAX })
+        };
         let view: EventsView = protocol::call_typed_once(
             state_dir,
             Method::Events,
-            if first {
-                json!({ "limit": count })
-            } else {
-                json!({ "after": last, "limit": EVENTS_MAX })
-            },
+            network_report::for_network(params, network),
         )
         .await?;
         last = view.last_seq;
         // A follow that finds nothing new must not repeat an empty notice; in
         // JSON mode it prints nothing at all until an event arrives.
         if !view.events.is_empty() || (first && !json) {
-            print_events(json, &view);
+            if !json {
+                refresh_network_labels(state_dir, &view.events, &mut labels).await;
+            }
+            print_events(json, &view, &labels);
         }
         first = false;
         tokio::select! {
             _ = sys::signal::shutdown() => return Ok(()),
             _ = tokio::time::sleep(FOLLOW_INTERVAL) => {}
+        }
+    }
+}
+
+/// Populates network id -> suffix labels when multi-network events contain an
+/// id not yet seen.
+async fn refresh_network_labels(
+    state_dir: &Path,
+    events: &[EventView],
+    labels: &mut std::collections::HashMap<String, String>,
+) {
+    let missing = events.iter().any(|event| {
+        event
+            .network
+            .as_deref()
+            .is_some_and(|id| !labels.contains_key(id))
+    });
+    if !missing {
+        return;
+    }
+    if let Ok(networks) = network_report::list(state_dir).await {
+        for entry in networks {
+            labels.insert(entry.network.id, entry.network.suffix);
         }
     }
 }
@@ -6884,6 +6895,9 @@ fn format_policy_explain(view: &crate::policy::ExplainView) -> String {
     use std::fmt::Write as _;
 
     let mut out = String::new();
+    if let Some(network) = &view.network {
+        let _ = writeln!(out, "network: {}", network.suffix);
+    }
     let verdict = match view.allowed {
         Some(true) => "allowed",
         Some(false) => "denied",
@@ -6928,6 +6942,9 @@ fn format_policy_draft_check(view: &crate::policy::DraftCheckView) -> String {
     use std::fmt::Write as _;
 
     let mut out = String::new();
+    if let Some(network) = &view.network {
+        let _ = writeln!(out, "network: {}", network.suffix);
+    }
     let _ = writeln!(out, "valid: {}", if view.valid { "yes" } else { "no" });
     let widening = match view.widening {
         Some(true) => "yes",
@@ -7170,36 +7187,112 @@ fn print_access_request_submit(json: bool, view: &AccessRequestSubmitView) {
     }
 }
 
-fn print_access_request_item(json: bool, item: &AccessRequestItemView) {
-    if json {
-        print_json(item);
-        return;
-    }
-    print!(
-        "{}  {:<8} {}:{} ({})  {}",
-        item.id, item.status, item.target, item.port, item.proto, item.reason
-    );
-    if let Some(note) = &item.note {
-        print!("  [note: {note}]");
-    }
-    println!();
+fn print_stats(stats: &NodeStats) {
+    println!("UDP datagrams dropped");
+    println!("  Reassembly timed out: {}", stats.udp_reassembly_timeout);
+    println!("  Reassembly limit reached: {}", stats.udp_reassembly_limit);
+    println!("  Invalid fragments: {}", stats.udp_invalid_fragment);
+    println!("  Send failed: {}", stats.udp_send_dropped);
+    println!("  Delivery failed: {}", stats.udp_receive_dropped);
 }
 
-fn print_access_requests(json: bool, view: &AccessRequestsView) {
+fn find_access_request(
+    asked: Asked<AccessRequestsView>,
+    wanted_id: &str,
+) -> Result<
+    (
+        AccessRequestItemView,
+        Option<crate::daemon::view::NetworkView>,
+    ),
+    ErrorObject,
+> {
+    let not_found = || {
+        ErrorObject::new(
+            ErrorCode::NotFound,
+            format!("No access request with id {wanted_id} was found for this node."),
+        )
+        .with_hint("Run `latchet request --list` to see this node's access requests.")
+    };
+    match asked {
+        Asked::One(view) => view
+            .requests
+            .into_iter()
+            .find(|item| item.id == wanted_id)
+            .map(|item| (item, None))
+            .ok_or_else(not_found),
+        Asked::Several(answers) => {
+            let (mut answered, mut failed) = (false, None);
+            for one in answers {
+                match one.answer {
+                    Ok(view) => {
+                        answered = true;
+                        if let Some(item) =
+                            view.requests.into_iter().find(|item| item.id == wanted_id)
+                        {
+                            return Ok((item, Some(one.network)));
+                        }
+                    }
+                    Err(error) => {
+                        eprintln!("{}: {}", one.network.suffix, error.message);
+                        failed = Some(error);
+                    }
+                }
+            }
+            if let Some(error) = failed.filter(|_| !answered) {
+                return Err(error);
+            }
+            Err(not_found())
+        }
+    }
+}
+
+fn format_access_request_item(
+    item: &AccessRequestItemView,
+    network: Option<&crate::daemon::view::NetworkView>,
+) -> String {
+    let mut line = String::new();
+    if let Some(network) = network {
+        line.push_str(&format!("network {}\n", network.suffix));
+    }
+    line.push_str(&format!(
+        "{}  {:<8} {}:{} ({})  {}",
+        item.id, item.status, item.target, item.port, item.proto, item.reason
+    ));
+    if let Some(note) = &item.note {
+        line.push_str(&format!("  [note: {note}]"));
+    }
+    line
+}
+
+fn print_access_request_item(
+    json: bool,
+    item: &AccessRequestItemView,
+    network: Option<&crate::daemon::view::NetworkView>,
+) {
     if json {
-        print_json(view);
+        if let Some(network) = network {
+            let mut value = json!(item);
+            value["network"] = json!(network);
+            print_json(&value);
+        } else {
+            print_json(item);
+        }
         return;
     }
+    println!("{}", format_access_request_item(item, network));
+}
+
+fn print_access_requests(view: &AccessRequestsView) {
     if view.requests.is_empty() {
         println!("no access requests");
         return;
     }
     for item in &view.requests {
-        print_access_request_item(false, item);
+        print_access_request_item(false, item, None);
     }
 }
 
-fn print_events(json: bool, view: &EventsView) {
+fn print_events(json: bool, view: &EventsView, labels: &std::collections::HashMap<String, String>) {
     if json {
         print_json(view);
         return;
@@ -7215,46 +7308,79 @@ fn print_events(json: bool, view: &EventsView) {
         .unwrap_or(0);
     for event in events {
         let age = now.saturating_sub(event.ts);
-        let port = event
-            .port
-            .map_or_else(|| "?".to_owned(), |port| port.to_string());
-        let node = event
-            .node
-            .as_deref()
-            .map_or_else(|| "unknown".to_owned(), short_key);
-        match event.kind.as_str() {
-            "tun" | "network" => println!(
-                "{:<6} {}",
-                age_text(age),
-                event.message.as_deref().unwrap_or(&event.result)
-            ),
-            "ingress" => println!(
-                "{:<6} {:<13} {}:{}  from {} via ingress {}",
-                age_text(age),
-                event.result,
-                event.proto,
-                port,
-                event.source.as_deref().unwrap_or("unknown source"),
-                event.ingress.as_deref().unwrap_or("unknown")
-            ),
-            "udp_drop" => println!(
-                "{:<6} {}:{}  dropped ({}, peer {})",
-                age_text(age),
-                event.proto,
-                port,
-                event.result,
-                event.name.as_deref().unwrap_or(&node)
-            ),
-            "access_request" => println!(
-                "{:<6} access request {:<8} {}:{} on {}  {}",
-                age_text(age),
-                event.result,
-                event.proto,
-                port,
-                event.name.as_deref().unwrap_or("unknown"),
-                event.message.as_deref().unwrap_or("")
-            ),
-            _ => println!("{}", connection_line(event, age, &port, &node)),
+        println!("{}", event_line(event, age, labels));
+    }
+}
+
+fn event_network_label<'a>(
+    event: &'a EventView,
+    labels: &'a std::collections::HashMap<String, String>,
+) -> Option<&'a str> {
+    event
+        .network
+        .as_deref()
+        .map(|id| labels.get(id).map(String::as_str).unwrap_or(id))
+}
+
+fn event_line(
+    event: &EventView,
+    age: u64,
+    labels: &std::collections::HashMap<String, String>,
+) -> String {
+    let port = event
+        .port
+        .map_or_else(|| "?".to_owned(), |port| port.to_string());
+    let node = event
+        .node
+        .as_deref()
+        .map_or_else(|| "unknown".to_owned(), short_key);
+    let network = event_network_label(event, labels);
+    let prefix = match network {
+        Some(label) => format!("[{label}] "),
+        None => String::new(),
+    };
+    match event.kind.as_str() {
+        "tun" | "network" => format!(
+            "{prefix}{:<6} {}",
+            age_text(age),
+            event.message.as_deref().unwrap_or(&event.result)
+        ),
+        "ingress" => format!(
+            "{prefix}{:<6} {:<13} {}:{}  from {} via ingress {}",
+            age_text(age),
+            event.result,
+            event.proto,
+            port,
+            event.source.as_deref().unwrap_or("unknown source"),
+            event.ingress.as_deref().unwrap_or("unknown")
+        ),
+        "udp_drop" => format!(
+            "{prefix}{:<6} {}:{}  dropped ({}, peer {})",
+            age_text(age),
+            event.proto,
+            port,
+            event.result,
+            event.name.as_deref().unwrap_or(&node)
+        ),
+        "access_request" => format!(
+            "{prefix}{:<6} access request {:<8} {}:{} on {}  {}",
+            age_text(age),
+            event.result,
+            event.proto,
+            port,
+            event.name.as_deref().unwrap_or("unknown"),
+            event.message.as_deref().unwrap_or("")
+        ),
+        _ => {
+            if let Some(id) = event.network.as_deref() {
+                if let Some(suffix) = labels.get(id) {
+                    return format!(
+                        "[{suffix}] {}",
+                        connection_line_unlabeled(event, age, &port, &node)
+                    );
+                }
+            }
+            connection_line(event, age, &port, &node)
         }
     }
 }
@@ -7262,6 +7388,14 @@ fn print_events(json: bool, view: &EventsView) {
 /// One connection event: `to` the peer this node dialled, `from` the peer that
 /// dialled this node.
 fn connection_line(event: &EventView, age: u64, port: &str, node: &str) -> String {
+    let body = connection_line_unlabeled(event, age, port, node);
+    match event.network.as_deref() {
+        Some(label) => format!("[{label}] {body}"),
+        None => body,
+    }
+}
+
+fn connection_line_unlabeled(event: &EventView, age: u64, port: &str, node: &str) -> String {
     let word = if event.direction.as_deref() == Some("outbound") {
         "to"
     } else {
@@ -8643,6 +8777,7 @@ mod tests {
         match explain.command {
             Command::Policy {
                 action: PolicyCommand::Explain { src, dst, port },
+                ..
             } => {
                 assert_eq!(src, "api");
                 assert_eq!(dst, "db");
@@ -8668,6 +8803,7 @@ mod tests {
                         offline,
                         nodes,
                     },
+                ..
             } => {
                 assert_eq!(file.as_deref(), Some(Path::new("latchet-policy.json")));
                 assert!(!offline);
@@ -8686,6 +8822,7 @@ mod tests {
                         offline,
                         nodes,
                     },
+                ..
             } => {
                 assert_eq!(file.as_deref(), Some(Path::new("-")));
                 assert!(!offline);
@@ -8704,6 +8841,7 @@ mod tests {
                         offline,
                         nodes,
                     },
+                ..
             } => {
                 assert!(file.is_none());
                 assert!(!offline);
@@ -8732,6 +8870,7 @@ mod tests {
                         offline,
                         nodes,
                     },
+                ..
             } => {
                 assert_eq!(file.as_deref(), Some(Path::new("latchet-policy.json")));
                 assert!(offline);
@@ -8800,6 +8939,7 @@ mod tests {
             route: None,
             via: None,
             map_version: 7,
+            network: None,
         };
         let rendered = format_policy_explain(&explain);
         assert!(rendered.contains("verdict: allowed (out)"), "{rendered}");
@@ -8854,6 +8994,7 @@ mod tests {
             )],
             endpoints: Vec::new(),
             notes: vec![String::from("advisory local netmap scope")],
+            network: None,
         };
         let rendered = format_policy_draft_check(&draft);
         assert!(rendered.contains("valid: no"), "{rendered}");
@@ -8897,6 +9038,7 @@ mod tests {
             routes: Vec::new(),
             endpoints: Vec::new(),
             notes: Vec::new(),
+            network: None,
         };
         let rendered_unknown = format_policy_draft_check(&unknown_widening);
         assert!(
@@ -8905,6 +9047,279 @@ mod tests {
         );
         let encoded_unknown = serde_json::to_value(&unknown_widening).expect("encode unknown");
         assert_eq!(encoded_unknown["widening"], json!(null));
+    }
+
+    #[test]
+    fn diagnostic_commands_accept_network_arg() {
+        let explain = Cli::try_parse_from([
+            "latchet",
+            "policy",
+            "explain",
+            "self",
+            "db",
+            "tcp:5432",
+            "--network",
+            "staging",
+        ])
+        .expect("policy explain --network");
+        match explain.command {
+            Command::Policy {
+                action: PolicyCommand::Explain { src, dst, port },
+                network,
+            } => {
+                assert_eq!(src, "self");
+                assert_eq!(dst, "db");
+                assert_eq!(port, "tcp:5432");
+                assert_eq!(network.network.as_deref(), Some("staging"));
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+
+        let draft = Cli::try_parse_from([
+            "latchet",
+            "policy",
+            "--network",
+            "staging",
+            "draft-check",
+            "draft.json",
+        ])
+        .expect("policy --network draft-check");
+        match draft.command {
+            Command::Policy {
+                action: PolicyCommand::DraftCheck { file, .. },
+                network,
+            } => {
+                assert_eq!(file.as_deref(), Some(Path::new("draft.json")));
+                assert_eq!(network.network.as_deref(), Some("staging"));
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+
+        let stats = Cli::try_parse_from(["latchet", "admin", "stats", "--network", "staging"])
+            .expect("admin stats --network");
+        match stats.command {
+            Command::Admin {
+                command: AdminCommand::Stats,
+                network,
+            } => assert_eq!(network.network.as_deref(), Some("staging")),
+            other => panic!("unexpected command: {other:?}"),
+        }
+
+        let events = Cli::try_parse_from([
+            "latchet",
+            "events",
+            "--network",
+            "staging",
+            "--count",
+            "20",
+            "--follow",
+        ])
+        .expect("events --network");
+        match events.command {
+            Command::Events {
+                follow,
+                count,
+                network,
+            } => {
+                assert!(follow);
+                assert_eq!(count, Some(20));
+                assert_eq!(network.network.as_deref(), Some("staging"));
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+
+        let submit = Cli::try_parse_from([
+            "latchet",
+            "request",
+            "db:5432",
+            "--network",
+            "staging",
+            "--reason",
+            "migration",
+        ])
+        .expect("request submit --network");
+        match submit.command {
+            Command::Request {
+                target,
+                reason,
+                network,
+                ..
+            } => {
+                assert_eq!(target.as_deref(), Some("db:5432"));
+                assert_eq!(reason.as_deref(), Some("migration"));
+                assert_eq!(network.network.as_deref(), Some("staging"));
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+
+        let list = Cli::try_parse_from(["latchet", "request", "--list", "--network", "staging"])
+            .expect("request --list --network");
+        match list.command {
+            Command::Request { list, network, .. } => {
+                assert!(list);
+                assert_eq!(network.network.as_deref(), Some("staging"));
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn policy_views_render_network_label_only_when_present() {
+        let mut explain = crate::policy::ExplainView {
+            src: String::from("self"),
+            dst: String::from("db"),
+            port: String::from("tcp:5432"),
+            allowed: Some(true),
+            direction: Some(String::from("out")),
+            published: Some(true),
+            reason: String::from("allowed"),
+            route: None,
+            via: None,
+            map_version: 3,
+            network: None,
+        };
+        let single_text = format_policy_explain(&explain);
+        assert!(!single_text.contains("network:"), "{single_text}");
+        let single_json = serde_json::to_value(&explain).expect("single explain json");
+        assert!(single_json.get("network").is_none());
+
+        explain.network = Some(crate::daemon::view::NetworkView {
+            id: String::from("net-2"),
+            suffix: String::from("staging"),
+        });
+        let multi_text = format_policy_explain(&explain);
+        assert!(multi_text.starts_with("network: staging\n"), "{multi_text}");
+        let multi_json = serde_json::to_value(&explain).expect("multi explain json");
+        assert_eq!(multi_json["network"]["suffix"], json!("staging"));
+
+        let mut draft = crate::policy::DraftCheckView {
+            valid: true,
+            errors: Vec::new(),
+            tests: Vec::new(),
+            diff: crate::policy::DraftDiffView {
+                scope: String::from("this node's network map"),
+                added: Vec::new(),
+                removed: Vec::new(),
+                truncated: false,
+            },
+            widening: Some(false),
+            routes: Vec::new(),
+            endpoints: Vec::new(),
+            notes: Vec::new(),
+            network: None,
+        };
+        assert!(!format_policy_draft_check(&draft).contains("network:"));
+        assert!(serde_json::to_value(&draft)
+            .expect("single draft json")
+            .get("network")
+            .is_none());
+
+        draft.network = Some(crate::daemon::view::NetworkView {
+            id: String::from("net-2"),
+            suffix: String::from("staging"),
+        });
+        let draft_text = format_policy_draft_check(&draft);
+        assert!(draft_text.starts_with("network: staging\n"), "{draft_text}");
+        assert_eq!(
+            serde_json::to_value(&draft).expect("multi draft json")["network"]["suffix"],
+            json!("staging")
+        );
+    }
+
+    #[test]
+    fn event_lines_prefix_network_suffix_in_multi_network_mode() {
+        let mut labels = std::collections::HashMap::new();
+        labels.insert(String::from("net-2"), String::from("staging"));
+
+        let mut conn: EventView = serde_json::from_value(json!({
+            "seq": 1, "ts": 0, "kind": "connection", "name": "db",
+            "node": "abcdef1234567890", "proto": "tcp", "port": 5432,
+            "result": "allowed", "direction": "outbound",
+        }))
+        .expect("conn event");
+        let single_line = event_line(&conn, 0, &labels);
+        assert!(!single_line.starts_with('['), "{single_line}");
+
+        conn.network = Some(String::from("net-2"));
+        let multi_line = event_line(&conn, 0, &labels);
+        assert!(multi_line.starts_with("[staging] "), "{multi_line}");
+        assert!(multi_line.contains("tcp:5432  to db"), "{multi_line}");
+
+        let direct_conn = connection_line(&conn, 0, "5432", "abcdef1234");
+        assert!(direct_conn.starts_with("[net-2] "), "{direct_conn}");
+
+        let udp_drop: EventView = serde_json::from_value(json!({
+            "seq": 2, "ts": 0, "kind": "udp_drop", "name": "db",
+            "proto": "udp", "port": 53, "result": "timeout", "network": "net-2",
+        }))
+        .expect("udp_drop event");
+        let udp_line = event_line(&udp_drop, 0, &labels);
+        assert!(udp_line.starts_with("[staging] "), "{udp_line}");
+        assert!(udp_line.contains("udp:53  dropped"), "{udp_line}");
+
+        let access_req: EventView = serde_json::from_value(json!({
+            "seq": 3, "ts": 0, "kind": "access_request", "name": "db",
+            "proto": "tcp", "port": 5432, "result": "denied",
+            "message": "not now", "network": "net-2",
+        }))
+        .expect("access_request event");
+        let req_line = event_line(&access_req, 0, &labels);
+        assert!(req_line.starts_with("[staging] "), "{req_line}");
+        assert!(req_line.contains("access request denied"), "{req_line}");
+    }
+
+    #[test]
+    fn find_access_request_labels_network_on_multi_network_lookup() {
+        let item = AccessRequestItemView {
+            id: String::from("ar_2"),
+            target: String::from("db"),
+            proto: String::from("tcp"),
+            port: 5432,
+            reason: String::from("migration"),
+            status: String::from("pending"),
+            note: None,
+            created_at: 100,
+            expires_at: 200,
+            decided_at: None,
+        };
+
+        let (found_one, net_one) = find_access_request(
+            Asked::One(AccessRequestsView {
+                requests: vec![item.clone()],
+            }),
+            "ar_2",
+        )
+        .expect("single-network lookup");
+        assert_eq!(found_one.id, "ar_2");
+        assert!(net_one.is_none());
+        let single_text = format_access_request_item(&found_one, net_one.as_ref());
+        assert!(!single_text.contains("network "), "{single_text}");
+
+        let beta = crate::daemon::view::NetworkView {
+            id: String::from("net-2"),
+            suffix: String::from("beta-owl"),
+        };
+        let asked = Asked::Several(vec![
+            network_report::Answer {
+                network: crate::daemon::view::NetworkView {
+                    id: String::from("net-1"),
+                    suffix: String::from("alpha-fox"),
+                },
+                answer: Err(ErrorObject::from_code(ErrorCode::ControlUnavailable)),
+            },
+            network_report::Answer {
+                network: beta.clone(),
+                answer: Ok(AccessRequestsView {
+                    requests: vec![item],
+                }),
+            },
+        ]);
+        let (found_multi, net_multi) =
+            find_access_request(asked, "ar_2").expect("multi-network lookup");
+        assert_eq!(found_multi.id, "ar_2");
+        assert_eq!(net_multi, Some(beta));
+        let multi_text = format_access_request_item(&found_multi, net_multi.as_ref());
+        assert!(multi_text.starts_with("network beta-owl\n"), "{multi_text}");
     }
 
     fn render_cli_help(argv: &[&str]) -> String {
