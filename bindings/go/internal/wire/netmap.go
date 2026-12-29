@@ -4,6 +4,7 @@ import (
 	"crypto/ed25519"
 	"encoding/hex"
 	"net/netip"
+	"slices"
 )
 
 // EndpointKind says how an address of a peer was found.
@@ -49,8 +50,7 @@ type Peer struct {
 	AllowOut  AllowList
 	Router    bool
 	Paused    bool
-	grant     string
-	member    string
+	Lock      *PeerLock
 }
 
 // Relay is one relay of the network.
@@ -122,20 +122,56 @@ type Netmap struct {
 	SelfIP6   netip.Addr
 	SelfTags  []string
 	Expires   *uint64
-	RoutesOut []RouteOut
-	routesIn  []RouteIn
-	Peers     []Peer
-	Relays    []Relay
-	Ticket    Ticket
-	Ingress   []Ingress
+	RoutesOut  []RouteOut
+	RoutesIn   []RouteIn
+	Peers      []Peer
+	Relays     []Relay
+	Ticket     Ticket
+	Ingress    []Ingress
 	// ServerTime is the server's clock when it built the map.
 	ServerTime uint64
 	KeyNext    *ServerKeyNext
 	Names      []NameEntry
-	lockPolicy *string
+	LockPolicy *string
 	offers     []multihopOffer
 	hasOffers  bool
 	byKey      map[NodeID]int
+}
+
+// Clone returns a copy of m whose mutable slices can be rewritten independently
+// (for example, when applying local network lock verification without mutating
+// the wire base retained for deltas).
+func (m *Netmap) Clone() *Netmap {
+	if m == nil {
+		return nil
+	}
+	cp := *m
+	cp.SelfTags = slices.Clone(m.SelfTags)
+	cp.RoutesOut = slices.Clone(m.RoutesOut)
+	cp.RoutesIn = slices.Clone(m.RoutesIn)
+	cp.Ingress = slices.Clone(m.Ingress)
+	cp.Names = slices.Clone(m.Names)
+	cp.Peers = make([]Peer, len(m.Peers))
+	for i := range m.Peers {
+		cp.Peers[i] = m.Peers[i]
+		cp.Peers[i].Tags = slices.Clone(m.Peers[i].Tags)
+		cp.Peers[i].AllowIn = slices.Clone(m.Peers[i].AllowIn)
+		cp.Peers[i].AllowOut = slices.Clone(m.Peers[i].AllowOut)
+		if m.Peers[i].Lock != nil {
+			l := *m.Peers[i].Lock
+			cp.Peers[i].Lock = &l
+		}
+	}
+	cp.byKey = make(map[NodeID]int, len(cp.Peers))
+	for i := range cp.Peers {
+		cp.byKey[cp.Peers[i].Key] = i
+	}
+	return &cp
+}
+
+// Validate re-checks map invariants and rebuilds the peer lookup index.
+func (m *Netmap) Validate() error {
+	return m.check()
 }
 
 // Peer returns the entry for a key, or nil when the map does not name it.
@@ -282,11 +318,11 @@ func (f *fields) peers(name string, limit int) []Peer {
 		}
 		if !entry.null("lock") {
 			lock := entry.open(entry.object["lock"], "grant", "member")
-			peer.grant, peer.member = lock.str("grant"), lock.str("member")
-			grant, grantErr := DecodeBase64(peer.grant, MaxLockGrant)
-			member, memberErr := DecodeBase64(peer.member, MaxLockMember)
-			if grantErr != nil || memberErr != nil || checkLockGrant(grant) != nil || checkLockMember(member) != nil {
+			pl := PeerLock{Grant: lock.str("grant"), Member: lock.str("member")}
+			if _, _, _, _, err := pl.Decode(); err != nil {
 				lock.fail()
+			} else {
+				peer.Lock = &pl
 			}
 			entry.close(lock)
 		}
@@ -441,7 +477,7 @@ func decodeNetmap(value any) (*Netmap, error) {
 	m.SelfTags = self.tags("tags")
 	m.Expires = self.optionalUint("expires_at")
 	m.RoutesOut = self.routesOut("routes_out")
-	m.routesIn = self.routesIn("routes_in")
+	m.RoutesIn = self.routesIn("routes_in")
 	if !ValidLabel(m.SelfName) {
 		self.fail()
 	}
@@ -465,7 +501,7 @@ func decodeNetmap(value any) (*Netmap, error) {
 	}
 	if !f.null("lock_policy") {
 		policy := f.str("lock_policy")
-		m.lockPolicy = &policy
+		m.LockPolicy = &policy
 		if _, err := DecodeBase64(policy, MaxLockPolicyObject); err != nil {
 			f.fail()
 		}
