@@ -4,13 +4,6 @@ pluginManagement {
         mavenCentral()
         gradlePluginPortal()
     }
-    // Pin plugin versions here so Gradle resolves a plugin only when an
-    // included subproject applies it.
-    plugins {
-        kotlin("jvm") version "2.0.21"
-        kotlin("android") version "2.0.21"
-        id("com.android.library") version "8.7.3"
-    }
 }
 
 dependencyResolutionManagement {

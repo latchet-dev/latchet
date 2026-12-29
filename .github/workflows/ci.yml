@@ -168,6 +168,7 @@ jobs:
           java-version: "17"
           cache: gradle
           cache-dependency-path: |
+            bindings/kotlin/build.gradle.kts
             bindings/kotlin/settings.gradle.kts
             bindings/kotlin/jvm/build.gradle.kts
             bindings/kotlin/gradle.properties
