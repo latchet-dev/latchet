@@ -120,6 +120,8 @@ val name = node.name()              // assigned node name (may carry a -2 suffix
 val status = node.status()          // state, node id, name, ip6, peers with path and rtt
 node.peers()
 val routes = node.routes()          // List<RouteInfo> { name, via, targets, ports, standby }
+status.peers.map { it.services }    // PeerStatus.services: the ports each peer published
+node.ping("db")                     // session round trip, needs no published port
 node.whois("127.0.0.1:51234")       // the member behind a connection an exposed service saw
 Latchet.version
 Latchet.commit

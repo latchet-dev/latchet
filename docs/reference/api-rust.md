@@ -96,6 +96,7 @@ node.name();                  // Option<String>
 node.network();               // Option<NetworkInfo>
 node.peers();                 // Vec<PeerInfo> { key, name, tags, ip6, shared }
 node.status();                // Status { state, node_id, name, ip6, network, map_version, peers }
+                              // PeerStatus::services: the ports a peer published
 node.whois(source_addr)?;     // peer behind a local address of an exposed stream
 latchet::version();           // product version string
 latchet::commit();            // short build commit
