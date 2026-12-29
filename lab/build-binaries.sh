@@ -20,7 +20,7 @@ if [ "${1:-}" = memory-first ]; then
     release="$ROOT_DIR/scripts/build-release.sh"
     bash "$release" --build-linux "$triple" -p latchet-cli
     bash "$release" --build-linux "$triple" --manifest-path lab/harness/Cargo.toml
-    bash "$release" --build-linux "$triple" --manifest-path lab/harness/Cargo.toml --bin node-memory --features track-alloc --config lab/memory-profile.toml
+    bash "$release" --build-linux "$triple" --manifest-path lab/harness/Cargo.toml --bin node-memory --bin node-fleet --features track-alloc --config lab/memory-profile.toml
     bash "$release" --build-linux "$triple" --manifest-path lab/helpers/rust-control/Cargo.toml --config lab/memory-profile.toml
     exit
 fi
@@ -48,8 +48,10 @@ for libc in "${libcs[@]}"; do
     packages=(-p latchet-cli)
     if [[ ${LAB_PHASE:-} == programs ]]; then packages=(); fi
     bash "$release" --build-linux "$triple" "${packages[@]}" -p latchet-k8s-operator -p latchet-server -p latchet-relay
+    # On its own: built together with the CLI, its features would reach the CLI.
+    bash "$release" --build-linux "$triple" -p latchet-mcu-gateway
     bash "$release" --build-linux "$triple" --manifest-path lab/harness/Cargo.toml
-    bash "$release" --build-linux "$triple" --manifest-path lab/harness/Cargo.toml --bin node-memory --features track-alloc --config lab/memory-profile.toml
+    bash "$release" --build-linux "$triple" --manifest-path lab/harness/Cargo.toml --bin node-memory --bin node-fleet --features track-alloc --config lab/memory-profile.toml
     bash "$release" --build-linux "$triple" --manifest-path lab/helpers/rust-control/Cargo.toml --config lab/memory-profile.toml
     bash "$release" --build-linux "$triple" --manifest-path lab/evil-server/Cargo.toml
     # pmtu-df and policed-upload drive the network through this probe.

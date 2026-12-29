@@ -1,8 +1,8 @@
 //! How many files and sockets this process may have open.
 //!
 //! macOS starts a service with room for 256 and most Linux systems with 1024,
-//! while the administrator usually allows far more. All networks of the daemon
-//! share the room.
+//! while the administrator usually allows far more. Everything one process
+//! serves, every network or device of it, shares the room.
 
 /// The most this process asks for.
 const WANTED: u64 = 65_536;

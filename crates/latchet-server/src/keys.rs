@@ -627,6 +627,13 @@ pub struct DelegableScope {
     pub max_ttl: u64,
     /// Largest number of live child nodes the holder may have.
     pub max_children: u32,
+    /// Whether the holder may also mint persistent children.
+    ///
+    /// A persistent child stays a member until an administrator removes it or
+    /// its parent, so a gateway can stand in for devices across restarts. A
+    /// scope without it keeps every child ephemeral.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub persistent: bool,
 }
 
 impl DelegableScope {
@@ -729,6 +736,11 @@ pub struct JoinKeyRecord {
     /// the node expires a full lifetime after it registers.
     #[serde(default)]
     pub node_expiry_at: Option<u64>,
+    /// Whether the key admits a persistent child of `parent`.
+    ///
+    /// Such a node is not ephemeral, and its only expiry is the parent's.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub persistent_child: bool,
     /// The signed admission grant of a locked network, base64url.
     ///
     /// Present only for a key created with a network key. The server verifies
@@ -800,6 +812,11 @@ impl JoinKeyRecord {
     /// A delegated key carries an absolute expiry that is already capped by the
     /// parent node's expiry, so a child never outlives its parent.
     pub fn node_expiry(&self, registered_at: u64) -> Option<u64> {
+        // The key's lifetime only bounds when it may be used; the child itself
+        // lives as long as its parent.
+        if self.persistent_child {
+            return self.node_expiry_at;
+        }
         if let Some(expires_at) = self.node_expiry_at {
             return Some(expires_at);
         }
@@ -876,6 +893,15 @@ pub fn create_join_key_with_secret(
     })?;
     if let Some(delegable) = &request.delegable {
         delegable.validate()?;
+        // An ephemeral node is deleted soon after it disconnects, and its
+        // children with it.
+        if delegable.persistent && request.ephemeral {
+            return Err(ErrorObject::new(
+                ErrorCode::InvalidArgument,
+                "An ephemeral node cannot have persistent children, because it takes them along when it disconnects.",
+            )
+            .with_hint("Create the key without --ephemeral or without --delegable-persistent."));
+        }
     }
     let record = JoinKeyRecord {
         id,
@@ -892,6 +918,7 @@ pub fn create_join_key_with_secret(
         delegable: request.delegable,
         parent: None,
         node_expiry_at: None,
+        persistent_child: false,
         lock_grant: None,
         replace_name: None,
     };
@@ -907,12 +934,16 @@ pub struct ChildKeyRequest {
     pub ttl_secs: u64,
     /// Number of nodes the token may admit.
     pub max_uses: u32,
+    /// Whether the token admits a persistent child; then `ttl_secs` only
+    /// bounds how long the token may wait to be used.
+    pub persistent: bool,
 }
 
 /// Builds a child join key from a parent's delegation.
 ///
-/// The key is ephemeral and single level: it carries no delegation scope of its
-/// own, so a node admitted by it cannot delegate further. Its node expiry is the
+/// The key is ephemeral unless it is a persistent child key, and single level:
+/// it carries no delegation scope of its own, so a node admitted by it cannot
+/// delegate further. Its node expiry is the
 /// minted lifetime capped by the parent's own expiry, so a child never outlives
 /// the parent.
 pub fn create_child_key(
@@ -923,15 +954,16 @@ pub fn create_child_key(
     parent_expires_at: Option<u64>,
 ) -> Result<(JoinKeyRecord, JoinSecret), ErrorObject> {
     let lifetime_expiry = now.saturating_add(request.ttl_secs);
-    let node_expiry_at = match parent_expires_at {
-        Some(parent_expires_at) => lifetime_expiry.min(parent_expires_at),
-        None => lifetime_expiry,
+    let node_expiry_at = match (request.persistent, parent_expires_at) {
+        (true, parent_expires_at) => parent_expires_at,
+        (false, Some(parent_expires_at)) => Some(lifetime_expiry.min(parent_expires_at)),
+        (false, None) => Some(lifetime_expiry),
     };
     let (mut record, secret) = create_join_key(
         id,
         JoinKeyRequest {
             tags: request.tags,
-            ephemeral: true,
+            ephemeral: !request.persistent,
             reusable: request.max_uses > 1,
             ttl_secs: Some(request.ttl_secs),
             max_uses: Some(request.max_uses),
@@ -940,7 +972,8 @@ pub fn create_child_key(
         now,
     )?;
     record.parent = Some(parent);
-    record.node_expiry_at = Some(node_expiry_at);
+    record.node_expiry_at = node_expiry_at;
+    record.persistent_child = request.persistent;
     Ok((record, secret))
 }
 
@@ -1205,6 +1238,7 @@ mod tests {
             tags: vec![tag("agent"), tag("sandbox")],
             max_ttl: 900,
             max_children: 50,
+            persistent: false,
         };
         good.validate().expect("a valid scope");
         assert!(good.allows(&[tag("agent")]));
@@ -1251,6 +1285,7 @@ mod tests {
             tags: vec![Tag::parse("agent").expect("tag")],
             ttl_secs: 900,
             max_uses: 1,
+            persistent: false,
         };
         // The parent expires before the requested lifetime, so the child is
         // capped at the parent's expiry.

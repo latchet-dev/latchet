@@ -1295,7 +1295,8 @@ pub fn main() -> ExitCode {
         sys::malloc::limit_arenas(1);
         // The networks share the room for open files, so the peers of one get a
         // quarter of it at most.
-        let share = sys::open_files::raise_limit().map_or(usize::MAX, |limit| limit as usize / 4);
+        let share = latchet_core::sys::raise_open_file_limit()
+            .map_or(usize::MAX, |limit| limit as usize / 4);
         latchet_core::session::limit_local_sockets(share.min(MAX_LOCAL_SOCKETS));
         // They share the memory too, and a connection can take half a megabyte.
         let room = sys::malloc::machine_memory().map_or(u64::MAX, |bytes| bytes / (512 * 1024));

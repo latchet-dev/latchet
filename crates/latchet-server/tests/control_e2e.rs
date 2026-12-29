@@ -352,7 +352,7 @@ async fn a_delegating_node_mints_a_child_that_disappears_with_it() {
     // Mint a child token through the real control channel.
     let minted = parent
         .handle
-        .mint_child_key(vec![Tag::parse("agent").expect("tag")], 300, 1)
+        .mint_child_key(vec![Tag::parse("agent").expect("tag")], 300, 1, false)
         .await
         .expect("mint a child token");
     assert!(minted.token.starts_with("latchet1."));
@@ -366,7 +366,7 @@ async fn a_delegating_node_mints_a_child_that_disappears_with_it() {
     // A node without a delegable key cannot mint, and a child cannot delegate.
     let error = child
         .handle
-        .mint_child_key(vec![Tag::parse("agent").expect("tag")], 60, 1)
+        .mint_child_key(vec![Tag::parse("agent").expect("tag")], 60, 1, false)
         .await
         .expect_err("a child may not delegate");
     assert_eq!(
@@ -434,7 +434,7 @@ async fn a_delegating_node_can_revoke_its_child_key_over_control() {
 
     let minted = parent
         .handle
-        .mint_child_key(vec![Tag::parse("agent").expect("tag")], 300, 1)
+        .mint_child_key(vec![Tag::parse("agent").expect("tag")], 300, 1, false)
         .await
         .expect("mint child key");
     let key_id = minted.key_id.clone().expect("key_id");
@@ -451,7 +451,7 @@ async fn a_delegating_node_can_revoke_its_child_key_over_control() {
     // Slot is full while the unused child key is live.
     let full = parent
         .handle
-        .mint_child_key(vec![Tag::parse("agent").expect("tag")], 300, 1)
+        .mint_child_key(vec![Tag::parse("agent").expect("tag")], 300, 1, false)
         .await
         .expect_err("slot full");
     assert_eq!(full.code, latchet_proto::errors::ErrorCode::DelegationLimit);
@@ -471,7 +471,7 @@ async fn a_delegating_node_can_revoke_its_child_key_over_control() {
     // Replacement key mints cleanly now that the slot is free.
     let replacement = parent
         .handle
-        .mint_child_key(vec![Tag::parse("agent").expect("tag")], 300, 1)
+        .mint_child_key(vec![Tag::parse("agent").expect("tag")], 300, 1, false)
         .await
         .expect("mint replacement");
     assert_ne!(replacement.key_id, minted.key_id);

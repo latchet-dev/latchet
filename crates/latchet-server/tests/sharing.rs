@@ -267,6 +267,8 @@ async fn narrowing_and_ending_a_share_cut_open_connections() {
     assert_eq!(answer.unwrap().as_deref(), Some(&b"hello"[..]));
 
     // The receiving node is not told, so only the shared node can enforce it.
+    // An address that a node reports meanwhile would tell it too.
+    cluster.control.state.lock().unwrap().frozen = true;
     let version = *cluster.control.versions[Y].borrow();
     {
         let mut state = cluster.control.state.lock().unwrap();

@@ -1540,6 +1540,26 @@ async fn a_permanent_registration_error_stops_the_client() {
 }
 
 #[tokio::test]
+async fn a_join_refused_for_lack_of_room_reports_that_reason() {
+    let behaviour = Arc::new(Behaviour {
+        register_error: Some(ErrorCode::ResourceLimit),
+        ..Behaviour::default()
+    });
+    let address = spawn_server(Arc::clone(&behaviour)).await;
+    let (events, _received) = mpsc::channel(8);
+    let config = test_config(address);
+    assert!(config.join_secret.is_some());
+    let (_handle, task) = ControlClient::new(config).start(events);
+    match tokio::time::timeout(Duration::from_secs(5), task)
+        .await
+        .expect("the client stops")
+    {
+        ControlEnd::Failed(error) => assert_eq!(error.code, ErrorCode::ResourceLimit),
+        other => panic!("unexpected end: {other:?}"),
+    }
+}
+
+#[tokio::test]
 async fn a_logout_stops_the_client_after_the_answer() {
     let behaviour = Arc::new(Behaviour::default());
     let address = spawn_server(Arc::clone(&behaviour)).await;
