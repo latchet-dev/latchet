@@ -166,6 +166,11 @@ jobs:
         with:
           distribution: temurin
           java-version: "17"
+          cache: gradle
+          cache-dependency-path: |
+            bindings/kotlin/settings.gradle.kts
+            bindings/kotlin/jvm/build.gradle.kts
+            bindings/kotlin/gradle.properties
       - name: Install Gradle 8.10.2
         run: |
           set -euo pipefail
