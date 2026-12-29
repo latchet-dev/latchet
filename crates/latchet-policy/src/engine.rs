@@ -365,16 +365,25 @@ pub(crate) fn refuse_router_as_source(
     route: &RouteSpec,
     routers: &[&NodeInfo],
 ) -> Result<(), PolicyError> {
+    let names: Vec<&NodeName> = routers.iter().map(|router| &router.name).collect();
+    refuse_router_as_source_names(route, &names)
+}
+
+/// Refuses a route whose src names one of its own routers by node name.
+pub(crate) fn refuse_router_as_source_names(
+    route: &RouteSpec,
+    routers: &[&NodeName],
+) -> Result<(), PolicyError> {
     let named = routers.iter().find(|router| {
         route
             .src
             .iter()
-            .any(|selector| matches!(selector, Selector::Node(name) if *name == router.name))
+            .any(|selector| matches!(selector, Selector::Node(name) if name == **router))
     });
     match named {
         Some(router) => Err(PolicyError::invalid(format!(
             "route {} would route node {} through itself",
-            route.name, router.name
+            route.name, router
         ))),
         None => Ok(()),
     }
