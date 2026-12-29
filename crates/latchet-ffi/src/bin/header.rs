@@ -364,6 +364,7 @@ fn documentation_before(source: &str, line_start: usize) -> Vec<String> {
 fn c_type(rust: &str) -> Option<&'static str> {
     Some(match rust {
         "*const c_char" => "const char *",
+        "*const *const c_char" => "const char * const *",
         "*mut c_char" => "char *",
         "*mut *mut c_char" => "char **",
         "*mut LatchetNode" => "latchet_node *",
