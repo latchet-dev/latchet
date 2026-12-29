@@ -213,11 +213,12 @@ in `server.json`. Change policy only through the proposal and approval commands
 
 ## When the approval log is full
 
-The approval log holds at most 64 MiB, more than 400,000 entries. When it is full,
-the server keeps running and you can still remove nodes. Policy applies, tag
-changes, cross-organization records and new devices of an
-[MCU gateway](mcu-gateway.md) fail with `resource_limit` until you start a new
-log:
+The approval log holds at most 64 MiB, more than 400,000 entries. New persistent
+children, such as the devices of an [MCU gateway](mcu-gateway.md), are refused
+with `resource_limit` once it is half full, and the server log says so. When it is
+full, the server keeps running and you can still remove nodes, but policy applies,
+tag changes and cross-organization records fail with `resource_limit` too. Start a
+new log to continue:
 
 1. Export the log and print its key. Keep both, because they prove the old
    entries.
@@ -227,12 +228,27 @@ log:
    latchet-server --data /var/lib/latchet admin audit key
    ```
 
-2. Stop the server.
+   The export fails while the full log still misses the entry of a removal. Go
+   on in that case: the files you move in step 3 are the proof.
+
+2. Stop the server cleanly, with `systemctl stop` or Ctrl-C, and let it exit.
+   After a crash or a kill, the new log can repeat entries of the old one.
 3. Move `audit.key`, `audit-leaves.bin` and `audit-checkpoint.txt` out of the data
    directory. Move all three, and keep them.
-4. Start the server. It creates an empty log with a new key.
+4. Start the server. It creates a log with a new key. The new log begins with the
+   last policy approval again, if a policy was ever applied, and then the entries
+   that were still waiting.
 5. Give the new key from `admin audit key` to everyone who
    [verifies the log](../audit.md).
+
+`audit-leaves.bin` and `audit-checkpoint.txt` are in the export format. To check
+them with the old key, copy them into one directory as `leaves.bin` and
+`checkpoint.txt`.
+
+The new log does not hold the older entries. It can show the removal of a
+persistent child whose admission is only in the old log, and
+`admin cross-org list` no longer shows the cross-organization records made
+before.
 
 ## Backup and restore
 

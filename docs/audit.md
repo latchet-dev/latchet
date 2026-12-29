@@ -10,6 +10,10 @@ cross-organization approvals and revocations, and the admissions and removals of
 persistent child nodes. It holds each document's digest, not the document or any
 traffic.
 
+An export that holds an entry for a persistent child node needs a
+`latchet audit verify` as new as the server that wrote it. Older versions reject
+the whole export.
+
 ## Check one export
 
 Ask the operator for an export directory
