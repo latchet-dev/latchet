@@ -1,4 +1,4 @@
-<!-- source-sha256: 7b179681ffbaabea70a4696361823e9296ba95d6fc86e031df350ec1164e25c5 -->
+<!-- source-sha256: bbb6327f78696d36c4fbce3b9fd38297e7d8efe05f282fd0187e7097b0118fe9 -->
 # 从 Tailscale 迁移
 
 你可以在同一台主机上并行运行 Latchet 和 Tailscale，按服务逐个切换。修改应用连接地址会重新建立连接，所以在每个服务验证通过前请保留 Tailscale。
@@ -16,7 +16,7 @@
 | `tailscale serve <port>` | `sudo latchet expose add <port>` | `tailscale serve` 是带自动证书的 HTTPS 代理；`latchet expose` 只转发原始 TCP 或 UDP 到本机端口。 |
 | `tailscale funnel <port>` | **Public ingress**、`--gateway` 或[自己的 nginx](../reference/recipe-public-tcp-udp.md) | 托管服务的公网入口仅支持 HTTPS，在 **Public ingress** 配置；自建服务端使用 `--gateway` 和策略中的 `endpoints`。 |
 | `--advertise-routes=<cidr>` | `sudo latchet set router on` + 策略 `routes` | 路由节点角色和已批准的策略路由缺一不可。 |
-| 出口节点 | 在出口节点运行 `sudo latchet set router on` + 策略 `0.0.0.0/0` 路由，再在客户端运行 `sudo latchet set exit-node on`（或从 `sudo latchet exit-node list` 选定 `<peer>`） | 仅承载 IPv4，支持 Linux、macOS 和 Windows。选定具体 `<peer>` 后，该节点离线时会阻断公网流量（macOS 不覆盖 IPv6）。 |
+| 出口节点 | 在出口节点运行 `sudo latchet set router on` + 策略 `0.0.0.0/0` 路由，再在客户端运行 `sudo latchet set exit-node on`（或从 `sudo latchet exit-node list` 选定 `<peer>`） | 仅承载 IPv4，支持 Linux、macOS 和 Windows。选定具体 `<peer>` 后，该节点离线时会阻断公网流量。 |
 | `tailscale down` / `logout` | `sudo latchet down` / `sudo latchet logout` | `down` 暂停守护进程但保留本地状态；运行 `sudo latchet up`（或见[回退](#回退)）可重新启动服务。 |
 | MagicDNS | 私有域名（`<node>.<suffix>`、**Names**） | 节点没有共享 IPv4；TUN 会把域名映射到本机专用地址段。见[给私网服务起名字](../reference/recipe-split-domain.md)。 |
 | `tsnet` | [Latchet SDK](../reference/install-sdk.md) | 支持 Rust、Go、Python、Node.js、Kotlin、Swift。 |

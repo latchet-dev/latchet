@@ -69,7 +69,7 @@ does the same as the setting and saves it.
   `latchet proxy` honors the chosen exit too). If the chosen router goes
   offline, stops forwarding, or loses its approved exit route, the daemon keeps
   the exit rules installed so public traffic is blocked instead of failing over
-  to another exit or leaving directly. On macOS, IPv6 is not covered. If TUN
+  to another exit or leaving directly. If TUN
   mode or socket marking fails at start, the exit rules cannot be installed,
   traffic goes out directly, and `latchet status` says so.
 
@@ -236,8 +236,16 @@ next start removes the others, which it recorded in `/var/run/latchet-exit-route
 When you move to another network, the daemon follows to the new
 interface and gateway within a few seconds.
 
-IPv6 is not covered on macOS either; turn it off for the network service while
-the tunnel is up (`networksetup -setv6off Wi-Fi`) if it must not leave outside.
+When IPv6 is active on the `utun` device, the daemon also routes `::/1` and
+`8000::/1` into `utun` (with matching interface-scoped routes on your original
+IPv6 gateway for the daemon's own connections) so public IPv6 packets are
+rejected immediately and do not leak outside. If IPv6 cannot be taken into the
+tunnel and public IPv6 traffic still leaves through another interface,
+`latchet status` reports `partial` and names it.
+
+The exit node cannot be turned on in a network that has IPv6 only, because the
+daemon needs an IPv4 default route to start with. `latchet status` then says so,
+and traffic goes out directly.
 
 ## Windows
 

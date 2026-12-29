@@ -129,10 +129,14 @@ pub fn exit_available() -> bool {
     ))
 }
 
-/// True when exit routing on this platform also covers IPv6 (Linux policy
-/// routing); macOS only installs IPv4 half-space routes.
+/// True when exit routing on this platform also covers IPv6: Linux with IPv6
+/// policy routing, and macOS and Windows with IPv6 half-space routes.
 pub fn exit_covers_ipv6() -> bool {
-    cfg!(target_os = "linux")
+    cfg!(any(
+        target_os = "linux",
+        target_os = "macos",
+        target_os = "windows"
+    ))
 }
 
 /// True when the exit node keeps the daemon's traffic out of the tunnel with a
@@ -921,5 +925,17 @@ mod tests {
         .await;
         assert!(matches!(result, Err(StartError::Failed(_))));
         assert_eq!(attempts, 1);
+    }
+
+    #[test]
+    fn exit_covers_ipv6_matches_supported_platforms() {
+        assert_eq!(
+            exit_covers_ipv6(),
+            cfg!(any(
+                target_os = "linux",
+                target_os = "macos",
+                target_os = "windows"
+            ))
+        );
     }
 }
