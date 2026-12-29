@@ -5205,6 +5205,7 @@ where
         let poll_error = match query_networks(state_dir).await {
             Ok(networks) => {
                 saw_socket = true;
+                last_error = None;
                 if networks.is_empty() {
                     match query_status(state_dir, None).await {
                         Ok(status) => {
@@ -9397,6 +9398,73 @@ mod tests {
         assert_eq!(timed_out_tls.hint, tls_error.hint);
         assert!(!timed_out_tls.message.contains("does not answer"));
         assert!(!timed_out_tls.hint.contains("connects on its own"));
+
+        // A transient error on an early poll (e.g. socket timeout once) that is gone
+        // on later daemon answers must not mask "still connecting" at timeout.
+        let mut transient_poll = 0usize;
+        let cleared_poll_err = wait_for_daemon_started_with(
+            InstalledScope::System,
+            Path::new("/tmp/test-transient-poll-error"),
+            Duration::from_millis(30),
+            Duration::from_millis(5),
+            Duration::from_millis(50),
+            |_| {
+                transient_poll += 1;
+                let response = if transient_poll == 1 {
+                    Err(ErrorObject::new(
+                        ErrorCode::Internal,
+                        "socket timed out once",
+                    ))
+                } else {
+                    Ok(Vec::new())
+                };
+                async move { response }
+            },
+            |_, _| {
+                let view = make_status("", "connecting", None);
+                async move { Ok(view) }
+            },
+            |_| None,
+            || async { Ok(Some(true)) },
+        )
+        .await
+        .expect_err("stuck connecting after transient poll error must time out");
+        assert!(transient_poll >= 2);
+        assert_eq!(cleared_poll_err.code, ErrorCode::Timeout);
+        assert!(cleared_poll_err
+            .message
+            .contains("running and still connecting"));
+
+        // A control error reported on an earlier poll that later disappears must also
+        // fall back to "still connecting" at timeout.
+        let mut transient_ctrl_poll = 0usize;
+        let cleared_ctrl_err = wait_for_daemon_started_with(
+            InstalledScope::System,
+            Path::new("/tmp/test-transient-control-error"),
+            Duration::from_millis(30),
+            Duration::from_millis(5),
+            Duration::from_millis(50),
+            |_| async { Ok(Vec::new()) },
+            |_, _| {
+                transient_ctrl_poll += 1;
+                let err = if transient_ctrl_poll == 1 {
+                    Some(ErrorObject::from_code(ErrorCode::TlsInvalid))
+                } else {
+                    None
+                };
+                let view = make_status("", "connecting", err);
+                async move { Ok(view) }
+            },
+            |_| None,
+            || async { Ok(Some(true)) },
+        )
+        .await
+        .expect_err("stuck connecting after cleared control error must time out");
+        assert!(transient_ctrl_poll >= 2);
+        assert_eq!(cleared_ctrl_err.code, ErrorCode::Timeout);
+        assert!(cleared_ctrl_err
+            .message
+            .contains("running and still connecting"));
     }
 
     #[test]
