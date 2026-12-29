@@ -20,10 +20,11 @@
 #                                 container answers http.corp.internal
 #
 # The network namespace "ctr" inside the systemd container stands in for a
-# Docker container: it has the network and the resolver setting a container
-# has (its DNS is the bridge address) and the sandbox has no Docker daemon of
-# its own to nest. It is the only reason the systemd container is used for more
-# than the resolver; see lab/compose.yml for why that container is privileged.
+# Docker container: it has the network and the resolver setting a container has
+# (its DNS is the bridge address, and what leaves the bridge gets an address of
+# the host) and the sandbox has no Docker daemon of its own to nest. It is the
+# only reason the systemd container is used for more than the resolver; see
+# lab/compose.yml for why that container is privileged.
 #
 # Steps (prefix: topic):
 #   baseline            before any name, both machines get the public address
@@ -194,7 +195,7 @@ hosts_only_checks() {
 
 cleanup() {
     docker rm -f "$DNS_CONTAINER" >/dev/null 2>&1 || true
-    on_systemd sh -c "ip netns del ctr 2>/dev/null; ip link del vh 2>/dev/null; rm -rf /etc/netns/ctr /etc/systemd/resolved.conf.d/ds.conf /etc/dnssec-trust-anchors.d/lab.negative; systemctl restart systemd-resolved >/dev/null 2>&1; pkill -9 -f '[l]atchet up' 2>/dev/null; true" >/dev/null 2>&1 || true
+    on_systemd sh -c "ip netns del ctr 2>/dev/null; ip link del vh 2>/dev/null; nft delete table ip ds_ctr 2>/dev/null; rm -rf /etc/netns/ctr /etc/systemd/resolved.conf.d/ds.conf /etc/dnssec-trust-anchors.d/lab.negative; systemctl restart systemd-resolved >/dev/null 2>&1; pkill -9 -f '[l]atchet up' 2>/dev/null; true" >/dev/null 2>&1 || true
     for service in node_a node_a2 node_b node_b2 node_c; do
         lab_compose exec -T "$service" sh -c "pkill -9 -f '[l]atchet up' >/dev/null 2>&1; pkill -9 -f '[i]dentity_http' >/dev/null 2>&1; true" >/dev/null 2>&1 || true
     done
@@ -305,6 +306,7 @@ on_systemd sh -c "
     && ip -n ctr addr add 10.99.0.2/24 dev vc && ip -n ctr link set vc up && ip -n ctr link set lo up \
     && ip -n ctr route add default via $LISTEN_ADDR \
     && sysctl -w net.ipv4.ip_forward=1 >/dev/null \
+    && nft 'add table ip ds_ctr; add chain ip ds_ctr post { type nat hook postrouting priority 100; }; add rule ip ds_ctr post ip saddr 10.99.0.0/24 oifname != vh masquerade' \
     && mkdir -p /etc/netns/ctr && printf 'nameserver $LISTEN_ADDR\n' > /etc/netns/ctr/resolv.conf" >/dev/null 2>&1 \
     || { lab_result "$SCENARIO" false "the container namespace could not be built"; exit 1; }
 # The shared image installs systemd-resolved for the systemd container; this
