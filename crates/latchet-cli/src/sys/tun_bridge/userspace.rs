@@ -11,7 +11,7 @@ use std::net::{IpAddr, Ipv4Addr};
 use std::path::PathBuf;
 use std::sync::{Arc, OnceLock};
 
-use tokio::sync::{mpsc, watch};
+use tokio::sync::watch;
 use tokio::task::JoinHandle;
 use tracing::warn;
 
@@ -28,7 +28,7 @@ use super::{Attachment, StartFailure, TunSettings};
 use crate::daemon::view::TunView;
 use crate::tun::{
     self, BridgeStartError, PeerFuture, PeerNetwork, PeerStream, SystemRunner, TunBridge,
-    TunOptions, UdpPipes, UDP_QUEUE,
+    TunOptions, UdpPipes,
 };
 use crate::tun_check::TunChecks;
 use crate::tun_guard::{GuardSpec, SharedChecks, TunGuard};
@@ -462,6 +462,42 @@ impl NodePeerNetwork {
             )
         })
     }
+
+    /// Resolves `peer` and `port` into the node and route a TCP or UDP dial uses.
+    fn resolve_route(
+        &self,
+        peer: IpAddr,
+        port: u16,
+        kind: FlowKind,
+    ) -> io::Result<(Node, DialRoute)> {
+        let (name, node) = self.way_to(peer)?;
+        let pinned = *self.pinned.borrow();
+        let route = match name {
+            Some(name) => DialRoute::Name(name),
+            None => match peer {
+                IpAddr::V4(v4) => {
+                    let routes = node.routes();
+                    let map = node.netmap();
+                    let outside = decide_outside_route(map.as_deref(), &routes, v4, kind, pinned)
+                        .ok_or_else(|| {
+                        io_failure(ErrorObject::new(
+                            ErrorCode::Forbidden,
+                            format!("No permitted exit or subnet route covers {v4}:{port}."),
+                        ))
+                    })?;
+                    DialRoute::ViaRouters(outside.routers().to_vec(), v4.to_string())
+                }
+                IpAddr::V6(_) => DialRoute::Address(peer),
+            },
+        };
+        Ok((node, route))
+    }
+}
+
+enum DialRoute {
+    Name(String),
+    ViaRouters(Vec<NodeId>, String),
+    Address(IpAddr),
 }
 
 impl PeerNetwork for NodePeerNetwork {
@@ -491,37 +527,18 @@ impl PeerNetwork for NodePeerNetwork {
     }
 
     fn dial_tcp(&self, peer: IpAddr, port: u16) -> PeerFuture<Box<dyn PeerStream>> {
-        let way = self.way_to(peer);
-        let pinned = *self.pinned.borrow();
+        let resolved = self.resolve_route(peer, port, FlowKind::Tcp(port));
         Box::pin(async move {
-            let (name, node) = way?;
-            let stream = match name {
-                Some(name) => {
+            let (node, route) = resolved?;
+            let stream = match route {
+                DialRoute::Name(name) => {
                     node.dial_tcp_target(&latchet_core::node::Target::Name(name), port)
                         .await
                 }
-                None => match peer {
-                    IpAddr::V4(v4) => {
-                        let routes = node.routes();
-                        let map = node.netmap();
-                        let outside = decide_outside_route(
-                            map.as_deref(),
-                            &routes,
-                            v4,
-                            FlowKind::Tcp(port),
-                            pinned,
-                        )
-                        .ok_or_else(|| {
-                            io_failure(ErrorObject::new(
-                                ErrorCode::Forbidden,
-                                format!("No permitted exit or subnet route covers {v4}:{port}."),
-                            ))
-                        })?;
-                        node.dial_tcp_via_routers(outside.routers(), &v4.to_string(), port)
-                            .await
-                    }
-                    IpAddr::V6(_) => node.dial_tcp_to_ip(peer, port).await,
-                },
+                DialRoute::ViaRouters(routers, target) => {
+                    node.dial_tcp_via_routers(&routers, &target, port).await
+                }
+                DialRoute::Address(address) => node.dial_tcp_to_ip(address, port).await,
             }
             .map_err(io_failure)?;
             Ok(Box::new(stream) as Box<dyn PeerStream>)
@@ -529,37 +546,18 @@ impl PeerNetwork for NodePeerNetwork {
     }
 
     fn open_udp(&self, peer: IpAddr, port: u16) -> PeerFuture<UdpPipes> {
-        let way = self.way_to(peer);
-        let pinned = *self.pinned.borrow();
+        let resolved = self.resolve_route(peer, port, FlowKind::Udp(port));
         Box::pin(async move {
-            let (name, node) = way?;
-            let socket = match name {
-                Some(name) => {
+            let (node, route) = resolved?;
+            let socket = match route {
+                DialRoute::Name(name) => {
                     node.dial_udp_target(&latchet_core::node::Target::Name(name), port)
                         .await
                 }
-                None => match peer {
-                    IpAddr::V4(v4) => {
-                        let routes = node.routes();
-                        let map = node.netmap();
-                        let outside = decide_outside_route(
-                            map.as_deref(),
-                            &routes,
-                            v4,
-                            FlowKind::Udp(port),
-                            pinned,
-                        )
-                        .ok_or_else(|| {
-                            io_failure(ErrorObject::new(
-                                ErrorCode::Forbidden,
-                                format!("No permitted exit or subnet route covers {v4}:{port}."),
-                            ))
-                        })?;
-                        node.dial_udp_via_routers(outside.routers(), &v4.to_string(), port)
-                            .await
-                    }
-                    IpAddr::V6(_) => node.dial_udp_to_ip(peer, port).await,
-                },
+                DialRoute::ViaRouters(routers, target) => {
+                    node.dial_udp_via_routers(&routers, &target, port).await
+                }
+                DialRoute::Address(address) => node.dial_udp_to_ip(address, port).await,
             }
             .map_err(io_failure)?;
             Ok(pipes_for(socket))
@@ -583,20 +581,15 @@ impl PeerNetwork for NodePeerNetwork {
         payload: Vec<u8>,
     ) -> Option<PeerFuture<Vec<u8>>> {
         let pinned = *self.pinned.borrow();
-        let node = self.node_at(IpAddr::V4(destination), host)?.clone();
-        let (router, target_text) =
-            super::system::pick_icmp_router(&node, self.block, destination, host, pinned)?;
-        Some(Box::pin(async move {
-            let outcome = if pinned.is_some() {
-                node.icmp_echo_via_routers(&[router], &target_text, id, seq, payload)
-                    .await
-            } else {
-                node.icmp_echo_via(router, &target_text, id, seq, payload)
-                    .await
-            }
-            .map_err(io_failure)?;
-            Ok(outcome.payload)
-        }))
+        super::system::ping_routed_for(
+            &self.node_at(IpAddr::V4(destination), host)?,
+            self.block,
+            destination,
+            host,
+            pinned,
+            (id, seq),
+            payload,
+        )
     }
 
     fn routed_icmp_path(
@@ -697,31 +690,7 @@ impl PeerNetwork for NodePeerNetwork {
 
 /// Pumps one network UDP association through the two bounded pipes a flow uses.
 fn pipes_for(socket: latchet_core::udp::UdpSocket) -> UdpPipes {
-    let (to_network, mut outbound) = mpsc::channel::<Vec<u8>>(UDP_QUEUE);
-    let (inbound, from_network) = mpsc::channel::<Vec<u8>>(UDP_QUEUE);
-    tokio::spawn(async move {
-        loop {
-            tokio::select! {
-                payload = outbound.recv() => match payload {
-                    Some(payload) => {
-                        if socket.send(&payload).is_err() {
-                            break;
-                        }
-                    }
-                    None => break,
-                },
-                received = socket.recv() => match received {
-                    Some(payload) => {
-                        if inbound.send(payload).await.is_err() {
-                            break;
-                        }
-                    }
-                    None => break,
-                },
-            }
-        }
-        socket.close();
-    });
+    let (to_network, from_network) = super::spawn_udp_pump(socket);
     UdpPipes {
         to_network,
         from_network,

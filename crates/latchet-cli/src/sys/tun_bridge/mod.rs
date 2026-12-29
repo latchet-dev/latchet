@@ -20,7 +20,7 @@ pub use userspace::Bridge as UserspaceBridge;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
-use tokio::sync::watch;
+use tokio::sync::{mpsc, watch};
 
 use crate::daemon::view::TunView;
 use crate::tun_guard::{BlockMove, TunGuard};
@@ -307,6 +307,38 @@ pub async fn start(
         }
     })
     .await
+}
+
+/// Pumps one network UDP association through two bounded channels.
+pub(super) fn spawn_udp_pump(
+    socket: latchet_core::udp::UdpSocket,
+) -> (mpsc::Sender<Vec<u8>>, mpsc::Receiver<Vec<u8>>) {
+    let (to_network, mut outbound) = mpsc::channel::<Vec<u8>>(crate::tun::UDP_QUEUE);
+    let (inbound, from_network) = mpsc::channel::<Vec<u8>>(crate::tun::UDP_QUEUE);
+    tokio::spawn(async move {
+        loop {
+            tokio::select! {
+                payload = outbound.recv() => match payload {
+                    Some(payload) => {
+                        if socket.send(&payload).is_err() {
+                            break;
+                        }
+                    }
+                    None => break,
+                },
+                received = socket.recv() => match received {
+                    Some(payload) => {
+                        if inbound.send(payload).await.is_err() {
+                            break;
+                        }
+                    }
+                    None => break,
+                },
+            }
+        }
+        socket.close();
+    });
+    (to_network, from_network)
 }
 
 /// How often a bridge checks that its device still exists.

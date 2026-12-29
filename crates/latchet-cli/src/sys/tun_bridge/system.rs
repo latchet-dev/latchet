@@ -43,9 +43,7 @@ use super::exit::{decide_outside_route, ExitClock, ExitNode, FlowKind};
 use super::{Attachment, StartFailure, TunSettings};
 use crate::daemon::view::TunView;
 use crate::sys::tun::{TunConfig, TunDevice};
-use crate::tun::{
-    self, CommandRunner, HostsBlock, Resolver, RoutePlan, SystemRunner, TunOptions, UDP_QUEUE,
-};
+use crate::tun::{self, CommandRunner, HostsBlock, Resolver, RoutePlan, SystemRunner, TunOptions};
 use crate::tun_check::TunChecks;
 use crate::tun_guard::{GuardSpec, SharedChecks, TunGuard};
 use crate::tun_names::{self, lock_files, LocalNames, NameFiles, NameSync};
@@ -1049,31 +1047,7 @@ impl RewriteHost for NodeRewriteHost {
                 }
             }
             .map_err(io_failure)?;
-            let (to_network, mut outbound) = mpsc::channel::<Vec<u8>>(UDP_QUEUE);
-            let (inbound, from_network) = mpsc::channel::<Vec<u8>>(UDP_QUEUE);
-            tokio::spawn(async move {
-                loop {
-                    tokio::select! {
-                        payload = outbound.recv() => match payload {
-                            Some(payload) => {
-                                if socket.send(&payload).is_err() {
-                                    break;
-                                }
-                            }
-                            None => break,
-                        },
-                        received = socket.recv() => match received {
-                            Some(payload) => {
-                                if inbound.send(payload).await.is_err() {
-                                    break;
-                                }
-                            }
-                            None => break,
-                        },
-                    }
-                }
-                socket.close();
-            });
+            let (to_network, from_network) = super::spawn_udp_pump(socket);
             Ok(UdpAssociation {
                 to_network,
                 from_network,
@@ -1098,26 +1072,15 @@ impl RewriteHost for NodeRewriteHost {
     ) -> Option<PeerFuture<Vec<u8>>> {
         let mapped_name = self.mapped_name(IpAddr::V4(destination));
         let pinned = *self.pinned.borrow();
-        let node = self.node_at(IpAddr::V4(destination), mapped_name.as_deref())?;
-        let (router, target_text) = pick_icmp_router(
-            &node,
+        ping_routed_for(
+            &self.node_at(IpAddr::V4(destination), mapped_name.as_deref())?,
             self.names.block(),
             destination,
             mapped_name.as_deref(),
             pinned,
-        )?;
-        let node = node.clone();
-        Some(Box::pin(async move {
-            let outcome = if pinned.is_some() {
-                node.icmp_echo_via_routers(&[router], &target_text, id, seq, payload)
-                    .await
-            } else {
-                node.icmp_echo_via(router, &target_text, id, seq, payload)
-                    .await
-            }
-            .map_err(io_failure)?;
-            Ok(outcome.payload)
-        }))
+            (id, seq),
+            payload,
+        )
     }
 
     fn routed_icmp_path(&self, destination: Ipv4Addr) -> Option<latchet_tun::RoutedIcmpPath> {
@@ -1265,6 +1228,32 @@ pub(super) fn pick_icmp_router(
             .any(|peer| peer.key == *candidate && peer.online && !peer.paused)
     })?;
     Some((router, destination.to_string()))
+}
+
+/// Sends one routed ICMP echo through the exit router serving `destination`.
+pub(super) fn ping_routed_for(
+    node: &Node,
+    block: LocalBlock,
+    destination: Ipv4Addr,
+    mapped_host: Option<&str>,
+    pinned: Option<latchet_proto::identity::NodeId>,
+    echo_id: (u16, u16),
+    payload: Vec<u8>,
+) -> Option<PeerFuture<Vec<u8>>> {
+    let (id, seq) = echo_id;
+    let (router, target_text) = pick_icmp_router(node, block, destination, mapped_host, pinned)?;
+    let node = node.clone();
+    Some(Box::pin(async move {
+        let outcome = if pinned.is_some() {
+            node.icmp_echo_via_routers(&[router], &target_text, id, seq, payload)
+                .await
+        } else {
+            node.icmp_echo_via(router, &target_text, id, seq, payload)
+                .await
+        }
+        .map_err(io_failure)?;
+        Ok(outcome.payload)
+    }))
 }
 
 /// Returns the Latchet path to the exit router serving `destination` (or its
