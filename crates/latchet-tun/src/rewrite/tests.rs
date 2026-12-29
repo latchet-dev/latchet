@@ -1409,8 +1409,72 @@ async fn an_ipv6_tcp_flow_expires_when_no_other_flow_exists() {
     assert_eq!(engine.poll_at(1_000), Some(1_000 + idle));
     let _ = collect(&mut engine, 999 + idle);
     assert_eq!(engine.active_flows(), 1);
-    let _ = collect(&mut engine, 1_000 + idle);
+    let packets = collect(&mut engine, 1_000 + idle);
     assert_eq!(engine.active_flows(), 0);
+    // It was still being opened, so the reset answers its SYN.
+    let (header, segment) = parse_v6(&packets[0]);
+    let tcp = TcpHeader::parse(&segment).expect("TCP");
+    assert_eq!(header.destination, app6().ip());
+    assert_eq!(tcp.flags, TCP_RST | TCP_ACK);
+    assert_eq!(u32::from_be_bytes(tcp.ack), 1_001);
+    assert_valid_v6_checksum(&packets[0]);
+}
+
+/// Opens a flow whose application got the SYN-ACK, 4 bytes and the end of the
+/// other side, all from sequence number 5000 on.
+async fn half_closed_flow(engine: &mut RewriteTerminator) {
+    engine.ingest(&ipv4_tcp(app(), remote(), TCP_SYN, 1_000, 0, &[]), 1_000);
+    let injected = wait_for_echo(engine).await;
+    let (header, segment) = parse(&injected[0]);
+    let listener = TcpHeader::parse(&segment).expect("TCP").destination_port;
+    let kernel = SocketAddr::from((NIC, listener));
+    let identity = SocketAddr::from((header.source, APP_PORT));
+    for (flags, seq, payload) in [
+        (TCP_SYN | TCP_ACK, 5_000, &b""[..]),
+        (TCP_ACK, 5_001, b"data"),
+        (TCP_FIN | TCP_ACK, 5_005, b""),
+        // Sent again, which takes nothing back.
+        (TCP_ACK, 5_001, b"data"),
+    ] {
+        let packet = ipv4_tcp(kernel, identity, flags, seq, 1_001, payload);
+        engine.ingest(&packet, 1_001);
+    }
+    assert_eq!(collect(engine, 1_001).len(), 4);
+}
+
+/// The one packet must be a reset the application's kernel takes: it carries the
+/// very sequence number that is expected next.
+fn assert_reset(packets: &[Vec<u8>]) {
+    assert_eq!(packets.len(), 1);
+    let (header, segment) = parse(&packets[0]);
+    let tcp = TcpHeader::parse(&segment).expect("TCP");
+    assert_eq!((header.source, tcp.source_port), (REMOTE, REMOTE_PORT));
+    assert_eq!((header.destination, tcp.destination_port), (NIC, APP_PORT));
+    assert_eq!(tcp.flags, TCP_RST);
+    assert_eq!(u32::from_be_bytes(tcp.seq), 5_006);
+    assert_valid_tcp(&packets[0]);
+}
+
+#[tokio::test]
+async fn an_idle_tcp_flow_is_reset_when_it_expires() {
+    let mut engine = default_engine(Arc::new(MockHost::default()));
+    let idle = engine.config.tcp_idle_ms;
+    half_closed_flow(&mut engine).await;
+    assert!(collect(&mut engine, 1_000 + idle).is_empty());
+    assert_reset(&collect(&mut engine, 1_001 + idle));
+    assert_eq!(engine.active_flows(), 0);
+}
+
+#[tokio::test]
+async fn a_tcp_flow_is_reset_before_its_route_goes() {
+    let mut engine = default_engine(Arc::new(MockHost::default()));
+    half_closed_flow(&mut engine).await;
+    engine.reset(|address| address != IpAddr::V4(REMOTE));
+    assert!(collect(&mut engine, 1_002).is_empty());
+    engine.reset(|address| address == IpAddr::V4(REMOTE));
+    assert_reset(&collect(&mut engine, 1_002));
+    assert_eq!(engine.active_flows(), 0);
+    assert_eq!(engine.poll_at(1_002), None);
 }
 
 #[tokio::test]

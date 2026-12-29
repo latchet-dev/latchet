@@ -30,6 +30,7 @@ use tokio::sync::mpsc;
 use crate::dns::{self, Records, Responder};
 use crate::flow::{bridge, DirtyWake, TcpFlow, UdpFlow};
 use crate::mapping::MappingTable;
+use crate::resets::{self, Reset, Resets};
 use crate::{Config, ConfigError};
 
 const IPV4_HEADER_LEN: usize = 20;
@@ -93,6 +94,8 @@ struct Connection {
     app_write_closed: bool,
     close_sent: bool,
     abort: mpsc::Receiver<()>,
+    /// Its route goes, see [Stack::reset].
+    reset: bool,
     last_active_ms: u64,
 }
 
@@ -171,6 +174,8 @@ pub struct Stack {
     defer_tcp: bool,
     dns: Option<DnsState>,
     wake: Arc<DirtyWake>,
+    resets: Resets,
+    reset_requests: mpsc::Receiver<Reset>,
     next_housekeeping_ms: u64,
 }
 
@@ -240,6 +245,7 @@ impl Stack {
             }
         });
 
+        let (resets, reset_requests) = resets::channel();
         Ok(Self {
             rx_queue: VecDeque::with_capacity(config.max_queued_packets.min(RX_QUEUE_MIN)),
             sockets: SocketSet::new(storage),
@@ -268,6 +274,8 @@ impl Stack {
             defer_tcp: false,
             dns,
             wake: Arc::new(DirtyWake::new()),
+            resets,
+            reset_requests,
             next_housekeeping_ms: HOUSEKEEPING_MS,
         })
     }
@@ -296,6 +304,30 @@ impl Stack {
     /// socket. Lock it with [lock_responder].
     pub fn responder(&self) -> Option<Arc<Mutex<Responder>>> {
         self.dns.as_ref().map(|state| Arc::clone(&state.responder))
+    }
+
+    /// Ends connections before their route goes, while [run] drives this stack.
+    pub fn resets(&self) -> Resets {
+        self.resets.clone()
+    }
+
+    /// Resets the TCP connections to the addresses `gone` says yes to, also the
+    /// ones still being opened. The next [poll](Self::poll) writes the resets.
+    fn reset(&mut self, gone: impl Fn(IpAddr) -> bool) {
+        for (handle, connection) in &mut self.connections {
+            if gone(connection.tuple.1.ip()) {
+                connection.reset = true;
+                self.dirty.insert(*handle);
+            }
+        }
+        for ((_, remote), pending) in &self.pending {
+            if gone(remote.ip()) {
+                self.sockets.get_mut::<tcp::Socket>(pending.handle).abort();
+            }
+        }
+        for ((app, remote), syn) in self.deferred_syn.extract_if(|key, _| gone(key.1.ip())) {
+            self.icmp_out.extend(tcp_refused(app, remote, &syn));
+        }
     }
 
     /// Replaces the names the answerer knows.
@@ -801,7 +833,7 @@ impl Stack {
             // The daemon rejected the flow outright: reset the connection
             // instead of closing it, so the local application sees a refusal
             // rather than an orderly end of a connection nobody served.
-            if connection.abort.try_recv().is_ok() {
+            if connection.abort.try_recv().is_ok() || std::mem::take(&mut connection.reset) {
                 socket.abort();
                 continue;
             }
@@ -971,6 +1003,7 @@ impl Stack {
                     app_write_closed: false,
                     close_sent: false,
                     abort: abort_rx,
+                    reset: false,
                     last_active_ms: 0,
                 },
             );
@@ -1170,6 +1203,7 @@ async fn run_from<IO: crate::IpPacketIo>(
 
     let mut buffer = vec![0u8; stack.config.mtu.max(2048)];
     let mut outbound: Vec<Vec<u8>> = Vec::with_capacity(16);
+    let mut resetting = None;
     loop {
         let now_ms = crate::now_ms();
         stack.poll(now_ms, &mut |packet| outbound.push(packet.to_vec()));
@@ -1182,6 +1216,8 @@ async fn run_from<IO: crate::IpPacketIo>(
                 ));
             }
         }
+        // The resets are written, so the route may go.
+        drop(resetting.take());
         while let Some(flow) = stack.take_tcp_flow() {
             // A full event queue rejects the connection instead of buffering
             // without bound: the local application must not wait for a daemon
@@ -1250,6 +1286,10 @@ async fn run_from<IO: crate::IpPacketIo>(
                     }
                     None => {}
                 }
+            }
+            Some(request) = stack.reset_requests.recv() => {
+                stack.reset(|address| request.covers(address));
+                resetting = Some(request);
             }
             _ = stack.wake.notified() => {}
             _ = &mut sleep => {}
@@ -2710,6 +2750,38 @@ mod tests {
         assert!(stack.connections_by_tuple.is_empty());
     }
 
+    /// An application whose other side has ended can still send, and one that
+    /// waits for an answer to its SYN is about to.
+    #[tokio::test]
+    async fn half_closed_and_opening_connections_are_reset_before_the_route_goes() {
+        use tokio::io::AsyncWriteExt;
+        let mut stack = Stack::new(Config::new(Ipv4Addr::new(100, 64, 0, 0), 10)).expect("stack");
+        let (mut flow, _, remote, _, _) = establish_tcp(&mut stack, 42_000, 0);
+        flow.shutdown().await.expect("shutdown");
+        tokio::task::yield_now().await;
+        stack.poll(1, &mut |_| {});
+        stack.set_defer_tcp(true);
+        let syn = smoltcp::wire::TcpControl::Syn;
+        let opening = SocketAddr::from((LOCAL_APP, 42_001));
+        stack.ingest(&tcp_segment(opening, remote, syn, 7, None, &[]), 1);
+
+        let resets = |stack: &mut Stack| {
+            let mut ports = Vec::new();
+            stack.poll(2, &mut |packet| {
+                let packet = parse_tcp(packet).expect("TCP");
+                if packet.control == smoltcp::wire::TcpControl::Rst {
+                    ports.push(packet.dst_port);
+                }
+            });
+            ports
+        };
+        stack.reset(|address| address != remote.ip());
+        assert!(resets(&mut stack).is_empty());
+        stack.reset(|address| address == remote.ip());
+        assert_eq!(resets(&mut stack), [42_000, 42_001]);
+        assert!(stack.connections.is_empty() && stack.deferred_syn.is_empty());
+    }
+
     #[tokio::test]
     async fn housekeep_reaps_sockets_closed_by_internal_smoltcp_timers() {
         let mut config = Config::new(Ipv4Addr::new(100, 64, 0, 0), 10);
@@ -2725,7 +2797,12 @@ mod tests {
 
         // Advance past tcp_idle_timeout_ms without any inbound packet or bridge event.
         // smoltcp closes the socket via its internal timer, and housekeep reaps it.
-        stack.poll(2_500, &mut |_| {});
+        let mut reset = false;
+        stack.poll(2_500, &mut |packet| {
+            let packet = parse_tcp(packet).expect("TCP");
+            reset |= packet.control == smoltcp::wire::TcpControl::Rst;
+        });
+        assert!(reset, "the application must not go on with it");
         assert!(
             stack.connections.is_empty(),
             "housekeep must reap timer-closed sockets"
