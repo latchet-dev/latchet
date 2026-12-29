@@ -43,7 +43,8 @@ export default function tableScrollPlugin(options = {}) {
           properties: {
             className: ['table-scroll'],
             tabIndex: 0,
-            role: 'region',
+            // Not "region": every one would become a landmark, and pages have dozens of tables.
+            role: 'group',
             ariaLabel: label,
           },
           children: [],

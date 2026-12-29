@@ -418,7 +418,7 @@ class BuiltSiteTests(unittest.TestCase):
         for rel, locale in (("reference/firewall-ports", "en"), ("zh/reference/firewall-ports", "zh")):
             page = self.page(rel)
             expected = (
-                '<div class="table-scroll" tabindex="0" role="region" aria-label="'
+                '<div class="table-scroll" tabindex="0" role="group" aria-label="'
                 + sync.UI[locale]["table_scroll"]
                 + '"><table>'
             )
@@ -434,7 +434,7 @@ class BuiltSiteTests(unittest.TestCase):
                 continue
             locale = "zh" if rel == "zh/index.html" or rel.startswith("zh/") else "en"
             expected = (
-                '<div class="table-scroll" tabindex="0" role="region" aria-label="'
+                '<div class="table-scroll" tabindex="0" role="group" aria-label="'
                 + sync.UI[locale]["table_scroll"]
                 + '"><table>'
             )

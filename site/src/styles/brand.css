@@ -166,6 +166,15 @@ h1, h2, h3, h4 {
   border-radius: 0;
   margin: 0;
 }
+/* A flag such as --state-dir, or a two-character heading, stays on one line. */
+.sl-markdown-content th {
+  white-space: nowrap;
+}
+@media (min-width: 50rem) {
+  .sl-markdown-content td:first-child code {
+    white-space: nowrap;
+  }
+}
 .sl-markdown-content :is(th, td) {
   border: 0;
   border-bottom: 1px solid var(--border);
@@ -254,8 +263,12 @@ dialog {
 /* "On this page" is a short list: give it a fixed narrow column and let the
    article take the rest, instead of splitting the spare width between them. */
 @media (min-width: 72rem) {
-  .right-sidebar-container {
+  .right-sidebar-container,
+  .right-sidebar {
     width: 14rem;
+  }
+  .right-sidebar-panel .sl-container {
+    width: auto;
   }
   [data-has-sidebar][data-has-toc] .main-pane {
     --sl-content-margin-inline: auto;

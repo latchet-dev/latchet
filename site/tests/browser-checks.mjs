@@ -147,7 +147,7 @@ await check('wide tables are wrapped in a keyboard-focusable scroll region on mo
       for (const meta of tableMeta) {
         assert.equal(meta.wrapped, true, path);
         assert.equal(meta.tabindex, '0', path);
-        assert.equal(meta.role, 'region', path);
+        assert.equal(meta.role, 'group', path);
         assert.equal(meta.ariaLabel, expectedLabel, path);
         assert.equal(meta.display, 'table', path);
         assert.equal(meta.overflowX, 'visible', path);
