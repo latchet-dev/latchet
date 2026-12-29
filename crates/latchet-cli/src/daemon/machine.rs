@@ -24,10 +24,14 @@ impl Machine {
     ) -> Result<settings::SettingsView, ErrorObject> {
         let saved = self.saved_preferences()?;
         let declared = self.declared.lock().expect("declared settings");
+        let exit_mode = self.exit.mode();
+        let exit_node_peer = self.exit_mode_peer_label(&exit_mode, units);
         Ok(settings::SettingsView {
             router: first.is_some_and(|first| first.inner.node.is_router()),
             tun: self.access.wants_tun(),
-            exit_node: self.exit.wanted(),
+            exit_node: exit_mode.is_enabled(),
+            exit_node_mode: Some(exit_mode.label().to_owned()),
+            exit_node_peer,
             gateway: declared.iter().any(|name| name == "gateway") || saved.gateway,
             local_proxy: self.access.local_proxy().address.clone(),
             relay: units
@@ -36,6 +40,28 @@ impl Machine {
             declared: declared.clone(),
             error: self.setting_error.lock().expect("setting error").clone(),
         })
+    }
+
+    fn exit_mode_peer_label(
+        &self,
+        mode: &tun_bridge::exit::ExitMode,
+        units: &[DaemonState],
+    ) -> Option<String> {
+        match mode {
+            tun_bridge::exit::ExitMode::Pinned(key) => units
+                .iter()
+                .find_map(|unit| {
+                    unit.inner.node.netmap().and_then(|map| {
+                        map.peers
+                            .iter()
+                            .find(|peer| peer.key == *key)
+                            .map(|peer| peer.name.as_str().to_owned())
+                    })
+                })
+                .or_else(|| Some(key.to_hex())),
+            tun_bridge::exit::ExitMode::PinnedName(name) => Some(name.clone()),
+            tun_bridge::exit::ExitMode::Off | tun_bridge::exit::ExitMode::Auto => None,
+        }
     }
 
     pub(super) fn saved_preferences(
@@ -67,7 +93,7 @@ impl Machine {
         if let settings::Change::Relay(on) = change {
             if self.persist {
                 let before = self.saved_preferences()?;
-                let after = change.applied_to(before);
+                let after = change.clone().applied_to(before);
                 if after != before {
                     let location = StateLocation::directory(self.state_dir.clone());
                     latchet_core::state::save_preferences(&location, &after)?;
@@ -88,7 +114,7 @@ impl Machine {
             .with_hint("Start the node with the option instead, for example latchet up --tun."));
         }
         let before = self.saved_preferences()?;
-        let after = change.applied_to(before);
+        let after = change.clone().applied_to(before);
         // Saved as on but not running: start again to try the device once more.
         let require_tun = change == settings::Change::Tun(true) && self.access.view().mode != "tun";
         if after == before && !require_tun {
@@ -106,23 +132,25 @@ impl Machine {
         value(json!({ "name": change.name(), "restart": true }))
     }
 
-    /// Switches the exit node on the running node: no connection is closed.
+    /// Switches the exit node on the running node.
     /// `further` says that it is not the first network's, which is saved with
     /// the list of networks and not in the settings.
     pub(super) async fn set_exit_node(
         &self,
-        on: bool,
+        target: settings::ExitNodeArg,
+        mode: tun_bridge::exit::ExitMode,
+        pref: latchet_core::state::ExitNodePreference,
         further: bool,
     ) -> Result<Value, ErrorObject> {
-        let change = settings::Change::ExitNode(on);
+        let change = settings::Change::ExitNode(target);
         // A start option says that an exit node is used, not whose.
-        if !on {
-            self.refuse_declared(change)?;
+        if !mode.is_enabled() {
+            self.refuse_declared(&change)?;
         }
-        if on {
+        if mode.is_enabled() {
             self.prepare_exit_node()?;
         }
-        self.apply_exit_node(on, further).await?;
+        self.apply_exit_node(mode, pref, further).await?;
         *self.setting_error.lock().expect("setting error") = None;
         value(json!({ "name": change.name(), "restart": false }))
     }
@@ -133,7 +161,7 @@ impl Machine {
         mark_for_exit()
     }
 
-    fn refuse_declared(&self, change: settings::Change) -> Result<(), ErrorObject> {
+    fn refuse_declared(&self, change: &settings::Change) -> Result<(), ErrorObject> {
         if self
             .declared
             .lock()
@@ -161,23 +189,41 @@ impl Machine {
 
     /// Stops using the exit node of a network the device is not in any more.
     pub(super) async fn switch_exit_off(&self) {
-        if let Err(error) = self.apply_exit_node(false, false).await {
+        if let Err(error) = self
+            .apply_exit_node(
+                tun_bridge::exit::ExitMode::Off,
+                latchet_core::state::ExitNodePreference::Off,
+                false,
+            )
+            .await
+        {
             // The next start finds the network gone and saves it then.
             tracing::warn!(error = %error.message, "that the exit node is off could not be saved");
             let bridge_runs = self.access.view().mode == "tun";
-            self.exit.set(false, bridge_runs).await;
+            self.exit
+                .set(tun_bridge::exit::ExitMode::Off, bridge_runs)
+                .await;
         }
     }
 
-    async fn apply_exit_node(&self, on: bool, further: bool) -> Result<(), ErrorObject> {
+    async fn apply_exit_node(
+        &self,
+        mode: tun_bridge::exit::ExitMode,
+        pref: latchet_core::state::ExitNodePreference,
+        further: bool,
+    ) -> Result<(), ErrorObject> {
         if self.persist {
-            let after =
-                settings::Change::ExitNode(on && !further).applied_to(self.saved_preferences()?);
+            let mut after = self.saved_preferences()?;
+            if further && mode.is_enabled() {
+                after.set_exit_node_preference(latchet_core::state::ExitNodePreference::Off);
+            } else {
+                after.set_exit_node_preference(pref);
+            }
             let location = StateLocation::directory(self.state_dir.clone());
             latchet_core::state::save_preferences(&location, &after)?;
         }
         let bridge_runs = self.access.view().mode == "tun";
-        self.exit.set(on, bridge_runs).await;
+        self.exit.set(mode, bridge_runs).await;
         Ok(())
     }
 
@@ -185,7 +231,8 @@ impl Machine {
     /// is asked where it sends traffic, because another program can take it
     /// at any time. `through` is the network whose exit nodes are used.
     pub(super) async fn exit_node_view(&self, through: Option<&DaemonState>) -> ExitNodeView {
-        let wanted = self.exit.wanted();
+        let mode = self.exit.mode();
+        let wanted = mode.is_enabled();
         let mut outcome = self.exit.outcome();
         let is_lost = |unit: &DaemonState| {
             let state = unit.inner.node.status().state;
@@ -201,6 +248,8 @@ impl Machine {
         {
             outcome.problem = Some(String::from(tun_bridge::exit::PROXY_BEHIND_EXIT));
         }
+        let pinned_name =
+            self.exit_mode_peer_label(&mode, through.map(std::slice::from_ref).unwrap_or_default());
         let tun = self.access.tun_view();
         let fake_ip = tun.as_ref().is_some_and(|tun| tun.checks.fake_ip);
         let device = tun
@@ -221,7 +270,8 @@ impl Machine {
             None => Default::default(),
         };
         view::exit_node_view(
-            wanted,
+            &mode,
+            pinned_name.as_deref(),
             &self.access.view(),
             &outcome,
             &taken,

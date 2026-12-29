@@ -194,6 +194,15 @@ pub trait PeerNetwork: Send + Sync + 'static {
     fn open_udp_name(&self, _name: &str, _port: u16) -> Option<PeerFuture<UdpPipes>> {
         None
     }
+    /// Optional watch receiver notified whenever the pinned exit router changes.
+    fn exit_watch(&self) -> Option<watch::Receiver<Option<NodeId>>> {
+        None
+    }
+    /// True when traffic to `(peer, port, proto)` uses the default (`0.0.0.0/0`)
+    /// exit route and should be closed when the exit router selection changes.
+    fn is_exit_destination(&self, _peer: IpAddr, _port: u16, _proto: Proto) -> bool {
+        false
+    }
     /// The measured path to the peer that owns `peer`, if it is visible.
     fn peer_route(&self, _peer: IpAddr) -> Option<latchet_tun::PeerRoute> {
         None
@@ -2861,16 +2870,29 @@ async fn supervise_flows(
                     let mapping = mapping.clone();
                     flows.spawn(async move {
                         let peer = remote.ip();
+                        let mapped = mapped_host(&mapping, peer);
+                        let is_exit = mapped.is_none()
+                            && network.is_exit_destination(peer, remote.port(), Proto::Tcp);
+                        let mut exit_watch = is_exit.then(|| network.exit_watch()).flatten();
                         // A host name behind a route is dialled through its
                         // router, exactly as an undeferred flow would be.
                         let dial = async {
-                            match mapped_host(&mapping, peer) {
+                            match mapped {
                                 Some(host) => dial_mapped_tcp(&network, &mapping, &host, remote).await,
                                 None => network.dial_tcp(peer, remote.port()).await,
                             }
                         };
-                        let dialed =
-                            tokio::time::timeout(std::time::Duration::from_secs(10), dial).await;
+                        let dialed = if let Some(ref mut rx) = exit_watch {
+                            tokio::select! {
+                                res = tokio::time::timeout(std::time::Duration::from_secs(10), dial) => res,
+                                _ = rx.changed() => {
+                                    let _ = updates.send(StackUpdate::TcpFailed { app, remote }).await;
+                                    return;
+                                }
+                            }
+                        } else {
+                            tokio::time::timeout(std::time::Duration::from_secs(10), dial).await
+                        };
                         match dialed {
                             Ok(Ok(stream)) => {
                                 ready
@@ -3167,6 +3189,16 @@ async fn run_tcp_flow(
     let local = flow.local_addr();
     let peer = remote.ip();
     let port = remote.port();
+    let mapped = mapped_host(&mapping, peer);
+    let is_exit = mapped.is_none() && network.is_exit_destination(peer, port, Proto::Tcp);
+    let mut exit_watch = if is_exit {
+        network.exit_watch().map(|mut rx| {
+            let _ = rx.borrow_and_update();
+            rx
+        })
+    } else {
+        None
+    };
     // The connect handshake already dialled this peer; bridge the stream that
     // established reachability instead of opening a second one.
     let prepared = ready
@@ -3175,10 +3207,26 @@ async fn run_tcp_flow(
         .remove(&(local, remote));
     let stream = match prepared {
         Some(stream) => Ok(stream),
-        None => match mapped_host(&mapping, peer) {
-            Some(host) => dial_mapped_tcp(&network, &mapping, &host, remote).await,
-            None => network.dial_tcp(peer, port).await,
-        },
+        None => {
+            let dial = async {
+                match mapped {
+                    Some(host) => dial_mapped_tcp(&network, &mapping, &host, remote).await,
+                    None => network.dial_tcp(peer, port).await,
+                }
+            };
+            if let Some(ref mut watch) = exit_watch {
+                tokio::select! {
+                    biased;
+                    _ = watch.changed() => {
+                        flow.abort();
+                        return;
+                    }
+                    result = dial => result,
+                }
+            } else {
+                dial.await
+            }
+        }
     };
     let mut stream = match stream {
         Ok(stream) => stream,
@@ -3188,7 +3236,19 @@ async fn run_tcp_flow(
             return;
         }
     };
-    if let Err(error) = flow.bridge(&mut stream).await {
+    if let Some(mut watch) = exit_watch {
+        tokio::select! {
+            biased;
+            _ = watch.changed() => {
+                flow.abort();
+            }
+            result = flow.bridge(&mut stream) => {
+                if let Err(error) = result {
+                    debug!(%remote, %error, "a TUN TCP flow ended");
+                }
+            }
+        }
+    } else if let Err(error) = flow.bridge(&mut stream).await {
         debug!(%remote, %error, "a TUN TCP flow ended");
     }
 }
@@ -3202,9 +3262,30 @@ async fn run_udp_flow(
     let remote = flow.remote_addr();
     let peer = remote.ip();
     let port = remote.port();
-    let pipes = match mapped_host(&mapping, peer) {
-        Some(host) => open_mapped_udp(&network, &mapping, &host, remote).await,
-        None => network.open_udp(peer, port).await,
+    let mapped = mapped_host(&mapping, peer);
+    let is_exit = mapped.is_none() && network.is_exit_destination(peer, port, Proto::Udp);
+    let mut exit_watch = if is_exit {
+        network.exit_watch().map(|mut rx| {
+            let _ = rx.borrow_and_update();
+            rx
+        })
+    } else {
+        None
+    };
+    let open = async {
+        match mapped {
+            Some(host) => open_mapped_udp(&network, &mapping, &host, remote).await,
+            None => network.open_udp(peer, port).await,
+        }
+    };
+    let pipes = if let Some(ref mut watch) = exit_watch {
+        tokio::select! {
+            biased;
+            _ = watch.changed() => return,
+            result = open => result,
+        }
+    } else {
+        open.await
     };
     let mut pipes = match pipes {
         Ok(pipes) => pipes,
@@ -3215,6 +3296,13 @@ async fn run_udp_flow(
     };
     loop {
         tokio::select! {
+            biased;
+            _ = async {
+                match exit_watch.as_mut() {
+                    Some(watch) => { let _ = watch.changed().await; }
+                    None => std::future::pending::<()>().await,
+                }
+            } => break,
             datagram = flow.recv() => match datagram {
                 Some(payload) => {
                     if pipes.to_network.send(payload).await.is_err() {

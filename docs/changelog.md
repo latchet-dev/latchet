@@ -6,9 +6,8 @@ What changed for users, newest release first. [What is stable](stability.md) say
 
 ### New
 
-- Interactive terminal output for `latchet status`, `peers`, `services`,
-  `doctor`, `cross-org inspect`, and error messages now uses semantic color and
-  weight, and honors `NO_COLOR`, `CLICOLOR`, `CLICOLOR_FORCE`, and `TERM=dumb`.
+- `latchet status`, `peers`, `doctor` and other commands use color in a terminal.
+  Set `NO_COLOR=1` to turn it off.
 - `latchet policy draft-check --offline` validates policy drafts without a
   running daemon, with optional `--nodes <file>` fixtures for self tests.
 - One device can be in several networks at once: run `latchet login` again to
@@ -31,10 +30,14 @@ What changed for users, newest release first. [What is stable](stability.md) say
   server of the same version.
 - Packet mode: IPv6 between nodes, a choice of exit node, and several networks on
   one interface.
-- Exit node on Windows: `latchet up --tun --exit-node` and `latchet set exit-node on`
-  route internet traffic through an exit node using active `netsh` split routes,
-  interface-bound daemon sockets, and IPv6 leak capture when IPv6 is active on
-  `latchet0`.
+- `latchet exit-node list` shows the exit nodes you may use, and
+  `latchet set exit-node <name>` keeps to one of them. While that one is offline,
+  internet traffic is blocked instead of leaving directly.
+- Windows devices can use an exit node too. IPv6 traffic to the internet is
+  blocked while it is on.
+- `latchet nc <node> <port>` connects standard input and output to a port of a
+  node, for example as the `ProxyCommand` of SSH.
+- `latchet up` starts the installed service again after `latchet down`.
 - `latchet update` on an installation made by Homebrew or WinGet shows the command
   of that package manager.
 

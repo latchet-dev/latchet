@@ -58,6 +58,11 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
+use latchet_core::node::Node;
+use latchet_core::state::{load_preferences, save_preferences, ExitNodePreference, StateLocation};
+use latchet_proto::identity::NodeId;
+use latchet_proto::netmap::Netmap;
+pub use latchet_proto::routes::{decide_outside_route, is_default_route, FlowKind, OutsideRoute};
 use tokio::sync::watch;
 use tracing::{info, warn};
 
@@ -108,12 +113,72 @@ const SAMPLES: [Ipv4Addr; 8] = [
     Ipv4Addr::new(200, 255, 0, 1),
 ];
 
+/// Sentinel `NodeId` published on `pinned_watch` while a startup
+/// `--exit-node=<name>` has not yet resolved to an approved exit router.
+/// No real Ed25519 peer key is all zeroes, so `decide_outside_route` fails closed.
+pub const UNRESOLVED_PINNED_SENTINEL: NodeId = NodeId::from_bytes([0u8; 32]);
+
+/// How this machine selects an exit router for default-route (`0.0.0.0/0`) traffic.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub enum ExitMode {
+    /// Do not send default-route traffic through an exit router.
+    #[default]
+    Off,
+    /// Automatically pick an approved exit router from the network map.
+    Auto,
+    /// Route default-route traffic only through this router (fail closed).
+    Pinned(NodeId),
+    /// Startup `--exit-node=<name>` waiting for the network map to resolve it.
+    PinnedName(String),
+}
+
+impl ExitMode {
+    /// True when exit-node routing is enabled (automatic or pinned).
+    pub fn is_enabled(&self) -> bool {
+        !matches!(self, Self::Off)
+    }
+
+    /// True when a specific exit router is pinned (resolved or awaiting resolution).
+    pub fn is_pinned(&self) -> bool {
+        matches!(self, Self::Pinned(_) | Self::PinnedName(_))
+    }
+
+    /// The resolved pinned router's node key, when one is pinned.
+    pub fn pinned_key(&self) -> Option<NodeId> {
+        match self {
+            Self::Pinned(key) => Some(*key),
+            Self::Off | Self::Auto | Self::PinnedName(_) => None,
+        }
+    }
+
+    /// Value published to TUN bridges via `watch::Receiver<Option<NodeId>>`.
+    pub fn watch_value(&self) -> Option<NodeId> {
+        match self {
+            Self::Off | Self::Auto => None,
+            Self::Pinned(key) => Some(*key),
+            Self::PinnedName(_) => Some(UNRESOLVED_PINNED_SENTINEL),
+        }
+    }
+
+    /// Mode label for JSON and status views: `"off"`, `"auto"`, or `"pinned"`.
+    pub fn label(&self) -> &'static str {
+        match self {
+            Self::Off => "off",
+            Self::Auto => "auto",
+            Self::Pinned(_) | Self::PinnedName(_) => "pinned",
+        }
+    }
+}
+
 /// Whether this machine wants its traffic to go through an exit node, shared
 /// by `latchet set`, `latchet status` and the bridge, which does the routing.
 #[derive(Debug)]
 pub struct ExitSwitch {
-    wanted: watch::Sender<bool>,
+    mode: watch::Sender<ExitMode>,
+    pinned: watch::Sender<Option<NodeId>>,
     outcome: watch::Sender<ExitOutcome>,
+    persist_dir: Option<PathBuf>,
+    node: Option<Node>,
 }
 
 /// What the bridge last did about the exit node.
@@ -129,25 +194,176 @@ pub struct ExitOutcome {
 
 impl ExitSwitch {
     /// A switch in the position the node starts with.
-    pub fn new(wanted: bool) -> Self {
+    pub fn new(mode: ExitMode) -> Self {
+        let pinned = mode.watch_value();
         Self {
-            wanted: watch::Sender::new(wanted),
+            mode: watch::Sender::new(mode),
+            pinned: watch::Sender::new(pinned),
             outcome: watch::Sender::default(),
+            persist_dir: None,
+            node: None,
         }
     }
 
-    /// The position of the switch.
+    /// A daemon switch that persists resolved startup peer names before
+    /// applying them and keeps `node`'s pinned exit synchronized for the proxy.
+    pub fn new_for_daemon(
+        mode: ExitMode,
+        persist_dir: Option<PathBuf>,
+        node: Option<Node>,
+    ) -> Self {
+        let pinned = mode.watch_value();
+        if let Some(ref node) = node {
+            node.set_pinned_exit(pinned);
+        }
+        Self {
+            mode: watch::Sender::new(mode),
+            pinned: watch::Sender::new(pinned),
+            outcome: watch::Sender::default(),
+            persist_dir,
+            node,
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn with_persist_dir(mode: ExitMode, persist_dir: PathBuf) -> Self {
+        let pinned = mode.watch_value();
+        Self {
+            mode: watch::Sender::new(mode),
+            pinned: watch::Sender::new(pinned),
+            outcome: watch::Sender::default(),
+            persist_dir: Some(persist_dir),
+            node: None,
+        }
+    }
+
+    /// Current exit mode.
+    pub fn mode(&self) -> ExitMode {
+        self.mode.borrow().clone()
+    }
+
+    /// True when exit-node routing is enabled (automatic or pinned).
     pub fn wanted(&self) -> bool {
-        *self.wanted.borrow()
+        self.mode.borrow().is_enabled()
+    }
+
+    /// Subscribes to the pinned exit router `NodeId` (`None` in `Off`/`Auto` mode).
+    ///
+    /// Both TUN bridges watch this receiver to route default-route traffic only
+    /// through the pinned router and close active default-route flows on change.
+    pub fn pinned_watch(&self) -> watch::Receiver<Option<NodeId>> {
+        self.pinned.subscribe()
     }
 
     /// Moves the switch and, with a running bridge, waits until it acted.
-    pub async fn set(&self, wanted: bool, bridge_runs: bool) {
-        self.wanted.send_replace(wanted);
+    pub async fn set(&self, mode: ExitMode, bridge_runs: bool) {
+        let wanted = mode.is_enabled();
+        let next_pinned = mode.watch_value();
+        if let Some(node) = &self.node {
+            node.set_pinned_exit(next_pinned);
+        }
+        self.mode.send_replace(mode);
+        self.pinned.send_if_modified(|current| {
+            if *current != next_pinned {
+                *current = next_pinned;
+                true
+            } else {
+                false
+            }
+        });
         if bridge_runs {
             let mut outcome = self.outcome.subscribe();
             let acted = outcome.wait_for(|outcome| outcome.wanted == wanted);
             let _ = tokio::time::timeout(SWITCH_WAIT, acted).await;
+        }
+    }
+
+    /// Resolves a startup `PinnedName(name)` against `map` once the netmap
+    /// arrives, persisting the resolved key before applying it.
+    pub fn resolve_pinned_name(&self, map: &Netmap) {
+        let name = match self.mode() {
+            ExitMode::PinnedName(name) => name,
+            _ => return,
+        };
+        if let Ok((key, _)) = resolve_exit_router(map, &name) {
+            if let Some(dir) = &self.persist_dir {
+                let location = StateLocation::directory(dir.clone());
+                let saved = load_preferences(&location).and_then(|mut prefs| {
+                    prefs.set_exit_node_preference(ExitNodePreference::Pinned(key));
+                    save_preferences(&location, &prefs)
+                });
+                if let Err(error) = saved {
+                    warn!(
+                        error = %error.message,
+                        peer = %name,
+                        "could not save resolved exit node choice; keeping fail-closed state"
+                    );
+                    return;
+                }
+            }
+            if let Some(node) = &self.node {
+                node.set_pinned_exit(Some(key));
+            }
+            self.mode.send_replace(ExitMode::Pinned(key));
+            self.pinned.send_if_modified(|current| {
+                if *current != Some(key) {
+                    *current = Some(key);
+                    true
+                } else {
+                    false
+                }
+            });
+        }
+    }
+
+    /// Resolves a startup `PinnedName(name)` against the exit network in `view`
+    /// once its netmap arrives.
+    pub fn resolve_pinned_name_in_view(&self, view: &View) {
+        let name = match self.mode() {
+            ExitMode::PinnedName(name) => name,
+            _ => return,
+        };
+        let exit_net = view.exit_network();
+        for (idx, map) in view.maps() {
+            if exit_net.is_none() || exit_net == Some(map.network.id) {
+                let Ok((key, _)) = resolve_exit_router(map, &name) else {
+                    continue;
+                };
+                if let Some(dir) = &self.persist_dir {
+                    let saved = latchet_tun::joined::Joined::load(dir).and_then(|mut list| {
+                        if list.exit == Some(map.network.id) {
+                            list.exit_peer = Some(key);
+                            list.save(dir)
+                        } else {
+                            let location = StateLocation::directory(dir.clone());
+                            let mut prefs = load_preferences(&location)?;
+                            prefs.set_exit_node_preference(ExitNodePreference::Pinned(key));
+                            save_preferences(&location, &prefs)
+                        }
+                    });
+                    if let Err(error) = saved {
+                        warn!(
+                            error = %error.message,
+                            peer = %name,
+                            "could not save resolved exit node choice; keeping fail-closed state"
+                        );
+                        return;
+                    }
+                }
+                if let Some(node) = view.node(idx).or_else(|| self.node.clone()) {
+                    node.set_pinned_exit(Some(key));
+                }
+                self.mode.send_replace(ExitMode::Pinned(key));
+                self.pinned.send_if_modified(|current| {
+                    if *current != Some(key) {
+                        *current = Some(key);
+                        true
+                    } else {
+                        false
+                    }
+                });
+                return;
+            }
         }
     }
 
@@ -159,7 +375,7 @@ impl ExitSwitch {
 
 /// Wakes a bridge when the switch moved or the exit routing is due for a look.
 pub struct ExitClock {
-    wanted: watch::Receiver<bool>,
+    mode: watch::Receiver<ExitMode>,
     every: tokio::time::Interval,
 }
 
@@ -167,7 +383,7 @@ impl ExitClock {
     /// Waits for the next wake-up. Cancelling it loses none.
     pub async fn due(&mut self) {
         tokio::select! {
-            Ok(()) = self.wanted.changed() => {}
+            Ok(()) = self.mode.changed() => {}
             _ = self.every.tick() => {}
         }
     }
@@ -246,7 +462,7 @@ impl ExitNode {
         let mut every = tokio::time::interval_at(start, CHECK_PERIOD);
         every.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         ExitClock {
-            wanted: self.switch.wanted.subscribe(),
+            mode: self.switch.mode.subscribe(),
             every,
         }
     }
@@ -260,9 +476,17 @@ impl ExitNode {
         reachable: impl Fn(&str) -> bool,
         runner: &dyn CommandRunner,
     ) {
-        let wanted = self.switch.wanted();
+        self.switch.resolve_pinned_name_in_view(view);
+        let mode = self.switch.mode();
+        let wanted = mode.is_enabled();
         let settled = wanted == self.switch.outcome().wanted;
-        let active = view.exit_offered() || held(view, &reachable);
+        let active = match mode {
+            ExitMode::Off => false,
+            ExitMode::Auto => view.exit_offered() || held(view, &reachable),
+            ExitMode::Pinned(_) | ExitMode::PinnedName(_) => {
+                view.exit_connected() || held(view, &reachable)
+            }
+        };
         let due = wanted
             && if active && self.rules.installed() {
                 self.rules.moved(runner).is_some()
@@ -289,9 +513,21 @@ impl ExitNode {
         reachable: impl Fn(&str) -> bool,
         runner: &dyn CommandRunner,
     ) {
-        let wanted = self.switch.wanted();
+        self.switch.resolve_pinned_name_in_view(view);
+        let mode = self.switch.mode();
+        let wanted = mode.is_enabled();
         let held = held(view, &reachable);
-        let active = wanted && (view.exit_offered() || held);
+        // When a specific exit router is pinned and its network is connected,
+        // keep OS exit routing rules installed even if the router goes offline
+        // or loses route approval so default-route packets enter TUN and fail
+        // closed rather than leaking over the host default route. While its
+        // network is away, follow the same `held` conditions as automatic mode
+        // so the daemon (or a local outbound proxy) can still connect.
+        let active = match mode {
+            ExitMode::Off => false,
+            ExitMode::Auto => view.exit_offered() || held,
+            ExitMode::Pinned(_) | ExitMode::PinnedName(_) => view.exit_connected() || held,
+        };
         // Unmarked, the daemon's own packets would enter the tunnel they carry.
         let needs_mark = self.rules.tool == RouteTool::Ip;
         if active && needs_mark && latchet_core::egress::bypass_mark().is_none() {
@@ -376,6 +612,54 @@ pub fn taken_elsewhere(
     others.sort_unstable();
     others.dedup();
     (others, all)
+}
+
+/// Resolves a peer name or 64-character hex node key against `map` and verifies
+/// that it is an approved `0.0.0.0/0` exit router for this node.
+pub fn resolve_exit_router(
+    map: &Netmap,
+    raw: &str,
+) -> Result<(NodeId, String), latchet_proto::errors::ErrorObject> {
+    use latchet_proto::errors::{ErrorCode, ErrorObject};
+
+    let suffix = map.network.suffix.as_str();
+    let stripped = raw
+        .trim_end_matches('.')
+        .strip_suffix(&format!(".{suffix}"))
+        .unwrap_or(raw);
+    let peer = if let Ok(key) = NodeId::from_hex(raw) {
+        map.peers.iter().find(|peer| peer.key == key)
+    } else {
+        map.peers
+            .iter()
+            .find(|peer| peer.name.as_str().eq_ignore_ascii_case(stripped))
+    };
+    let Some(peer) = peer else {
+        return Err(ErrorObject::new(
+            ErrorCode::NotFound,
+            format!("Peer {raw:?} was not found in this network."),
+        )
+        .with_hint("Run latchet exit-node list to see approved exit routers."));
+    };
+    let is_approved_exit = map
+        .self_node
+        .routes_out
+        .as_deref()
+        .unwrap_or_default()
+        .iter()
+        .filter(|route| is_default_route(route))
+        .any(|route| route.routers().any(|router| router == peer.key));
+    if !is_approved_exit {
+        return Err(ErrorObject::new(
+            ErrorCode::InvalidArgument,
+            format!(
+                "Peer {} does not have an approved 0.0.0.0/0 exit route for this node.",
+                peer.name
+            ),
+        )
+        .with_hint("Run latchet exit-node list to see approved exit routers."));
+    }
+    Ok((peer.key, peer.name.as_str().to_owned()))
 }
 
 /// How the original default route leaves the machine on macOS.
@@ -1716,7 +2000,6 @@ mod tests {
     use std::sync::Mutex;
 
     use super::*;
-    use latchet_proto::netmap::Netmap;
     use latchet_proto::routes::{RouteOut, RouteTarget};
 
     #[derive(Default)]
@@ -2332,7 +2615,8 @@ mod tests {
         assert!(!rules.stale(&recorder));
 
         let view = crate::daemon::view::exit_node_view(
-            true,
+            &ExitMode::Auto,
+            None,
             &crate::daemon::view::AccessView {
                 wanted: String::from("tun"),
                 mode: String::from("tun"),
@@ -2354,6 +2638,7 @@ mod tests {
                 router_enabled: true,
                 routers: vec![crate::daemon::view::RouterView {
                     name: String::from("gateway1"),
+                    key: None,
                     state: String::from("in_use"),
                 }],
             }],
@@ -2403,7 +2688,8 @@ mod tests {
         assert!(!rules.stale(&recorder));
 
         let view = crate::daemon::view::exit_node_view(
-            true,
+            &ExitMode::Auto,
+            None,
             &crate::daemon::view::AccessView {
                 wanted: String::from("tun"),
                 mode: String::from("tun"),
@@ -2425,6 +2711,7 @@ mod tests {
                 router_enabled: true,
                 routers: vec![crate::daemon::view::RouterView {
                     name: String::from("gateway1"),
+                    key: None,
                     state: String::from("in_use"),
                 }],
             }],
@@ -2779,7 +3066,11 @@ mod tests {
 
     fn mac_exit(tag: &str, wanted: bool, recorder: &Recorder) -> ExitNode {
         ExitNode {
-            switch: Arc::new(ExitSwitch::new(wanted)),
+            switch: Arc::new(ExitSwitch::new(if wanted {
+                ExitMode::Auto
+            } else {
+                ExitMode::Off
+            })),
             rules: with_tool(RouteTool::Bsd, "utun5", 0, record_path(tag), recorder),
             end_connections: Box::new(|| {}),
         }
@@ -2806,7 +3097,7 @@ mod tests {
         assert!(take(&recorder).is_empty());
         assert!(!switch.outcome().installed);
 
-        switch.wanted.send_replace(true);
+        switch.mode.send_replace(ExitMode::Auto);
         exit.check(&View::of(&map), |_| true, &recorder);
         assert!(switch.outcome().installed && switch.outcome().wanted);
         assert_eq!(recorder.halves.lock().expect("lock").len(), 2);
@@ -2818,7 +3109,7 @@ mod tests {
         exit.apply(&View::of(&map), |_| true, &recorder);
         assert!(switch.outcome().installed);
 
-        switch.wanted.send_replace(false);
+        switch.mode.send_replace(ExitMode::Off);
         exit.check(&View::of(&map), |_| true, &recorder);
         assert!(!switch.outcome().installed && !switch.outcome().wanted);
         assert!(recorder.halves.lock().expect("lock").is_empty());
@@ -2832,7 +3123,7 @@ mod tests {
     fn linux_without_the_mark_installs_nothing() {
         let recorder = Recorder::default();
         let mut exit = ExitNode {
-            switch: Arc::new(ExitSwitch::new(true)),
+            switch: Arc::new(ExitSwitch::new(ExitMode::Auto)),
             rules: linux(&recorder, 0x4c54),
             end_connections: Box::new(|| {}),
         };
@@ -3055,6 +3346,318 @@ mod tests {
             (vec![String::from("utun7")], false)
         );
     }
+    fn two_router_exit_map(
+        a_online: bool,
+        a_router: bool,
+        b_online: bool,
+    ) -> (Netmap, Vec<RouteOut>, NodeId, NodeId, NodeId) {
+        use latchet_proto::identity::NodeName;
+        use latchet_proto::netmap::Offers;
+        let mut map = latchet_tun::dns::block_fixture().2;
+        let template = map.peers[0].clone();
+
+        let make_peer = |byte: u8, name: &str, online: bool, router: bool| {
+            let mut peer = template.clone();
+            peer.key = NodeId::from_bytes([byte; 32]);
+            peer.name = NodeName::parse(name).expect("peer name");
+            peer.online = online;
+            peer.paused = false;
+            peer.offers = Offers::with_router(router);
+            peer
+        };
+
+        let peer_a = make_peer(0x11, "eu-gw", a_online, a_router);
+        let peer_b = make_peer(0x22, "us-gw", b_online, true);
+        let peer_c = make_peer(0x33, "db-node", true, true);
+        let key_a = peer_a.key;
+        let key_b = peer_b.key;
+        let key_c = peer_c.key;
+        map.peers.push(peer_a);
+        map.peers.push(peer_b);
+        map.peers.push(peer_c);
+        let all_ports = latchet_proto::policy::AllowList::canonicalise(vec![
+            latchet_proto::policy::PortSpec::Any,
+            latchet_proto::policy::PortSpec::Icmp,
+        ]);
+        let routes = vec![
+            RouteOut {
+                name: String::from("corp"),
+                via: key_c,
+                targets: vec![RouteTarget::parse("10.20.0.0/16").expect("cidr")],
+                ports: all_ports.clone(),
+                standby: Vec::new(),
+            },
+            RouteOut {
+                name: String::from("exit"),
+                via: key_a,
+                targets: vec![RouteTarget::parse("0.0.0.0/0").expect("default")],
+                ports: all_ports,
+                standby: vec![key_b],
+            },
+        ];
+        map.self_node.routes_out = Some(routes.clone());
+        (map, routes, key_a, key_b, key_c)
+    }
+
+    #[test]
+    fn resolve_exit_router_matches_name_short_name_hex_and_rejects_invalid() {
+        let (map, _routes, key_a, key_b, key_c) = two_router_exit_map(true, true, true);
+
+        // Exact name, suffix-qualified name, and 64-char hex key all resolve.
+        let (resolved, label) = resolve_exit_router(&map, "eu-gw").expect("exact name");
+        assert_eq!(resolved, key_a);
+        assert_eq!(label, "eu-gw");
+
+        let qualified = format!("us-gw.{}", map.network.suffix);
+        let (resolved, _) = resolve_exit_router(&map, &qualified).expect("qualified name");
+        assert_eq!(resolved, key_b);
+
+        let (resolved, _) = resolve_exit_router(&map, &key_a.to_hex()).expect("hex key");
+        assert_eq!(resolved, key_a);
+
+        // A peer that is a subnet router but not a 0.0.0.0/0 exit router is rejected with hint.
+        let err = resolve_exit_router(&map, "db-node").expect_err("not an exit router");
+        assert!(err.message.contains("0.0.0.0/0"), "{}", err.message);
+        assert!(err.hint.contains("latchet exit-node list"), "{}", err.hint);
+
+        // Unknown peer is rejected with actionable hint.
+        let err = resolve_exit_router(&map, "does-not-exist").expect_err("unknown peer");
+        assert!(err.hint.contains("latchet exit-node list"), "{}", err.hint);
+
+        // Hex key of non-exit router is also rejected.
+        let err = resolve_exit_router(&map, &key_c.to_hex()).expect_err("non-exit hex");
+        assert!(err.message.contains("0.0.0.0/0"), "{}", err.message);
+    }
+
+    #[test]
+    fn decide_outside_route_respects_pinning_fail_closed_and_narrower_routes() {
+        let (map, routes, key_a, key_b, key_c) = two_router_exit_map(true, true, true);
+        let public = Ipv4Addr::new(1, 1, 1, 1);
+        let corp = Ipv4Addr::new(10, 20, 1, 5);
+
+        // Auto mode returns both approved exit routers in failover order.
+        let auto = decide_outside_route(Some(&map), &routes, public, FlowKind::Tcp(443), None)
+            .expect("auto route");
+        assert!(auto.is_exit());
+        assert_eq!(auto.routers(), &[key_a, key_b]);
+
+        // Pinned mode routes only through the pinned router without failover.
+        let pinned_b =
+            decide_outside_route(Some(&map), &routes, public, FlowKind::Udp(53), Some(key_b))
+                .expect("pinned route");
+        assert!(pinned_b.is_exit());
+        assert_eq!(pinned_b.routers(), &[key_b]);
+
+        // ICMP also honors pinning.
+        let pinned_icmp =
+            decide_outside_route(Some(&map), &routes, public, FlowKind::Icmp, Some(key_b))
+                .expect("pinned icmp");
+        assert!(pinned_icmp.is_exit());
+        assert_eq!(pinned_icmp.routers(), &[key_b]);
+
+        // Narrower subnet route still wins over 0.0.0.0/0 even when pinned to an exit node.
+        let subnet =
+            decide_outside_route(Some(&map), &routes, corp, FlowKind::Tcp(5432), Some(key_b))
+                .expect("subnet route");
+        assert!(!subnet.is_exit());
+        assert_eq!(subnet.routers(), &[key_c]);
+
+        // When pinned router is offline, fail closed: do NOT fail over to online key_b.
+        let (map_a_down, routes_down, key_a, _key_b, _key_c) =
+            two_router_exit_map(false, true, true);
+        assert!(decide_outside_route(
+            Some(&map_a_down),
+            &routes_down,
+            public,
+            FlowKind::Tcp(443),
+            Some(key_a),
+        )
+        .is_none());
+
+        // When pinned router is paused, fail closed without failover.
+        let (mut map_a_paused, routes_paused, key_a, _key_b, _key_c) =
+            two_router_exit_map(true, true, true);
+        map_a_paused
+            .peers
+            .iter_mut()
+            .find(|p| p.key == key_a)
+            .expect("peer a")
+            .paused = true;
+        assert!(decide_outside_route(
+            Some(&map_a_paused),
+            &routes_paused,
+            public,
+            FlowKind::Tcp(443),
+            Some(key_a),
+        )
+        .is_none());
+
+        // When pinned router is not an approved 0.0.0.0/0 router (or unresolved sentinel), fail closed.
+        assert!(
+            decide_outside_route(Some(&map), &routes, public, FlowKind::Tcp(443), Some(key_c),)
+                .is_none()
+        );
+        assert!(decide_outside_route(
+            Some(&map),
+            &routes,
+            public,
+            FlowKind::Tcp(443),
+            Some(UNRESOLVED_PINNED_SENTINEL),
+        )
+        .is_none());
+    }
+
+    #[test]
+    fn resolve_pinned_name_persists_resolved_key_before_promoting() {
+        let dir = std::env::temp_dir().join(format!(
+            "latchet-exit-persist-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .expect("time")
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        let (map, _routes, _key_a, key_b, _key_c) = two_router_exit_map(true, true, true);
+        let switch =
+            ExitSwitch::with_persist_dir(ExitMode::PinnedName(String::from("us-gw")), dir.clone());
+        assert_eq!(
+            *switch.pinned_watch().borrow(),
+            Some(UNRESOLVED_PINNED_SENTINEL)
+        );
+
+        switch.resolve_pinned_name(&map);
+        assert_eq!(switch.mode(), ExitMode::Pinned(key_b));
+        assert_eq!(*switch.pinned_watch().borrow(), Some(key_b));
+
+        let saved = load_preferences(&StateLocation::directory(dir.clone())).expect("load prefs");
+        assert!(saved.exit_node);
+        assert_eq!(saved.exit_node_peer, Some(key_b));
+        assert_eq!(
+            saved.exit_node_preference(),
+            ExitNodePreference::Pinned(key_b)
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn exit_switch_notifies_pinned_watch_and_keeps_rules_installed_when_pinned() {
+        let key_a = NodeId::from_bytes([0x11; 32]);
+        let key_b = NodeId::from_bytes([0x22; 32]);
+        let switch = ExitSwitch::new(ExitMode::Off);
+        let mut watch = switch.pinned_watch();
+        assert_eq!(*watch.borrow(), None);
+
+        switch.set(ExitMode::Pinned(key_a), false).await;
+        watch.changed().await.expect("pinned a");
+        assert_eq!(*watch.borrow(), Some(key_a));
+
+        switch.set(ExitMode::Pinned(key_b), false).await;
+        watch.changed().await.expect("pinned b");
+        assert_eq!(*watch.borrow(), Some(key_b));
+
+        switch.set(ExitMode::Auto, false).await;
+        watch.changed().await.expect("back to auto");
+        assert_eq!(*watch.borrow(), None);
+
+        // Fail-closed rule retention: when pinned, losing the 0.0.0.0/0 route
+        // keeps OS exit rules installed so traffic cannot leak to host default route.
+        let recorder = Recorder {
+            lookups: vec![("default", DEFAULT_ROUTE)],
+            ..Recorder::default()
+        };
+        let mut exit = ExitNode {
+            switch: Arc::new(ExitSwitch::new(ExitMode::Pinned(key_a))),
+            rules: with_tool(
+                RouteTool::Bsd,
+                "utun5",
+                0,
+                record_path("pinned-fail-closed"),
+                &recorder,
+            ),
+            end_connections: Box::new(|| {}),
+        };
+        let without_exit = latchet_tun::dns::block_fixture().2;
+        exit.apply(&View::of(&without_exit), |_| true, &recorder);
+        assert!(
+            exit.switch.outcome().installed,
+            "pinned exit mode must keep OS exit rules installed to fail closed"
+        );
+    }
+
+    #[test]
+    fn pinned_exit_follows_held_conditions_while_network_is_away() {
+        let key_a = NodeId::from_bytes([0x11; 32]);
+        let (map, other) = (exit_map(), latchet_tun::dns::block_fixture().2);
+        let away = |claims: latchet_tun::ownership::Claims| {
+            let other_id = latchet_proto::identity::NetworkId::from_bytes([9; 16]);
+            View::of_parts(&[
+                (map.network.id, "a.example", None, Some(claims)),
+                (other_id, "b.example", Some(&other), None),
+            ])
+        };
+        let offered = latchet_tun::ownership::Claims::from_map(&map, "a.example", true);
+        let none = latchet_tun::ownership::Claims {
+            exit: false,
+            ..offered.clone()
+        };
+
+        for (tag, mode) in [
+            ("pinned-key", ExitMode::Pinned(key_a)),
+            ("pinned-name", ExitMode::PinnedName(String::from("us-gw"))),
+        ] {
+            let recorder = Recorder {
+                lookups: vec![("default", DEFAULT_ROUTE)],
+                ..Recorder::default()
+            };
+            let mut exit = ExitNode {
+                switch: Arc::new(ExitSwitch::new(mode)),
+                rules: with_tool(
+                    RouteTool::Bsd,
+                    "utun5",
+                    0,
+                    record_path(&format!("away-{tag}")),
+                    &recorder,
+                ),
+                end_connections: Box::new(|| {}),
+            };
+
+            // While the exit network is away and its control server is not yet
+            // reachable, do not install exit rules (so DNS / control can connect).
+            exit.apply(&away(offered.clone()), |_| false, &recorder);
+            assert!(
+                !exit.switch.outcome().installed,
+                "{tag}: must not install rules while away and unreachable"
+            );
+
+            // Once the control host is reachable, hold traffic fail-closed.
+            exit.check(
+                &away(offered.clone()),
+                |host| host == "a.example",
+                &recorder,
+            );
+            let outcome = exit.switch.outcome();
+            assert!(
+                outcome.installed && outcome.problem.as_deref() == Some(AWAY),
+                "{tag}: must hold traffic once away control host is reachable"
+            );
+
+            // If the away network had no saved exit claim, do not hold traffic.
+            exit.check(&away(none.clone()), |_| true, &recorder);
+            assert!(
+                !exit.switch.outcome().installed,
+                "{tag}: must not hold traffic when away network had no exit claim"
+            );
+
+            // Once connected, keep rules installed even if the map has no 0.0.0.0/0 route.
+            exit.apply(&View::of(&other), |_| true, &recorder);
+            assert!(
+                exit.switch.outcome().installed,
+                "{tag}: must stay installed fail-closed while exit network is connected"
+            );
+        }
+    }
+
     const WIN_ROUTES_ETHERNET: &str = "\
 Publish  Type      Met  Prefix                    Idx  Gateway/Interface Name
 -------  --------  ---  ------------------------  ---  ------------------------
@@ -3208,7 +3811,7 @@ Idx     Met         MTU          State                Name
             ..Recorder::default()
         };
         let mut exit = ExitNode {
-            switch: Arc::new(ExitSwitch::new(true)),
+            switch: Arc::new(ExitSwitch::new(ExitMode::Auto)),
             rules: ExitRules::with_tool(
                 RouteTool::Netsh,
                 "latchet0",

@@ -1,4 +1,4 @@
-<!-- source-sha256: 521f26c70563bf2624f22cc75ec3e5a55f9a6e7653086fe36f288b4d5607c93b -->
+<!-- source-sha256: c3ec0f3485629bd367873cb0d6ffc1da53c58340bc20540e38a5a32a7610b350 -->
 # 从 WireGuard 迁移
 
 你可以在同一台主机上并行运行 Latchet 和 `wg0`，按服务逐个切换，全部验证通过后再下线 `wg0.conf`。修改应用连接地址会重新建立连接，所以在每个服务验证通过前请保留 `wg0`。
@@ -27,7 +27,7 @@
 - **策略选择器只有 `*`、`tag:` 和 `node:`。** 没有用户或分组。
 - **已发布服务默认转发到 `127.0.0.1`，且看到的来源地址也是 `127.0.0.1`。** `latchet expose add <port>` 未指定 `--target <host:port>` 时会转发到 `127.0.0.1:<port>`，因此仅监听 `wg0` 地址的服务在 `expose add` 后无法访问，需让服务同时监听 `127.0.0.1` 或传入 `--target`。如果 `--target` 指向 `wg0` 地址，停用 `wg0` 后会失效：停用前需先让服务监听 `127.0.0.1`，再运行 `sudo latchet expose del <port>` 和 `sudo latchet expose add <port>`。此外，服务看到的来源地址是 `127.0.0.1`，会影响 `pg_hba.conf`、IP 白名单和访问日志；如果服务支持 PROXY protocol v2，可加上 `--proxy-protocol`（见 [PROXY protocol 示例](../reference/recipe-proxy-protocol.md)）。
 - **只转发 TCP、UDP 和 ping，不支持 site-to-site。** 路由节点后面的机器无法主动向 Latchet 网络内发起连接。
-- **出口节点仅承载 IPv4，仅支持 Linux 和 macOS。**
+- **出口节点仅承载 IPv4，支持 Linux、macOS 和 Windows。**
 - **自建服务端需要开放 TCP 7300 和 UDP/TCP 7301。**
 
 ## 策略
