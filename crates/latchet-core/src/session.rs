@@ -6718,7 +6718,8 @@ mod tests {
     #[test]
     fn rejected_map_pauses_tls_admission_until_the_verified_replacement_is_applied() {
         use crate::lock::tests::locked_session_fixture;
-        use crate::node::verify_locked_netmap;
+        use crate::lock::PrepareOutcome;
+        use crate::node::prepare_locked_netmap;
 
         let (mut lock, map, key) = locked_session_fixture(None, None, None);
         let admission = Arc::new(SessionAdmission::default());
@@ -6727,7 +6728,12 @@ mod tests {
             ..NetmapView::default()
         };
         let mut verified = map.clone();
-        verify_locked_netmap(&mut lock, &admission, &mut verified).unwrap();
+        let Ok(PrepareOutcome::Apply(prepared)) =
+            prepare_locked_netmap(&mut lock, &admission, &mut verified)
+        else {
+            panic!("expected verified map to prepare for apply");
+        };
+        lock.commit_prepared(prepared);
         view.store(Arc::new(verified));
         admission.resume_after(map.version, &lock);
         assert!(PeerFilter::allows(&view, key.as_bytes()));
@@ -6735,7 +6741,9 @@ mod tests {
         let mut rejected = map.clone();
         rejected.version += 1;
         rejected.lock_policy = None;
-        let error = verify_locked_netmap(&mut lock, &admission, &mut rejected).unwrap_err();
+        let Err(error) = prepare_locked_netmap(&mut lock, &admission, &mut rejected) else {
+            panic!("expected map without lock policy to be rejected");
+        };
         assert_eq!(error.code, ErrorCode::NetmapInvalid);
         assert!(!PeerFilter::allows(&view, key.as_bytes()));
         let retained = view.peer(key.as_bytes()).unwrap();
@@ -6745,13 +6753,20 @@ mod tests {
         let mut foreign = map.clone();
         foreign.version += 1;
         foreign.peers[0].shared = true;
-        let error = verify_locked_netmap(&mut lock, &admission, &mut foreign).unwrap_err();
+        let Err(error) = prepare_locked_netmap(&mut lock, &admission, &mut foreign) else {
+            panic!("expected foreign peer in locked map to be rejected");
+        };
         assert_eq!(error.code, ErrorCode::NetmapInvalid);
         assert!(!PeerFilter::allows(&view, key.as_bytes()));
 
         let mut replacement = map;
         replacement.version += 2;
-        verify_locked_netmap(&mut lock, &admission, &mut replacement).unwrap();
+        let Ok(PrepareOutcome::Apply(prepared)) =
+            prepare_locked_netmap(&mut lock, &admission, &mut replacement)
+        else {
+            panic!("expected replacement map to prepare for apply");
+        };
+        lock.commit_prepared(prepared);
         admission.resume_after(replacement.version, &lock);
         assert!(!PeerFilter::allows(&view, key.as_bytes()));
         view.store(Arc::new(replacement));

@@ -44,16 +44,7 @@ impl Pace {
     /// Counts the time since the start of a piece of work.
     pub fn count(&mut self, start: Instant) {
         let end = Instant::now();
-        self.count_duration_at(end.saturating_duration_since(start), end);
-    }
-
-    /// Counts an explicit piece of CPU work duration, excluding awaited I/O.
-    pub fn count_duration(&mut self, work: Duration) {
-        self.count_duration_at(work, Instant::now());
-    }
-
-    fn count_duration_at(&mut self, work: Duration, end: Instant) {
-        self.next = (self.next.max(end) + work * 9).min(end + Self::LONGEST);
+        self.next = (self.next.max(end) + (end - start) * 9).min(end + Self::LONGEST);
     }
 }
 
@@ -79,18 +70,6 @@ mod tests {
         let next = Instant::now() + Duration::from_secs(60);
         let mut pace = Pace { next };
         pace.run(|| ());
-        assert!(pace.next <= Instant::now() + Pace::LONGEST);
-    }
-
-    #[tokio::test]
-    async fn count_duration_throttles_cpu_work_and_caps_at_longest() {
-        let mut pace = Pace::default();
-        pace.count_duration(Duration::from_millis(10));
-        let remaining = pace.next.saturating_duration_since(Instant::now());
-        assert!(remaining >= Duration::from_millis(75));
-        assert!(remaining <= Duration::from_millis(95));
-
-        pace.count_duration(Duration::from_secs(10));
         assert!(pace.next <= Instant::now() + Pace::LONGEST);
     }
 }
