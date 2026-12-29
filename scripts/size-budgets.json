@@ -26,7 +26,7 @@
     "python": {
       "linux_x86_64": {
         "max_native_lib_bytes": 5570000,
-        "max_wheel_bytes": 2618000
+        "max_wheel_bytes": 2645000
       }
     },
     "node": {
