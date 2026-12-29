@@ -2770,4 +2770,4 @@ pub fn hostname() -> String {
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
