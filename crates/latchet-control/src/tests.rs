@@ -2738,3 +2738,173 @@ async fn revoke_child_key_is_rate_limited_after_a_burst() {
     }
     panic!("never limited");
 }
+
+#[tokio::test]
+async fn mint_child_key_rate_limit_persists_across_reconnects() {
+    let server = TestServer::start(Config::default()).await;
+    let seed = [71u8; 32];
+    let other_seed = [72u8; 32];
+    let params = serde_json::json!({"tags": ["agent"], "ttl": 60});
+    let burst = u64::from(latchet_proto::limits::MAX_DELEGATED_CHILDREN);
+
+    {
+        let mut client = Client::connect_with(
+            server.addr,
+            server.server_key,
+            Identity::from_seed(&seed).unwrap(),
+        )
+        .await;
+        client.register().await;
+        let mut limited = false;
+        for n in 0..burst + 100 {
+            client
+                .send(100 + n, Method::MintChildKey, params.clone())
+                .await;
+            match client.next().await {
+                Message::Response(Response::Err { error, .. })
+                    if error.code == ErrorCode::DelegationDenied => {}
+                Message::Response(Response::Err { error, .. })
+                    if error.code == ErrorCode::RateLimited =>
+                {
+                    assert!(n >= burst, "limited after {n}");
+                    limited = true;
+                    break;
+                }
+                other => panic!("unexpected {}", describe(other)),
+            }
+        }
+        assert!(limited, "first connection never hit rate limit");
+        let ended = server.handler.state.lock().unwrap().disconnects.len();
+        drop(client);
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while server.handler.state.lock().unwrap().disconnects.len() == ended {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "connection never ended"
+            );
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    }
+
+    // Reconnecting with the same NodeKey must NOT reset the rate limiter.
+    let mut reconnected = Client::connect_with(
+        server.addr,
+        server.server_key,
+        Identity::from_seed(&seed).unwrap(),
+    )
+    .await;
+    reconnected.register().await;
+    reconnected
+        .send(1000, Method::MintChildKey, params.clone())
+        .await;
+    match reconnected.next().await {
+        Message::Response(Response::Err { error, .. }) => {
+            assert_eq!(error.code, ErrorCode::RateLimited);
+        }
+        other => panic!(
+            "expected RateLimited after reconnect, got {}",
+            describe(other)
+        ),
+    }
+
+    // A different NodeKey keeps its own independent budget.
+    let mut other = Client::connect_with(
+        server.addr,
+        server.server_key,
+        Identity::from_seed(&other_seed).unwrap(),
+    )
+    .await;
+    other.register().await;
+    other.send(1001, Method::MintChildKey, params).await;
+    match other.next().await {
+        Message::Response(Response::Err { error, .. }) => {
+            assert_eq!(error.code, ErrorCode::DelegationDenied);
+        }
+        other => panic!("unexpected {}", describe(other)),
+    }
+}
+
+#[tokio::test]
+async fn revoke_child_key_rate_limit_persists_across_reconnects() {
+    let server = TestServer::start(Config::default()).await;
+    let seed = [73u8; 32];
+    let other_seed = [74u8; 32];
+    let params = serde_json::json!({"key_id": "k1"});
+    let burst = u64::from(latchet_proto::limits::MAX_DELEGATED_CHILDREN);
+
+    {
+        let mut client = Client::connect_with(
+            server.addr,
+            server.server_key,
+            Identity::from_seed(&seed).unwrap(),
+        )
+        .await;
+        client.register().await;
+        let mut limited = false;
+        for n in 0..burst + 100 {
+            client
+                .send(100 + n, Method::RevokeChildKey, params.clone())
+                .await;
+            match client.next().await {
+                Message::Response(Response::Err { error, .. })
+                    if error.code == ErrorCode::UnknownMethod => {}
+                Message::Response(Response::Err { error, .. })
+                    if error.code == ErrorCode::RateLimited =>
+                {
+                    assert!(n >= burst, "limited after {n}");
+                    limited = true;
+                    break;
+                }
+                other => panic!("unexpected {}", describe(other)),
+            }
+        }
+        assert!(limited, "first connection never hit rate limit");
+        let ended = server.handler.state.lock().unwrap().disconnects.len();
+        drop(client);
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while server.handler.state.lock().unwrap().disconnects.len() == ended {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "connection never ended"
+            );
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    }
+
+    // Reconnecting with the same NodeKey must NOT reset the rate limiter.
+    let mut reconnected = Client::connect_with(
+        server.addr,
+        server.server_key,
+        Identity::from_seed(&seed).unwrap(),
+    )
+    .await;
+    reconnected.register().await;
+    reconnected
+        .send(1000, Method::RevokeChildKey, params.clone())
+        .await;
+    match reconnected.next().await {
+        Message::Response(Response::Err { error, .. }) => {
+            assert_eq!(error.code, ErrorCode::RateLimited);
+        }
+        other => panic!(
+            "expected RateLimited after reconnect, got {}",
+            describe(other)
+        ),
+    }
+
+    // A different NodeKey keeps its own independent budget.
+    let mut other = Client::connect_with(
+        server.addr,
+        server.server_key,
+        Identity::from_seed(&other_seed).unwrap(),
+    )
+    .await;
+    other.register().await;
+    other.send(1001, Method::RevokeChildKey, params).await;
+    match other.next().await {
+        Message::Response(Response::Err { error, .. }) => {
+            assert_eq!(error.code, ErrorCode::UnknownMethod);
+        }
+        other => panic!("unexpected {}", describe(other)),
+    }
+}

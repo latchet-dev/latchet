@@ -426,6 +426,9 @@ struct TcpFlow {
     listener_port: u16,
     /// True until the upstream dial succeeded and the kernel SYN was sent.
     connecting: bool,
+    /// What a reset of the application answers: its SYN at first, then an
+    /// acknowledgement of everything it was sent.
+    received: (IpHeader, TcpHeader),
     /// Stops the bridging task and closes the kernel socket with a reset.
     abort: mpsc::Sender<()>,
     last_active_ms: u64,
@@ -817,12 +820,7 @@ impl RewriteTerminator {
             }
         }
         for key in expired_tcp {
-            if let Some(flow) = self.tcp.remove(&key) {
-                self.tcp_by_identity
-                    .remove(&(flow.fake_ip, flow.app.port()));
-                self.used_identities.remove(&flow.fake_ip);
-                let _ = flow.abort.try_send(());
-            }
+            self.reset_flow(key);
         }
         let mut expired_udp = Vec::new();
         for (key, flow) in &self.udp {
@@ -839,6 +837,36 @@ impl RewriteTerminator {
             }
         }
         self.next_expiry_ms = next;
+    }
+
+    /// Resets the TCP connections to the addresses `gone` says yes to, before
+    /// their route goes. The next [poll](Self::poll) hands out the resets.
+    pub fn reset(&mut self, gone: impl Fn(IpAddr) -> bool) {
+        let keys: Vec<_> = self
+            .tcp
+            .keys()
+            .filter(|(_, remote)| gone(remote.ip()))
+            .copied()
+            .collect();
+        for key in keys {
+            self.reset_flow(key);
+        }
+        self.clear_expiry_if_empty();
+    }
+
+    /// Forgets a flow and resets the application's side of it. One that was only
+    /// forgotten could go on once its route is gone: nothing here knows it then.
+    fn reset_flow(&mut self, key: (SocketAddr, SocketAddr)) {
+        let Some(flow) = self.tcp.remove(&key) else {
+            return;
+        };
+        self.tcp_by_identity
+            .remove(&(flow.fake_ip, flow.app.port()));
+        self.used_identities.remove(&flow.fake_ip);
+        let _ = flow.abort.try_send(());
+        let (header, tcp) = &flow.received;
+        // Past the packet limit: there is one for each flow, and it must not be lost.
+        self.out.extend(header.tcp_reset(tcp, 0));
     }
 
     fn queue(&mut self, packet: Vec<u8>) {
@@ -880,6 +908,9 @@ impl RewriteTerminator {
                         return;
                     }
                     flow.last_active_ms = now_ms;
+                    flow.received
+                        .1
+                        .acknowledge(&tcp, tcp.payload(payload).len());
                     if let Some(rewritten) =
                         header.rewrite_tcp(&tcp, flow.remote, flow.app, tcp.payload(payload))
                     {
@@ -1134,15 +1165,17 @@ impl RewriteTerminator {
             };
             // Either the copy finishes or the engine aborts the flow; in both
             // cases the accepted socket is dropped at the end of the task, which
-            // closes the kernel side with a FIN unless the node is gone.
-            tokio::select! {
+            // closes the kernel side: with a FIN when the copy finished, and
+            // with a reset when the node is gone or the flow was aborted.
+            let lost = tokio::select! {
                 copied = tokio::io::copy_bidirectional(&mut kernel, &mut stream) => {
-                    if copied.is_err_and(|error| crate::is_lost(&error)) {
-                        // The drop then resets the connection.
-                        let _ = kernel.set_zero_linger();
-                    }
+                    copied.is_err_and(|error| crate::is_lost(&error))
                 }
-                _ = abort_rx.recv() => {}
+                _ = abort_rx.recv() => true,
+            };
+            if lost {
+                // The drop then resets the connection.
+                let _ = kernel.set_zero_linger();
             }
             send_control(
                 &message_tx,
@@ -1162,6 +1195,7 @@ impl RewriteTerminator {
                 fake_ip,
                 listener_port,
                 connecting: true,
+                received: (header.clone(), tcp.clone()),
                 abort,
                 last_active_ms: now_ms,
                 done_at: None,
@@ -1735,6 +1769,7 @@ impl RewriteTerminator {
 }
 
 /// Parsed IPv4 or IPv6 header for the unified TCP and UDP pipelines.
+#[derive(Clone)]
 enum IpHeader {
     V4(Ipv4Header),
     V6(Ipv6Header),
@@ -1807,6 +1842,7 @@ fn is_latchet_ipv6(address: Ipv6Addr) -> bool {
 }
 
 /// The IPv6 fixed 40-byte header fields the engine needs.
+#[derive(Clone)]
 struct Ipv6Header {
     version_tc_flow: [u8; 4],
     payload_len: u16,
@@ -1903,6 +1939,7 @@ impl Ipv4Header {
 }
 
 /// The TCP header fields the engine needs.
+#[derive(Clone)]
 struct TcpHeader {
     source_port: u16,
     destination_port: u16,
@@ -1935,6 +1972,20 @@ impl TcpHeader {
 
     fn payload<'p>(&self, segment: &'p [u8]) -> &'p [u8] {
         &segment[self.header_len..]
+    }
+
+    /// Makes this the header that acknowledges `sent` and all that came before.
+    fn acknowledge(&mut self, sent: &TcpHeader, payload_len: usize) {
+        let marks = [TCP_SYN, TCP_FIN].map(|flag| u32::from(sent.flags & flag != 0));
+        let end = u32::from_be_bytes(sent.seq)
+            .wrapping_add(payload_len as u32)
+            .wrapping_add(marks[0] + marks[1]);
+        // Not backwards for a segment that is sent again.
+        let ahead = end.wrapping_sub(u32::from_be_bytes(self.ack)) as i32 > 0;
+        if self.flags != TCP_ACK || ahead {
+            self.flags = TCP_ACK;
+            self.ack = end.to_be_bytes();
+        }
     }
 }
 

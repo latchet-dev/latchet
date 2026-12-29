@@ -6,6 +6,7 @@ on:
   push:
     branches: [main]
   pull_request:
+    types: [opened, synchronize, reopened, labeled]
   workflow_dispatch:
 
 concurrency:
@@ -16,13 +17,20 @@ permissions:
   contents: read
 
 jobs:
+  scope:
+    uses: ./.github/workflows/scope.yml
+
   pick-mac:
+    needs: scope
+    if: needs.scope.outputs.go == 'true'
     uses: ./.github/workflows/pick-mac.yml
     permissions:
       contents: read
       actions: read
 
   linux:
+    needs: scope
+    if: needs.scope.outputs.full == 'true'
     name: Linux amd64, arm64 and riscv64
     runs-on: ubuntu-latest
     steps:
@@ -61,6 +69,8 @@ jobs:
 
   # The same module without cgo: no archive, no C compiler, more platforms.
   pure:
+    needs: scope
+    if: needs.scope.outputs.full == 'true'
     name: Without cgo
     runs-on: ubuntu-latest
     steps:
@@ -105,7 +115,8 @@ jobs:
           done
 
   pure-native:
-    needs: pick-mac
+    needs: [scope, pick-mac]
+    if: needs.scope.outputs.go == 'true'
     name: Without cgo, ${{ matrix.os }}
     strategy:
       fail-fast: false
@@ -125,7 +136,8 @@ jobs:
           CGO_ENABLED=0 go test -count=1 ./...
 
   macos:
-    needs: pick-mac
+    needs: [scope, pick-mac]
+    if: needs.scope.outputs.go == 'true'
     name: macOS arm64
     runs-on: ${{ github.run_attempt == 1 && needs.pick-mac.outputs.first || needs.pick-mac.outputs.retry }}
     steps:
@@ -153,6 +165,8 @@ jobs:
           "$RUNNER_TEMP/abi_smoke"
 
   windows:
+    needs: scope
+    if: needs.scope.outputs.full == 'true'
     # The native library behind the Go SDK needs descriptors, which are
     # Unix-only; on Windows the module builds without cgo.
     name: Windows amd64 C ABI
@@ -200,7 +214,8 @@ jobs:
   # them, assemble the module the way the release does and install it on a
   # machine that has only Go and a C compiler.
   libs:
-    needs: pick-mac
+    needs: [scope, pick-mac]
+    if: needs.scope.outputs.go == 'true'
     name: Prebuilt library, ${{ matrix.platform }}
     strategy:
       fail-fast: false
@@ -238,7 +253,8 @@ jobs:
   # a reader can rebuild it and compare the checksum.
   reproduce:
     name: The Linux amd64 archive rebuilds to the same bytes
-    needs: libs
+    needs: [scope, libs]
+    if: needs.scope.outputs.go == 'true'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
@@ -256,7 +272,8 @@ jobs:
 
   module:
     name: Assemble the module with its libraries
-    needs: libs
+    needs: [scope, libs]
+    if: needs.scope.outputs.go == 'true'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
@@ -285,7 +302,8 @@ jobs:
 
   install-linux:
     name: go get and go build on Linux amd64 without Rust
-    needs: module
+    needs: [scope, module]
+    if: needs.scope.outputs.go == 'true'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
@@ -301,7 +319,8 @@ jobs:
 
   install-macos:
     name: go get and go build on macOS arm64 without Rust
-    needs: [module, pick-mac]
+    needs: [scope, module, pick-mac]
+    if: needs.scope.outputs.go == 'true'
     runs-on: ${{ github.run_attempt == 1 && needs.pick-mac.outputs.first || needs.pick-mac.outputs.retry }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0

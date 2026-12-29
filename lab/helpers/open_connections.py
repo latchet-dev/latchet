@@ -10,9 +10,10 @@ other systems run a packet capture beside it.
 
 Usage: open_connections.py ADDRESS4 ADDRESS6 PORT OUT [SUBNET]
        open_connections.py serve SUBNET    (behind the router)
-       open_connections.py late SUBNET GO  (an idle connection that never reads:
-           it sends once the file GO exists, and prints how many packets of it
-           were seen outside the TUN device)
+       open_connections.py late SUBNET GO [PORT]  (an idle connection that never
+           reads: it sends once the file GO exists, and prints how many packets
+           of it were seen outside the TUN device. On port 8081 the other side
+           ends its half of the connection first)
 OUT is rewritten all the time: "open=46 4=0 6=0" means that both connections
 were opened and no packet of either was seen. "n" and "u" are added the same way.
 """
@@ -76,6 +77,7 @@ def look():
 
 def serve(address):
     listener = socket.create_server((address, 8080))
+    half = socket.create_server((address, 8081))
     echo = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
     echo.bind((address, 9000))
 
@@ -87,25 +89,35 @@ def serve(address):
         while conn.recv(65536):
             pass
 
+    def end():
+        while True:
+            conn = half.accept()[0]
+            conn.shutdown(socket.SHUT_WR)
+            threading.Thread(target=drain, args=[conn], daemon=True).start()
+
     threading.Thread(target=answer, daemon=True).start()
+    threading.Thread(target=end, daemon=True).start()
     while True:
         threading.Thread(target=drain, args=listener.accept()[:1], daemon=True).start()
 
 
-def late(address, go):
-    seen["w"] = 0
+def late(address, go, port="8080"):
+    # Its own mark: another one can run beside it.
+    seen[port] = 0
     threading.Thread(target=look, daemon=True).start()
-    conn = socket.create_connection((address, 8080), 10)
-    print("open", flush=True)
+    conn = socket.create_connection((address, int(port)), 10)
+    if port == "8081":
+        conn.recv(1)
+    print("is open", flush=True)
     while not os.path.exists(go):
-        time.sleep(0.1)
+        time.sleep(0.01)
     for _ in range(10):
         try:
-            conn.send(b"plain-w ")
+            conn.send(b"plain-" + port.encode() + b" ")
         except OSError:
             pass
         time.sleep(0.1)
-    print(f"clear={seen['w']}", flush=True)
+    print(f"clear={seen[port]}", flush=True)
 
 
 def main():
