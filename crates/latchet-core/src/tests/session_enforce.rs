@@ -694,13 +694,14 @@ async fn receiver_index_stays_in_sync_across_insertions_duplicates_and_compactio
 }
 
 #[tokio::test]
-async fn session_rebalancer_task_runs_on_keepalive_interval_and_aborts_on_close() {
+async fn share_windows_if_due_throttles_to_half_keepalive_interval_without_background_task() {
     let (base_conn, fwd_tasks) = test_peer_conn().await;
     let (_tx, rx) = watch::channel(valid_map(1));
     let layer = SessionLayer::with_transport([1; 32], Arc::new(IdleTransport), rx).expect("layer");
 
-    // watcher, acceptor, forwarder, and rebalancer are all tracked in inner.tasks.
-    assert_eq!(lock(&layer.inner.tasks).len(), 4);
+    // Only watcher, acceptor, and forwarder are spawned; no permanent
+    // background rebalancer timer task runs when idle or in Silent mode.
+    assert_eq!(lock(&layer.inner.tasks).len(), 3);
 
     let peer = make_peer_key(1);
     let (entry, state) = make_conn_entry_for_peer(&base_conn, peer);
@@ -713,33 +714,87 @@ async fn session_rebalancer_task_runs_on_keepalive_interval_and_aborts_on_close(
         assert!(connections.get(&peer).expect("peer").send_window.is_some());
     }
 
-    // Stream finishes; periodic rebalancer must withdraw wide and clear send_window
-    // on its tick without any per-peer keepalive calling share_windows.
+    // Stream finishes; first share_windows_if_due runs immediately and withdraws wide.
     state.active_streams.store(0, Ordering::SeqCst);
-    let rebalancer = tokio::spawn(
-        layer
-            .inner
-            .clone()
-            .run_rebalancer(Duration::from_millis(15)),
-    );
-    tokio::time::sleep(Duration::from_millis(50)).await;
-
+    let t0 = Instant::now();
     {
-        let connections = lock(&layer.inner.connections);
+        let mut connections = lock(&layer.inner.connections);
+        assert!(connections.share_windows_if_due_at(t0));
         let entry = connections.get(&peer).expect("peer still live");
         assert!(!entry.state.wide.load(Ordering::SeqCst));
         assert_eq!(entry.send_window, None);
         assert!(entry.receive_window.is_some());
+        // Subsequent calls within half a keepalive interval return at once.
+        assert!(!connections.share_windows_if_due_at(t0));
+        assert!(!connections
+            .share_windows_if_due_at(t0 + KEEPALIVE_INTERVAL / 2 - Duration::from_millis(1)));
+        // Once half a keepalive interval has elapsed, a new pass runs.
+        assert!(connections.share_windows_if_due_at(t0 + KEEPALIVE_INTERVAL / 2));
+        assert!(!connections.share_windows_if_due_at(t0 + KEEPALIVE_INTERVAL / 2));
     }
 
     layer.close();
     assert!(lock(&layer.inner.tasks).is_empty());
-    // Rebalancer exits promptly once inner.is_closed() is set.
-    tokio::time::timeout(Duration::from_secs(1), rebalancer)
-        .await
-        .expect("rebalancer exited")
-        .expect("rebalancer join");
 
+    for task in fwd_tasks {
+        task.abort();
+    }
+}
+
+#[tokio::test]
+async fn share_windows_and_widen_peer_keep_sender_count_exact_under_concurrent_race() {
+    let (base_conn, fwd_tasks) = test_peer_conn().await;
+    let peer = make_peer_key(1);
+    let (entry, state) = make_conn_entry_for_peer(&base_conn, peer);
+
+    let connections = Arc::new(Mutex::new(Connections::default()));
+    {
+        let mut guard = lock(&connections);
+        guard.insert(peer, entry);
+    }
+
+    let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let worker_conns = Arc::clone(&connections);
+    let worker_state = Arc::clone(&state);
+    let worker_stop = Arc::clone(&stop);
+
+    // Concurrently open/close streams and widen while the main thread runs
+    // share_windows, exercising the withdraw-vs-re-widen race.
+    let worker = std::thread::spawn(move || {
+        while !worker_stop.load(Ordering::Relaxed) {
+            worker_state.active_streams.store(1, Ordering::SeqCst);
+            if !worker_state.wide.swap(true, Ordering::SeqCst) {
+                let mut guard = lock(&worker_conns);
+                guard.widen_peer(peer, &worker_state);
+                let actual_live = guard
+                    .live
+                    .values()
+                    .filter(|e| e.send_window.is_some())
+                    .count();
+                assert_eq!(guard.live_senders, actual_live);
+            }
+            worker_state.active_streams.store(0, Ordering::SeqCst);
+        }
+    });
+
+    for _ in 0..50_000 {
+        let mut guard = lock(&connections);
+        guard.share_windows();
+        let actual_live = guard
+            .live
+            .values()
+            .filter(|e| e.send_window.is_some())
+            .count();
+        assert_eq!(guard.live_senders, actual_live);
+    }
+
+    stop.store(true, Ordering::Relaxed);
+    worker.join().expect("worker thread");
+
+    for entry in lock(&connections).drain_live() {
+        entry.task.abort();
+        entry.keepalive.abort();
+    }
     for task in fwd_tasks {
         task.abort();
     }
@@ -781,11 +836,21 @@ async fn window_rebalancing_handles_4096_peers_across_burst_keepalive_and_enforc
         assert_eq!(entry.send_window, expected_send);
     }
 
-    // 2. One 15-second keepalive cycle runs a single share_windows pass (O(C + R)).
+    // 2. All 4,096 keepalives firing within one interval run only a single
+    //    share_windows pass (O(C + R)).
     let keepalive_start = Instant::now();
-    connections.share_windows();
+    let mut passes = 0usize;
+    for _ in 0..PEER_COUNT {
+        if connections.share_windows_if_due() {
+            passes += 1;
+        }
+    }
     let keepalive_elapsed = keepalive_start.elapsed();
 
+    assert_eq!(
+        passes, 1,
+        "4,096 keepalives within one interval must run only one share_windows pass"
+    );
     assert_receiver_index_consistent(&connections);
     assert_eq!(connections.live_senders, PEER_COUNT);
 

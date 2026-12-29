@@ -1983,8 +1983,8 @@ impl SessionLayer {
 
         layer.inner.apply_netmap(&initial)?;
 
-        // The futures are boxed so one closure can spawn all session tasks
-        // despite their differing future types.
+        // The futures are boxed so one closure can spawn both: the watcher's
+        // future and the accept loop's differ in type.
         let spawn = |future: Pin<Box<dyn Future<Output = ()> + Send>>| match plane.as_ref() {
             Some(plane) => plane.spawn_task(future),
             None => runtime.spawn(future),
@@ -2003,11 +2003,7 @@ impl SessionLayer {
         }));
         let inner = layer.inner.clone();
         let acceptor = spawn(Box::pin(async move { inner.accept_loop(transport).await }));
-        let inner = layer.inner.clone();
-        let rebalancer = spawn(Box::pin(async move {
-            inner.run_rebalancer(KEEPALIVE_INTERVAL).await;
-        }));
-        lock(&layer.inner.tasks).extend([watcher, acceptor, forwarder, rebalancer]);
+        lock(&layer.inner.tasks).extend([watcher, acceptor, forwarder]);
         Ok(layer)
     }
 
@@ -3185,26 +3181,6 @@ impl Inner {
         connections.widen_peer(*peer.as_bytes(), state);
     }
 
-    /// Rebalances connection windows once per interval while any wide
-    /// connections or receivers exist, replacing per-peer keepalive scans.
-    async fn run_rebalancer(self: Arc<Self>, interval: Duration) {
-        let mut ticker = tokio::time::interval(interval);
-        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-        // The first tick of an interval completes immediately; wait a full
-        // interval before the first periodic rebalance.
-        ticker.tick().await;
-        loop {
-            ticker.tick().await;
-            if self.is_closed() {
-                return;
-            }
-            let mut connections = lock(&self.connections);
-            if connections.needs_rebalance() {
-                connections.share_windows();
-            }
-        }
-    }
-
     /// Keeps an active connection alive with the session PING the protocol
     /// defines.
     ///
@@ -3250,6 +3226,7 @@ impl Inner {
                     failures = 0;
                     continue;
                 }
+                lock(&inner.connections).share_windows_if_due();
                 let received_before = conn.connection().stats().udp_rx.datagrams;
                 let failed = match tokio::time::timeout(KEEPALIVE_TIMEOUT, ping(&conn)).await {
                     Ok(Ok(())) => None,
@@ -6183,6 +6160,8 @@ struct Connections {
     ended_only_senders: usize,
     /// Power-of-two sender bucket last applied to live wide connections' send windows.
     applied_send_bucket: u64,
+    /// When `share_windows` last ran via `share_windows_if_due`.
+    last_shared: Option<Instant>,
 }
 
 /// A peer that can have sent data nobody has read yet.
@@ -6222,14 +6201,22 @@ fn prune_ended(ended: &mut Vec<Weak<ConnectionState>>) {
 }
 
 impl Connections {
-    /// True when periodic rebalancing has work to inspect.
-    fn needs_rebalance(&self) -> bool {
-        !self.receivers.is_empty()
-            || self.live_senders > 0
-            || self
-                .live
-                .values()
-                .any(|entry| entry.state.wide.load(Ordering::SeqCst))
+    /// Rebalances windows unless a pass already ran within half a keepalive
+    /// interval. Returns `true` when a pass ran.
+    fn share_windows_if_due(&mut self) -> bool {
+        self.share_windows_if_due_at(Instant::now())
+    }
+
+    fn share_windows_if_due_at(&mut self, now: Instant) -> bool {
+        if self
+            .last_shared
+            .is_some_and(|last| now.saturating_duration_since(last) < KEEPALIVE_INTERVAL / 2)
+        {
+            return false;
+        }
+        self.last_shared = Some(now);
+        self.share_windows();
+        true
     }
 
     /// Drains all live connections and settles receiver accounting.
@@ -6326,16 +6313,23 @@ impl Connections {
         let mut live_senders = 0;
         for (peer, entry) in &mut self.live {
             if !entry.state.wide.load(Ordering::SeqCst) {
+                if entry.send_window.take().is_some() {
+                    entry.conn.set_send_window(None);
+                }
                 continue;
             }
             // Withdrawn before looking: a stream that is registered meanwhile
             // either shows here or finds the share gone and asks again.
             entry.state.wide.store(false, Ordering::SeqCst);
             if entry.state.active_streams.load(Ordering::SeqCst) == 0 {
+                if entry.send_window.take().is_some() {
+                    entry.conn.set_send_window(None);
+                }
                 continue;
             }
             entry.state.wide.store(true, Ordering::SeqCst);
             live_senders += 1;
+            entry.send_window.get_or_insert(0);
             if entry.receive_window.is_none() {
                 entry.receive_window = Some(0);
                 if !self.receiver_index.contains_key(peer) {
@@ -6349,27 +6343,18 @@ impl Connections {
             }
         }
         self.settle();
-        // What an ended connection had not sent yet is still there as well.
-        let live = &self.live;
-        let ended_only_senders = self
-            .receivers
-            .iter()
-            .filter(|known| {
-                let sends = |entry: &ConnEntry| entry.state.wide.load(Ordering::SeqCst);
-                !known.ended.is_empty() && !live.get(&known.peer).is_some_and(sends)
-            })
-            .count();
-        let senders = live_senders + ended_only_senders;
+        let senders = live_senders + self.ended_only_senders;
         for entry in self.live.values_mut() {
-            let wide = entry.state.wide.load(Ordering::SeqCst);
-            let send = wide.then(|| crate::transport::shared_window(senders, entry.held));
+            if entry.send_window.is_none() {
+                continue;
+            }
+            let send = Some(crate::transport::shared_window(senders, entry.held));
             if entry.send_window != send {
                 entry.send_window = send;
                 entry.conn.set_send_window(send);
             }
         }
         self.live_senders = live_senders;
-        self.ended_only_senders = ended_only_senders;
         self.applied_send_bucket = if live_senders > 0 {
             sender_bucket(senders)
         } else {
