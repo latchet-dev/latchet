@@ -87,8 +87,39 @@ class UnitTest {
         assertFalse(status.peers.first().paused)
         assertTrue(status.peers[1].paused)
         assertEquals(listOf(false, true), status.peers.map { it.peer.shared })
+        assertEquals(emptyList(), status.peers.first().services)
+        assertEquals(emptyList(), status.peers[1].services)
         assertEquals(2L, status.stats.udpSendDropped)
         assertEquals("network", status.code)
+    }
+
+    @Test
+    fun peerStatusParsesPublishedServices() {
+        val status = Status.parse(
+            """{"state":"registered","node_id":"id","name":"me","ip6":"fd81:a0f3:8d5a::1","network":{"id":"n1","suffix":"home-net"},
+               "map_version":5,"peers":[
+                 {"key":"p1","name":"build-box","tags":["prod"],"ip6":"fd7a:115c:a1e0::2","online":true,"path":"direct","rtt_ms":18,
+                  "services":[
+                    {"proto":"tcp","port":22,"available":true},
+                    {"proto":"tcp","port":443,"available":false},
+                    {"proto":"tcp","port":8080},
+                    {"proto":"udp","port":5353}
+                  ]},
+                 {"key":"p2","name":"empty-box","tags":[],"ip6":"fd7a:115c:a1e0::3","online":true,"path":"direct","rtt_ms":9,"services":[]},
+                 {"key":"p3","name":"legacy-box","tags":[],"ip6":"fd7a:115c:a1e0::4","online":false,"path":null,"rtt_ms":null}
+               ],"stats":{}}""".toByteArray(),
+        )
+        assertEquals(
+            listOf(
+                PeerService(proto = "tcp", port = 22, available = true),
+                PeerService(proto = "tcp", port = 443, available = false),
+                PeerService(proto = "tcp", port = 8080, available = null),
+                PeerService(proto = "udp", port = 5353, available = null),
+            ),
+            status.peers[0].services,
+        )
+        assertEquals(emptyList(), status.peers[1].services)
+        assertEquals(emptyList(), status.peers[2].services)
     }
 
     @Test

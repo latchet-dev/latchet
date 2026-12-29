@@ -434,6 +434,32 @@ pub struct PathInfo {
     pub fallback_reason: Option<FallbackReason>,
 }
 
+/// A port a peer published to the network.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct PeerService {
+    /// Transport protocol (`tcp` or `udp`).
+    pub proto: Protocol,
+    /// Published port number, 1..65535.
+    pub port: u16,
+    /// Whether the peer's local health probe currently reaches the service,
+    /// when reported.
+    pub available: Option<bool>,
+}
+
+impl PeerService {
+    pub(crate) fn from_core(service: proto_netmap::Service) -> Self {
+        Self {
+            proto: match service.proto {
+                Proto::Tcp => Protocol::Tcp,
+                Proto::Udp => Protocol::Udp,
+            },
+            port: service.port,
+            available: service.available,
+        }
+    }
+}
+
 /// What the node knows about one peer.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
@@ -449,6 +475,8 @@ pub struct PeerStatus {
     /// Key exchange group of the live session with the peer, such as
     /// `X25519MLKEM768`, when there is a session.
     pub kx: Option<String>,
+    /// Ports the peer published to the network, in netmap order.
+    pub services: Vec<PeerService>,
 }
 
 impl PeerStatus {
@@ -463,6 +491,11 @@ impl PeerStatus {
                 fallback_reason: path.fallback_reason.map(FallbackReason::from_core),
             }),
             kx: status.kx,
+            services: status
+                .services
+                .into_iter()
+                .map(PeerService::from_core)
+                .collect(),
         }
     }
 }
