@@ -871,8 +871,6 @@ struct Inner {
     connection: watch::Sender<ConnectionState>,
     /// Key exchange group of the current control connection, for status.
     control_kx: Mutex<Option<String>>,
-    /// Bounded cache of pushed access request decision updates, ordered oldest to newest.
-    access_request_updates: Mutex<Vec<AccessRequestUpdate>>,
     registered: RwLock<Option<RegisterResult>>,
     netmap: RwLock<Option<Arc<Netmap>>>,
     foreign: Arc<crate::foreign::ForeignPeers>,
@@ -1566,7 +1564,6 @@ impl Node {
                 control: Mutex::new(None),
                 events,
                 control_kx: Mutex::new(None),
-                access_request_updates: Mutex::new(Vec::new()),
                 udp_drops: UdpDropCounters::default(),
                 reports,
                 services: Mutex::new(BTreeMap::new()),
@@ -3177,12 +3174,6 @@ impl Node {
         handle.list_access_requests().await
     }
 
-    /// Returns the bounded local cache of pushed access request updates (newest first).
-    pub fn cached_access_request_updates(&self) -> Vec<AccessRequestUpdate> {
-        let updates = lock(&self.inner.access_request_updates);
-        updates.iter().rev().cloned().collect()
-    }
-
     /// A node that was shut down says so, instead of reporting whatever part
     /// of it the call ran into first.
     fn check_running(&self) -> Result<(), ErrorObject> {
@@ -3628,16 +3619,7 @@ async fn dispatch_events(inner: &Arc<Inner>, mut events: mpsc::Receiver<ControlE
             }
             ControlEvent::KeyExchange(group) => *lock(&inner.control_kx) = group,
             ControlEvent::AccessRequestUpdate(update) => {
-                let update = *update;
-                {
-                    let mut cache = lock(&inner.access_request_updates);
-                    cache.retain(|existing| existing.id != update.id);
-                    if cache.len() >= latchet_proto::limits::MAX_CACHED_ACCESS_REQUEST_UPDATES {
-                        cache.remove(0);
-                    }
-                    cache.push(update.clone());
-                }
-                inner.emit(NodeEvent::AccessRequestUpdate(update));
+                inner.emit(NodeEvent::AccessRequestUpdate(*update));
             }
             ControlEvent::PeerRelays(event) => {
                 if let Some(path) = read(&inner.path).as_ref() {
