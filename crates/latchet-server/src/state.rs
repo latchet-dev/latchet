@@ -1795,7 +1795,7 @@ impl Server {
         Ok(result)
     }
 
-    /// Publishes a candidate only after its generation has reached disk.
+    /// Publishes a candidate once the state file holds it.
     fn commit_candidate(
         &self,
         state: &mut ServerState,
@@ -1806,7 +1806,16 @@ impl Server {
             candidate.netmap_version = candidate.netmap_version.saturating_add(1);
         }
         let generation = self.write_generation.load(Ordering::Acquire) + 1;
-        self.persist(&candidate, generation)?;
+        let bytes = self.encode_state(&candidate)?;
+        match self.write_state(generation, &bytes) {
+            Ok(()) => {}
+            Err(StateWriteError::NotReplaced(error)) => return Err(error),
+            // Refused now, the change would still be there after a restart. The
+            // background writer keeps trying to save it.
+            Err(StateWriteError::NotSynced(error)) => {
+                tracing::warn!(error = %error.message, "a change is in effect but not safely stored yet");
+            }
+        }
         self.mark_changed();
         *state = candidate;
         if bump_maps {
@@ -1942,12 +1951,6 @@ impl Server {
         self.persisted_generation
             .store(generation, std::sync::atomic::Ordering::Release);
         Ok(())
-    }
-
-    /// Writes the state file atomically.
-    fn persist(&self, state: &ServerState, generation: u64) -> Result<(), ErrorObject> {
-        let bytes = self.encode_state(state)?;
-        Ok(self.write_state(generation, &bytes)?)
     }
 
     fn flush_with_commit_gate(&self, _commit: &MutexGuard<'_, ()>) -> Result<(), ErrorObject> {
@@ -3814,18 +3817,20 @@ impl Server {
                 let changes = self.reap_locked(state, now)?;
                 added = state.child_leaves.len() > waiting;
                 Ok((changes, changes > 0))
-            })?;
+            });
             drop(commit);
             changes
         } else {
-            0
+            Ok(0)
         };
+        // Not only after a commit: with a disk that cannot be written the same
+        // node is due in every pass, and the others wait for these.
         if added || unix_millis() >= self.child_log_retry_ms.load(Ordering::Relaxed) {
             let _ = self.log_child_leaves();
         }
         self.retry_lagging_builds();
         self.retry_peer_relays();
-        Ok(changes)
+        changes
     }
 
     /// Raises the map generation once a deferred build may run again.
@@ -15146,6 +15151,44 @@ mod tests {
             "retry_peer_relays must still clear rebuild_due on idle reap",
         );
 
+        let _ = fs::remove_dir_all(&directory);
+    }
+
+    #[test]
+    fn a_reap_that_cannot_be_saved_still_runs_the_deferred_work() {
+        let (directory, report) = initialized("failed-reap-maintenance");
+        let secret = secret_from_token(&report.token);
+        let server = Server::open(&directory).expect("open");
+        register_node(&server, 1, "gone", secret.as_str());
+        server.lock().nodes[0].expires_at = Some(1);
+        for _ in 0..2 {
+            let before = server.current_netmap_version();
+            server.compile_due_ms.store(1, Ordering::Relaxed);
+            server.fail_next_write.store(true, Ordering::Release);
+            assert_eq!(server.reap().unwrap_err().code, ErrorCode::IoError);
+            assert_eq!(server.snapshot().nodes.len(), 1);
+            assert!(server.current_netmap_version() > before);
+        }
+        assert_eq!(server.reap().expect("the disk is back"), 1);
+        let _ = fs::remove_dir_all(&directory);
+    }
+
+    #[test]
+    fn a_join_that_was_written_but_not_flushed_holds() {
+        let (directory, report) = initialized("unflushed-join");
+        let secret = secret_from_token(&report.token);
+        let server = Server::open(&directory).expect("open");
+        server.fail_next_sync.store(true, Ordering::Release);
+        try_register(&server, 1, secret.as_str()).expect("the state file holds the node");
+        assert_eq!(server.snapshot().nodes.len(), 1);
+        assert!(
+            server.persisted_generation.load(Ordering::Acquire)
+                < server.write_generation.load(Ordering::Acquire)
+        );
+        server.flush_dirty().expect("retry");
+        drop(server);
+        let server = Server::open(&directory).expect("open again");
+        assert_eq!(server.snapshot().nodes.len(), 1);
         let _ = fs::remove_dir_all(&directory);
     }
 
