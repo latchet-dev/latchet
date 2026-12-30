@@ -45,6 +45,7 @@ What changed for users, newest release first. [What is stable](stability.md) say
   Go).
 - SDKs: Python and Node.js can now serve as a subnet router and toggle the
   router role while running (`set_router` / `setRouter`).
+- Go SDK without cgo: a node can join a network that uses network lock.
 - SDKs: a node can revoke a join key it made for a child node. This needs a
   server of the same version.
 - All SDKs and the C ABI can ping another node and list the ports each peer
@@ -103,6 +104,9 @@ What changed for users, newest release first. [What is stable](stability.md) say
   closed or the router node has just left.
 - When a name or a route is served by several nodes and the signed membership of
   one of them has expired, a connection now goes to one of the others.
+- When the way to a node is lost, a program's connection through the TUN device or
+  the packet interface is reset. Before, it ended like a finished one, so half a
+  download could look complete.
 - `latchet peers | head -1` and similar pipes no longer end with a panic message.
 - The review of a policy change also lists a new route that no node matches yet, and
   marks it as widening.
