@@ -11,7 +11,7 @@ Runs after `astro build` (see `make site`):
   2. Copies the byte-for-byte files (page sources, llms.txt, llms-full-*.txt,
      cloud assets) from site/.generated/raw into the output.
   3. Makes the root canonical URL end in a slash and drops pages that are only
-     English copies from the sitemap.
+     English copies from the sitemap. Writes robots.txt, which names the sitemap.
   4. Fails on a production domain in a staging build, or a staging marker in a
      formal one, in any output file.
   5. Fails when any page asks for a script, stylesheet, preload, icon, image,
@@ -113,8 +113,9 @@ def copy_raw(dist, raw_dir):
 
 
 def tidy_metadata(dist, manifest):
-    """Canonical home URL with a slash; sitemap without English copies."""
+    """Canonical home URL with a slash; sitemap without English copies; robots.txt."""
     base = manifest["siteUrl"]
+    write(os.path.join(dist, "robots.txt"), "User-agent: *\nAllow: /\n\nSitemap: " + base + "/sitemap-index.xml\n")
     home = os.path.join(dist, "index.html")
     text = read(home)
     text = text.replace('rel="canonical" href="' + base + '"', 'rel="canonical" href="' + base + '/"')

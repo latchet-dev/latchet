@@ -441,6 +441,12 @@ class BuiltSiteTests(unittest.TestCase):
         self.assertIn("/zh/quickstart<", sitemap)
         self.assertIn("/troubleshooting<", sitemap)
 
+    def test_robots_names_the_sitemap(self):
+        with open(os.path.join(DIST, "robots.txt"), encoding="utf-8") as handle:
+            robots = handle.read()
+        url = robots.split("Sitemap: ")[1].strip()
+        self.assertTrue(os.path.isfile(os.path.join(DIST, url.rsplit("/", 1)[1])), url)
+
     def test_shipped_files_pass_the_post_build_checks(self):
         with open(os.path.join(sync.ROOT, "site", ".generated", "manifest.json"), encoding="utf-8") as handle:
             manifest = json.load(handle)
