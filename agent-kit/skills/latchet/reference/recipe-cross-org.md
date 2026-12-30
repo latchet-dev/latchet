@@ -79,7 +79,7 @@ latchet cross-org sign --key /secure/vak.pem \
 The draft is JSON with `authorization_id` (32 hex), `version` (raise it for
 every change), the two network ids, the connector's public key,
 `not_before`/`not_after` (at most 30 days apart; plan shorter), the subject
-public keys in sorted order, one `services` entry per exact address or
+public keys (each once, in any order), one `services` entry per exact address or
 exact host name plus a single TCP port, and the two stream limits.
 
 Place the finished `auth.final.coa` file in the connector's watched directory

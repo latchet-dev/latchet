@@ -581,19 +581,23 @@ pub async fn call_typed_once_with_timeout<T: serde::de::DeserializeOwned>(
         .await
 }
 
+/// Builds the JSON parameters for a `dial` RPC request, omitting `"network"`
+/// when unset so older daemons continue to accept default requests.
+pub(crate) fn build_dial_params(node: &str, port: u16, network: Option<&str>) -> Value {
+    crate::network_report::for_network(serde_json::json!({ "node": node, "port": port }), network)
+}
+
 /// Connects to the daemon, sends a `dial` request, validates the single JSON
 /// response frame, and returns the upgraded IPC stream on success.
 pub async fn dial_stream(
     state_dir: &Path,
     node: &str,
     port: u16,
+    network: Option<&str>,
 ) -> Result<(Value, socket::Stream), ErrorObject> {
     let mut client = Client::connect(state_dir).await?;
     let result = client
-        .call(
-            Method::Dial,
-            serde_json::json!({ "node": node, "port": port }),
-        )
+        .call(Method::Dial, build_dial_params(node, port, network))
         .await
         .map_err(|error| {
             if error.code == ErrorCode::UnknownMethod {

@@ -431,7 +431,7 @@ fn build_authorization_body(
                 ErrorCode::InvalidArgument,
                 "The draft is missing a subjects array.",
             )
-            .with_hint("Provide at least one 64-hex vendor node public key in sorted order.")
+            .with_hint("Provide at least one 64-hex vendor node public key.")
         })?;
     let mut subjects = Vec::with_capacity(subjects_raw.len());
     for (index, item) in subjects_raw.iter().enumerate() {
@@ -444,6 +444,14 @@ fn build_authorization_body(
         })?;
         let key = decode_hex_array::<NODE_ID_LEN>(text, &format!("subjects[{index}]"))?;
         subjects.push(NodeId::from_bytes(key));
+    }
+    subjects.sort_unstable();
+    if subjects.windows(2).any(|pair| pair[0] == pair[1]) {
+        return Err(ErrorObject::new(
+            ErrorCode::InvalidArgument,
+            "The draft contains duplicate entries in subjects.",
+        )
+        .with_hint("Remove duplicate vendor node public keys from subjects."));
     }
 
     let services_raw = obj
@@ -549,6 +557,14 @@ fn build_authorization_body(
             }
         };
         services.push(ServiceEntry { target, port });
+    }
+    services.sort_unstable();
+    if services.windows(2).any(|pair| pair[0] == pair[1]) {
+        return Err(ErrorObject::new(
+            ErrorCode::InvalidArgument,
+            "The draft contains duplicate entries in services.",
+        )
+        .with_hint("Remove duplicate service target and port entries from services."));
     }
 
     let max_streams_u64 = optional_u64(obj, "max_streams", u64::from(DEFAULT_MAX_STREAMS))?;
@@ -1335,6 +1351,14 @@ fn parse_revocation_draft(draft_json: &str) -> Result<CrossOrgRevocation, ErrorO
         };
         entries.push(entry);
     }
+    entries.sort_unstable();
+    if entries.windows(2).any(|pair| pair[0] == pair[1]) {
+        return Err(ErrorObject::new(
+            ErrorCode::InvalidArgument,
+            "The revocation draft contains duplicate items in entries.",
+        )
+        .with_hint("Remove duplicate authorization ids or vendor subjects from entries."));
+    }
 
     Ok(CrossOrgRevocation {
         list_version,
@@ -2103,7 +2127,7 @@ mod tests {
     }
 
     #[test]
-    fn draft_rejects_bad_hex_limits_validity_and_unsorted_lists() {
+    fn draft_rejects_bad_hex_limits_validity_and_duplicates() {
         let dir = temp_dir("draft-errors");
         let customer_net = NetworkId::from_bytes([0xAA; 16]);
         let vendor_net = NetworkId::from_bytes([0xBB; 16]);
@@ -2156,17 +2180,40 @@ mod tests {
         let err = draft_from_str(&bad_limit.to_string(), &out_file).expect_err("over max_streams");
         assert!(err.message.contains("max_streams"), "{}", err.message);
 
-        // Unsorted subjects.
-        let mut unsorted: Value = serde_json::from_str(&sample_draft_json(
+        // Duplicate subjects.
+        let mut dup_subjects: Value = serde_json::from_str(&sample_draft_json(
             &customer_net,
             &vendor_net,
             1_800_000_000,
             1_800_086_400,
         ))
         .unwrap();
-        unsorted["subjects"] = serde_json::json!(["22".repeat(32), "11".repeat(32)]);
-        let err = draft_from_str(&unsorted.to_string(), &out_file).expect_err("unsorted");
-        assert!(err.hint.contains("Sort"), "{}", err.hint);
+        dup_subjects["subjects"] =
+            serde_json::json!(["22".repeat(32), "11".repeat(32), "22".repeat(32)]);
+        let err =
+            draft_from_str(&dup_subjects.to_string(), &out_file).expect_err("duplicate subjects");
+        assert_eq!(err.code, ErrorCode::InvalidArgument);
+        assert!(err.message.contains("subjects"), "{}", err.message);
+        assert!(err.hint.contains("subjects"), "{}", err.hint);
+
+        // Duplicate services.
+        let mut dup_services: Value = serde_json::from_str(&sample_draft_json(
+            &customer_net,
+            &vendor_net,
+            1_800_000_000,
+            1_800_086_400,
+        ))
+        .unwrap();
+        dup_services["services"] = serde_json::json!([
+            {"kind": 2, "host": "api.internal", "port": 443},
+            {"kind": 1, "address": "10.20.0.5", "port": 5432},
+            {"address": "10.20.0.5", "port": 5432}
+        ]);
+        let err =
+            draft_from_str(&dup_services.to_string(), &out_file).expect_err("duplicate services");
+        assert_eq!(err.code, ErrorCode::InvalidArgument);
+        assert!(err.message.contains("services"), "{}", err.message);
+        assert!(err.hint.contains("services"), "{}", err.hint);
 
         // Version 0.
         let mut zero_ver: Value = serde_json::from_str(&sample_draft_json(
@@ -2179,6 +2226,182 @@ mod tests {
         zero_ver["version"] = serde_json::json!(0);
         let err = draft_from_str(&zero_ver.to_string(), &out_file).expect_err("version 0");
         assert!(err.hint.contains("1 or higher"), "{}", err.hint);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn draft_auto_sorts_subjects_and_mixed_services_canonically() {
+        let dir = temp_dir("draft-autosort");
+        let customer_net = NetworkId::from_bytes([0xAA; 16]);
+        let vendor_net = NetworkId::from_bytes([0xBB; 16]);
+
+        let sorted_json = serde_json::json!({
+            "authorization_id": "0a1b2c3d4e5f6a7b8c9d0e1f2a3b4c5d",
+            "version": 1,
+            "customer_network_id": customer_net.to_text(),
+            "vendor_network_id": vendor_net.to_text(),
+            "connector_vendor_key": "42".repeat(32),
+            "not_before": 1_800_000_000,
+            "not_after": 1_800_086_400,
+            "subjects": ["11".repeat(32), "22".repeat(32), "33".repeat(32)],
+            "services": [
+                {"kind": 1, "address": "10.20.0.5", "port": 80},
+                {"kind": 1, "address": "10.20.0.5", "port": 5432},
+                {"kind": 1, "address": "10.20.0.9", "port": 443},
+                {"kind": 2, "host": "api.internal", "port": 443},
+                {"kind": 2, "host": "db.internal", "port": 5432}
+            ],
+            "max_streams": 16,
+            "max_new_streams_per_sec": 8
+        })
+        .to_string();
+
+        let unsorted_json = serde_json::json!({
+            "authorization_id": "0a1b2c3d4e5f6a7b8c9d0e1f2a3b4c5d",
+            "version": 1,
+            "customer_network_id": customer_net.to_text(),
+            "vendor_network_id": vendor_net.to_text(),
+            "connector_vendor_key": "42".repeat(32),
+            "not_before": 1_800_000_000,
+            "not_after": 1_800_086_400,
+            "subjects": ["33".repeat(32), "11".repeat(32), "22".repeat(32)],
+            "services": [
+                {"kind": 2, "host": "db.internal", "port": 5432},
+                {"kind": 1, "address": "10.20.0.9", "port": 443},
+                {"kind": 2, "host": "api.internal", "port": 443},
+                {"kind": 1, "address": "10.20.0.5", "port": 5432},
+                {"kind": 1, "address": "10.20.0.5", "port": 80}
+            ],
+            "max_streams": 16,
+            "max_new_streams_per_sec": 8
+        })
+        .to_string();
+
+        let sorted_out = dir.join("sorted.coa");
+        let unsorted_out = dir.join("unsorted.coa");
+        draft_from_str(&sorted_json, &sorted_out).expect("sorted draft");
+        draft_from_str(&unsorted_json, &unsorted_out).expect("unsorted draft");
+
+        assert_eq!(
+            std::fs::read(&sorted_out).expect("read sorted"),
+            std::fs::read(&unsorted_out).expect("read unsorted"),
+            "unsorted authorization draft must produce identical canonical .coa bytes"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn revoke_draft_auto_sorts_mixed_entries_and_rejects_duplicates() {
+        let dir = temp_dir("revoke-autosort");
+        let vendor_key = dir.join("vak.pem");
+        keygen(&vendor_key).expect("vak");
+        let vendor_net = NetworkId::from_bytes([0xBB; 16]);
+
+        let auth_a = "0a1b2c3d4e5f6a7b8c9d0e1f2a3b4c5d";
+        let auth_b = "ff1b2c3d4e5f6a7b8c9d0e1f2a3b4c5d";
+        let subj_a = "11".repeat(32);
+        let subj_b = "22".repeat(32);
+
+        let sorted_draft_path = dir.join("sorted-rev.json");
+        std::fs::write(
+            &sorted_draft_path,
+            serde_json::json!({
+                "list_version": 4,
+                "network_id": vendor_net.to_text(),
+                "issued_at": 1_800_000_000,
+                "entries": [
+                    {"kind": 1, "authorization_id": auth_a},
+                    {"kind": 1, "authorization_id": auth_b},
+                    {"kind": 2, "subject": subj_a},
+                    {"kind": 2, "subject": subj_b}
+                ]
+            })
+            .to_string(),
+        )
+        .expect("write sorted rev draft");
+
+        let unsorted_draft_path = dir.join("unsorted-rev.json");
+        std::fs::write(
+            &unsorted_draft_path,
+            serde_json::json!({
+                "list_version": 4,
+                "network_id": vendor_net.to_text(),
+                "issued_at": 1_800_000_000,
+                "entries": [
+                    {"kind": 2, "subject": subj_b},
+                    {"kind": 1, "authorization_id": auth_b},
+                    {"kind": 2, "subject": subj_a},
+                    {"kind": 1, "authorization_id": auth_a}
+                ]
+            })
+            .to_string(),
+        )
+        .expect("write unsorted rev draft");
+
+        let sorted_out = dir.join("sorted.corev");
+        let unsorted_out = dir.join("unsorted.corev");
+        revoke(RevokeRequest {
+            key: &vendor_key,
+            role: Role::Vendor,
+            out: &sorted_out,
+            draft: Some(&sorted_draft_path),
+            list_version: None,
+            network_id: None,
+            authorization_ids: &[],
+            vendor_subjects: &[],
+        })
+        .expect("sorted revoke");
+        revoke(RevokeRequest {
+            key: &vendor_key,
+            role: Role::Vendor,
+            out: &unsorted_out,
+            draft: Some(&unsorted_draft_path),
+            list_version: None,
+            network_id: None,
+            authorization_ids: &[],
+            vendor_subjects: &[],
+        })
+        .expect("unsorted revoke");
+
+        assert_eq!(
+            std::fs::read(&sorted_out).expect("read sorted corev"),
+            std::fs::read(&unsorted_out).expect("read unsorted corev"),
+            "unsorted revocation draft must produce identical canonical .corev bytes"
+        );
+
+        // Duplicate entries must fail cleanly instead of being dropped silently.
+        let dup_draft_path = dir.join("dup-rev.json");
+        std::fs::write(
+            &dup_draft_path,
+            serde_json::json!({
+                "list_version": 4,
+                "network_id": vendor_net.to_text(),
+                "issued_at": 1_800_000_000,
+                "entries": [
+                    {"kind": 2, "subject": subj_a},
+                    {"kind": 1, "authorization_id": auth_a},
+                    {"subject": subj_a}
+                ]
+            })
+            .to_string(),
+        )
+        .expect("write dup rev draft");
+        let err = revoke(RevokeRequest {
+            key: &vendor_key,
+            role: Role::Vendor,
+            out: &dir.join("dup.corev"),
+            draft: Some(&dup_draft_path),
+            list_version: None,
+            network_id: None,
+            authorization_ids: &[],
+            vendor_subjects: &[],
+        })
+        .expect_err("duplicate revocation entries");
+        assert_eq!(err.code, ErrorCode::InvalidArgument);
+        assert!(err.message.contains("entries"), "{}", err.message);
+        assert!(err.hint.contains("entries"), "{}", err.hint);
 
         let _ = std::fs::remove_dir_all(&dir);
     }
