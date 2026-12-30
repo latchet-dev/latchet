@@ -185,6 +185,16 @@ def main():
             if relay_image
             else None
         ),
+        "examples/private-database/compose.yml (server)": (
+            compose_service_image_version("examples/private-database/compose.yml", "server", server_image)
+            if server_image
+            else None
+        ),
+        "examples/private-database/compose.yml (db-node)": (
+            compose_service_image_version("examples/private-database/compose.yml", "db-node", container_image)
+            if container_image
+            else None
+        ),
         "packaging/docker/compose.yml (cli-tun)": (
             compose_service_image_version("packaging/docker/compose.yml", "cli-tun", container_image)
             if container_image
