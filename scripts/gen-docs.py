@@ -96,6 +96,7 @@ REFERENCES = [
     ("recipe-openai-proxy.md", "Call an OpenAI-compatible endpoint through the network."),
     ("recipe-agent-framework.md", "Agent frameworks behind the loopback proxy, including off-network targets."),
     ("recipe-database.md", "Reach a database through a forwarded local port."),
+    ("recipe-pi-roam.md", "Use Pi Roam, the browser interface for the Pi agent, from another machine."),
     ("recipe-docker-compose.md", "A service in Docker Compose."),
     ("recipe-ci-ephemeral.md", "Ephemeral nodes in CI."),
     ("recipe-router.md", "Deploy a router node and use the routes a policy names."),
