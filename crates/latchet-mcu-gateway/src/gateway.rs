@@ -116,6 +116,8 @@ struct Device {
     id: String,
     spki: Vec<u8>,
     record: Mutex<Record>,
+    /// Held by whatever writes or removes this device's files.
+    files: Mutex<()>,
     kept: Kept,
     sessions: Sessions,
     waiters: Mutex<HashMap<u16, VecDeque<oneshot::Sender<Inbound>>>>,
@@ -135,6 +137,7 @@ impl Device {
             spki,
             address_written: Mutex::new((record.address, None)),
             record: Mutex::new(record),
+            files: Mutex::default(),
             kept: Kept::default(),
             sessions: Sessions::default(),
             waiters: Mutex::default(),
@@ -260,6 +263,32 @@ impl Gateway {
 
     fn registry(&self) -> MutexGuard<'_, Registry> {
         lock(&self.shared.0)
+    }
+
+    /// Changes a device's files off the runtime. The device's lock is taken in
+    /// the blocking closure, so a cancelled caller does not release it while
+    /// the change goes on.
+    async fn on_disk(
+        &self,
+        device: &Arc<Device>,
+        change: impl FnOnce(&Store, &Device) -> io::Result<()> + Send + 'static,
+    ) -> io::Result<()> {
+        let store = self.store.clone();
+        let device = device.clone();
+        tokio::task::spawn_blocking(move || {
+            let _files = lock(&device.files);
+            change(&store, &device)
+        })
+        .await
+        .map_err(io::Error::other)?
+    }
+
+    async fn save_record(&self, device: &Arc<Device>) -> io::Result<()> {
+        self.on_disk(device, |store, device| {
+            let record = lock(&device.record).clone();
+            store.save(&device.id, &record)
+        })
+        .await
     }
 
     // ------------------------------------------------------------ nodes
@@ -410,7 +439,7 @@ impl Gateway {
             }
             Owner::Device(device) => {
                 if let Some(assigned) = node.name() {
-                    self.keep_name(device, assigned);
+                    self.keep_name(device, assigned).await;
                 }
                 info!(device = %device.name(), fingerprint = %device.fingerprint(), "device node ready");
                 unpublished = lock(&device.record).ports.clone();
@@ -465,31 +494,39 @@ impl Gateway {
 
     /// Changes a device's record and writes it when `change` says so. Nothing is
     /// written for a device that is being removed, whose files are going away.
-    fn update_record(&self, device: &Device, change: impl FnOnce(&mut Record) -> bool) {
-        // Held while writing, so that writes and the removal take turns.
-        let mut record = lock(&device.record);
-        if !change(&mut record) || *device.kept.cancel.borrow() {
+    async fn update_record(&self, device: &Arc<Device>, change: impl FnOnce(&mut Record) -> bool) {
+        if !change(&mut lock(&device.record)) {
             return;
         }
-        if self.store.save(&device.id, &record).is_err() {
-            warn!(device = %record.name, code = "io_error", "the device record was not updated");
+        let written = self.on_disk(device, |store, device| {
+            // Read under the lock: a removal that came first leaves nothing
+            // to write.
+            if *device.kept.cancel.borrow() {
+                return Ok(());
+            }
+            let record = lock(&device.record).clone();
+            store.save(&device.id, &record)
+        });
+        if written.await.is_err() {
+            warn!(device = %device.name(), code = "io_error", "the device record was not updated");
         }
     }
 
     /// Records the name the server gave a child, which is the one its removal
     /// command needs. It differs from the approved one when that was taken.
-    fn keep_name(&self, device: &Device, assigned: String) {
+    async fn keep_name(&self, device: &Arc<Device>, assigned: String) {
         self.update_record(device, |record| {
             let changed = record.name != assigned;
             record.name = assigned;
             changed
-        });
+        })
+        .await;
     }
 
     /// Records where a device connected from. An approval that is not finished
     /// writes its record itself. A device that keeps moving does not make the
     /// gateway write each time.
-    fn keep_address(&self, device: &Device, address: IpAddr) {
+    async fn keep_address(&self, device: &Arc<Device>, address: IpAddr) {
         self.update_record(device, |record| {
             record.address = Some(address);
             let mut written = lock(&device.address_written);
@@ -501,7 +538,8 @@ impl Gateway {
                 *written = (Some(address), Some(Instant::now()));
             }
             write
-        });
+        })
+        .await;
     }
 
     /// Unpins a device so that no new session of it can start, and ends the
@@ -514,11 +552,10 @@ impl Gateway {
         Some(device)
     }
 
-    fn delete(&self, device: &Device) -> io::Result<()> {
-        let result = {
-            let _writes = lock(&device.record);
-            self.store.remove(&device.id)
-        };
+    async fn delete(&self, device: &Arc<Device>) -> io::Result<()> {
+        let result = self
+            .on_disk(device, |store, device| store.remove(&device.id))
+            .await;
         self.registry().removing.remove(&device.id);
         result
     }
@@ -533,7 +570,7 @@ impl Gateway {
         if taken.is_none() {
             return;
         }
-        match self.delete(device) {
+        match self.delete(device).await {
             Ok(()) => info!(
                 device = %device.name(),
                 fingerprint = %device.fingerprint(),
@@ -640,7 +677,7 @@ impl Gateway {
     }
 
     /// Records the approval of a pending claim; the join follows.
-    fn admit(
+    async fn admit(
         &self,
         typed: &str,
         name: &str,
@@ -673,92 +710,108 @@ impl Gateway {
                 "Pass --publish tcp:PORT once for each.",
             ));
         }
-        let now = Instant::now();
-        let mut registry = self.registry();
-        let mut matches = registry
-            .claims
-            .pending(now)
-            .iter()
-            .filter(|entry| code::claim_code(&entry.spki, &self.spki) == typed)
-            .map(|entry| entry.spki.clone())
-            .collect::<Vec<_>>();
-        if matches.len() > 1 {
-            return Err(Failure::new(
-                "ambiguous",
-                "Two pending devices show that code.",
-                "Restart one of them with a new key and approve again.",
-            ));
-        }
-        let spki = matches.pop().ok_or_else(|| {
-            Failure::new(
-                "not_found",
-                "No pending device shows that code.",
-                "Run `devices`; a claim expires 10 minutes after the last request.",
-            )
-        })?;
-        if registry.devices.contains_key(&spki) {
-            return Err(Failure::new(
-                "already_approved",
-                "That device is approved already.",
-                "Run `devices` to see it.",
-            ));
-        }
-        if registry
-            .devices
-            .values()
-            .any(|device| device.name() == name)
-        {
-            return Err(Failure::new(
-                "name_taken",
-                "Another device of this gateway has that name.",
-                "Choose another name, or forget that device first.",
-            ));
-        }
-        if registry.devices.len() >= MAX_DEVICES {
-            return Err(Failure::new(
-                "limit_reached",
-                "This gateway already serves as many devices as it can.",
-                "Forget a device first.",
-            ));
-        }
-        if registry.removing.contains(&device_id(&spki)) {
-            return Err(Failure::new(
-                "busy",
-                "That device is still being removed.",
-                "Try again in a moment.",
-            ));
-        }
-        let record = Record {
-            key: hex::encode(&spki),
-            name: name.to_owned(),
-            tags: tags.to_vec(),
-            ports: ports.to_vec(),
-            status: Status::Joining,
-            key_id: None,
-            address: None,
+        let (spki, device) = {
+            let now = Instant::now();
+            let mut registry = self.registry();
+            let mut matches = registry
+                .claims
+                .pending(now)
+                .iter()
+                .filter(|entry| code::claim_code(&entry.spki, &self.spki) == typed)
+                .map(|entry| entry.spki.clone())
+                .collect::<Vec<_>>();
+            if matches.len() > 1 {
+                return Err(Failure::new(
+                    "ambiguous",
+                    "Two pending devices show that code.",
+                    "Restart one of them with a new key and approve again.",
+                ));
+            }
+            let spki = matches.pop().ok_or_else(|| {
+                Failure::new(
+                    "not_found",
+                    "No pending device shows that code.",
+                    "Run `devices`; a claim expires 10 minutes after the last request.",
+                )
+            })?;
+            if registry.devices.contains_key(&spki) {
+                return Err(Failure::new(
+                    "already_approved",
+                    "That device is approved already.",
+                    "Run `devices` to see it.",
+                ));
+            }
+            if registry
+                .devices
+                .values()
+                .any(|device| device.name() == name)
+            {
+                return Err(Failure::new(
+                    "name_taken",
+                    "Another device of this gateway has that name.",
+                    "Choose another name, or forget that device first.",
+                ));
+            }
+            if registry.devices.len() >= MAX_DEVICES {
+                return Err(Failure::new(
+                    "limit_reached",
+                    "This gateway already serves as many devices as it can.",
+                    "Forget a device first.",
+                ));
+            }
+            if registry.removing.contains(&device_id(&spki)) {
+                return Err(Failure::new(
+                    "busy",
+                    "That device is still being removed.",
+                    "Try again in a moment.",
+                ));
+            }
+            let record = Record {
+                key: hex::encode(&spki),
+                name: name.to_owned(),
+                tags: tags.to_vec(),
+                ports: ports.to_vec(),
+                status: Status::Joining,
+                key_id: None,
+                address: None,
+            };
+            let device = Device::new(spki.clone(), record);
+            registry.devices.insert(spki.clone(), device.clone());
+            (spki, device)
         };
-        let device = Device::new(spki.clone(), record.clone());
-        self.store.save(&device.id, &record).map_err(Failure::io)?;
-        registry.claims.remove(&spki);
-        registry.devices.insert(spki, device.clone());
+        if let Err(error) = self.save_record(&device).await {
+            device.kept.cancel.send_replace(true);
+            let mut registry = self.registry();
+            if registry
+                .devices
+                .get(&spki)
+                .is_some_and(|current| Arc::ptr_eq(current, &device))
+            {
+                registry.devices.remove(&spki);
+            }
+            return Err(Failure::io(error));
+        }
+        // Only now: after a failed write the claim is still there to approve.
+        self.registry().claims.remove(&spki);
         Ok(device)
     }
 
     /// Takes back an approval whose child never joined.
-    fn undo(&self, device: &Device) {
+    async fn undo(&self, device: &Arc<Device>) {
         let taken = self.take(&device.spki);
-        let writes = lock(&device.record);
-        let result = if self.store.node_dir(&device.id).exists() {
-            // The server may know this identity although the join failed
-            // here; keeping it means a second child is never made.
-            let result = self.store.unapprove(&device.id);
-            drop(writes);
-            self.registry().removing.remove(&device.id);
-            result
-        } else {
-            drop(writes);
-            self.delete(device)
-        };
+        let result = self
+            .on_disk(device, |store, device| {
+                if store.node_dir(&device.id).exists() {
+                    // The server may know this identity although the join
+                    // failed here; keeping it means a second child is never
+                    // made.
+                    store.unapprove(&device.id)
+                } else {
+                    store.remove(&device.id)
+                }
+            })
+            .await;
+        self.registry().removing.remove(&device.id);
         if result.is_err() && taken.is_some() {
             warn!(device = %device.name(), code = "io_error", "an approval was not undone on disk");
         }
@@ -778,7 +831,7 @@ impl Gateway {
                 "Check the gateway log and try again.",
             )
         })?;
-        let device = self.admit(typed, name, tags, ports)?;
+        let device = self.admit(typed, name, tags, ports).await?;
         let node = match self.join(&parent, &device).await {
             Ok(node) => node,
             Err(failure) => {
@@ -786,36 +839,22 @@ impl Gateway {
                 return Err(failure);
             }
         };
-        let record = {
-            let mut record = lock(&device.record).clone();
-            record.status = Status::Active;
-            record.key_id = None;
-            if let Some(assigned) = node.as_ref().and_then(Node::name) {
-                record.name = assigned;
-            }
-            record
-        };
-        if self.store.save(&device.id, &record).is_err() {
-            // The next start finishes it from the child's state.
-            warn!(device = %record.name, code = "io_error", "the device record was not updated");
-        }
-        info!(device = %record.name, fingerprint = %device.fingerprint(), "device approved");
         let state = if node.is_some() { "ready" } else { "starting" };
         // Until the record says active, `forget` waits, so it cannot run
         // between the join and the task that owns the node.
         let assigned = node.as_ref().and_then(Node::name);
         self.run_child(device.clone(), node);
-        // The child may have learned its name already, so only that is taken
-        // from here. Written again: the device may have moved meanwhile.
         self.update_record(&device, |current| {
-            current.status = record.status;
+            current.status = Status::Active;
             current.key_id = None;
             if let Some(assigned) = assigned {
                 current.name = assigned;
             }
             true
-        });
+        })
+        .await;
         let record = lock(&device.record).clone();
+        info!(device = %record.name, fingerprint = %device.fingerprint(), "device approved");
         Ok(Answer::Approved(ApprovedDevice {
             name: record.name,
             fingerprint: device.fingerprint(),
@@ -849,7 +888,7 @@ impl Gateway {
         {
             Ok(key) => key,
             Err(error) => {
-                self.undo(device);
+                self.undo(device).await;
                 return Err(Failure::new(
                     error.code.as_str(),
                     &error.message,
@@ -857,16 +896,12 @@ impl Gateway {
                 ));
             }
         };
-        let record = {
-            let mut record = lock(&device.record);
-            record.key_id.clone_from(&key.key_id);
-            record.clone()
-        };
-        if let Err(error) = self.store.save(&device.id, &record) {
+        lock(&device.record).key_id.clone_from(&key.key_id);
+        if let Err(error) = self.save_record(device).await {
             if let Some(key_id) = &key.key_id {
                 revoke(parent, key_id).await;
             }
-            self.undo(device);
+            self.undo(device).await;
             return Err(Failure::io(error));
         }
         let built = Node::builder()
@@ -877,17 +912,21 @@ impl Gateway {
             .await;
         match built {
             Ok(node) => Ok(Some(node)),
-            // Admitted, and only the first network map is missing.
-            Err(error) if self.store.joined(&device.id) && !removed(error.code) => Ok(None),
             Err(error) => {
+                // Admitted, and only the first network map is missing.
+                if !removed(error.code) && self.store.joined(&device.id) {
+                    return Ok(None);
+                }
                 if let Some(key_id) = &key.key_id {
                     revoke(parent, key_id).await;
                 }
                 if removed(error.code) {
                     // An identity the administrator removed is never reused.
-                    let _ = self.store.remove(&device.id);
+                    let _ = self
+                        .on_disk(device, |store, device| store.remove(&device.id))
+                        .await;
                 }
-                self.undo(device);
+                self.undo(device).await;
                 Err(Failure::new(
                     error.code.as_str(),
                     &error.message,
@@ -929,7 +968,7 @@ impl Gateway {
         // A node that has not come up in this run may be recorded under the
         // name that was asked for.
         let (assigned, node_key) = self.store.registered(&device.id).unzip();
-        self.delete(&device).map_err(Failure::io)?;
+        self.delete(&device).await.map_err(Failure::io)?;
         info!(device = %name, fingerprint = %device.fingerprint(), "device forgotten");
         Ok(Answer::Forgotten {
             forgotten: name.to_owned(),
@@ -1029,7 +1068,8 @@ impl Gateway {
             close(tls).await;
             return None;
         };
-        self.keep_address(&device, address.ip().to_canonical());
+        self.keep_address(&device, address.ip().to_canonical())
+            .await;
         let Some(session) = device.sessions.enter() else {
             debug!(device = %device.name(), address = %address, code = "session_limit", "a session was refused");
             // Refused sessions close under the handshake slot, which bounds them.
@@ -1207,15 +1247,18 @@ async fn drain(stream: &mut TcpStream) {
 mod tests {
     use super::*;
 
-    fn refused(gateway: &Gateway, code: &str, name: &str, ports: &[u16]) -> String {
-        match gateway.admit(code, name, &["device".to_owned()], ports) {
+    async fn refused(gateway: &Gateway, code: &str, name: &str, ports: &[u16]) -> String {
+        match gateway
+            .admit(code, name, &["device".to_owned()], ports)
+            .await
+        {
             Ok(device) => panic!("approved {}", device.name()),
             Err(failure) => failure.code,
         }
     }
 
-    #[test]
-    fn a_device_that_keeps_moving_is_written_once() {
+    #[tokio::test]
+    async fn a_device_that_keeps_moving_is_written_once() {
         let dir = std::env::temp_dir().join(format!("mcu-moving-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let gateway = Gateway::open(&dir).unwrap();
@@ -1233,21 +1276,21 @@ mod tests {
         let file = dir.join("devices").join(&device.id).join("device.json");
         let [first, second] = [1, 2].map(|last| IpAddr::from([192, 0, 2, last]));
 
-        gateway.keep_address(&device, first);
+        gateway.keep_address(&device, first).await;
         let written = std::fs::read_to_string(&file).unwrap();
-        gateway.keep_address(&device, second);
+        gateway.keep_address(&device, second).await;
         assert_eq!(lock(&device.record).address, Some(second));
         assert_eq!(std::fs::read_to_string(&file).unwrap(), written);
 
         lock(&device.address_written).1 = None;
-        gateway.keep_address(&device, second);
+        gateway.keep_address(&device, second).await;
         assert_ne!(std::fs::read_to_string(&file).unwrap(), written);
         drop(gateway);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    #[test]
-    fn an_approval_stays_inside_the_port_and_device_limits() {
+    #[tokio::test]
+    async fn an_approval_stays_inside_the_port_and_device_limits() {
         let dir = std::env::temp_dir().join(format!("mcu-admit-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let gateway = Gateway::open(&dir).unwrap();
@@ -1260,10 +1303,13 @@ mod tests {
         let code = code::claim_code(b"waiting", &gateway.spki);
         let too_many: Vec<u16> = (1..=MAX_PUBLISHED_PORTS as u16 + 1).collect();
         for ports in [&too_many[..], &[80, 80], &[0]] {
-            assert_eq!(refused(&gateway, &code, "new", ports), "invalid_argument");
+            assert_eq!(
+                refused(&gateway, &code, "new", ports).await,
+                "invalid_argument"
+            );
         }
         assert_eq!(
-            refused(&gateway, "AAAA-AAAA-AAAA-AAAA", "new", &[80]),
+            refused(&gateway, "AAAA-AAAA-AAAA-AAAA", "new", &[80]).await,
             "not_found"
         );
         for index in 0..MAX_DEVICES {
@@ -1280,13 +1326,210 @@ mod tests {
             let device = Device::new(spki.clone(), record);
             gateway.registry().devices.insert(spki, device);
         }
-        assert_eq!(refused(&gateway, &code, "sensor-0", &[80]), "name_taken");
-        assert_eq!(refused(&gateway, &code, "new", &[80]), "limit_reached");
+        assert_eq!(
+            refused(&gateway, &code, "sensor-0", &[80]).await,
+            "name_taken"
+        );
+        assert_eq!(
+            refused(&gateway, &code, "new", &[80]).await,
+            "limit_reached"
+        );
         gateway.registry().devices.remove(&b"device 0"[..]);
         let ports = &too_many[..MAX_PUBLISHED_PORTS];
         assert!(gateway
             .admit(&code, "new", &["device".to_owned()], ports)
+            .await
             .is_ok());
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn slow_store_io_does_not_block_admission_or_listing() {
+        let dir = std::env::temp_dir().join(format!("mcu-nonblock-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut gateway = Gateway::open(&dir).unwrap();
+
+        let (entered_tx, mut entered_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let release_rx = Arc::new(Mutex::new(release_rx));
+        Arc::get_mut(&mut gateway)
+            .unwrap()
+            .store
+            .set_io_hook(Some(Arc::new(move || {
+                let _ = entered_tx.send(());
+                let _ = lock(&release_rx).recv();
+            })));
+
+        let spki = b"slow-device".to_vec();
+        let address = IpAddr::from([192, 0, 2, 10]);
+        {
+            let mut registry = gateway.registry();
+            registry.claims.open(Instant::now(), MAX_CLAIM_MODE);
+            registry.claims.claim(Instant::now(), &spki, address);
+        }
+        let claim_code = code::claim_code(&spki, &gateway.spki);
+
+        // 1. Pause Store::save during Gateway::admit.
+        let gw = gateway.clone();
+        let admit_task = tokio::spawn(async move {
+            gw.admit(&claim_code, "sensor", &["device".to_owned()], &[80])
+                .await
+        });
+        tokio::time::timeout(Duration::from_secs(2), entered_rx.recv())
+            .await
+            .expect("admit entered blocking store save")
+            .expect("hook channel open");
+
+        // Shared::admits and Gateway::devices must not block on Registry or device.record.
+        assert!(gateway.shared.admits(&spki));
+        let Answer::Devices(listed) = gateway.devices() else {
+            panic!("expected Devices answer");
+        };
+        assert_eq!(listed.approved.len(), 1);
+        assert_eq!(listed.approved[0].name, "sensor");
+        assert_eq!(listed.approved[0].state, "joining");
+
+        release_tx.send(()).unwrap();
+        let device = admit_task.await.unwrap().expect("admit succeeded");
+
+        // Mark active so keep_address persists to disk.
+        lock(&device.record).status = Status::Active;
+
+        // 2. Pause Store::save during Gateway::keep_address.
+        let gw = gateway.clone();
+        let dev = device.clone();
+        let addr_task = tokio::spawn(async move {
+            gw.keep_address(&dev, IpAddr::from([192, 0, 2, 20])).await;
+        });
+        tokio::time::timeout(Duration::from_secs(2), entered_rx.recv())
+            .await
+            .expect("keep_address entered blocking store save")
+            .expect("hook channel open");
+
+        assert!(gateway.shared.admits(&spki));
+        let Answer::Devices(listed) = gateway.devices() else {
+            panic!("expected Devices answer");
+        };
+        assert_eq!(listed.approved.len(), 1);
+
+        release_tx.send(()).unwrap();
+        addr_task.await.unwrap();
+
+        // 3. Pause Store::remove during Gateway::delete.
+        let taken = gateway.take(&spki).expect("device taken");
+        let gw = gateway.clone();
+        let del_task = tokio::spawn(async move { gw.delete(&taken).await });
+        tokio::time::timeout(Duration::from_secs(2), entered_rx.recv())
+            .await
+            .expect("delete entered blocking store remove")
+            .expect("hook channel open");
+
+        assert!(gateway.shared.admits(b"other"));
+        let Answer::Devices(listed) = gateway.devices() else {
+            panic!("expected Devices answer");
+        };
+        assert!(listed.approved.is_empty());
+
+        release_tx.send(()).unwrap();
+        del_task.await.unwrap().expect("delete succeeded");
+        assert!(!gateway.registry().removing.contains(&device.id));
+
+        drop(gateway);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn admit_io_failure_rolls_back_registry() {
+        let dir = std::env::temp_dir().join(format!("mcu-rollback-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let gateway = Gateway::open(&dir).unwrap();
+        let spki = b"rollback-device".to_vec();
+        let address = IpAddr::from([192, 0, 2, 30]);
+        {
+            let mut registry = gateway.registry();
+            registry.claims.open(Instant::now(), MAX_CLAIM_MODE);
+            registry.claims.claim(Instant::now(), &spki, address);
+        }
+        let claim_code = code::claim_code(&spki, &gateway.spki);
+
+        // Block Store::save by placing a regular file where the device directory must be created.
+        let blocking_path = dir.join("devices").join(device_id(&spki));
+        std::fs::write(&blocking_path, b"not a directory").unwrap();
+
+        let err = gateway
+            .admit(&claim_code, "sensor", &["device".to_owned()], &[80])
+            .await
+            .err()
+            .expect("admit should fail on disk error");
+        assert_eq!(err.code, "io_error");
+        assert!(!gateway.registry().devices.contains_key(&spki));
+
+        // The claim, the name and the slot are free for a retry.
+        std::fs::remove_file(&blocking_path).unwrap();
+        let device = gateway
+            .admit(&claim_code, "sensor", &["device".to_owned()], &[80])
+            .await
+            .expect("retry succeeds after rollback");
+        assert_eq!(device.name(), "sensor");
+
+        drop(gateway);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn a_cancelled_write_cannot_undo_a_later_removal() {
+        let dir = std::env::temp_dir().join(format!("mcu-cancel-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut gateway = Gateway::open(&dir).unwrap();
+
+        let (entered_tx, mut entered_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let release_rx = Mutex::new(release_rx);
+        Arc::get_mut(&mut gateway)
+            .unwrap()
+            .store
+            .set_io_hook(Some(Arc::new(move || {
+                let _ = entered_tx.send(());
+                let _ = lock(&release_rx).recv();
+            })));
+
+        let spki = b"leaving".to_vec();
+        let record = Record {
+            key: hex::encode(&spki),
+            name: "sensor".to_owned(),
+            tags: Vec::new(),
+            ports: Vec::new(),
+            status: Status::Active,
+            key_id: None,
+            address: None,
+        };
+        let device = Device::new(spki.clone(), record);
+        gateway
+            .registry()
+            .devices
+            .insert(spki.clone(), device.clone());
+
+        let (gw, dev) = (gateway.clone(), device.clone());
+        let write = tokio::spawn(async move {
+            gw.keep_address(&dev, IpAddr::from([192, 0, 2, 40])).await;
+        });
+        entered_rx.recv().await.unwrap();
+        write.abort();
+        assert!(write.await.unwrap_err().is_cancelled());
+
+        let taken = gateway.take(&spki).unwrap();
+        let gw = gateway.clone();
+        let delete = tokio::spawn(async move { gw.delete(&taken).await });
+        let early = tokio::time::timeout(Duration::from_millis(200), entered_rx.recv()).await;
+        assert!(early.is_err(), "the removal did not wait for the write");
+
+        release_tx.send(()).unwrap();
+        entered_rx.recv().await.unwrap();
+        release_tx.send(()).unwrap();
+        delete.await.unwrap().unwrap();
+        assert!(!dir.join("devices").join(&device.id).exists());
+
+        drop(gateway);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
