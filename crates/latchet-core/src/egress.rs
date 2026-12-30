@@ -149,8 +149,8 @@ pub fn set_transport_interfaces(v4: Option<&str>, v6: Option<&str>) -> io::Resul
         .unwrap_or_else(|error| error.into_inner());
     sockets.retain(|socket| socket.strong_count() > 0);
     let open: Vec<Arc<UdpSocket>> = sockets.iter().filter_map(Weak::upgrade).collect();
-    let v4 = interface_index(v4, &all).and_then(|index| rebind(false, index, &open));
-    let v6 = interface_index(v6, &all).and_then(|index| rebind(true, index, &open));
+    let v4 = interface_index(v4, &all).and_then(|index| rebind(false, index, &all, &open));
+    let v6 = interface_index(v6, &all).and_then(|index| rebind(true, index, &all, &open));
     v4.and(v6)
 }
 
@@ -172,8 +172,17 @@ fn interface_index(name: Option<&str>, all: &[if_addrs::Interface]) -> io::Resul
 }
 
 /// Moves the open sockets and the later ones of one address family.
+///
+/// Windows takes no interface on which the family is switched off. The sockets
+/// then go on the loopback interface: what they send fails there, and does not
+/// enter the tunnel. The caller asks again when the addresses change.
 #[cfg(feature = "daemon")]
-fn rebind(ipv6: bool, index: u32, open: &[Arc<UdpSocket>]) -> io::Result<()> {
+fn rebind(
+    ipv6: bool,
+    mut index: u32,
+    all: &[if_addrs::Interface],
+    open: &[Arc<UdpSocket>],
+) -> io::Result<()> {
     let (interface, loopback): (_, IpAddr) = if ipv6 {
         (&INTERFACE6, Ipv6Addr::LOCALHOST.into())
     } else {
@@ -185,7 +194,17 @@ fn rebind(ipv6: bool, index: u32, open: &[Arc<UdpSocket>]) -> io::Result<()> {
     }
     // A host without this family has no sockets of it to bind either.
     if let Ok(probe) = std::net::UdpSocket::bind((loopback, 0)) {
-        crate::sys::bind_to_interface(&probe, ipv6, index)?;
+        if let Err(error) = crate::sys::bind_to_interface(&probe, ipv6, index) {
+            let inside = all.iter().find(|interface| interface.ip() == loopback);
+            index = match inside.and_then(|interface| interface.index) {
+                Some(inside) if error.kind() == io::ErrorKind::InvalidInput => inside,
+                _ => return Err(error),
+            };
+            if index == before {
+                return Ok(());
+            }
+            crate::sys::bind_to_interface(&probe, ipv6, index)?;
+        }
     }
     for socket in open {
         if let Err(error) = crate::sys::bind_to_interface(&**socket, ipv6, index) {
@@ -1513,6 +1532,14 @@ mod tests {
         assert!(set_transport_interfaces(Some("gone"), Some(&name)).is_err());
         assert_eq!(bound(), (0, loopback));
         set_transport_interfaces(None, None).expect("unbound");
+        assert_eq!(bound(), (0, 0));
+
+        // A card that does not have the family: Windows says so, and what goes
+        // out by it stays on this machine.
+        let all = if_addrs::get_if_addrs().expect("interfaces");
+        let taken = rebind(true, u32::from(u16::MAX), &all, &[]).is_ok();
+        assert_eq!(bound(), (0, if taken { loopback } else { 0 }));
+        rebind(true, 0, &all, &[]).expect("unbound");
         assert_eq!(bound(), (0, 0));
     }
 

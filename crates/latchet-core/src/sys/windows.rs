@@ -1508,6 +1508,9 @@ mod tests {
         assert_eq!(read_u32(raw_v6, IPPROTO_IPV6, IPV6_UNICAST_IF), index);
         bind_to_interface(&v6, true, 0).expect("unbind v6");
         assert_eq!(read_u32(raw_v6, IPPROTO_IPV6, IPV6_UNICAST_IF), 0);
+        // What the caller goes by; a card whose IPv6 is off answers the same.
+        let refused = bind_to_interface(&v6, true, u32::from(u16::MAX)).expect_err("no such card");
+        assert_eq!(refused.kind(), io::ErrorKind::InvalidInput);
 
         // A dual-stack UDP socket follows the interface of each family.
         let dual = socket2::Socket::new(
