@@ -18,6 +18,7 @@ expect "true true true" EVENT=workflow_dispatch -- docs/quickstart.md
 expect "false false false" "$pr" -- docs/quickstart.md README.md site/src/pages/index.astro
 expect "true false false" "$pr" -- docs/quickstart.md crates/latchet-server/src/main.rs
 expect "true false true" "$pr" -- crates/latchet-cli/src/cli.rs
+expect "true false true" "$pr" -- crates/latchet-sys/src/netwatch.rs
 expect "true true false" "$pr" -- bindings/go/latchet.go
 expect "true true true" "$pr" -- crates/latchet-proto/src/lib.rs
 expect "true true true" "$pr" -- .github/workflows/scope.yml

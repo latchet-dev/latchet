@@ -24,7 +24,7 @@ else
             bindings/go/* | crates/latchet-ffi/* | crates/latchet-proto/* | .github/workflows/go-sdk.yml) go=true ;;
         esac
         case "$file" in
-            crates/latchet-cli/* | crates/latchet-core/* | crates/latchet-proto/* | crates/latchet-tun/* | crates/latchet/* \
+            crates/latchet-cli/* | crates/latchet-core/* | crates/latchet-proto/* | crates/latchet-sys/* | crates/latchet-tun/* | crates/latchet/* \
                 | third_party/* | Cargo.toml | Cargo.lock | rust-toolchain.toml | .github/workflows/platform-integration.yml) mac=true ;;
         esac
         # What picks the checks is checked with all of them.
