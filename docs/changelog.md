@@ -2,7 +2,7 @@
 
 What changed for users, newest release first. [What is stable](stability.md) says what an upgrade may change.
 
-## Unreleased
+## 0.2.8 (2026-12-31)
 
 ### New
 

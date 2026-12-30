@@ -336,7 +336,7 @@ Output of `latchet status --json`, trimmed to the fields explained below:
 
 ```json
 {
-  "version": "0.2.7",
+  "version": "0.2.8",
   "node": "<node-id>",
   "name": "api",
   "ip6": "fd66:7ced:345f:fe6f:c4bb:5270:641a:4b75",
@@ -981,7 +981,7 @@ Both commands are strictly read-only and advisory: they evaluate only what this 
 
 ```sh
 latchet update                                      # to the latest release
-latchet update --version 0.2.7                      # to a given release
+latchet update --version 0.2.8                      # to a given release
 latchet update --dry-run [--json]                   # preview without updating
 ```
 

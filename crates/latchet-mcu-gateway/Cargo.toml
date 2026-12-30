@@ -12,9 +12,9 @@ license = "Apache-2.0"
 publish = false
 
 [dependencies]
-latchet = { version = "0.2.7", path = "../latchet", default-features = false }
-latchet-core = { version = "0.2.7", path = "../latchet-core", features = ["daemon"] }
-latchet-proto = { version = "0.2.7", path = "../latchet-proto" }
+latchet = { version = "0.2.8", path = "../latchet", default-features = false }
+latchet-core = { version = "0.2.8", path = "../latchet-core", features = ["daemon"] }
+latchet-proto = { version = "0.2.8", path = "../latchet-proto" }
 clap = { workspace = true }
 hex = { workspace = true }
 ring = { workspace = true }

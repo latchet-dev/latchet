@@ -1,4 +1,4 @@
-<!-- source-sha256: 675a499a3c5ac6abeedfbbb9db99d3cffaf12712e9df5a78b02afc19c3010d81 -->
+<!-- source-sha256: f050dd23d36fe2d9c449aa566da6c6374e94863a3a6efa7bb8577549d6ac2065 -->
 # 安装 Latchet 节点
 
 把 Linux、macOS 或 Windows 机器接入你的网络。CI、容器和没人守着的机器，用[加入密钥](#用加入密钥无人值守安装)代替浏览器确认。
@@ -50,7 +50,7 @@ RHEL 及其衍生系统的 `sudo` 不在 `/usr/local/bin` 里找命令。在这�
 | `--gateway` | 允许这个节点在 1024 以下的端口提供公网入口。 |
 | `--ephemeral` | 节点身份只留在内存里，配合临时加入密钥使用。 |
 | `--network <network>` | 在确认页预先选中这个网络。面板里复制的安装命令自带它。 |
-| `--version <version>` | 安装指定版本（如 `0.2.7` 或 `v0.2.7`），不装最新版。 |
+| `--version <version>` | 安装指定版本（如 `0.2.8` 或 `v0.2.8`），不装最新版。 |
 | `-h`, `--help` | 列出所有选项。 |
 
 用 `--user` 安装时，节点在你登录时启动：Linux 上是 systemd 用户服务，macOS 上是 LaunchAgent。Linux 没有用户级 systemd 的话，节点在后台运行，重启后不会自动再启动。安装脚本不会开启 lingering，所以你最后一个会话结束时，用户服务也会停。安装脚本把 `latchet` 放到 `~/.local/bin`，不会自动改你的 shell 配置文件；如果 `~/.local/bin` 还没在 `PATH` 里，照着安装脚本最后打印的命令执行一次（比如 `echo 'export PATH="$HOME/.local/bin:$PATH"' >> ~/.profile`）再重开终端，或者直接用 `~/.local/bin/latchet` 调用。
@@ -154,7 +154,7 @@ $env:LATCHET_JOIN = [System.Net.NetworkCredential]::new('', (Read-Host 'Join key
 | `-LocalProxy` | 开启本机 HTTP 代理。 |
 | `-Tun` | 开启 TUN，所有程序都能直接用节点名访问其他节点，例如 `ping <node-name>`。需要管理员权限，所以装到整台电脑，不能和 `-User`、`-Ephemeral` 一起用。 |
 | `-NoTun` | 首次安装时不开启 TUN。之后要关闭 TUN，运行 `latchet set tun off`。 |
-| `-Version <version>` | 安装指定版本（如 `0.2.7` 或 `v0.2.7`），不装最新版。未指定时回退读取环境变量 `LATCHET_VERSION`。 |
+| `-Version <version>` | 安装指定版本（如 `0.2.8` 或 `v0.2.8`），不装最新版。未指定时回退读取环境变量 `LATCHET_VERSION`。 |
 
 `-LocalProxy` 配合 `-User`（且不带 `-Ephemeral`）安装、本机又没有其他系统代理时，Latchet 会设置当前用户的自动代理 URL（PAC）。浏览器直接可用，不需要管理员权限。系统安装（SYSTEM 身份）和 `-Ephemeral` 节点不改代理设置，只打印 PAC 地址。要让当前 PowerShell 里的 `curl` 或 `git` 也走代理，运行 `latchet local-proxy --env | Invoke-Expression`。
 
