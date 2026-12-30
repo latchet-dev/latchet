@@ -203,8 +203,9 @@ impl Device {
 struct Registry {
     devices: HashMap<Vec<u8>, Arc<Device>>,
     claims: Claims,
-    /// Devices whose directory is being deleted.
-    removing: HashSet<String>,
+    /// Devices whose directory is being deleted, by id. One whose deletion
+    /// failed is kept here, not served, for `forget` to try again.
+    removing: HashMap<String, Option<Arc<Device>>>,
 }
 
 struct Shared(Mutex<Registry>);
@@ -553,7 +554,7 @@ impl Gateway {
     fn take(&self, spki: &[u8]) -> Option<Arc<Device>> {
         let mut registry = self.registry();
         let device = registry.devices.remove(spki)?;
-        registry.removing.insert(device.id.clone());
+        registry.removing.insert(device.id.clone(), None);
         device.kept.cancel.send_replace(true);
         Some(device)
     }
@@ -562,7 +563,13 @@ impl Gateway {
         let result = self
             .on_disk(device, |store, device| store.remove(&device.id))
             .await;
-        self.registry().removing.remove(&device.id);
+        let mut registry = self.registry();
+        if result.is_ok() {
+            registry.removing.remove(&device.id);
+        } else {
+            let kept = Some(device.clone());
+            registry.removing.insert(device.id.clone(), kept);
+        }
         result
     }
 
@@ -747,9 +754,11 @@ impl Gateway {
                     "Run `devices` to see it.",
                 ));
             }
+            let failed = registry.removing.values().flatten();
             if registry
                 .devices
                 .values()
+                .chain(failed)
                 .any(|device| device.name() == name)
             {
                 return Err(Failure::new(
@@ -765,11 +774,11 @@ impl Gateway {
                     "Forget a device first.",
                 ));
             }
-            if registry.removing.contains(&device_id(&spki)) {
+            if registry.removing.contains_key(&device_id(&spki)) {
                 return Err(Failure::new(
                     "busy",
                     "That device is still being removed.",
-                    "Try again in a moment.",
+                    "Try again in a moment. If `forget` failed, run it again.",
                 ));
             }
             let record = Record {
@@ -943,19 +952,6 @@ impl Gateway {
     }
 
     pub(crate) async fn forget(&self, name: &str) -> Result<Answer, Failure> {
-        let found = self
-            .registry()
-            .devices
-            .values()
-            .find(|device| device.name() == name)
-            .map(|device| (device.spki.clone(), lock(&device.record).status));
-        let (spki, status) = found.ok_or_else(|| {
-            Failure::new(
-                "not_found",
-                "This gateway has no device of that name.",
-                "Run `devices` to see the names.",
-            )
-        })?;
         let busy = || {
             Failure::new(
                 "busy",
@@ -963,10 +959,35 @@ impl Gateway {
                 "Try again in a moment.",
             )
         };
-        if status == Status::Joining {
-            return Err(busy());
-        }
-        let device = self.take(&spki).ok_or_else(busy)?;
+        // Claimed by marking it in progress, so only one caller retries it.
+        let retried = self
+            .registry()
+            .removing
+            .values_mut()
+            .find(|kept| kept.as_ref().is_some_and(|device| device.name() == name))
+            .and_then(Option::take);
+        let device = match retried {
+            Some(device) => device,
+            None => {
+                let found = self
+                    .registry()
+                    .devices
+                    .values()
+                    .find(|device| device.name() == name)
+                    .map(|device| (device.spki.clone(), lock(&device.record).status));
+                let (spki, status) = found.ok_or_else(|| {
+                    Failure::new(
+                        "not_found",
+                        "This gateway has no device of that name.",
+                        "Run `devices` to see the names.",
+                    )
+                })?;
+                if status == Status::Joining {
+                    return Err(busy());
+                }
+                self.take(&spki).ok_or_else(busy)?
+            }
+        };
         let runner = lock(&device.kept.runner).take();
         if let Some(runner) = runner {
             let _ = runner.await;
@@ -974,7 +995,10 @@ impl Gateway {
         // A node that has not come up in this run may be recorded under the
         // name that was asked for.
         let (assigned, node_key) = self.store.registered(&device.id).unzip();
-        self.delete(&device).await.map_err(Failure::io)?;
+        self.delete(&device).await.map_err(|error| Failure {
+            hint: "Fix the state directory, then run `forget` again.".to_owned(),
+            ..Failure::io(error)
+        })?;
         info!(device = %name, fingerprint = %device.fingerprint(), "device forgotten");
         Ok(Answer::Forgotten {
             forgotten: name.to_owned(),
@@ -1465,7 +1489,7 @@ mod tests {
 
         release_tx.send(()).unwrap();
         del_task.await.unwrap().expect("delete succeeded");
-        assert!(!gateway.registry().removing.contains(&device.id));
+        assert!(!gateway.registry().removing.contains_key(&device.id));
 
         drop(gateway);
         let _ = std::fs::remove_dir_all(&dir);

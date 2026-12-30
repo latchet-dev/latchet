@@ -672,6 +672,27 @@ async fn forgetting_a_device_ends_its_sessions_and_deletes_its_files() {
     assert!(answer(fixture.session(device).await, CLAIM).await.is_err());
 }
 
+#[tokio::test]
+async fn a_forget_that_failed_can_be_run_again() {
+    let fixture = gateway("stuck", 1).await;
+    let device = &fixture.devices[0];
+    let id = device_id(&device.spki);
+    // A file where the removal puts the directory makes the removal fail.
+    let blocker = fixture.dir.join("devices").join(format!("{id}.removing"));
+    std::fs::write(&blocker, b"in the way").unwrap();
+    let command = Command::Forget {
+        name: "sensor-0".to_owned(),
+    };
+    let failed = local::call(&fixture.dir, &command).await.unwrap_err();
+    assert_eq!(failed.code, "io_error");
+    // Not served meanwhile.
+    assert!(answer(fixture.session(device).await, CLAIM).await.is_err());
+
+    std::fs::remove_file(&blocker).unwrap();
+    forget(&fixture, "sensor-0").await;
+    assert!(!fixture.dir.join("devices").join(&id).exists());
+}
+
 async fn wait_for(fixture: &Fixture, what: &str, wanted: impl Fn(&ApprovedDevice) -> bool) {
     let deadline = Instant::now() + Duration::from_secs(30);
     loop {
