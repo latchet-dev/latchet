@@ -1277,6 +1277,18 @@ impl Host {
                 status.exit_node = Some(self.exit_node_view().await);
                 value(status)
             }
+            Method::Metrics => {
+                let mut snapshot = match self.away(named.as_deref())? {
+                    Some(place) => view::MetricsSnapshot {
+                        status: self.away_status(&place).status("connecting"),
+                        peers: Vec::new(),
+                        stats: latchet_core::node::NodeStats::default(),
+                    },
+                    None => self.choose(method, named.as_deref(), &params)?.metrics(),
+                };
+                self.complete_status(&mut snapshot.status, named.as_deref())?;
+                value(snapshot)
+            }
             Method::Doctor => {
                 let exit_node = self.exit_node_view().await;
                 let mut snapshot = match self.away(named.as_deref())? {

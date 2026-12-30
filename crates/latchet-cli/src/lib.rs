@@ -15,6 +15,7 @@ pub mod k8s_secret;
 pub mod local_proxy;
 mod log_limit;
 pub mod login;
+pub mod metrics;
 mod network_report;
 pub mod peer_relay;
 pub mod policy;

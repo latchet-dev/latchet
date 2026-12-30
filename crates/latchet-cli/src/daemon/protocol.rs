@@ -106,6 +106,8 @@ pub enum Method {
     Services,
     /// UDP drop counters since the node started.
     Stats,
+    /// Consistent node telemetry snapshot for Prometheus metrics export.
+    Metrics,
     /// Recent local events.
     Events,
     /// Publish an overlay port and forward it to a local service.
@@ -169,6 +171,7 @@ impl Method {
         match self {
             Method::Status => "status",
             Method::Stats => "stats",
+            Method::Metrics => "metrics",
             Method::Peers => "peers",
             Method::Services => "services",
             Method::Events => "events",
@@ -206,6 +209,7 @@ impl Method {
         Some(match text {
             "status" => Method::Status,
             "stats" => Method::Stats,
+            "metrics" => Method::Metrics,
             "peers" => Method::Peers,
             "services" => Method::Services,
             "events" => Method::Events,

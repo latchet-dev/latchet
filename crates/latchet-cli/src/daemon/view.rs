@@ -8,7 +8,7 @@
 use std::net::IpAddr;
 use std::path::Path;
 
-use latchet_core::node::{ConnectionState, Node};
+use latchet_core::node::{ConnectionState, Node, NodeStats};
 pub use latchet_proto::control::EventResult;
 use latchet_proto::errors::ErrorObject;
 use latchet_proto::netmap::{PathInfo, Peer};
@@ -300,6 +300,17 @@ pub struct StatusView {
     /// runs.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub exit_node: Option<ExitNodeView>,
+}
+
+/// A consistent telemetry snapshot of one node for Prometheus export.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct MetricsSnapshot {
+    /// Node status snapshot (control state, readiness, map version, uptime, peer relay).
+    pub status: StatusView,
+    /// Visible peers with online state, selected path, and RTT.
+    pub peers: Vec<PeerView>,
+    /// UDP drop counters since the node started.
+    pub stats: NodeStats,
 }
 
 /// Whether this machine's traffic goes through an exit node.

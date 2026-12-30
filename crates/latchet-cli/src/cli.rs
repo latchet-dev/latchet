@@ -712,6 +712,13 @@ pub enum Command {
         #[command(flatten)]
         network: NetworkArg,
     },
+    /// Export local daemon metrics in Prometheus text exposition format.
+    Metrics {
+        #[command(subcommand)]
+        command: MetricsCommand,
+        #[command(flatten)]
+        network: NetworkArg,
+    },
     /// Show recent local events.
     Events {
         /// Keep printing new events until interrupted.
@@ -939,7 +946,31 @@ pub enum PolicyCommand {
 #[derive(Debug, Subcommand)]
 pub enum AdminCommand {
     /// Show UDP drop counters since the node started.
-    Stats,
+    Stats {
+        /// Print Prometheus text for node_exporter's textfile collector.
+        #[arg(long)]
+        prometheus: bool,
+    },
+}
+
+/// The local daemon metrics subcommands.
+#[derive(Debug, Subcommand)]
+pub enum MetricsCommand {
+    /// Print Prometheus metrics to standard output.
+    Print {
+        /// Include per-peer RTT metric series (increases cardinality).
+        #[arg(long)]
+        per_peer: bool,
+    },
+    /// Write Prometheus metrics atomically to a file for node_exporter's textfile collector.
+    Write {
+        /// Destination file path (for example /var/lib/node_exporter/textfile_collector/latchet.prom).
+        #[arg(value_name = "PATH")]
+        path: PathBuf,
+        /// Include per-peer RTT metric series (increases cardinality).
+        #[arg(long)]
+        per_peer: bool,
+    },
 }
 
 /// The offline cross-organization subcommands.
@@ -1101,6 +1132,7 @@ const SUBCOMMAND_GROUPS: &[(&str, &[&str])] = &[
         &[
             "doctor",
             "events",
+            "metrics",
             "admin",
             "update",
             "uninstall",
@@ -1385,7 +1417,11 @@ fn can_retry_with_sudo(cli: &Cli) -> bool {
         | Command::ExitNode { .. }
         | Command::Events { .. }
         | Command::Admin {
-            command: AdminCommand::Stats,
+            command: AdminCommand::Stats { .. },
+            ..
+        }
+        | Command::Metrics {
+            command: MetricsCommand::Print { .. },
             ..
         } => true,
         Command::Doctor { report, .. } => {
@@ -2864,12 +2900,93 @@ async fn run(cli: Cli) -> Result<ExitCode, ErrorObject> {
             unreachable!("handled before state_dir resolution")
         }
         Command::Admin {
-            command: AdminCommand::Stats,
+            command: AdminCommand::Stats { prometheus },
             network,
         } => {
             let stats: Asked<NodeStats> =
                 network_report::ask(&state_dir, Method::Stats, network.network.as_deref()).await?;
-            network_report::print(stats, json, |stats| json!(stats), print_stats);
+            if prometheus {
+                match stats {
+                    Asked::One(one) => {
+                        print!(
+                            "{}",
+                            crate::metrics::render_stats_prometheus(&[(None, &one)])
+                        );
+                    }
+                    Asked::Several(answers) => {
+                        let mut entries = Vec::with_capacity(answers.len());
+                        let mut first_error = None;
+                        for one in &answers {
+                            match &one.answer {
+                                Ok(stats) => {
+                                    entries.push((Some(one.network.id.as_str()), stats));
+                                }
+                                Err(error) => {
+                                    if first_error.is_none() {
+                                        first_error = Some(error.clone());
+                                    }
+                                    eprintln!("{}", error.message);
+                                }
+                            }
+                        }
+                        if entries.is_empty() {
+                            if let Some(error) = first_error {
+                                return Err(error);
+                            }
+                        }
+                        print!("{}", crate::metrics::render_stats_prometheus(&entries));
+                    }
+                }
+            } else {
+                network_report::print(stats, json, |stats| json!(stats), print_stats);
+            }
+            Ok(ExitCode::SUCCESS)
+        }
+        Command::Metrics { command, network } => {
+            let asked: Asked<crate::daemon::view::MetricsSnapshot> =
+                network_report::ask(&state_dir, Method::Metrics, network.network.as_deref())
+                    .await?;
+            let now_unix = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |duration| duration.as_secs());
+            match command {
+                MetricsCommand::Print { per_peer } => {
+                    if json {
+                        match asked {
+                            Asked::One(snapshot) => print_json(&snapshot),
+                            Asked::Several(answers) => {
+                                let networks: Vec<Value> = answers
+                                    .iter()
+                                    .map(|one| match &one.answer {
+                                        Ok(snapshot) => json!(snapshot),
+                                        Err(error) => {
+                                            json!({ "network": one.network, "error": error })
+                                        }
+                                    })
+                                    .collect();
+                                print_json(&json!({ "networks": networks }));
+                            }
+                        }
+                    } else {
+                        let snapshots = collect_metrics_snapshots(asked)?;
+                        print!(
+                            "{}",
+                            crate::metrics::render_metrics(&snapshots, now_unix, per_peer)
+                        );
+                    }
+                }
+                MetricsCommand::Write { path, per_peer } => {
+                    let snapshots = collect_metrics_snapshots(asked)?;
+                    let rendered = crate::metrics::render_metrics(&snapshots, now_unix, per_peer);
+                    crate::metrics::write_atomic(&path, rendered.as_bytes())?;
+                    if json {
+                        print_json(&json!({
+                            "path": path.display().to_string(),
+                            "bytes": rendered.len(),
+                        }));
+                    }
+                }
+            }
             Ok(ExitCode::SUCCESS)
         }
         Command::Events {
@@ -7515,6 +7632,35 @@ fn print_access_request_submit(json: bool, view: &AccessRequestSubmitView) {
     }
 }
 
+fn collect_metrics_snapshots(
+    asked: Asked<crate::daemon::view::MetricsSnapshot>,
+) -> Result<Vec<crate::daemon::view::MetricsSnapshot>, ErrorObject> {
+    match asked {
+        Asked::One(snapshot) => Ok(vec![snapshot]),
+        Asked::Several(answers) => {
+            let mut snapshots = Vec::with_capacity(answers.len());
+            let mut first_error = None;
+            for one in answers {
+                match one.answer {
+                    Ok(snapshot) => snapshots.push(snapshot),
+                    Err(error) => {
+                        if first_error.is_none() {
+                            first_error = Some(error.clone());
+                        }
+                        eprintln!("{}", error.message);
+                    }
+                }
+            }
+            if snapshots.is_empty() {
+                if let Some(error) = first_error {
+                    return Err(error);
+                }
+            }
+            Ok(snapshots)
+        }
+    }
+}
+
 fn print_stats(stats: &NodeStats) {
     println!("UDP datagrams dropped");
     println!("  Reassembly timed out: {}", stats.udp_reassembly_timeout);
@@ -9426,9 +9572,73 @@ mod tests {
             .expect("admin stats --network");
         match stats.command {
             Command::Admin {
-                command: AdminCommand::Stats,
+                command: AdminCommand::Stats { prometheus },
                 network,
-            } => assert_eq!(network.network.as_deref(), Some("staging")),
+            } => {
+                assert!(!prometheus);
+                assert_eq!(network.network.as_deref(), Some("staging"));
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+
+        let stats_prom = Cli::try_parse_from([
+            "latchet",
+            "admin",
+            "stats",
+            "--prometheus",
+            "--network",
+            "staging",
+        ])
+        .expect("admin stats --prometheus --network");
+        match stats_prom.command {
+            Command::Admin {
+                command: AdminCommand::Stats { prometheus },
+                network,
+            } => {
+                assert!(prometheus);
+                assert_eq!(network.network.as_deref(), Some("staging"));
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+
+        let metrics_print = Cli::try_parse_from([
+            "latchet",
+            "metrics",
+            "print",
+            "--network",
+            "staging",
+            "--per-peer",
+        ])
+        .expect("metrics print --network --per-peer");
+        match metrics_print.command {
+            Command::Metrics {
+                command: MetricsCommand::Print { per_peer },
+                network,
+            } => {
+                assert!(per_peer);
+                assert_eq!(network.network.as_deref(), Some("staging"));
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+
+        let metrics_write = Cli::try_parse_from([
+            "latchet",
+            "metrics",
+            "write",
+            "/tmp/latchet.prom",
+            "--network",
+            "prod",
+        ])
+        .expect("metrics write --network");
+        match metrics_write.command {
+            Command::Metrics {
+                command: MetricsCommand::Write { path, per_peer },
+                network,
+            } => {
+                assert_eq!(path, PathBuf::from("/tmp/latchet.prom"));
+                assert!(!per_peer);
+                assert_eq!(network.network.as_deref(), Some("prod"));
+            }
             other => panic!("unexpected command: {other:?}"),
         }
 
@@ -9696,7 +9906,7 @@ mod tests {
             }
         }
         assert_eq!(registered, grouped, "SUBCOMMAND_GROUPS must match Command");
-        assert_eq!(registered.len(), 27);
+        assert_eq!(registered.len(), 28);
 
         // Subcommand --help still renders normal clap help, with `--join` visible on `up` and `doctor`
         // and hidden on unrelated subcommands.

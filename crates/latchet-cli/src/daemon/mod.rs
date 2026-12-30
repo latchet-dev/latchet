@@ -1675,6 +1675,14 @@ impl WaitingStatus {
         value(self.status(control_state))
     }
 
+    fn metrics_snapshot(&self, control_state: &str) -> Result<Value, ErrorObject> {
+        value(view::MetricsSnapshot {
+            status: self.status(control_state),
+            peers: Vec::new(),
+            stats: latchet_core::node::NodeStats::default(),
+        })
+    }
+
     fn doctor_snapshot(&self, control_state: &str) -> Result<Value, ErrorObject> {
         value(self.snapshot(control_state))
     }
@@ -1744,6 +1752,7 @@ impl<H: Handler + Clone> Handler for SwitchableHandler<H> {
                     HandlerPhase::Waiting(waiting) => {
                         match method {
                             Method::Status => return waiting.status_view("waiting"),
+                            Method::Metrics => return waiting.metrics_snapshot("waiting"),
                             Method::Doctor => return waiting.doctor_snapshot("waiting"),
                             Method::Events => {
                                 return value(EventsView {
@@ -1765,6 +1774,7 @@ impl<H: Handler + Clone> Handler for SwitchableHandler<H> {
                     }
                     HandlerPhase::Starting(waiting) => match method {
                         Method::Status => return waiting.status_view("connecting"),
+                        Method::Metrics => return waiting.metrics_snapshot("connecting"),
                         Method::Doctor => return waiting.doctor_snapshot("connecting"),
                         Method::Events => {
                             return value(EventsView {
@@ -2340,6 +2350,14 @@ impl DaemonState {
         view
     }
 
+    fn metrics(&self) -> view::MetricsSnapshot {
+        view::MetricsSnapshot {
+            status: self.status(),
+            peers: peer_views(&self.inner.node, self.names().as_deref()),
+            stats: self.inner.node.stats(),
+        }
+    }
+
     /// Reconciles active declarative publications and router consent to `desired`.
     ///
     /// Entries added via ad-hoc CLI commands are never removed. On startup
@@ -2810,6 +2828,7 @@ impl DaemonState {
             }
             // About the whole device; the host answers them.
             Method::Status
+            | Method::Metrics
             | Method::Doctor
             | Method::Events
             | Method::ExitNodes
