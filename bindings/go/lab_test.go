@@ -1201,3 +1201,41 @@ func TestRoutesAndDialUDPViaLive(t *testing.T) {
 		t.Fatalf("routed UDP echo mismatch: got %q, want %q", reply, msg)
 	}
 }
+
+// TestPeerServicesAndPingLive verifies PeerStatus.Services and Node.Ping against a live peer.
+func TestPeerServicesAndPingLive(t *testing.T) {
+	_, client := labNodes(t)
+	target := env("LATCHET_ECHO_TARGET", "rustecho")
+	port := uint16(envInt("LATCHET_ECHO_PORT", 9100))
+
+	status, err := client.Status()
+	if err != nil {
+		t.Fatalf("status: %v", err)
+	}
+	var found bool
+	for _, peer := range status.Peers {
+		if peer.Name != target {
+			continue
+		}
+		for _, svc := range peer.Services {
+			if svc.Proto == "tcp" && svc.Port == port {
+				found = true
+				break
+			}
+		}
+	}
+	if !found {
+		t.Fatalf("expected peer %q to list tcp:%d in status.Peers[].Services", target, port)
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	if err := client.Ping(ctx, target); err != nil {
+		t.Fatalf("ping %q: %v", target, err)
+	}
+	err = client.Ping(ctx, "does-not-exist")
+	var failure *Error
+	if !errors.As(err, &failure) || failure.Code != "not_found" {
+		t.Fatalf("expected not_found for unknown peer ping, got %v", err)
+	}
+}

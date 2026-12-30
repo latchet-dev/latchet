@@ -641,3 +641,15 @@ func ffiRevokeChildKey(node uint64, keyID string, timeoutMS int32) *Error {
 	}
 	return nil
 }
+
+// ffiPing round trips a small encrypted message to another member.
+func ffiPing(node uint64, target string, timeoutMS int32) *Error {
+	text, free := cText(target)
+	defer free()
+	var object *C.char
+	status := C.latchet_ping(C.latchet_node(node), text, C.int32_t(timeoutMS), &object)
+	if status != C.LATCHET_OK {
+		return takeError(status, object)
+	}
+	return nil
+}

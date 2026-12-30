@@ -77,6 +77,17 @@ type Network struct {
 	Suffix string `json:"suffix"`
 }
 
+// PeerService is a port a peer published to the network.
+type PeerService struct {
+	// Proto is the transport protocol ("tcp" or "udp").
+	Proto string `json:"proto"`
+	// Port is the published port number, 1..65535.
+	Port uint16 `json:"port"`
+	// Available reports whether the peer's local health probe currently reaches
+	// the service, when reported.
+	Available *bool `json:"available,omitempty"`
+}
+
 // PeerStatus is one visible peer with the path and round trip time to it.
 type PeerStatus struct {
 	Peer
@@ -84,6 +95,9 @@ type PeerStatus struct {
 	Paused bool    `json:"paused"`
 	Path   *string `json:"path"`
 	RTTMs  *uint32 `json:"rtt_ms"`
+	// Services lists the ports the peer published to the network, in netmap
+	// order.
+	Services []PeerService `json:"services"`
 }
 
 // NodeStats is a snapshot of UDP drops since the node started.
@@ -162,10 +176,10 @@ type NodeEvent struct {
 	FallbackReason *string `json:"fallback_reason,omitempty"`
 
 	// connection, ingress
-	Proto  string `json:"proto,omitempty"`
+	Proto  string  `json:"proto,omitempty"`
 	Port   *uint16 `json:"port,omitempty"`
-	Result string `json:"result,omitempty"`
-	TS     uint64 `json:"ts,omitempty"`
+	Result string  `json:"result,omitempty"`
+	TS     uint64  `json:"ts,omitempty"`
 
 	// udp_drop
 	Reason string `json:"reason,omitempty"`
@@ -753,6 +767,41 @@ func (n *Node) Peers() ([]PeerStatus, error) {
 		return nil, err
 	}
 	return status.Peers, nil
+}
+
+// Ping round trips a small encrypted message to another member.
+//
+// This opens the session to the peer if there is none, checking the path, the
+// peer identity, and that the peer answers without requiring a published port.
+// target may be a member name, a suffixed name, or a node id.
+func (n *Node) Ping(ctx context.Context, target string) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := n.checkOpen(); err != nil {
+		return err
+	}
+	if strings.TrimSpace(target) == "" {
+		return invalidArgument("The target must not be empty.", "Pass a member name, a suffixed name or a node id.")
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	timeout := timeoutMilliseconds(ctx, n.timeout)
+	outcome := make(chan error, 1)
+	go func() {
+		if failure := ffiPing(n.handle, target, timeout); failure != nil {
+			outcome <- failure
+			return
+		}
+		outcome <- nil
+	}()
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case err := <-outcome:
+		return err
+	}
 }
 
 // Routes returns the routes this node may use, as the network map compiled them.

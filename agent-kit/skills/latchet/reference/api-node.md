@@ -93,7 +93,9 @@ const socksUrl = await node.socks5Proxy()  // SOCKS5 URL on the same loopback po
 
 node.whois('127.0.0.1', 53122)           // peer behind an exposed connection
 node.peers()                            // PeerInfo[]
-node.status()                           // { state, nodeId, name, ip6, network, mapVersion, peers }
+const status = node.status()            // { state, nodeId, name, ip6, network, mapVersion, peers }
+status.peers.map((p) => p.services)     // PeerStatus.services: ports each peer published
+await node.ping('db')                   // session round trip, needs no published port
 for await (const event of node.events()) { /* 'connection', 'path_changed', ... */ }
 // The stream is bounded. An iterator that falls behind loses the oldest events
 // and gets { type: 'lagged', missed } in their place: read node.status() then.

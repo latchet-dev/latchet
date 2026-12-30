@@ -1603,8 +1603,8 @@ What changed for users, newest release first. [What is stable](stability.md) say
   router role while running (`set_router` / `setRouter`).
 - SDKs: a node can revoke a join key it made for a child node. This needs a
   server of the same version.
-- Kotlin and the C ABI can ping another node, and Rust and Kotlin list the ports
-  each peer published.
+- All SDKs and the C ABI can ping another node and list the ports each peer
+  published.
 - Packet mode: IPv6 between nodes, a choice of exit node, and several networks on
   one interface.
 - `latchet exit-node list` shows the exit nodes you may use, and

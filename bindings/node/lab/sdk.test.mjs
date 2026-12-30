@@ -194,6 +194,27 @@ test('duplicate requested name assigns a numbered suffix', async () => {
   }
 })
 
+test('reports PeerStatus.services and pings a reachable peer', async () => {
+  await waitForPeer(node, config.target)
+  const status = node.status()
+  const entry = status.peers.find((p) => p.peer.name === config.target)
+  assert.ok(entry, `peer ${config.target} not found in status()`)
+  assert.ok(Array.isArray(entry.services))
+  assert.ok(
+    entry.services.some(
+      (svc) => svc.proto === 'tcp' && svc.port === config.targetEchoPort,
+    ),
+    `expected tcp:${config.targetEchoPort} in ${JSON.stringify(entry.services)}`,
+  )
+
+  await node.ping(config.target)
+
+  await assert.rejects(
+    node.ping('does-not-exist'),
+    (error) => error.name === 'LatchetError' && error.code === 'not_found',
+  )
+})
+
 test('shuts down and refuses later calls', async () => {
   assert.equal(node.closed, false)
   await node.shutdown()

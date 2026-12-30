@@ -320,6 +320,22 @@ func (n *Node) DialVia(ctx context.Context, router, target string, port uint16) 
 	return n.session.DialTCPVia(ctx, key, via, port)
 }
 
+// Ping round trips a small encrypted message to another member.
+//
+// This opens the session to the peer if there is none, checking the path, the
+// peer identity, and that the peer answers without requiring a published port.
+func (n *Node) Ping(ctx context.Context, target string) *wire.Error {
+	if strings.TrimSpace(target) == "" {
+		return wire.Errorf(wire.CodeInvalidArgument, "target must not be empty.").
+			WithHint("Pass a member name, a suffixed name or a node id.")
+	}
+	key, err := n.router(target)
+	if err != nil {
+		return err
+	}
+	return n.dialError(key, n.session.Ping(ctx, key))
+}
+
 // dialAny opens a connection for the proxy, whose clients only know a host: a
 // member first, then whatever a route covers.
 func (n *Node) dialAny(ctx context.Context, host string, port uint16) (*session.Stream, *wire.Error) {

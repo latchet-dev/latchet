@@ -579,6 +579,23 @@ public final class Node: @unchecked Sendable {
         try check(status, error)
     }
 
+    /// Round trips a small encrypted message to another member.
+    ///
+    /// This opens the session to the peer if there is none, checking the path,
+    /// the peer identity, and that the peer answers without requiring a
+    /// published port. `target` is a member name, a suffixed name, or a node id.
+    public func ping(_ target: String, timeout: TimeInterval = 30) async throws {
+        try ensureOpen()
+        try requireTarget(target)
+        let handle = self.handle
+        let deadline = timeoutMillis(timeout, fallback: maxTimeoutMs)
+        try await blocking {
+            var error: UnsafeMutablePointer<CChar>?
+            let status = target.withCString { latchet_ping(handle, $0, deadline, &error) }
+            try check(status, error)
+        }
+    }
+
     /// Reports lifecycle changes for the node (`.stateChanged`, `.reconnecting`,
     /// `.reconnected`, `.resumed`, `.peerChanged`).
     ///

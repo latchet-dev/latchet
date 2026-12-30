@@ -505,6 +505,25 @@ impl Node {
         Status::from_status(&self.inner.status())
     }
 
+    /// Round trip a small encrypted message to another member.
+    ///
+    /// Opens the session to the peer if there is none, checking the path, the
+    /// peer identity, and that the peer answers without requiring a published
+    /// port. `target` may be a member name, a suffixed name, or a NodeId.
+    pub fn ping<'py>(&self, py: Python<'py>, target: String) -> PyResult<Bound<'py, PyAny>> {
+        if target.trim().is_empty() {
+            return Err(local_error(
+                "invalid_argument",
+                "target must not be empty.",
+                "Pass a member name, a suffixed name or a node id.",
+            ));
+        }
+        let node = self.inner.clone();
+        py_future(py, async move {
+            node.ping(Target::from(target)).await.map_err(from_error)
+        })
+    }
+
     /// A snapshot of UDP drops since the node started.
     pub fn stats(&self) -> NodeStats {
         self.inner.stats().into()

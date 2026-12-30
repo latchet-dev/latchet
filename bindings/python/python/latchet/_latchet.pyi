@@ -42,6 +42,13 @@ class PeerInfo:
     shared: bool
     def as_dict(self) -> dict[str, Any]: ...
 
+class PeerService:
+    """A port a peer published to the network."""
+
+    proto: str
+    port: int
+    available: Optional[bool]
+
 class PeerStatus:
     """One peer in a status snapshot, with its path and round trip time."""
 
@@ -50,6 +57,7 @@ class PeerStatus:
     paused: bool
     path: Optional[str]
     rtt_ms: Optional[int]
+    services: list[PeerService]
 
 class NodeStats:
     """UDP drop counters since the node started."""
@@ -228,6 +236,7 @@ class Node:
     def whois(self, address: Union[str, tuple[Any, int]]) -> PeerInfo: ...
     def peers(self) -> list[PeerInfo]: ...
     def status(self) -> Status: ...
+    async def ping(self, target: str) -> None: ...
     def stats(self) -> NodeStats: ...
     def events(self) -> EventStream: ...
     async def shutdown(self) -> None:

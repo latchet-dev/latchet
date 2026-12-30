@@ -500,6 +500,17 @@ def test_status_reports_the_rust_peer(lab):
                 assert status.name == node.name
                 matching = [entry for entry in status.peers if entry.peer.name == name]
                 assert matching and matching[0].online is True
+                assert any(
+                    svc.proto == "tcp" and svc.port == PORT_TARGETS
+                    for svc in matching[0].services
+                ), matching[0].services
+                await asyncio.wait_for(node.ping(name), TIMEOUT)
+                with pytest.raises(latchet.LatchetError) as empty_err:
+                    await node.ping("   ")
+                assert empty_err.value.code == "invalid_argument"
+                with pytest.raises(latchet.LatchetError) as missing_err:
+                    await node.ping("does-not-exist")
+                assert missing_err.value.code == "not_found"
                 assert (node.network or {}).get("suffix")
         finally:
             listener.stop()

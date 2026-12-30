@@ -147,6 +147,16 @@ pub struct PeerObject {
 }
 
 #[napi(object)]
+pub struct PeerServiceObject {
+    /// Transport protocol: "tcp" or "udp".
+    pub proto: String,
+    /// Published port number, 1..65535.
+    pub port: u16,
+    /// Whether the peer's local health probe currently reaches the service, when reported.
+    pub available: Option<bool>,
+}
+
+#[napi(object)]
 pub struct PeerStatusObject {
     pub peer: PeerObject,
     pub online: bool,
@@ -154,6 +164,8 @@ pub struct PeerStatusObject {
     /// "direct", "relay:<id>", "relay-tcp:<id>", "peer-relay:<id>", "peer-relay-chained:<id>", or absent without a path.
     pub path: Option<String>,
     pub rtt_ms: Option<u32>,
+    /// Ports the peer published to the network, in netmap order.
+    pub services: Vec<PeerServiceObject>,
 }
 
 #[napi(object)]
@@ -438,6 +450,15 @@ fn peer_status_object(status: PeerStatus) -> PeerStatusObject {
         paused: status.paused,
         path: status.path.as_ref().map(|path| path.kind.to_string()),
         rtt_ms: status.path.as_ref().and_then(|path| path.rtt_ms),
+        services: status
+            .services
+            .into_iter()
+            .map(|service| PeerServiceObject {
+                proto: service.proto.as_str().to_owned(),
+                port: service.port,
+                available: service.available,
+            })
+            .collect(),
     }
 }
 
@@ -807,6 +828,15 @@ impl NativeNode {
     #[napi]
     pub fn status(&self) -> NodeStatusObject {
         status_object(self.node.status())
+    }
+
+    /// Round trips a small encrypted message to another member.
+    #[napi]
+    pub async fn ping(&self, target: String) -> napi::Result<()> {
+        self.node
+            .ping(Target::from(target))
+            .await
+            .map_err(|error| protocol_error(&error))
     }
 
     /// A snapshot of UDP drops since the node started.
