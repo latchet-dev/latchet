@@ -1,7 +1,7 @@
 //! The running gateway: the device listener, the child nodes and the changes a
 //! person makes on this host.
 
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{HashMap, HashSet};
 use std::io;
 use std::net::{IpAddr, SocketAddr};
 use std::path::{Path, PathBuf};
@@ -24,7 +24,7 @@ use tracing::{debug, info, warn};
 use crate::cert::{self, subject_public_key, LinkIdentity};
 use crate::claims::{Claimed, Claims};
 use crate::code;
-use crate::guard::{HandshakeSlot, Handshakes, SessionSlot, Sessions};
+use crate::guard::{HandshakeSlot, Handshakes, Sessions};
 use crate::limits::*;
 use crate::local::{Answer, ApprovedDevice, ClaimMode, Devices, Failure, PendingDevice};
 use crate::relay::{relay, PeerStream};
@@ -80,6 +80,18 @@ pub fn link_identity(state_dir: &Path, create: bool) -> io::Result<Option<LinkId
 /// A stream from a peer and its name, for the accept session that takes it.
 type Inbound = (PeerStream<session::TcpStream>, String);
 
+/// Hands a stream to the newest session that still waits for it. An older one
+/// may be left from before a restart of the device, which nothing has noticed
+/// yet.
+fn hand_over<T>(waiters: &mut Vec<oneshot::Sender<T>>, mut inbound: T) {
+    while let Some(waiter) = waiters.pop() {
+        match waiter.send(inbound) {
+            Ok(()) => return,
+            Err(back) => inbound = back,
+        }
+    }
+}
+
 /// A node that is built again when it stops, and what is known about it.
 #[derive(Default)]
 struct Kept {
@@ -121,7 +133,7 @@ struct Device {
     files: Mutex<()>,
     kept: Kept,
     sessions: Sessions,
-    waiters: Mutex<HashMap<u16, VecDeque<oneshot::Sender<Inbound>>>>,
+    waiters: Mutex<HashMap<u16, Vec<oneshot::Sender<Inbound>>>>,
     claimed_at: Mutex<Option<Instant>>,
     /// The address in the record on disk, and when this run wrote it.
     address_written: Mutex<(Option<IpAddr>, Option<Instant>)>,
@@ -171,16 +183,9 @@ impl Device {
 
     /// Hands a peer's stream to a waiting accept session, or resets it: the
     /// gateway buffers nothing.
-    fn deliver(&self, port: u16, mut inbound: Inbound) {
-        let mut waiters = lock(&self.waiters);
-        let Some(queue) = waiters.get_mut(&port) else {
-            return;
-        };
-        while let Some(waiter) = queue.pop_front() {
-            match waiter.send(inbound) {
-                Ok(()) => return,
-                Err(back) => inbound = back,
-            }
+    fn deliver(&self, port: u16, inbound: Inbound) {
+        if let Some(waiters) = lock(&self.waiters).get_mut(&port) {
+            hand_over(waiters, inbound);
         }
     }
 
@@ -189,7 +194,7 @@ impl Device {
         let mut waiters = lock(&self.waiters);
         let queue = waiters.entry(port).or_default();
         queue.retain(|waiter| !waiter.is_closed());
-        queue.push_back(sender);
+        queue.push(sender);
         receiver
     }
 }
@@ -198,8 +203,9 @@ impl Device {
 struct Registry {
     devices: HashMap<Vec<u8>, Arc<Device>>,
     claims: Claims,
-    /// Devices whose directory is being deleted.
-    removing: HashSet<String>,
+    /// Devices whose directory is being deleted, by id. One whose deletion
+    /// failed is kept here, not served, for `forget` to try again.
+    removing: HashMap<String, Option<Arc<Device>>>,
 }
 
 struct Shared(Mutex<Registry>);
@@ -548,7 +554,7 @@ impl Gateway {
     fn take(&self, spki: &[u8]) -> Option<Arc<Device>> {
         let mut registry = self.registry();
         let device = registry.devices.remove(spki)?;
-        registry.removing.insert(device.id.clone());
+        registry.removing.insert(device.id.clone(), None);
         device.kept.cancel.send_replace(true);
         Some(device)
     }
@@ -557,7 +563,13 @@ impl Gateway {
         let result = self
             .on_disk(device, |store, device| store.remove(&device.id))
             .await;
-        self.registry().removing.remove(&device.id);
+        let mut registry = self.registry();
+        if result.is_ok() {
+            registry.removing.remove(&device.id);
+        } else {
+            let kept = Some(device.clone());
+            registry.removing.insert(device.id.clone(), kept);
+        }
         result
     }
 
@@ -742,9 +754,11 @@ impl Gateway {
                     "Run `devices` to see it.",
                 ));
             }
+            let failed = registry.removing.values().flatten();
             if registry
                 .devices
                 .values()
+                .chain(failed)
                 .any(|device| device.name() == name)
             {
                 return Err(Failure::new(
@@ -760,11 +774,11 @@ impl Gateway {
                     "Forget a device first.",
                 ));
             }
-            if registry.removing.contains(&device_id(&spki)) {
+            if registry.removing.contains_key(&device_id(&spki)) {
                 return Err(Failure::new(
                     "busy",
                     "That device is still being removed.",
-                    "Try again in a moment.",
+                    "Try again in a moment. If `forget` failed, run it again.",
                 ));
             }
             let record = Record {
@@ -938,19 +952,6 @@ impl Gateway {
     }
 
     pub(crate) async fn forget(&self, name: &str) -> Result<Answer, Failure> {
-        let found = self
-            .registry()
-            .devices
-            .values()
-            .find(|device| device.name() == name)
-            .map(|device| (device.spki.clone(), lock(&device.record).status));
-        let (spki, status) = found.ok_or_else(|| {
-            Failure::new(
-                "not_found",
-                "This gateway has no device of that name.",
-                "Run `devices` to see the names.",
-            )
-        })?;
         let busy = || {
             Failure::new(
                 "busy",
@@ -958,10 +959,35 @@ impl Gateway {
                 "Try again in a moment.",
             )
         };
-        if status == Status::Joining {
-            return Err(busy());
-        }
-        let device = self.take(&spki).ok_or_else(busy)?;
+        // Claimed by marking it in progress, so only one caller retries it.
+        let retried = self
+            .registry()
+            .removing
+            .values_mut()
+            .find(|kept| kept.as_ref().is_some_and(|device| device.name() == name))
+            .and_then(Option::take);
+        let device = match retried {
+            Some(device) => device,
+            None => {
+                let found = self
+                    .registry()
+                    .devices
+                    .values()
+                    .find(|device| device.name() == name)
+                    .map(|device| (device.spki.clone(), lock(&device.record).status));
+                let (spki, status) = found.ok_or_else(|| {
+                    Failure::new(
+                        "not_found",
+                        "This gateway has no device of that name.",
+                        "Run `devices` to see the names.",
+                    )
+                })?;
+                if status == Status::Joining {
+                    return Err(busy());
+                }
+                self.take(&spki).ok_or_else(busy)?
+            }
+        };
         let runner = lock(&device.kept.runner).take();
         if let Some(runner) = runner {
             let _ = runner.await;
@@ -969,7 +995,10 @@ impl Gateway {
         // A node that has not come up in this run may be recorded under the
         // name that was asked for.
         let (assigned, node_key) = self.store.registered(&device.id).unzip();
-        self.delete(&device).await.map_err(Failure::io)?;
+        self.delete(&device).await.map_err(|error| Failure {
+            hint: "Fix the state directory, then run `forget` again.".to_owned(),
+            ..Failure::io(error)
+        })?;
         info!(device = %name, fingerprint = %device.fingerprint(), "device forgotten");
         Ok(Answer::Forgotten {
             forgotten: name.to_owned(),
@@ -1023,13 +1052,16 @@ impl Gateway {
             _ = &mut slot.ended => return,
             admitted = self.authenticate(stream, address) => admitted,
         };
-        let Some((device, _session, tls, socket)) = admitted else {
+        let Some((device, mut newer, tls, socket)) = admitted else {
             return;
         };
         drop(slot);
         tokio::select! {
             biased;
             () = device.kept.cancelled() => {}
+            _ = &mut newer => {
+                debug!(device = %device.name(), code = "session_limit", "an older session was ended");
+            }
             () = self.serve(&device, tls, socket, address) => {}
         }
     }
@@ -1042,14 +1074,25 @@ impl Gateway {
         address: SocketAddr,
     ) -> Option<(
         Arc<Device>,
-        SessionSlot,
+        oneshot::Receiver<()>,
         TlsStream<TcpStream>,
         socket2::Socket,
     )> {
         sys::keepalive(&stream).ok()?;
         let socket = sys::watch_socket(&stream).ok()?;
-        let accepted = tokio::time::timeout(HANDSHAKE_TIMEOUT, self.acceptor.accept(stream)).await;
-        let Ok(Ok(mut tls)) = accepted else {
+        let accepted = tokio::time::timeout(HANDSHAKE_TIMEOUT, async {
+            match self.acceptor.accept(stream).into_fallible().await {
+                Ok(tls) => Some(tls),
+                // Closed like any refused session, so the alert arrives.
+                Err((_, mut stream)) => {
+                    let _ = stream.shutdown().await;
+                    drain(&mut stream).await;
+                    None
+                }
+            }
+        })
+        .await;
+        let Ok(Some(mut tls)) = accepted else {
             debug!(address = %address, code = "handshake_failed", "a handshake failed");
             return None;
         };
@@ -1075,13 +1118,8 @@ impl Gateway {
         };
         self.keep_address(&device, address.ip().to_canonical())
             .await;
-        let Some(session) = device.sessions.enter() else {
-            debug!(device = %device.name(), address = %address, code = "session_limit", "a session was refused");
-            // Refused sessions close under the handshake slot, which bounds them.
-            close(tls).await;
-            return None;
-        };
-        Some((device, session, tls, socket))
+        let newer = device.sessions.enter();
+        Some((device, newer, tls, socket))
     }
 
     async fn claim(&self, tls: &mut TlsStream<TcpStream>, spki: &[u8], address: IpAddr) {
@@ -1262,6 +1300,20 @@ mod tests {
         }
     }
 
+    #[test]
+    fn the_newest_waiting_session_is_served_first() {
+        let mut waiters = Vec::new();
+        let (sender, mut older) = oneshot::channel();
+        waiters.push(sender);
+        let (sender, mut newer) = oneshot::channel();
+        waiters.push(sender);
+        hand_over(&mut waiters, 1);
+        assert_eq!(newer.try_recv(), Ok(1));
+        assert!(older.try_recv().is_err());
+        hand_over(&mut waiters, 2);
+        assert_eq!(older.try_recv(), Ok(2));
+    }
+
     #[tokio::test]
     async fn a_device_that_keeps_moving_is_written_once() {
         let dir = std::env::temp_dir().join(format!("mcu-moving-{}", std::process::id()));
@@ -1437,7 +1489,7 @@ mod tests {
 
         release_tx.send(()).unwrap();
         del_task.await.unwrap().expect("delete succeeded");
-        assert!(!gateway.registry().removing.contains(&device.id));
+        assert!(!gateway.registry().removing.contains_key(&device.id));
 
         drop(gateway);
         let _ = std::fs::remove_dir_all(&dir);

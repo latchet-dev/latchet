@@ -184,7 +184,7 @@ if ! lab/up.sh --no-check >/dev/null 2>&1 || ! lab_network_init || ! lab_server_
 fi
 pass_step control-plane
 
-if key_to_file gateway --tags gateway --delegable-tags device --delegable-max-ttl 10m \
+if key_to_file gateway --tags mcu-gateway --delegable-tags device --delegable-max-ttl 10m \
     --delegable-max-children 8 --delegable-persistent --yes-delegable \
     && key_to_file probe --tags probe --reusable; then
     pass_step keys

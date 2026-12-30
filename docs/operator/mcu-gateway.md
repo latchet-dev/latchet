@@ -28,7 +28,7 @@ On the server, create a join key that may make device nodes. `device` is the
 tag your devices get. The child limit is the most devices this gateway serves.
 
 ```sh
-latchet-server --data /var/lib/latchet admin key create --tags gateway \
+latchet-server --data /var/lib/latchet admin key create --tags mcu-gateway \
     --delegable-tags device --delegable-max-ttl 10m \
     --delegable-max-children 32 --delegable-persistent --yes-delegable
 ```
@@ -138,5 +138,9 @@ latchet-mcu-gateway forget sensor-1 --state-dir /var/lib/latchet-mcu
 
 Removing the gateway node removes all of its device nodes. If you no longer trust
 the gateway host, remove the gateway node, not single devices.
+
+Restoring a server backup removes the devices approved after the backup: the
+gateway deletes their keys, even if it was stopped during the restore. Approve
+them again.
 
 Every command takes `--json`.
