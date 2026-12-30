@@ -34,7 +34,7 @@ use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::fmt;
 use std::future::Future;
 use std::io;
-use std::net::Ipv4Addr;
+use std::net::{Ipv4Addr, SocketAddr};
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, RwLock, Weak};
@@ -5207,25 +5207,73 @@ pub struct TcpListener {
     registration: ListenerRegistration,
 }
 
+/// Local addresses in use by the connections to published services.
+///
+/// The system can give connections to two services the same local address, and
+/// a service asks by that address who is connected. It therefore stands for one
+/// connection only, among all nodes of the process.
+static SOURCES: Mutex<Vec<SocketAddr>> = Mutex::new(Vec::new());
+
+/// How often a connection is made anew to get a local address of its own.
+const SOURCE_ATTEMPTS: usize = 8;
+
+/// Holds a local address in [`SOURCES`]. Drop it after the socket.
+struct Source(SocketAddr);
+
+impl Source {
+    fn claim(address: SocketAddr) -> Option<Self> {
+        let mut sources = lock(&SOURCES);
+        if sources.contains(&address) {
+            return None;
+        }
+        sources.push(address);
+        Some(Self(address))
+    }
+}
+
+impl Drop for Source {
+    fn drop(&mut self) {
+        lock(&SOURCES).retain(|address| *address != self.0);
+    }
+}
+
 async fn connect_backend(
     target: crate::services::LocalTarget,
     permits: Arc<Semaphore>,
     node: Option<LocalSocket>,
 ) -> Option<(tokio::net::TcpStream, BackendPermit)> {
-    let capacity = BackendPermit {
-        _port: permits.try_acquire_owned().ok()?,
-        _node: node?,
-    };
+    let port = permits.try_acquire_owned().ok()?;
+    let node = node?;
     // Reply before a reused 0.2.x session times out (5s) and drops other streams.
-    let socket = tokio::time::timeout(Duration::from_secs(1), target.connect())
-        .await
-        .ok()?
-        .ok()?;
+    let deadline = Instant::now() + Duration::from_secs(1);
+    // Open until the next one is, or the system could give the same address.
+    let mut taken = None;
+    let mut attempts = 0;
+    let (socket, source) = loop {
+        let socket = tokio::time::timeout_at(deadline, target.connect())
+            .await
+            .ok()?
+            .ok()?;
+        if let Some(source) = Source::claim(socket.local_addr().ok()?) {
+            break (socket, source);
+        }
+        attempts += 1;
+        if attempts == SOURCE_ATTEMPTS {
+            return None;
+        }
+        taken = Some(socket);
+    };
+    drop(taken);
     // A loopback connection to a free port can pick that port as its own source
     // and reach itself, which looks like a service that echoes.
-    if socket.local_addr().ok()? == socket.peer_addr().ok()? {
+    if source.0 == socket.peer_addr().ok()? {
         return None;
     }
+    let capacity = BackendPermit {
+        _source: source,
+        _port: port,
+        _node: node,
+    };
     Some((socket, capacity))
 }
 
@@ -5259,9 +5307,10 @@ pub fn limit_connections(count: usize) {
 #[derive(Debug)]
 pub struct LocalSocket(#[allow(dead_code)] OwnedSemaphorePermit);
 
-/// What a connection to a published port holds: a place of the port and one of
-/// the node.
+/// What a connection to a published port holds: its local address, a place of
+/// the port and one of the node.
 pub(crate) struct BackendPermit {
+    _source: Source,
     _port: OwnedSemaphorePermit,
     _node: LocalSocket,
 }
@@ -6631,6 +6680,40 @@ fn write<T>(lock: &RwLock<T>) -> std::sync::RwLockWriteGuard<'_, T> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn a_local_address_in_use_is_not_given_to_a_second_connection() {
+        let service = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+            .await
+            .expect("bind the local service");
+        let target = crate::services::LocalTarget::Addr(service.local_addr().expect("address"));
+        // Other services have a quarter of the addresses the system chooses from.
+        let others: Vec<Source> = (32768..=u16::MAX)
+            .filter(|port| port % 8 < 2)
+            .filter_map(|port| Source::claim((Ipv4Addr::LOCALHOST, port).into()))
+            .collect();
+        let permits = Arc::new(Semaphore::new(64));
+        let places = Arc::new(Semaphore::new(64));
+        let mut open = Vec::new();
+        for _ in 0..32 {
+            let place = places.clone().try_acquire_owned().ok().map(LocalSocket);
+            // Eight taken addresses in a row are unlikely, but not impossible.
+            open.extend(connect_backend(target.clone(), permits.clone(), place).await);
+        }
+        assert!(open.len() > 24);
+        for (socket, _) in &open {
+            assert!(socket.local_addr().expect("address").port() % 8 >= 2);
+        }
+
+        // An address is free again once its connection is gone.
+        let (socket, permit) = open.pop().expect("a connection");
+        let address = socket.local_addr().expect("address");
+        assert!(Source::claim(address).is_none());
+        drop(socket);
+        drop(permit);
+        assert!(Source::claim(address).is_some());
+        drop(others);
+    }
 
     #[test]
     fn schedule_constants_are_fixed() {

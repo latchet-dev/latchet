@@ -1,0 +1,57 @@
+# A database with no open port, and an app that queries it through Latchet.
+# Everything runs on this machine; no account is needed. See README.md.
+name: latchet-private-database
+
+services:
+  # The control server. The first start creates a network and writes its join key.
+  server:
+    image: ghcr.io/latchet-dev/latchet-server:0.2.7
+    entrypoint: ["sh", "-ec"]
+    command:
+      - |
+        [ -s /data/join.key ] || latchet-server --data /data/net init \
+            --listen 0.0.0.0:7300 --advertise server | grep '^latchet1' > /data/join.key
+        exec latchet-server --data /data/net run
+    volumes: ["network:/data"]
+
+  # The database listens on the loopback address of its own container only.
+  db:
+    image: postgres:17-alpine
+    command: ["-c", "listen_addresses=127.0.0.1"]
+    environment:
+      POSTGRES_HOST_AUTH_METHOD: trust
+    network_mode: service:db-node
+    healthcheck:
+      test: ["CMD", "pg_isready", "-h", "127.0.0.1", "-U", "postgres"]
+      interval: 1s
+      retries: 60
+
+  # The node next to the database publishes port 5432 inside the Latchet network.
+  db-node:
+    image: ghcr.io/latchet-dev/latchet:0.2.7
+    command: ["up", "--ephemeral"]
+    cap_drop: [ALL]
+    environment:
+      LATCHET_NAME: db
+      LATCHET_JOIN_FILE: /network/join.key
+      LATCHET_EXPOSE: "5432"
+    volumes: ["network:/network:ro"]
+    depends_on: [server]
+
+  # The app joins from inside its own process.
+  app:
+    image: python:3.13-slim
+    command: ["sh", "-c", "pip install -q latchet 'psycopg[binary]' && exec python app.py"]
+    working_dir: /app
+    user: "10001:10001"
+    cap_drop: [ALL]
+    environment:
+      HOME: /tmp
+      PIP_DISABLE_PIP_VERSION_CHECK: "1"
+    volumes: ["./app.py:/app/app.py:ro", "network:/network:ro"]
+    depends_on:
+      db-node: {condition: service_healthy}
+      db: {condition: service_healthy}
+
+volumes:
+  network:
