@@ -225,8 +225,9 @@ machine, the exit node carries what the proxy sends:
 
 An exit node carries what no network has a name or a route for. While it
 does, no other network gives routes to public addresses, but their names still
-lead to them, also names under public domains. When its network stops offering
-it, those routes are used again, and other public addresses go the ordinary way.
+lead to them, also names under public domains. With automatic selection, when its
+network stops offering it, those routes are used again, and other public
+addresses go the ordinary way. With a chosen exit node they stay blocked.
 
 Nodes of one network cannot reach another network through this device. Each
 network has its own node key and its own list of published ports. The operators

@@ -377,6 +377,15 @@ impl Host {
                 first.static_config.clone(),
                 first.file_hash,
                 first.desired.clone(),
+                {
+                    let host = Arc::downgrade(&self.inner);
+                    move |on| {
+                        let Some(inner) = host.upgrade() else { return };
+                        for unit in (Host { inner }).units() {
+                            unit.set_relay(on);
+                        }
+                    }
+                },
                 shutdown.clone(),
             ));
         }
@@ -473,11 +482,15 @@ impl Host {
             true => self.inner.first.desired.clone(),
             false => DeclarativeConfig::default(),
         };
-        let relay = self.inner.first.desired.relay.unwrap_or_else(|| {
-            machine
-                .saved_preferences()
-                .is_ok_and(|saved| saved.relay_enabled())
-        });
+        // As the running ones do: the file or a command may have changed it.
+        let running = self.first_running_relay();
+        let relay = running
+            .or(self.inner.first.desired.relay)
+            .unwrap_or_else(|| {
+                machine
+                    .saved_preferences()
+                    .is_ok_and(|saved| saved.relay_enabled())
+            });
         let networks = Arc::clone(&self.inner.networks);
         networks.add(place.member(Some(node.clone()), true));
         let pinned_exit = (networks.current().exit_network() == Some(place.id))
@@ -1037,6 +1050,13 @@ impl Host {
             .find(|entry| entry.place.id == id)
             .and_then(|entry| entry.unit.as_ref())
             .map(|unit| unit.state.clone())
+    }
+
+    /// Whether the running networks relay for other nodes.
+    fn first_running_relay(&self) -> Option<bool> {
+        let units = self.units();
+        let first = units.first()?;
+        Some(first.inner.node.peer_relay_offer_host())
     }
 
     fn units(&self) -> Vec<DaemonState> {
@@ -1637,7 +1657,7 @@ impl Host {
         // device no exit node carries anything, however the switch is.
         let used = !self.inner.machine.access.has_no_device();
         let on = used && exit.wanted() && (!outcome.wanted || outcome.installed);
-        self.inner.networks.set_exit_on(on);
+        self.inner.networks.set_exit_use(exit.exit_use(on));
     }
 
     pub(super) fn print_started(&self, json_output: bool) {

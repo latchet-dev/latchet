@@ -75,7 +75,7 @@ use crate::sys::host_net::{
     parse_netstat_routes6, BsdRoute, NetshRoute, NetshRoute6,
 };
 use crate::tun::{CommandOutput, CommandRunner, RouteTool, ROUTE_METRIC};
-use latchet_tun::networks::{Networks, View};
+use latchet_tun::networks::{ExitUse, Networks, View};
 use latchet_tun::{LocalBlock, Resets};
 
 /// The routing table that holds the default route into the TUN device.
@@ -258,6 +258,17 @@ impl ExitSwitch {
     /// through the pinned router and close active default-route flows on change.
     pub fn pinned_watch(&self) -> watch::Receiver<Option<NodeId>> {
         self.pinned.subscribe()
+    }
+
+    /// How the exit node carries this machine's traffic while the routing is
+    /// `in_place`. That of a pinned one stays when its network withdraws it.
+    pub fn exit_use(&self, in_place: bool) -> ExitUse {
+        match self.mode() {
+            ExitMode::Off => ExitUse::Off,
+            _ if !in_place => ExitUse::Off,
+            ExitMode::Auto => ExitUse::Offered,
+            ExitMode::Pinned(_) | ExitMode::PinnedName(_) => ExitUse::Always,
+        }
     }
 
     /// Moves the switch and, with a running bridge, waits until it acted.
@@ -449,9 +460,9 @@ impl ExitNode {
         let settled = wanted == self.switch.outcome().wanted;
         let active = match mode {
             ExitMode::Off => false,
-            ExitMode::Auto => view.exit_offered() || held(view, &reachable),
+            ExitMode::Auto => view.exit_offered() || held(view, false, &reachable),
             ExitMode::Pinned(_) | ExitMode::PinnedName(_) => {
-                view.exit_connected() || held(view, &reachable)
+                view.exit_connected() || held(view, true, &reachable)
             }
         };
         let due = wanted
@@ -483,7 +494,7 @@ impl ExitNode {
         self.switch.resolve_pinned_name_in_view(view);
         let mode = self.switch.mode();
         let wanted = mode.is_enabled();
-        let held = held(view, &reachable);
+        let held = held(view, mode.is_pinned(), &reachable);
         // When a specific exit router is pinned and its network is connected,
         // keep OS exit routing rules installed even if the router goes offline
         // or loses route approval so default-route packets enter TUN and fail
@@ -510,7 +521,7 @@ impl ExitNode {
         latchet_core::egress::set_exit_in_use(self.rules.installed());
         let away = if held && self.rules.installed() {
             Some(AWAY)
-        } else if wanted && !active && view.exit_held().is_some() {
+        } else if wanted && !active && view.exit_held(mode.is_pinned()).is_some() {
             latchet_core::egress::is_proxy_local().then_some(LOCAL_PROXY)
         } else {
             None
@@ -524,8 +535,14 @@ impl ExitNode {
     /// use, or that traffic would leave outside of every network.
     pub fn tell(&self, networks: &Networks) {
         if self.switch.wanted() {
-            networks.set_exit_on(self.rules.installed());
+            networks.set_exit_use(self.switch.exit_use(self.rules.installed()));
         }
+    }
+
+    /// Ends the connections through the exit node after another network took
+    /// over: they would go on through the former one.
+    pub fn end_open_flows(&self) {
+        self.switch.pinned.send_modify(|_| {});
     }
 
     /// Restores the machine's own routing when the bridge stops.
@@ -548,8 +565,8 @@ impl ExitNode {
 ///
 /// Not with an outbound proxy on this machine: its connections would be kept
 /// here as well, and no network could ever connect through it.
-fn held(view: &View, reachable: impl Fn(&str) -> bool) -> bool {
-    view.exit_held()
+fn held(view: &View, pinned: bool, reachable: impl Fn(&str) -> bool) -> bool {
+    view.exit_held(pinned)
         .is_some_and(|host| reachable(host) && !latchet_core::egress::is_proxy_local())
 }
 
@@ -4486,7 +4503,7 @@ mod tests {
 
         switch.set(ExitMode::Auto, false).await;
         watch.changed().await.expect("back to auto");
-        assert_eq!(*watch.borrow(), None);
+        assert_eq!(*watch.borrow_and_update(), None);
 
         // Fail-closed rule retention: when pinned, losing the 0.0.0.0/0 route
         // keeps OS exit rules installed so traffic cannot leak to host default route.
@@ -4511,6 +4528,16 @@ mod tests {
             exit.switch.outcome().installed,
             "pinned exit mode must keep OS exit rules installed to fail closed"
         );
+        // Then no other network may carry the public addresses either.
+        assert_eq!(exit.switch.exit_use(true), ExitUse::Always);
+        assert_eq!(exit.switch.exit_use(false), ExitUse::Off);
+        assert_eq!(switch.exit_use(true), ExitUse::Offered);
+
+        // Another network took over, with the same choice of exit node.
+        let mut watch = exit.switch.pinned_watch();
+        exit.end_open_flows();
+        assert!(watch.has_changed().expect("switch"));
+        assert_eq!(*watch.borrow_and_update(), Some(key_a));
     }
 
     #[test]
@@ -4570,11 +4597,12 @@ mod tests {
                 "{tag}: must hold traffic once away control host is reachable"
             );
 
-            // If the away network had no saved exit claim, do not hold traffic.
+            // A network that withdrew the exit node before it was away changes
+            // nothing: the user chose that one, and has not chosen the way outside.
             exit.check(&away(none.clone()), |_| true, &recorder);
             assert!(
-                !exit.switch.outcome().installed,
-                "{tag}: must not hold traffic when away network had no exit claim"
+                exit.switch.outcome().installed,
+                "{tag}: must hold traffic when the away network had withdrawn the exit"
             );
 
             // Once connected, keep rules installed even if the map has no 0.0.0.0/0 route.

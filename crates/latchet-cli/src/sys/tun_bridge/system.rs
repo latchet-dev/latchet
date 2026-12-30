@@ -628,6 +628,19 @@ fn resources_cleanup(routes: &[RoutePlan], runner: &dyn CommandRunner) {
     }
 }
 
+/// Ends the connections through the exit node once another network has it: they
+/// would go on through the former one.
+fn leave_exit(
+    view: &View,
+    former: &mut Option<latchet_proto::identity::NetworkId>,
+    engine: &mut RewriteTerminator,
+) {
+    let now = view.exit_network();
+    if std::mem::replace(former, now) != now {
+        engine.close_exit_flows();
+    }
+}
+
 /// The packet loop: device in, engine, device out; map updates on the side.
 #[allow(clippy::too_many_arguments)]
 async fn run(
@@ -646,6 +659,7 @@ async fn run(
     let _ = pinned_watch.borrow_and_update();
     let (mut reader, mut writer) = tokio::io::split(device);
     let mut lost6 = resources.guard.lost6();
+    let mut exit_network = networks.view().exit_network();
     let mut route_work = RouteWork::Idle(Box::new(route_state));
     let mut pending = PendingWork::default();
     let mut pace = Pace::default();
@@ -698,11 +712,13 @@ async fn run(
                 if changed.is_err() {
                     break;
                 }
-                pending.view = Some(pace.run(|| {
+                let view = pace.run(|| {
                     let view = networks.refresh();
                     apply_names(&networks, &view, &responder, &resources.names, &resources.name_sync);
                     view
-                }));
+                });
+                leave_exit(&view, &mut exit_network, &mut engine);
+                pending.view = Some(view);
                 pump(&mut engine, &mut writer).await;
             }
             () = route_pace.wait(), if pending.view.is_some() && route_work.is_idle() => {
@@ -714,6 +730,8 @@ async fn run(
                 if networks.current().exit_network() != networks.view().exit_network() {
                     let view = networks.refresh();
                     apply_names(&networks, &view, &responder, &resources.names, &resources.name_sync);
+                    leave_exit(&view, &mut exit_network, &mut engine);
+                    pump(&mut engine, &mut writer).await;
                     pending.view = Some(view);
                 }
                 pending.exit_check = true;
