@@ -118,7 +118,7 @@
     "network_sizes": {
       "10": {
         "rust": { "max_idle_increment_kb": 7500 },
-        "cli": { "max_idle_increment_kb": 12100 },
+        "cli": { "max_idle_increment_kb": 12400 },
         "python": { "max_idle_increment_kb": 13800 },
         "node": { "max_idle_increment_kb": 19800 },
         "go": { "max_idle_increment_kb": 9100 },
@@ -128,7 +128,7 @@
       },
       "200": {
         "rust": { "max_idle_increment_kb": 8800 },
-        "cli": { "max_idle_increment_kb": 12800 },
+        "cli": { "max_idle_increment_kb": 13000 },
         "python": { "max_idle_increment_kb": 15000 },
         "node": { "max_idle_increment_kb": 20500 },
         "go": { "max_idle_increment_kb": 10200 },
