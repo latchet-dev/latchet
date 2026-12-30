@@ -24,7 +24,7 @@ use tracing::{debug, info, warn};
 use crate::cert::{self, subject_public_key, LinkIdentity};
 use crate::claims::{Claimed, Claims};
 use crate::code;
-use crate::guard::{HandshakeSlot, Handshakes, SessionSlot, Sessions};
+use crate::guard::{HandshakeSlot, Handshakes, Sessions};
 use crate::limits::*;
 use crate::local::{Answer, ApprovedDevice, ClaimMode, Devices, Failure, PendingDevice};
 use crate::relay::{relay, PeerStream};
@@ -1028,13 +1028,16 @@ impl Gateway {
             _ = &mut slot.ended => return,
             admitted = self.authenticate(stream, address) => admitted,
         };
-        let Some((device, _session, tls, socket)) = admitted else {
+        let Some((device, mut newer, tls, socket)) = admitted else {
             return;
         };
         drop(slot);
         tokio::select! {
             biased;
             () = device.kept.cancelled() => {}
+            _ = &mut newer => {
+                debug!(device = %device.name(), code = "session_limit", "an older session was ended");
+            }
             () = self.serve(&device, tls, socket, address) => {}
         }
     }
@@ -1047,7 +1050,7 @@ impl Gateway {
         address: SocketAddr,
     ) -> Option<(
         Arc<Device>,
-        SessionSlot,
+        oneshot::Receiver<()>,
         TlsStream<TcpStream>,
         socket2::Socket,
     )> {
@@ -1080,13 +1083,8 @@ impl Gateway {
         };
         self.keep_address(&device, address.ip().to_canonical())
             .await;
-        let Some(session) = device.sessions.enter() else {
-            debug!(device = %device.name(), address = %address, code = "session_limit", "a session was refused");
-            // Refused sessions close under the handshake slot, which bounds them.
-            close(tls).await;
-            return None;
-        };
-        Some((device, session, tls, socket))
+        let newer = device.sessions.enter();
+        Some((device, newer, tls, socket))
     }
 
     async fn claim(&self, tls: &mut TlsStream<TcpStream>, spki: &[u8], address: IpAddr) {

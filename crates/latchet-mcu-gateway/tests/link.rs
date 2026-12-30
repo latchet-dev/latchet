@@ -464,8 +464,9 @@ async fn an_unknown_key_needs_claim_mode_and_gets_only_a_claim() {
     assert_eq!(fixture.devices().await.pending.len(), 1);
 }
 
+/// A device that restarts still holds the sessions of its last run.
 #[tokio::test]
-async fn a_third_session_is_closed_and_a_slot_comes_back() {
+async fn a_third_session_ends_the_oldest_one() {
     let fixture = gateway("third", 1).await;
     let device = &fixture.devices[0];
     let mut held = Vec::new();
@@ -473,17 +474,18 @@ async fn a_third_session_is_closed_and_a_slot_comes_back() {
         let mut session = fixture.session(device).await.unwrap();
         session.write_all(ACCEPT_80).await.unwrap();
         held.push(session);
+        tokio::time::sleep(Duration::from_millis(100)).await;
     }
-    tokio::time::sleep(Duration::from_millis(200)).await;
-    // Closed properly although its request was never read: no reset.
     let third = answer(fixture.session(device).await, ACCEPT_81).await;
-    assert_eq!(third.unwrap(), [0u8; 0]);
-    held.pop().unwrap().shutdown().await.unwrap();
-    tokio::time::sleep(Duration::from_millis(200)).await;
-    let next = answer(fixture.session(device).await, ACCEPT_81)
-        .await
-        .unwrap();
-    assert_eq!(next, [0x02]);
+    assert_eq!(third.unwrap(), [0x02]);
+    // Cut off, not finished: no close_notify.
+    let mut reply = Vec::new();
+    let oldest = held[0].read_to_end(&mut reply);
+    let oldest = tokio::time::timeout(Duration::from_secs(2), oldest).await;
+    assert!(oldest.expect("the oldest session ends").is_err());
+    let mut byte = [0; 1];
+    let other = tokio::time::timeout(Duration::from_millis(500), held[1].read(&mut byte));
+    assert!(other.await.is_err(), "the newer session stays");
 }
 
 #[tokio::test]
