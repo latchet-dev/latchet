@@ -178,6 +178,25 @@ jobs:
       - name: Run docs site browser checks
         run: make site-browser
 
+  mcu-device:
+    needs: scope
+    if: needs.scope.outputs.mcu == 'true'
+    name: MCU device client
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - name: Cache mbedTLS archive
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: target/mcu-device/mbedtls
+          key: mbedtls-${{ hashFiles('examples/mcu-device/fetch-mbedtls.sh') }}
+      - name: Fetch and verify mbedTLS
+        run: examples/mcu-device/fetch-mbedtls.sh target/mcu-device/mbedtls
+      - name: Build and test MCU device client
+        run: |
+          make -C examples/mcu-device -j"$(nproc)" MBEDTLS_DIR="$PWD/target/mcu-device/mbedtls/mbedtls-3.6.8" test
+          make -C examples/mcu-device -j"$(nproc)" MBEDTLS_DIR="$PWD/target/mcu-device/mbedtls/mbedtls-3.6.8" test-sanitize
+
   kotlin-jvm:
     needs: scope
     if: needs.scope.outputs.full == 'true'
