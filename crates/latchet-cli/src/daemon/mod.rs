@@ -1345,8 +1345,9 @@ fn forward_hint_target(view: &ForwardView) -> String {
     }
 }
 
-/// Once a second, tries the saved forwards that are not up and follows the
-/// machine's addresses for the forwards other machines reach.
+/// Retries saved forwards that are not up and follows the machine's addresses
+/// for forwards other machines reach. Sleeps without a timer when idle and
+/// wakes on forward or network state changes.
 ///
 /// A forward needs its peer in the network map, which may arrive after the
 /// daemon starts, and its address, which DHCP or another Wi-Fi can take away.
@@ -1356,55 +1357,130 @@ fn spawn_saved_forwards(
 ) -> JoinHandle<()> {
     tokio::spawn(async move {
         drop(state.inner.restoring.lock().await);
-        let mut interval = tokio::time::interval(CONFIG_POLL_INTERVAL);
-        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-        // Whether any forward names an address; without one nothing is read.
-        let mut lan = false;
-        loop {
+        run_saved_forwards_loop(
+            &state.inner.publications,
+            &state.inner.forwards_wake,
+            &mut shutdown_rx,
+            CONFIG_POLL_INTERVAL,
+            || {
+                let state = state.clone();
+                async move { state.addresses().await }
+            },
+            |view| {
+                let state = state.clone();
+                async move { state.restore_forward(&view).await }
+            },
+        )
+        .await;
+    })
+}
+
+async fn run_saved_forwards_loop<FAddr, AddrFut, FRestore, RestoreFut>(
+    publications: &Mutex<Publications>,
+    wake: &tokio::sync::Notify,
+    shutdown_rx: &mut watch::Receiver<bool>,
+    poll_interval: Duration,
+    mut read_addresses: FAddr,
+    mut restore_forward: FRestore,
+) where
+    FAddr: FnMut() -> AddrFut,
+    AddrFut: Future<Output = std::io::Result<Addresses>>,
+    FRestore: FnMut(ForwardView) -> RestoreFut,
+    RestoreFut: Future<Output = Result<(), ErrorObject>>,
+{
+    loop {
+        if *shutdown_rx.borrow() {
+            return;
+        }
+        // Register the waiter before inspecting publications so a concurrent
+        // forward addition cannot release the lock and notify before we wait.
+        let notified = wake.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
+
+        let (has_waiting, has_lan) = {
+            let publications = publications.lock().expect("publications");
+            (
+                publications.has_waiting_saved_forwards(),
+                publications.tracks_lan_forwards(),
+            )
+        };
+
+        if !has_waiting && !has_lan {
             tokio::select! {
                 changed = shutdown_rx.changed() => {
                     if changed.is_err() || *shutdown_rx.borrow() {
                         return;
                     }
                 }
-                _ = interval.tick() => {
-                    let here = lan.then(|| state.addresses());
-                    let waiting: Vec<ForwardView> = {
-                        let mut publications = state.inner.publications.lock().expect("publications");
-                        if let Some(here) = &here {
-                            let here = here.as_ref().ok();
-                            publications.follow_addresses(
-                                here.map(|here| |address| here.subnets(address)),
-                            );
-                        }
-                        let running = publications.forward_views();
-                        lan = publications.has_lan_forwards()
-                            || publications.saved().forward.iter().any(|v| v.address.is_some());
-                        publications
-                            .saved()
-                            .forward
-                            .iter()
-                            .filter(|view| {
-                                !running.iter().any(|v| {
-                                    v.local == view.local && v.udp == view.udp && v.unix == view.unix
-                                })
-                            })
-                            // One whose address is still away waits for it.
-                            .filter(|view| {
-                                !here.as_ref().is_some_and(|here| {
-                                    here.as_ref().is_ok_and(|here| here.away(view.address))
-                                })
-                            })
-                            .cloned()
-                            .collect()
-                    };
-                    for view in &waiting {
-                        let _ = state.restore_forward(view).await;
-                    }
+                _ = &mut notified => {}
+            }
+            continue;
+        }
+
+        let here = if has_lan {
+            Some(read_addresses().await)
+        } else {
+            None
+        };
+        let (waiting, still_active) = {
+            let mut publications = publications.lock().expect("publications");
+            if let Some(here) = &here {
+                let here = here.as_ref().ok();
+                publications.follow_addresses(here.map(|here| |address| here.subnets(address)));
+            }
+            let waiting: Vec<ForwardView> = publications
+                .saved()
+                .forward
+                .iter()
+                .filter(|view| !publications.is_forward_running(&view.local, view.udp, view.unix))
+                // One whose address is still away waits for it.
+                .filter(|view| {
+                    !here
+                        .as_ref()
+                        .is_some_and(|here| here.as_ref().is_ok_and(|here| here.away(view.address)))
+                })
+                .cloned()
+                .collect();
+            let still_active =
+                publications.has_waiting_saved_forwards() || publications.tracks_lan_forwards();
+            (waiting, still_active)
+        };
+        for view in waiting {
+            let _ = restore_forward(view).await;
+        }
+
+        let needs_poll = if !still_active {
+            false
+        } else {
+            let publications = publications.lock().expect("publications");
+            publications.has_waiting_saved_forwards() || publications.tracks_lan_forwards()
+        };
+        if !needs_poll {
+            continue;
+        }
+
+        tokio::select! {
+            changed = shutdown_rx.changed() => {
+                if changed.is_err() || *shutdown_rx.borrow() {
+                    return;
                 }
             }
+            _ = &mut notified => {}
+            _ = tokio::time::sleep(poll_interval) => {}
         }
-    })
+    }
+}
+
+/// Reads host network interfaces on a blocking thread so kernel enumeration
+/// does not stall a Tokio worker thread.
+async fn read_interfaces_with<F>(read: F) -> std::io::Result<Interfaces>
+where
+    F: FnOnce() -> std::io::Result<Interfaces> + Send + 'static,
+{
+    tokio::task::spawn_blocking(read)
+        .await
+        .map_err(std::io::Error::other)?
 }
 
 /// The addresses of the machine as read once, and this node's tunnel.
@@ -1506,6 +1582,7 @@ fn spawn_config_reconciler(
                                 "reloaded declarative node configuration"
                             );
                         }
+                        state.wake_forwards();
                     }
                 }
             }
@@ -2063,12 +2140,12 @@ impl EventBus {
 }
 
 fn spawn_event_pump(
-    node: &Node,
+    state: DaemonState,
     network: NetworkId,
     bus: Arc<EventBus>,
     ended: mpsc::Sender<Ended>,
 ) -> JoinHandle<()> {
-    let node = node.clone();
+    let node = state.inner.node.clone();
     let id = network.to_string();
     tokio::spawn(async move {
         let mut events = node.events();
@@ -2089,6 +2166,7 @@ fn spawn_event_pump(
                             return;
                         }
                     }
+                    state.wake_forwards();
                     continue;
                 }
             };
@@ -2096,6 +2174,9 @@ fn spawn_event_pump(
                 NodeEvent::Control(ConnectionState::Failed(error)) if has_ended(&error) => {
                     let _ = ended.send(Ended { network, error }).await;
                     return;
+                }
+                NodeEvent::NetmapApplied { .. } | NodeEvent::Control(_) => {
+                    state.wake_forwards();
                 }
                 NodeEvent::Connection(connection) => bus.push(EventView {
                     seq: 0,
@@ -2194,6 +2275,8 @@ struct StateInner {
     /// Where this network keeps its files.
     state_dir: PathBuf,
     publications: Mutex<Publications>,
+    /// Wakes `spawn_saved_forwards` when forwards or network state change.
+    forwards_wake: tokio::sync::Notify,
     /// Held while saved and declared ports come up beside the running
     /// network, so that what follows them does not start one twice.
     restoring: Arc<tokio::sync::Mutex<()>>,
@@ -2261,11 +2344,17 @@ impl DaemonState {
                     publications.unsaved = !machine.persist;
                     publications
                 }),
+                forwards_wake: tokio::sync::Notify::new(),
                 restoring: Arc::default(),
                 egress_proxy,
                 machine,
             }),
         }
+    }
+
+    /// Wakes the saved-forwards loop to re-check waiting or LAN forwards.
+    fn wake_forwards(&self) {
+        self.inner.forwards_wake.notify_one();
     }
 
     /// Publishes what the start declares and what earlier commands saved. An
@@ -2419,7 +2508,7 @@ impl DaemonState {
             }
         }
 
-        let here = std::cell::OnceCell::new();
+        let mut here: Option<std::io::Result<Addresses>> = None;
         for spec in &desired.forwards {
             let already = {
                 let publications = self.inner.publications.lock().expect("publications");
@@ -2434,7 +2523,10 @@ impl DaemonState {
                 publications.is_down(&view.local, view.udp)
             });
             if let Some(view) = waiting {
-                let here = here.get_or_init(|| self.addresses());
+                let here = match &here {
+                    Some(here) => here,
+                    None => here.insert(self.addresses().await),
+                };
                 if here.as_ref().is_ok_and(|here| here.away(view.address)) {
                     continue;
                 }
@@ -2505,7 +2597,7 @@ impl DaemonState {
                 Forwarded::unix(handle, path.display().to_string(), node.clone(), *port)
             }
             (ForwardKey::Tcp(address, local_port), target) => {
-                let listener = self.listener(*address, *local_port, &spec.from)?;
+                let listener = self.listener(*address, *local_port, &spec.from).await?;
                 match target {
                     ForwardTarget::Peer { node, port } => {
                         self.tcp_forward(listener, node, *port).await?
@@ -2516,7 +2608,7 @@ impl DaemonState {
                 }
             }
             (ForwardKey::Udp(address, local_port), ForwardTarget::Peer { node, port }) => {
-                let listener = self.listener(*address, *local_port, &spec.from)?;
+                let listener = self.listener(*address, *local_port, &spec.from).await?;
                 let peer = self.inner.node.resolve(&Target::from(node.clone()))?;
                 self.udp_forward(listener, peer, node, *port).await?
             }
@@ -2527,8 +2619,12 @@ impl DaemonState {
                 ));
             }
         };
-        let mut publications = self.inner.publications.lock().expect("publications");
-        publications.add_forward(forward.with_declarative(spec.clone()))
+        {
+            let mut publications = self.inner.publications.lock().expect("publications");
+            publications.add_forward(forward.with_declarative(spec.clone()))?;
+        }
+        self.wake_forwards();
+        Ok(())
     }
 
     /// How a declared forward with an address shows while it waits.
@@ -2554,9 +2650,10 @@ impl DaemonState {
     }
 
     /// What a forward with an address needs to know about this machine.
-    fn addresses(&self) -> std::io::Result<Addresses> {
+    async fn addresses(&self) -> std::io::Result<Addresses> {
+        let interfaces = read_interfaces_with(Interfaces::read).await?;
         Ok(Addresses {
-            interfaces: Interfaces::read()?,
+            interfaces,
             tun: self.inner.machine.access.tun_device(),
             ip6: self.inner.node.netmap().map(|map| map.self_node.ip6),
         })
@@ -2568,7 +2665,7 @@ impl DaemonState {
     }
 
     /// Where a forward listens: the named address, or the usual one.
-    fn listener(
+    async fn listener(
         &self,
         address: Option<IpAddr>,
         port: u16,
@@ -2579,7 +2676,7 @@ impl DaemonState {
         let address_checked = address.map(config::listen_address).transpose()?;
         let sources = match address_checked.filter(|address| !address.is_loopback()) {
             Some(address) => {
-                let here = self.addresses().map_err(|error| {
+                let here = self.addresses().await.map_err(|error| {
                     ErrorObject::new(
                         ErrorCode::IoError,
                         format!("The addresses of this machine could not be read: {error}."),
@@ -2915,6 +3012,8 @@ impl DaemonState {
             return Err(error);
         }
         *publications.saved_mut() = next;
+        drop(publications);
+        self.wake_forwards();
         Ok(())
     }
 
@@ -3037,6 +3136,8 @@ impl DaemonState {
             next.store(&self.inner.state_dir)?;
         }
         *publications.saved_mut() = next;
+        drop(publications);
+        self.wake_forwards();
         value(removed)
     }
 
@@ -3049,6 +3150,7 @@ impl DaemonState {
             .lock()
             .expect("publications")
             .saved_mut() = saved;
+        self.wake_forwards();
         Ok(())
     }
 
@@ -3170,10 +3272,7 @@ impl DaemonState {
     async fn restore_forward(&self, view: &ForwardView) -> Result<(), ErrorObject> {
         let running = {
             let publications = self.inner.publications.lock().expect("publications");
-            publications
-                .forward_views()
-                .iter()
-                .any(|v| v.local == view.local && v.udp == view.udp && v.unix == view.unix)
+            publications.is_forward_running(&view.local, view.udp, view.unix)
         };
         if running {
             return Ok(());
@@ -3474,8 +3573,11 @@ impl DaemonState {
         let from = config::lan_sources(params.address, &params.from)?;
         let (address, from) = (params.address, &from);
         let staged = stage_all(&locals, |local| {
-            let listener = self.listener(address, local, from);
-            self.stage_forward(listener, remote_of[&local], node, peer, udp)
+            let remote = remote_of[&local];
+            async move {
+                let listener = self.listener(address, local, from).await;
+                self.stage_forward(listener, remote, node, peer, udp).await
+            }
         })
         .await?;
         let views: Vec<ForwardView> = staged.iter().map(Forwarded::view).collect();
@@ -3483,6 +3585,7 @@ impl DaemonState {
             let mut publications = self.inner.publications.lock().expect("publications");
             publications.add_forwards(staged)?;
         }
+        self.wake_forwards();
         Ok(views)
     }
 
@@ -3512,13 +3615,13 @@ impl DaemonState {
             .resolve(&Target::from(params.node.clone()))?;
         let forward = match endpoint {
             ForwardEndpoint::Tcp(port) => {
-                let listener = self.listener(params.address, port, &from)?;
+                let listener = self.listener(params.address, port, &from).await?;
                 self.check_forward_not_duplicate(&listener.local.to_string(), false, false)?;
                 self.tcp_forward(listener, &params.node, params.port)
                     .await?
             }
             ForwardEndpoint::Udp(port) => {
-                let listener = self.listener(params.address, port, &from)?;
+                let listener = self.listener(params.address, port, &from).await?;
                 self.check_forward_not_duplicate(&listener.local.to_string(), true, false)?;
                 self.udp_forward(listener, peer, &params.node, params.port)
                     .await?
@@ -3546,7 +3649,9 @@ impl DaemonState {
 
     async fn forward_via(&self, params: ForwardViaParams) -> Result<ForwardView, ErrorObject> {
         let from = config::lan_sources(params.address, &params.from)?;
-        let listener = self.listener(params.address, params.local_port, &from)?;
+        let listener = self
+            .listener(params.address, params.local_port, &from)
+            .await?;
         self.check_forward_not_duplicate(&listener.local.to_string(), false, false)?;
         let forward = self
             .via_forward(listener, &params.node, &params.host, params.port)
@@ -3556,8 +3661,11 @@ impl DaemonState {
 
     fn keep_forward(&self, forward: Forwarded) -> Result<ForwardView, ErrorObject> {
         let view = forward.view();
-        let mut publications = self.inner.publications.lock().expect("publications");
-        publications.add_forward(forward)?;
+        {
+            let mut publications = self.inner.publications.lock().expect("publications");
+            publications.add_forward(forward)?;
+        }
+        self.wake_forwards();
         Ok(view)
     }
 
@@ -5125,5 +5233,151 @@ mod tests {
         let offline = ping_error("db", true, timeout);
         assert_eq!(offline.code, ErrorCode::PeerUnreachable);
         assert!(offline.message.contains("offline"));
+    }
+
+    #[tokio::test]
+    async fn saved_forwards_loop_sleeps_when_idle_wakes_immediately_and_returns_to_sleep() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let publications = Arc::new(Mutex::new(Publications::default()));
+        let wake = Arc::new(tokio::sync::Notify::new());
+        let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
+        let addr_calls = Arc::new(AtomicUsize::new(0));
+        let restore_calls = Arc::new(AtomicUsize::new(0));
+        let (addr_tx, mut addr_rx) = mpsc::unbounded_channel();
+        let (restore_tx, mut restore_rx) = mpsc::unbounded_channel();
+        let poll_interval = Duration::from_millis(50);
+
+        let pubs = Arc::clone(&publications);
+        let wake_task = Arc::clone(&wake);
+        let addr_count = Arc::clone(&addr_calls);
+        let restore_count = Arc::clone(&restore_calls);
+        let handle = tokio::spawn(async move {
+            run_saved_forwards_loop(
+                &pubs,
+                &wake_task,
+                &mut shutdown_rx,
+                poll_interval,
+                || {
+                    let n = addr_count.fetch_add(1, Ordering::SeqCst) + 1;
+                    let _ = addr_tx.send(n);
+                    async { Err(std::io::Error::other("simulated interface read failure")) }
+                },
+                |_view| {
+                    let n = restore_count.fetch_add(1, Ordering::SeqCst) + 1;
+                    let _ = restore_tx.send(n);
+                    async { Err(ErrorObject::from_code(ErrorCode::PeerUnreachable)) }
+                },
+            )
+            .await;
+        });
+
+        // When idle, waiting multiple poll intervals causes zero ticks, zero address
+        // reads, and zero restore attempts.
+        tokio::time::sleep(poll_interval * 3).await;
+        assert_eq!(addr_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(restore_calls.load(Ordering::SeqCst), 0);
+
+        // Adding a saved loopback forward and waking triggers an immediate restore
+        // attempt (well under one poll interval) without reading interfaces.
+        let loopback = loopback_forward(
+            std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
+            8080,
+            "db",
+            5432,
+            false,
+        );
+        publications
+            .lock()
+            .expect("publications")
+            .saved_mut()
+            .forward
+            .push(loopback);
+        wake.notify_one();
+        let first = tokio::time::timeout(Duration::from_millis(25), restore_rx.recv())
+            .await
+            .expect("wakes immediately on notify")
+            .expect("restore channel open");
+        assert_eq!(first, 1);
+        assert_eq!(addr_calls.load(Ordering::SeqCst), 0);
+
+        // While the saved forward is still waiting, the poll interval retries it.
+        let second = tokio::time::timeout(poll_interval * 4, restore_rx.recv())
+            .await
+            .expect("retries on poll interval")
+            .expect("restore channel open");
+        assert_eq!(second, 2);
+        assert_eq!(addr_calls.load(Ordering::SeqCst), 0);
+
+        // Removing the forward and waking returns the loop to idle sleep with zero ticks.
+        publications
+            .lock()
+            .expect("publications")
+            .saved_mut()
+            .forward
+            .clear();
+        wake.notify_one();
+        tokio::task::yield_now().await;
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        let restores_after_clear = restore_calls.load(Ordering::SeqCst);
+        tokio::time::sleep(poll_interval * 3).await;
+        assert_eq!(restore_calls.load(Ordering::SeqCst), restores_after_clear);
+        assert_eq!(addr_calls.load(Ordering::SeqCst), 0);
+
+        // Adding a saved LAN forward wakes immediately and reads interfaces; removing it
+        // returns the loop to sleep again.
+        let mut lan = loopback_forward(
+            std::net::IpAddr::V4(std::net::Ipv4Addr::new(10, 0, 1, 10)),
+            8081,
+            "db",
+            5432,
+            false,
+        );
+        lan.address = Some(std::net::IpAddr::V4(std::net::Ipv4Addr::new(10, 0, 1, 10)));
+        publications
+            .lock()
+            .expect("publications")
+            .saved_mut()
+            .forward
+            .push(lan);
+        wake.notify_one();
+        let first_addr = tokio::time::timeout(Duration::from_millis(25), addr_rx.recv())
+            .await
+            .expect("wakes immediately for LAN forward")
+            .expect("addr channel open");
+        assert_eq!(first_addr, 1);
+
+        publications
+            .lock()
+            .expect("publications")
+            .saved_mut()
+            .forward
+            .clear();
+        wake.notify_one();
+        tokio::task::yield_now().await;
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        let addrs_after_clear = addr_calls.load(Ordering::SeqCst);
+        tokio::time::sleep(poll_interval * 3).await;
+        assert_eq!(addr_calls.load(Ordering::SeqCst), addrs_after_clear);
+
+        let _ = shutdown_tx.send(true);
+        handle.await.expect("saved forwards loop exited");
+    }
+
+    #[tokio::test]
+    async fn addresses_read_runs_off_tokio_worker_thread_and_maps_join_error() {
+        let worker_thread = std::thread::current().id();
+        let interfaces = read_interfaces_with(move || {
+            assert_ne!(std::thread::current().id(), worker_thread);
+            Interfaces::read()
+        })
+        .await
+        .expect("interfaces read succeeds on blocking thread");
+        drop(interfaces);
+
+        let err = read_interfaces_with(|| panic!("simulated blocking failure"))
+            .await
+            .expect_err("panic maps to io::Error");
+        assert_eq!(err.kind(), std::io::ErrorKind::Other);
     }
 }

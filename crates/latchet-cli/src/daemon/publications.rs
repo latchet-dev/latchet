@@ -587,11 +587,31 @@ impl Publications {
             .any(|down| down.view.local == local && down.view.udp == udp)
     }
 
+    /// Whether a forward matching `local`, `udp`, and `unix` is currently running.
+    pub fn is_forward_running(&self, local: &str, udp: bool, unix: bool) -> bool {
+        self.forwarded
+            .iter()
+            .any(|entry| entry.local == local && entry.udp.is_some() == udp && entry.unix == unix)
+    }
+
+    /// Whether any saved forward is not currently running.
+    pub fn has_waiting_saved_forwards(&self) -> bool {
+        self.saved
+            .forward
+            .iter()
+            .any(|view| !self.is_forward_running(&view.local, view.udp, view.unix))
+    }
+
     /// Whether other machines reach any running forward.
     pub fn has_lan_forwards(&self) -> bool {
         self.forwarded
             .iter()
             .any(|entry| entry.listener.as_ref().is_some_and(|l| l.sources.is_some()))
+    }
+
+    /// Whether any running or saved forward listens on a named host address.
+    pub fn tracks_lan_forwards(&self) -> bool {
+        self.has_lan_forwards() || self.saved.forward.iter().any(|v| v.address.is_some())
     }
 
     /// Follows the addresses of the machine: stops the forwards whose address
@@ -1232,5 +1252,36 @@ mod lan_tests {
         let views = table.forward_views_with_down();
         assert_eq!(views.len(), 2);
         assert_eq!(views[0].not_running, None);
+    }
+
+    #[test]
+    fn waiting_and_lan_helpers_track_saved_and_running_forwards() {
+        let mut table = Publications::default();
+        assert!(!table.has_waiting_saved_forwards());
+        assert!(!table.tracks_lan_forwards());
+
+        let (forward, _) = lan_forward(1, Vec::new());
+        let saved_view = forward.view();
+        table.saved_mut().forward.push(saved_view.clone());
+        assert!(table.has_waiting_saved_forwards());
+        assert!(table.tracks_lan_forwards());
+        assert!(!table.is_forward_running(&saved_view.local, false, false));
+
+        table.add_forward(forward).unwrap();
+        assert!(table.is_forward_running(&saved_view.local, false, false));
+        assert!(!table.is_forward_running(&saved_view.local, true, false));
+        assert!(!table.is_forward_running(&saved_view.local, false, true));
+        assert!(!table.has_waiting_saved_forwards());
+        assert!(table.tracks_lan_forwards());
+
+        table
+            .remove_forward(&saved_view.local, false, false)
+            .unwrap();
+        assert!(table.has_waiting_saved_forwards());
+        assert!(table.tracks_lan_forwards());
+
+        table.saved_mut().forward.clear();
+        assert!(!table.has_waiting_saved_forwards());
+        assert!(!table.tracks_lan_forwards());
     }
 }

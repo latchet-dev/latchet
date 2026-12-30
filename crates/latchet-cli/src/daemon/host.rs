@@ -362,7 +362,7 @@ impl Host {
         });
         let mut tasks = vec![
             spawn_event_pump(
-                &state.inner.node,
+                state.clone(),
                 place.id,
                 Arc::clone(&self.inner.machine.bus),
                 self.inner.ended.clone(),
