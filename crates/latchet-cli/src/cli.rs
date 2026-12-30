@@ -6017,7 +6017,7 @@ fn print_forward_list(services: &ServicesView) {
     }
 }
 
-fn print_forward_line(forward: &ForwardView) {
+fn format_forward_line(forward: &ForwardView) -> String {
     let listener = if forward.unix {
         format!("{} (Unix socket)", forward.local)
     } else if forward.udp {
@@ -6032,10 +6032,14 @@ fn print_forward_line(forward: &ForwardView) {
     };
     match (&forward.via, &forward.target) {
         (Some(via), Some(target)) => {
-            println!("{listener} -> {via} -> {target}:{}{state}", forward.port)
+            format!("{listener} -> {via} -> {target}:{}{state}", forward.port)
         }
-        _ => println!("{listener} -> {}:{}{state}", forward.node, forward.port),
+        _ => format!("{listener} -> {}:{}{state}", forward.node, forward.port),
     }
+}
+
+fn print_forward_line(forward: &ForwardView) {
+    println!("{}", format_forward_line(forward));
 }
 
 /// Says who can now connect to a forward that other machines reach.
@@ -6558,32 +6562,7 @@ fn format_services(services: &ServicesView, style: Style) -> String {
         }
     }
     for forward in &services.forward {
-        let listener = if forward.unix {
-            format!("{} (Unix socket)", forward.local)
-        } else if forward.udp {
-            format!("{} (UDP)", forward.local)
-        } else {
-            forward.local.clone()
-        };
-        match (&forward.via, &forward.target) {
-            (Some(via), Some(target)) => {
-                let _ = writeln!(
-                    out,
-                    "{}{listener} -> {via} -> {target}:{}",
-                    label("forward"),
-                    forward.port
-                );
-            }
-            _ => {
-                let _ = writeln!(
-                    out,
-                    "{}{listener} -> {}:{}",
-                    label("forward"),
-                    forward.node,
-                    forward.port
-                );
-            }
-        }
+        let _ = writeln!(out, "{}{}", label("forward"), format_forward_line(forward));
     }
     if let Some(proxy) = &services.proxy {
         let _ = writeln!(out, "{}{}", label("proxy"), proxy.http_url);
@@ -10957,6 +10936,79 @@ mod tests {
         assert!(styled_services.contains("\x1b[1mpublished\x1b[0m  \x1b[2mno ports\x1b[0m"));
         assert!(styled_services.contains("\x1b[1mpeer ports\x1b[0m "));
         assert_eq!(strip_ansi(&styled_services), plain_services);
+    }
+
+    #[test]
+    fn format_services_renders_forward_sources_and_not_running() {
+        let services = ServicesView {
+            published: Vec::new(),
+            expose: Vec::new(),
+            all_tcp: false,
+            forward: vec![
+                ForwardView {
+                    local: String::from("127.0.0.1:5432"),
+                    node: String::from("db"),
+                    port: 5432,
+                    via: None,
+                    target: None,
+                    unix: false,
+                    udp: false,
+                    address: None,
+                    from: Vec::new(),
+                    sources: Vec::new(),
+                    not_running: None,
+                },
+                ForwardView {
+                    local: String::from("10.0.1.10:5432"),
+                    node: String::from("db"),
+                    port: 5432,
+                    via: None,
+                    target: None,
+                    unix: false,
+                    udp: false,
+                    address: Some(std::net::IpAddr::V4(std::net::Ipv4Addr::new(10, 0, 1, 10))),
+                    from: vec![String::from("10.0.1.0/24")],
+                    sources: vec![String::from("10.0.1.0/24"), String::from("10.0.2.0/24")],
+                    not_running: None,
+                },
+                ForwardView {
+                    local: String::from("10.0.1.10:8080"),
+                    node: String::from("router"),
+                    port: 8080,
+                    via: Some(String::from("router")),
+                    target: Some(String::from("10.0.3.5")),
+                    unix: false,
+                    udp: true,
+                    address: Some(std::net::IpAddr::V4(std::net::Ipv4Addr::new(10, 0, 1, 10))),
+                    from: vec![String::from("10.0.1.0/24")],
+                    sources: vec![String::from("10.0.1.0/24")],
+                    not_running: Some(String::from("address not assigned")),
+                },
+            ],
+            proxy: None,
+            peers: Vec::new(),
+        };
+
+        let plain = format_services(&services, Style::plain());
+        let styled = format_services(&services, Style::styled());
+        assert!(!plain.contains("\x1b["), "{plain}");
+        assert!(styled.contains("\x1b[1mforward\x1b[0m    "), "{styled}");
+        assert_eq!(strip_ansi(&styled), plain);
+
+        let lines: Vec<&str> = plain.lines().collect();
+        assert_eq!(
+            lines[1], "forward    127.0.0.1:5432 -> db:5432",
+            "loopback forward should have no trailing spaces: {plain}"
+        );
+        assert_eq!(
+            lines[2], "forward    10.0.1.10:5432 -> db:5432  from 10.0.1.0/24, 10.0.2.0/24",
+            "{plain}"
+        );
+        assert_eq!(
+            lines[3],
+            "forward    10.0.1.10:8080 (UDP) -> router -> 10.0.3.5:8080  (not running: address not assigned)",
+            "{plain}"
+        );
     }
 
     #[test]
