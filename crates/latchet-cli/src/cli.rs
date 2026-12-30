@@ -10976,7 +10976,7 @@ mod tests {
                     node: String::from("router"),
                     port: 8080,
                     via: Some(String::from("router")),
-                    target: Some(String::from("192.168.1.5")),
+                    target: Some(String::from("10.0.3.5")),
                     unix: false,
                     udp: true,
                     address: Some(std::net::IpAddr::V4(std::net::Ipv4Addr::new(10, 0, 1, 10))),
@@ -11006,7 +11006,7 @@ mod tests {
         );
         assert_eq!(
             lines[3],
-            "forward    10.0.1.10:8080 (UDP) -> router -> 192.168.1.5:8080  (not running: address not assigned)",
+            "forward    10.0.1.10:8080 (UDP) -> router -> 10.0.3.5:8080  (not running: address not assigned)",
             "{plain}"
         );
     }
