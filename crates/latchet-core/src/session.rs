@@ -30,7 +30,7 @@
 //! sees the matching error, and connections to peers that left the map are
 //! closed.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::fmt;
 use std::future::Future;
 use std::io;
@@ -5212,7 +5212,7 @@ pub struct TcpListener {
 /// The system can give connections to two services the same local address, and
 /// a service asks by that address who is connected. It therefore stands for one
 /// connection only, among all nodes of the process.
-static SOURCES: Mutex<BTreeSet<SocketAddr>> = Mutex::new(BTreeSet::new());
+static SOURCES: Mutex<Vec<SocketAddr>> = Mutex::new(Vec::new());
 
 /// How often a connection is made anew to get a local address of its own.
 const SOURCE_ATTEMPTS: usize = 8;
@@ -5222,34 +5222,19 @@ struct Source(SocketAddr);
 
 impl Source {
     fn claim(address: SocketAddr) -> Option<Self> {
-        // Lazily: a value made for nothing would free the address when dropped.
-        lock(&SOURCES).insert(address).then(|| Self(address))
+        let mut sources = lock(&SOURCES);
+        if sources.contains(&address) {
+            return None;
+        }
+        sources.push(address);
+        Some(Self(address))
     }
 }
 
 impl Drop for Source {
     fn drop(&mut self) {
-        lock(&SOURCES).remove(&self.0);
+        lock(&SOURCES).retain(|address| *address != self.0);
     }
-}
-
-/// Connects until the local address belongs to no other connection.
-async fn connect_from_own_source<F>(
-    mut connect: impl FnMut() -> F,
-) -> Option<(tokio::net::TcpStream, Source)>
-where
-    F: Future<Output = std::io::Result<tokio::net::TcpStream>>,
-{
-    // Kept open, or the system could hand out the same address again.
-    let mut taken = Vec::new();
-    while taken.len() < SOURCE_ATTEMPTS {
-        let socket = connect().await.ok()?;
-        match Source::claim(socket.local_addr().ok()?) {
-            Some(source) => return Some((socket, source)),
-            None => taken.push(socket),
-        }
-    }
-    None
 }
 
 async fn connect_backend(
@@ -5260,12 +5245,25 @@ async fn connect_backend(
     let port = permits.try_acquire_owned().ok()?;
     let node = node?;
     // Reply before a reused 0.2.x session times out (5s) and drops other streams.
-    let (socket, source) = tokio::time::timeout(
-        Duration::from_secs(1),
-        connect_from_own_source(|| target.connect()),
-    )
-    .await
-    .ok()??;
+    let deadline = Instant::now() + Duration::from_secs(1);
+    // Open until the next one is, or the system could give the same address.
+    let mut taken = None;
+    let mut attempts = 0;
+    let (socket, source) = loop {
+        let socket = tokio::time::timeout_at(deadline, target.connect())
+            .await
+            .ok()?
+            .ok()?;
+        if let Some(source) = Source::claim(socket.local_addr().ok()?) {
+            break (socket, source);
+        }
+        attempts += 1;
+        if attempts == SOURCE_ATTEMPTS {
+            return None;
+        }
+        taken = Some(socket);
+    };
+    drop(taken);
     // A loopback connection to a free port can pick that port as its own source
     // and reach itself, which looks like a service that echoes.
     if source.0 == socket.peer_addr().ok()? {
@@ -6688,30 +6686,33 @@ mod tests {
         let service = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
             .await
             .expect("bind the local service");
-        let address = service.local_addr().expect("address");
-        let mut other = None;
-        let (socket, source) = connect_from_own_source(|| {
-            let first = other.is_none();
-            let socket = std::net::TcpStream::connect(address).expect("connect");
-            socket.set_nonblocking(true).expect("nonblocking");
-            if first {
-                // Another service got this address in the meantime.
-                other = Source::claim(socket.local_addr().expect("address"));
-            }
-            async move { tokio::net::TcpStream::from_std(socket) }
-        })
-        .await
-        .expect("a connection");
-        let other = other.expect("claimed");
-        assert_eq!(source.0, socket.local_addr().expect("address"));
-        assert_ne!(source.0, other.0);
+        let target = crate::services::LocalTarget::Addr(service.local_addr().expect("address"));
+        // Other services have a quarter of the addresses the system chooses from.
+        let others: Vec<Source> = (32768..=u16::MAX)
+            .filter(|port| port % 8 < 2)
+            .filter_map(|port| Source::claim((Ipv4Addr::LOCALHOST, port).into()))
+            .collect();
+        let permits = Arc::new(Semaphore::new(64));
+        let places = Arc::new(Semaphore::new(64));
+        let mut open = Vec::new();
+        for _ in 0..32 {
+            let place = places.clone().try_acquire_owned().ok().map(LocalSocket);
+            // Eight taken addresses in a row are unlikely, but not impossible.
+            open.extend(connect_backend(target.clone(), permits.clone(), place).await);
+        }
+        assert!(open.len() > 24);
+        for (socket, _) in &open {
+            assert!(socket.local_addr().expect("address").port() % 8 >= 2);
+        }
 
-        // It is free again once its connection is gone.
-        let freed = source.0;
+        // An address is free again once its connection is gone.
+        let (socket, permit) = open.pop().expect("a connection");
+        let address = socket.local_addr().expect("address");
+        assert!(Source::claim(address).is_none());
         drop(socket);
-        drop(source);
-        assert!(Source::claim(freed).is_some());
-        assert!(Source::claim(other.0).is_none());
+        drop(permit);
+        assert!(Source::claim(address).is_some());
+        drop(others);
     }
 
     #[test]
