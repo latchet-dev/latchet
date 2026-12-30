@@ -167,6 +167,7 @@ impl RouteState {
             desired,
             self.runner.as_ref(),
             &self.resets,
+            &self.overlay_v6,
         );
         // Now, and not only after the exit rules: those run more commands.
         latchet_core::routes::own_routes_changed();

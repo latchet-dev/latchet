@@ -849,12 +849,14 @@ pub enum RouteTool {
 /// removed.
 ///
 /// A route that fails to install is logged and left out, so the next call
-/// tries it again.
+/// tries it again. What the routes of `addresses` carry goes on when one of
+/// these goes.
 pub fn sync_routes(
     installed: &mut Vec<RoutePlan>,
     desired: Vec<RoutePlan>,
     runner: &dyn CommandRunner,
     resets: &Resets,
+    addresses: &OverlayAddresses,
 ) {
     sync_routes_with(
         crate::sys::tun::ROUTE_TOOL,
@@ -862,6 +864,7 @@ pub fn sync_routes(
         desired,
         runner,
         resets,
+        addresses,
     );
 }
 
@@ -871,6 +874,7 @@ fn sync_routes_with(
     desired: Vec<RoutePlan>,
     runner: &dyn CommandRunner,
     resets: &Resets,
+    addresses: &OverlayAddresses,
 ) {
     let unwanted: Vec<RoutePlan> = installed
         .extract_if(.., |plan| !desired.contains(plan))
@@ -893,7 +897,12 @@ fn sync_routes_with(
     // Last: one of the new routes can take over a part of an old one, and what
     // it carries must not leave another way in between.
     if !unwanted.is_empty() {
-        let (gone, kept) = (unwanted.clone(), installed.clone());
+        let (gone, mut kept) = (unwanted.clone(), installed.clone());
+        kept.extend(
+            unwanted
+                .iter()
+                .flat_map(|plan| addresses.routes(&plan.device)),
+        );
         resets.reset(move |address| {
             let covered = |plans: &[RoutePlan]| plans.iter().any(|plan| plan.covers(address));
             covered(&gone) && !covered(&kept)
@@ -1025,6 +1034,15 @@ pub struct OverlayAddresses {
 }
 
 impl OverlayAddresses {
+    /// The routes that came with the addresses, to the nodes of each network.
+    fn routes(&self, device: &str) -> Vec<RoutePlan> {
+        let route = |address: &Ipv6Addr| RoutePlan::new_v6(*address, OVERLAY_V6_PREFIX, device);
+        self.on_device
+            .iter()
+            .filter_map(|a| route(a).ok())
+            .collect()
+    }
+
     /// Makes the device carry exactly `wanted`. An address that could not be
     /// added is tried again with the next network map.
     pub fn sync(
@@ -2276,7 +2294,17 @@ impl TunBridge {
             .extra_routes
             .lock()
             .unwrap_or_else(|error| error.into_inner());
-        sync_routes(&mut installed, desired, self.runner.as_ref(), &self.resets);
+        let addresses = self
+            .overlay_v6
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        sync_routes(
+            &mut installed,
+            desired,
+            self.runner.as_ref(),
+            &self.resets,
+            &addresses,
+        );
         Ok(())
     }
 
@@ -4132,6 +4160,7 @@ mod tests {
             vec![plan(2), plan(3)],
             &runner,
             &no_packets(),
+            &OverlayAddresses::default(),
         );
         sync_routes_with(
             RouteTool::Ip,
@@ -4139,6 +4168,7 @@ mod tests {
             vec![plan(3), plan(4)],
             &runner,
             &no_packets(),
+            &OverlayAddresses::default(),
         );
         let calls: Vec<String> = runner
             .calls()
@@ -4242,6 +4272,27 @@ mod tests {
         );
     }
 
+    /// The address of a network that came back brings a route of its own.
+    #[test]
+    fn connections_stay_when_a_network_comes_back() {
+        let back = Ipv6Addr::new(0xfd88, 0x833a, 0x6602, 0, 0, 0, 0, 1);
+        let other = Ipv6Addr::new(0xfd99, 0x833a, 0x6602, 0, 0, 0, 0, 1);
+        let half = |address| RoutePlan::new_v6(address, 49, "latchet0").expect("plan");
+        let mut installed = vec![half(back), half(other)];
+        let (resets, mut requests) = latchet_tun::resets::channel();
+        let mut addresses = OverlayAddresses::default();
+        addresses.sync(&FakeRunner::default(), "latchet0", &[back], &resets);
+        let routes = std::thread::spawn(move || {
+            let runner = FakeRunner::default();
+            sync_routes(&mut installed, vec![], &runner, &resets, &addresses);
+        });
+        let request = requests.blocking_recv().expect("a request");
+        assert!(!request.covers(back.into()));
+        assert!(request.covers(other.into()));
+        drop(request);
+        routes.join().expect("routes");
+    }
+
     /// The peer routes follow the map with the BSD tool exactly as with `ip`.
     #[test]
     fn bsd_peer_host_routes_follow_the_map() {
@@ -4255,6 +4306,7 @@ mod tests {
             vec![plan(2), plan(3)],
             &runner,
             &no_packets(),
+            &OverlayAddresses::default(),
         );
         sync_routes_with(
             RouteTool::Bsd,
@@ -4262,6 +4314,7 @@ mod tests {
             vec![plan(3), plan(4)],
             &runner,
             &no_packets(),
+            &OverlayAddresses::default(),
         );
         let lines: Vec<String> = runner
             .calls()
