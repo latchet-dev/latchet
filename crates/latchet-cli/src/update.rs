@@ -279,7 +279,9 @@ fn resolve_target(
 fn dry_run_text(from: &str, to: &str, would_update: bool, scope: InstallScope) -> String {
     let scope = scope.label();
     if would_update {
-        format!("Would update Latchet {from} to {to} ({scope} installation). Nothing was changed.\n")
+        format!(
+            "Would update Latchet {from} to {to} ({scope} installation). Nothing was changed.\n"
+        )
     } else {
         format!("Latchet {from} is up to date ({scope} installation).\n")
     }
