@@ -867,6 +867,7 @@ async fn run_session(
         bus,
         access,
         exit,
+        route_probe_cache: machine::RouteProbeCache::default(),
         persist: !options.ephemeral,
         forward_bind: options.forward_bind,
         declared: Mutex::new(declared),
@@ -2214,6 +2215,8 @@ struct Machine {
     access: Arc<access::Access>,
     /// Whether this machine's traffic goes through an exit node.
     exit: Arc<tun_bridge::exit::ExitSwitch>,
+    /// Short-TTL single-flight cache for OS route probes in `exit_node_view`.
+    route_probe_cache: machine::RouteProbeCache,
     /// Whether the node keeps state on disk, which is where the ports and
     /// forwards added by commands are saved.
     persist: bool,
