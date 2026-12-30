@@ -281,44 +281,6 @@ impl ExitSwitch {
         }
     }
 
-    /// Resolves a startup `PinnedName(name)` against `map` once the netmap
-    /// arrives, persisting the resolved key before applying it.
-    pub fn resolve_pinned_name(&self, map: &Netmap) {
-        let name = match self.mode() {
-            ExitMode::PinnedName(name) => name,
-            _ => return,
-        };
-        if let Ok((key, _)) = resolve_exit_router(map, &name) {
-            if let Some(dir) = &self.persist_dir {
-                let location = StateLocation::directory(dir.clone());
-                let saved = load_preferences(&location).and_then(|mut prefs| {
-                    prefs.set_exit_node_preference(ExitNodePreference::Pinned(key));
-                    save_preferences(&location, &prefs)
-                });
-                if let Err(error) = saved {
-                    warn!(
-                        error = %error.message,
-                        peer = %name,
-                        "could not save resolved exit node choice; keeping fail-closed state"
-                    );
-                    return;
-                }
-            }
-            if let Some(node) = &self.node {
-                node.set_pinned_exit(Some(key));
-            }
-            self.mode.send_replace(ExitMode::Pinned(key));
-            self.pinned.send_if_modified(|current| {
-                if *current != Some(key) {
-                    *current = Some(key);
-                    true
-                } else {
-                    false
-                }
-            });
-        }
-    }
-
     /// Resolves a startup `PinnedName(name)` against the exit network in `view`
     /// once its netmap arrives.
     pub fn resolve_pinned_name_in_view(&self, view: &View) {
@@ -4347,7 +4309,7 @@ mod tests {
             Some(UNRESOLVED_PINNED_SENTINEL)
         );
 
-        switch.resolve_pinned_name(&map);
+        switch.resolve_pinned_name_in_view(&View::of(&map));
         assert_eq!(switch.mode(), ExitMode::Pinned(key_b));
         assert_eq!(*switch.pinned_watch().borrow(), Some(key_b));
 
@@ -4358,6 +4320,47 @@ mod tests {
             saved.exit_node_preference(),
             ExitNodePreference::Pinned(key_b)
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn resolve_pinned_name_in_view_persists_joined_exit_peer_before_promoting() {
+        let dir = std::env::temp_dir().join(format!(
+            "latchet-exit-joined-persist-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .expect("time")
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        let (map, _routes, _key_a, key_b, _key_c) = two_router_exit_map(true, true, true);
+        let mut joined = latchet_tun::joined::Joined::default();
+        joined.exit = Some(map.network.id);
+        joined.networks.push(latchet_tun::joined::Further {
+            id: map.network.id,
+            dir: String::from("2"),
+        });
+        joined.save(&dir).expect("save joined");
+
+        let switch =
+            ExitSwitch::with_persist_dir(ExitMode::PinnedName(String::from("us-gw")), dir.clone());
+        assert_eq!(
+            *switch.pinned_watch().borrow(),
+            Some(UNRESOLVED_PINNED_SENTINEL)
+        );
+
+        switch.resolve_pinned_name_in_view(&View::of(&map));
+        assert_eq!(switch.mode(), ExitMode::Pinned(key_b));
+        assert_eq!(*switch.pinned_watch().borrow(), Some(key_b));
+
+        let reloaded = latchet_tun::joined::Joined::load(&dir).expect("load joined");
+        assert_eq!(reloaded.exit, Some(map.network.id));
+        assert_eq!(reloaded.exit_peer, Some(key_b));
+
+        let prefs = load_preferences(&StateLocation::directory(dir.clone())).expect("load prefs");
+        assert!(!prefs.exit_node);
+        assert_eq!(prefs.exit_node_peer, None);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
