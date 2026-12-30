@@ -32,6 +32,7 @@ Measured SDK footprint on `v0.2.0` (memory on `v0.2.7`; minimal host integration
 - [Recipe: call an OpenAI-compatible endpoint through the network](reference/recipe-openai-proxy.md): Call an OpenAI-compatible endpoint through the network.
 - [Recipe: agent frameworks behind the loopback proxy](reference/recipe-agent-framework.md): Agent frameworks behind the loopback proxy, including off-network targets.
 - [Recipe: reach a database through the network](reference/recipe-database.md): Reach a database through a forwarded local port.
+- [Recipe: use Pi Roam from another machine](reference/recipe-pi-roam.md): Use Pi Roam, the browser interface for the Pi agent, from another machine.
 - [Recipe: a service in Docker Compose](reference/recipe-docker-compose.md): A service in Docker Compose.
 - [Recipe: an ephemeral node in CI](reference/recipe-ci-ephemeral.md): Ephemeral nodes in CI.
 - [Recipe: deploy a router node](reference/recipe-router.md): Deploy a router node and use the routes a policy names.
