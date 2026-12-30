@@ -1198,6 +1198,17 @@ fn session_error(error: SessionError) -> ErrorObject {
     ErrorObject::new(error.code(), error.to_string())
 }
 
+/// An expired membership of one replica says nothing about the others, so it
+/// counts as a replica that cannot be reached and not as a policy refusal.
+fn replica_error(peer: NodeId, error: SessionError) -> ErrorObject {
+    match error {
+        SessionError::GrantExpired(expired) if expired == peer => {
+            ErrorObject::new(ErrorCode::PeerUnreachable, error.to_string())
+        }
+        error => session_error(error),
+    }
+}
+
 impl From<SessionError> for ErrorObject {
     fn from(error: SessionError) -> Self {
         session_error(error)
@@ -2450,7 +2461,7 @@ impl Node {
         self.session()?
             .dial_replica(peer, port)
             .await
-            .map_err(session_error)
+            .map_err(|error| replica_error(peer, error))
     }
 
     /// Opens a TCP connection to an external target through a router node.
@@ -4785,6 +4796,37 @@ mod tests {
         .await
         .unwrap_err();
         assert_eq!(denied.code, ErrorCode::PolicyDenied);
+    }
+
+    #[tokio::test]
+    async fn one_dial_passes_a_replica_whose_membership_expired() {
+        let expired = NodeId::from_bytes([1; 32]);
+        let healthy = NodeId::from_bytes([2; 32]);
+        let this = NodeId::from_bytes([3; 32]);
+        let dial = |own: bool| {
+            move |peer: NodeId| async move {
+                match (own, peer == expired) {
+                    (true, _) => Err(replica_error(peer, SessionError::GrantExpired(this))),
+                    (_, true) => Err(replica_error(peer, SessionError::GrantExpired(peer))),
+                    _ => Ok(()),
+                }
+            }
+        };
+        let replicas = Mutex::new(Replicas::default());
+        let keys = [expired, healthy];
+        let (selected, ()) = open_replica(&replicas, 80, keys.into_iter(), dial(false))
+            .await
+            .unwrap();
+        assert_eq!(selected, healthy);
+        let error = open_replica(&replicas, 80, [expired].into_iter(), dial(false))
+            .await
+            .unwrap_err();
+        assert_eq!(error.code, ErrorCode::PeerUnreachable);
+        assert!(error.message.contains("expired"), "{}", error.message);
+        let error = open_replica(&replicas, 80, keys.into_iter(), dial(true))
+            .await
+            .unwrap_err();
+        assert_eq!(error.code, ErrorCode::PolicyDenied);
     }
 
     #[test]

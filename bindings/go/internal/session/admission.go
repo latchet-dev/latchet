@@ -115,6 +115,17 @@ func (a *Admission) checkDeadlinesLocked(applied *wire.Netmap, peer wire.NodeID)
 	return nil
 }
 
+// PeerExpired reports whether the verified membership of a peer has expired.
+func (a *Admission) PeerExpired(peer wire.NodeID) bool {
+	if a == nil {
+		return false
+	}
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	until, ok := a.peerNotAfter[peer]
+	return ok && a.now() >= until
+}
+
 // SetClock overrides the clock used by Check (intended for tests).
 func (a *Admission) SetClock(fn func() uint64) {
 	a.mu.Lock()

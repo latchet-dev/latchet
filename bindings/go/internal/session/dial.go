@@ -420,7 +420,7 @@ func throughRouters[T any](ctx context.Context, s *Session, named wire.NodeID, t
 			s.routerAnswered(router)
 			return value, nil
 		}
-		if len(order) == 1 || ctx.Err() != nil || !routerFailed(err.Code) {
+		if len(order) == 1 || ctx.Err() != nil || !routerFailed(err.Code) && !s.admission.Load().PeerExpired(router) {
 			return none, err
 		}
 		s.routerSilent(router)
