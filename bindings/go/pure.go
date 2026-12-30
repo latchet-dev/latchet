@@ -521,12 +521,17 @@ func ffiWhois(id uint64, address string) (string, *Error) {
 	if failure != nil {
 		return "", failure
 	}
-	source, err := netip.ParseAddrPort(address)
+	first, second, both := strings.Cut(address, " ")
+	source, err := netip.ParseAddrPort(first)
+	var local netip.AddrPort
+	if err == nil && both {
+		local, err = netip.ParseAddrPort(second)
+	}
 	if err != nil {
 		return "", invalidArgument("The address is not an IP:PORT address.",
 			"Pass the source address the local service saw, for example 127.0.0.1:53122.")
 	}
-	peer, missing := node.Whois(source)
+	peer, missing := node.Whois(source, local)
 	if missing != nil {
 		return "", fromWire(missing)
 	}

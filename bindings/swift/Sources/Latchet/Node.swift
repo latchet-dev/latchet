@@ -440,13 +440,16 @@ public final class Node: @unchecked Sendable {
     // MARK: Information
 
     /// Finds the member behind a local address (`IP:PORT`) of an exposed connection.
-    public func whois(_ address: String) async throws -> Peer {
+    /// `local` is the address the service accepted the connection on; with both
+    /// addresses the answer is for exactly this connection.
+    public func whois(_ address: String, local: String? = nil) async throws -> Peer {
         try ensureOpen()
         let handle = self.handle
         let json: String? = try await blocking {
             var peer: UnsafeMutablePointer<CChar>?
             var error: UnsafeMutablePointer<CChar>?
-            let status = address.withCString { latchet_whois(handle, $0, &peer, &error) }
+            let ends = local.map { "\(address) \($0)" } ?? address
+            let status = ends.withCString { latchet_whois(handle, $0, &peer, &error) }
             let text = takeString(peer)
             try check(status, error)
             return text

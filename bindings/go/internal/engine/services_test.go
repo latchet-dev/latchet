@@ -4,8 +4,11 @@ import (
 	"context"
 	"io"
 	"net"
+	"net/netip"
 	"testing"
 	"time"
+
+	"latchet.dev/latchet/internal/wire"
 )
 
 // halfClosed is a peer that finished sending and then went away.
@@ -98,5 +101,60 @@ func TestSpliceLetsGoOfAStalledService(t *testing.T) {
 		case <-time.After(5 * time.Second):
 			t.Fatalf("%s: the connection to the stalled service stayed open", cause)
 		}
+	}
+}
+
+func TestALocalAddressInUseIsNotGivenToASecondConnection(t *testing.T) {
+	service, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer service.Close()
+	var other *backendConn
+	release := func() {}
+	conn, err := dialBackend(func() (*net.TCPConn, error) {
+		dialed, err := dialLocal(t.Context(), service.Addr().String())
+		if err == nil && other == nil {
+			// Another service got this address in the meantime.
+			other = &backendConn{dialed, release}
+			sources.claim(other)
+		}
+		return dialed, err
+	}, release)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if addressKey(conn.LocalAddr()) == addressKey(other.LocalAddr()) {
+		t.Fatal("two connections share a local address")
+	}
+	if sources.claim(&backendConn{conn.TCPConn, release}) {
+		t.Fatal("the address of an open connection was given away")
+	}
+
+	// It is free again once its connection is gone.
+	conn.Close()
+	if !sources.claim(conn) {
+		t.Fatal("the address of a closed connection is still in use")
+	}
+	sources.release(conn)
+	other.Close()
+}
+
+func TestWhoisMatchesBothEndsWhenBothAreGiven(t *testing.T) {
+	n := &Node{whois: map[string]forwarded{}}
+	n.remember("127.0.0.1:50000", "127.0.0.1:8000", &wire.Peer{})
+	source := netip.MustParseAddrPort("127.0.0.1:50000")
+	for _, local := range []netip.AddrPort{
+		{},
+		netip.MustParseAddrPort("127.0.0.1:8000"),
+		netip.MustParseAddrPort("[::ffff:127.0.0.1]:8000"),
+	} {
+		if _, err := n.Whois(source, local); err != nil {
+			t.Fatalf("local %v: %v", local, err)
+		}
+	}
+	_, err := n.Whois(source, netip.MustParseAddrPort("127.0.0.1:8001"))
+	if err == nil || err.Code != wire.CodeNotFound {
+		t.Fatalf("another local address: %v", err)
 	}
 }

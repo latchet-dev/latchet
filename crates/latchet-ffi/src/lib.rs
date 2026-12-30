@@ -1753,9 +1753,11 @@ pub unsafe extern "C" fn latchet_udp_recv(
 
 /// Finds out which member is behind a local address of an exposed connection.
 ///
-/// `addr` is the peer address the local service saw, written as `IP:PORT`. The
-/// answer is only available while the connection is open. Returns the same peer
-/// object as `latchet_accept`.
+/// `addr` is the peer address the local service saw, written as `IP:PORT`. It
+/// may be followed by one space and the local address the service accepted the
+/// connection on; with both addresses the answer is for exactly this
+/// connection. The answer is only available while the connection is open.
+/// Returns the same peer object as `latchet_accept`.
 ///
 /// # Safety
 ///
@@ -1773,13 +1775,19 @@ pub unsafe extern "C" fn latchet_whois(
         let node = node_of(node)?;
         // SAFETY: the pointer contract is documented above.
         let text = unsafe { string_in(addr, "addr")? };
-        let address: SocketAddr = text.parse().map_err(|_| {
-            FfiError::argument(
-                "addr is not an IP:PORT address.",
-                "Pass the source address the local service saw, for example 127.0.0.1:53122.",
-            )
-        })?;
-        let peer = node.whois(address).map_err(FfiError::protocol)?;
+        let parse = |text: &str| {
+            text.parse::<SocketAddr>().map_err(|_| {
+                FfiError::argument(
+                    "addr is not an IP:PORT address.",
+                    "Pass the source address the local service saw, for example 127.0.0.1:53122.",
+                )
+            })
+        };
+        let peer = match text.split_once(' ') {
+            Some((source, local)) => node.whois_on(parse(source)?, parse(local)?),
+            None => node.whois(parse(&text)?),
+        }
+        .map_err(FfiError::protocol)?;
         let text = json::peer_text(&peer);
         // SAFETY: the out parameter is checked against null by the helper.
         unsafe { write_string_out(out_peer_json, &text, "out_peer_json")? };

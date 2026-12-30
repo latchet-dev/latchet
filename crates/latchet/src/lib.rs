@@ -367,6 +367,27 @@ impl Node {
             .map_err(Error::from_core)
     }
 
+    /// Like [`Node::whois`], with the local address the service accepted the
+    /// connection on as well. With both addresses the answer is for exactly
+    /// this connection.
+    ///
+    /// # Examples
+    ///
+    /// ```no_run
+    /// # use latchet::Node;
+    /// # async fn handle(node: &Node, stream: &tokio::net::TcpStream) -> Result<(), Box<dyn std::error::Error>> {
+    /// let peer = node.whois_on(stream.peer_addr()?, stream.local_addr()?)?;
+    /// println!("{} ({})", peer.name, peer.key.short());
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub fn whois_on(&self, peer_addr: SocketAddr, local: SocketAddr) -> Result<PeerInfo, Error> {
+        self.inner
+            .whois_on(peer_addr, local)
+            .map(PeerInfo::from_core)
+            .map_err(Error::from_core)
+    }
+
     /// Publish a UDP port and accept datagrams on it.
     ///
     /// Like a TCP port, a UDP port that is not published cannot be reached, and

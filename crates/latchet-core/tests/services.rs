@@ -410,7 +410,7 @@ async fn local_echo() -> (SocketAddr, oneshot::Receiver<SocketAddr>) {
 async fn wait_for_whois(services: &Services, addr: SocketAddr) -> PeerInfo {
     let deadline = tokio::time::Instant::now() + STEP;
     loop {
-        if let Ok(peer) = services.whois(addr) {
+        if let Ok(peer) = services.whois(addr, None) {
             return peer;
         }
         if tokio::time::Instant::now() >= deadline {
@@ -547,6 +547,14 @@ async fn expose_forwards_to_a_local_service_and_whois_names_the_peer() {
     );
     assert_eq!(handle.port(), 80);
     assert_eq!(handle.local(), LocalTarget::Addr(local));
+
+    let both = services.whois(source, Some(local)).expect("both ends");
+    assert_eq!(both.key, pair.b.id());
+    let other = SocketAddr::new(local.ip(), local.port() ^ 1);
+    let error = services
+        .whois(source, Some(other))
+        .expect_err("another local address");
+    assert_eq!(error.code, ErrorCode::NotFound);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -555,7 +563,7 @@ async fn an_unknown_local_address_is_reported_as_not_found() {
     let host = FakeHost::new(&pair.a);
     let services = host.services();
     let unknown: SocketAddr = "127.0.0.1:9".parse().expect("address");
-    let error = services.whois(unknown).expect_err("unknown address");
+    let error = services.whois(unknown, None).expect_err("unknown address");
     assert_eq!(error.code, ErrorCode::NotFound);
     assert!(!error.hint.is_empty());
 }

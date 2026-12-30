@@ -618,24 +618,33 @@ impl NativeNode {
 
     /// Maps a local source address of an exposed connection back to the peer.
     #[napi]
-    pub fn whois(&self, host: String, port: u16) -> napi::Result<PeerObject> {
-        if port == 0 {
-            return Err(port_error(port));
+    pub fn whois(
+        &self,
+        host: String,
+        port: u16,
+        local_host: Option<String>,
+        local_port: Option<u16>,
+    ) -> napi::Result<PeerObject> {
+        let parse = |host: String, port: u16| -> napi::Result<SocketAddr> {
+            if port == 0 {
+                return Err(port_error(port));
+            }
+            host.parse::<std::net::IpAddr>()
+                .map(|ip| SocketAddr::new(ip, port))
+                .or_else(|_| format!("{host}:{port}").parse())
+                .map_err(|_| {
+                    argument_error(
+                        &format!("{host}:{port} is not a usable address."),
+                        "Pass the source address the local service saw, for example 127.0.0.1 and 53122.",
+                    )
+                })
+        };
+        let address = parse(host, port)?;
+        let peer = match local_host.zip(local_port) {
+            Some((host, port)) => self.node.whois_on(address, parse(host, port)?),
+            None => self.node.whois(address),
         }
-        let address: SocketAddr = host
-            .parse::<std::net::IpAddr>()
-            .map(|ip| SocketAddr::new(ip, port))
-            .or_else(|_| format!("{host}:{port}").parse())
-            .map_err(|_| {
-                argument_error(
-                    &format!("{host}:{port} is not a usable address."),
-                    "Pass the source address the local service saw, for example 127.0.0.1 and 53122.",
-                )
-            })?;
-        let peer = self
-            .node
-            .whois(address)
-            .map_err(|error| protocol_error(&error))?;
+        .map_err(|error| protocol_error(&error))?;
         Ok(peer_object(&peer))
     }
 
