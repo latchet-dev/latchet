@@ -57,6 +57,8 @@ Foreground login takes the options of `latchet up`. Both modes accept
 
 * `--server <url>` (`LATCHET_LOGIN_SERVER`, default `https://app.latchet.dev`).
 * `--no-browser`: print the link and code instead of opening the browser.
+* `--qr`: print a terminal QR code for the sign-in link on stderr (ignored with `--json`).
+* `--qr-format <auto|ascii|small|large>`: format for `--qr` (default `auto`, which uses compact UTF-8 half-blocks and falls back to ASCII).
 * `--network <network-id>`: the network the person copied the command from. The
   confirmation page selects it and the person still confirms. A network the
   person cannot use is ignored and the page lets them choose.

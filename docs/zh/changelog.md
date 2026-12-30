@@ -1,4 +1,4 @@
-<!-- source-sha256: 22d1ae7d43d093231efc832f46dea3e5d6bc39aaef0504850694da97cdd11924 -->
+<!-- source-sha256: f2a3c3ab71489b8f5d279d1a16a65a04cf85493c4a19a1abf92df06524c115a6 -->
 # 更新记录
 
 每个版本对使用者有什么变化，新版本在前。升级可能改变哪些接口，见[哪些接口是稳定的](stability.md)。
@@ -7,6 +7,7 @@
 
 ### 新增
 
+- `latchet login --qr` 可以在标准错误输出上打印登录链接的终端二维码，支持 `--qr-format auto|ascii|small|large`。
 - 装不了 Latchet 的机器（比如打印机）可以通过同一局域网里的节点使用网络里的某一个服务：`latchet forward add 10.0.1.10:5432 db:5432`。见 [Forwards for other machines](reference/cli.md#forwards-for-other-machines-on-the-local-network)。
 - `latchet-mcu-gateway`（需从源码构建）让局域网里的单片机各自成为一个节点，有自己的名字和访问规则。见 [MCU gateway](operator/mcu-gateway.md)。创建第一个带 `--delegable-persistent` 的密钥之后，服务端不能再退回 0.2.7，除非用在那之前做的备份恢复。核对记录了这类节点的审批日志导出，要用这个版本的 `latchet audit verify`。
 - `latchet status`、`peers`、`doctor` 等命令在终端里用颜色区分内容。设置 `NO_COLOR=1` 可以关掉。

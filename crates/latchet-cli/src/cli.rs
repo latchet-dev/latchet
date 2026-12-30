@@ -28,6 +28,7 @@ use crate::daemon::view::{
     ServicesView, StatusView,
 };
 use crate::doctor::{self, DiagnosticReport, Inputs, TokenState, Verdict};
+use crate::login::qr::QrFormat;
 use crate::login::{login_command, LoginOptions};
 use crate::network_report::{self, for_network, Asked};
 use crate::style::Style;
@@ -432,6 +433,18 @@ pub enum Command {
         /// Print the link and code without opening a browser.
         #[arg(long, help_heading = "Sign-in options")]
         no_browser: bool,
+        /// Show a QR code for the sign-in link on stderr.
+        #[arg(long, help_heading = "Sign-in options")]
+        qr: bool,
+        /// Format for the terminal QR code.
+        #[arg(
+            long,
+            value_enum,
+            default_value_t = QrFormat::Auto,
+            value_name = "FORMAT",
+            help_heading = "Sign-in options"
+        )]
+        qr_format: QrFormat,
         /// Save the join key to FILE as environment lines and exit, for installers.
         #[arg(long, hide = true, value_name = "FILE")]
         env_file: Option<PathBuf>,
@@ -2067,6 +2080,8 @@ async fn run(cli: Cli) -> Result<ExitCode, ErrorObject> {
         Command::Login {
             server,
             no_browser,
+            qr,
+            qr_format,
             env_file,
             kind,
             network,
@@ -2077,6 +2092,8 @@ async fn run(cli: Cli) -> Result<ExitCode, ErrorObject> {
             }
             let options = LoginOptions {
                 no_browser,
+                qr,
+                qr_format,
                 env_file,
                 kind: kind.as_deref(),
                 network: network.as_deref(),
@@ -9873,6 +9890,37 @@ mod tests {
             }
             other => panic!("unexpected command: {other:?}"),
         }
+    }
+
+    #[test]
+    fn login_parses_qr_and_qr_format_flags() {
+        let default_cli = Cli::try_parse_from(["latchet", "login"]).expect("default login");
+        match default_cli.command {
+            Command::Login { qr, qr_format, .. } => {
+                assert!(!qr);
+                assert_eq!(qr_format, QrFormat::Auto);
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+
+        for (raw, expected) in [
+            ("auto", QrFormat::Auto),
+            ("ascii", QrFormat::Ascii),
+            ("small", QrFormat::Small),
+            ("large", QrFormat::Large),
+        ] {
+            let parsed =
+                Cli::try_parse_from(["latchet", "login", "--qr", "--qr-format", raw]).expect(raw);
+            match parsed.command {
+                Command::Login { qr, qr_format, .. } => {
+                    assert!(qr);
+                    assert_eq!(qr_format, expected);
+                }
+                other => panic!("unexpected command: {other:?}"),
+            }
+        }
+
+        assert!(Cli::try_parse_from(["latchet", "login", "--qr-format", "unknown"]).is_err());
     }
 
     #[tokio::test]

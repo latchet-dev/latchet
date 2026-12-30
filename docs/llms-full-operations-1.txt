@@ -1566,6 +1566,8 @@ What changed for users, newest release first. [What is stable](stability.md) say
 
 ### New
 
+- `latchet login --qr` prints a terminal QR code for the sign-in link on stderr,
+  with `--qr-format auto|ascii|small|large`.
 - Machines that cannot run Latchet, such as printers, can use one service of the
   network through a node on their local network:
   `latchet forward add 10.0.1.10:5432 db:5432`. See

@@ -46,6 +46,8 @@ tracing-subscriber = { workspace = true }
 ring = { workspace = true }
 # The Kubernetes secret output encodes its values with the standard alphabet.
 base64 = { workspace = true }
+# Pure-Rust QR code encoder for `latchet login --qr`.
+qrcodegen = { version = "1.8", default-features = false }
 webpki-roots = { workspace = true }
 zeroize = { workspace = true }
 

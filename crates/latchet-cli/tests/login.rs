@@ -447,3 +447,80 @@ fn expose_flag_and_env_reach_the_daemon_started_by_login() {
         );
     }
 }
+
+#[test]
+fn qr_flag_prints_terminal_qr_code_to_stderr() {
+    let tokens: &'static [&'static str] = Box::leak(vec![granted()].into_boxed_slice());
+    let mock = start(authorize_ok(), tokens);
+    let dir = support::TempDir::new("login-qr");
+    let env_file = dir.path().join("login.env");
+    let output = Command::new(env!("CARGO_BIN_EXE_latchet"))
+        .args([
+            "login",
+            "--no-browser",
+            "--qr",
+            "--qr-format",
+            "ascii",
+            "--server",
+        ])
+        .arg(format!("http://127.0.0.1:{}", mock.port))
+        .arg("--state-dir")
+        .arg(dir.path().join("state"))
+        .args(["--env-file", env_file.to_str().expect("path")])
+        .env_remove("LATCHET_JOIN")
+        .env_remove("LATCHET_LOGIN_SERVER")
+        .output()
+        .expect("run latchet login --qr");
+    let (stdout, stderr) = (text(&output.stdout), text(&output.stderr));
+    assert!(
+        output.status.success(),
+        "stdout: {stdout}\nstderr: {stderr}"
+    );
+    assert!(stdout.is_empty(), "expected empty stdout, got: {stdout}");
+    assert!(
+        stderr.contains(&format!(
+            "http://127.0.0.1:{}/device?code=BCDF-GHJK",
+            mock.port
+        )),
+        "{stderr}"
+    );
+    assert!(stderr.contains("Your code: BCDF-GHJK"), "{stderr}");
+    assert!(stderr.contains("##############"), "{stderr}");
+    assert!(
+        stderr.contains("Waiting for you to confirm in the browser..."),
+        "{stderr}"
+    );
+    assert!(!stderr.contains(KEY), "{stderr}");
+}
+
+#[test]
+fn qr_flag_is_suppressed_when_json_is_set() {
+    let tokens: &'static [&'static str] = Box::leak(vec![granted()].into_boxed_slice());
+    let mock = start(authorize_ok(), tokens);
+    let dir = support::TempDir::new("login-qr-json");
+    let env_file = dir.path().join("login.env");
+    let output = login(
+        &mock,
+        &dir.path().join("state"),
+        &[
+            "--qr",
+            "--qr-format",
+            "ascii",
+            "--env-file",
+            env_file.to_str().expect("path"),
+        ],
+    );
+    let (stdout, stderr) = (text(&output.stdout), text(&output.stderr));
+    assert!(
+        output.status.success(),
+        "stdout: {stdout}\nstderr: {stderr}"
+    );
+    let lines: Vec<Value> = stdout
+        .lines()
+        .map(|line| serde_json::from_str(line).expect("one JSON object per line"))
+        .collect();
+    assert_eq!(lines.len(), 2, "{stdout}");
+    assert_eq!(lines[0]["login"], "pending", "{stdout}");
+    assert_eq!(lines[1]["login"], "approved", "{stdout}");
+    assert!(!stderr.contains("##############"), "{stderr}");
+}

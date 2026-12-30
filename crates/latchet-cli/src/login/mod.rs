@@ -9,6 +9,7 @@
 //! the command says to use a join key.
 
 pub mod http;
+pub mod qr;
 
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -492,6 +493,25 @@ pub fn human_lines(authorization: &Authorization) -> [String; 5] {
     ]
 }
 
+/// Optional terminal QR code (or warning on encoding failure) printed to stderr
+/// after `human_lines` when `--qr` is set and `--json` is false.
+fn qr_stderr_block(
+    link: &str,
+    qr: bool,
+    qr_format: qr::QrFormat,
+    json_output: bool,
+) -> Option<String> {
+    if !qr || json_output {
+        return None;
+    }
+    Some(match qr::render(link, qr_format) {
+        Ok(rendered) => rendered,
+        Err(_) => {
+            "Could not render QR code for the sign-in link. Open the link above instead.".to_owned()
+        }
+    })
+}
+
 /// The first JSON line: where to go and which code to expect.
 pub fn pending_json(authorization: &Authorization) -> Value {
     json!({
@@ -516,6 +536,10 @@ pub fn approved_json(grant: &Grant) -> Value {
 pub struct LoginOptions<'a> {
     /// Print the link and code without opening a browser.
     pub no_browser: bool,
+    /// Print a terminal QR code for the sign-in link on stderr.
+    pub qr: bool,
+    /// Terminal format for the QR code when `qr` is set.
+    pub qr_format: qr::QrFormat,
     /// Where an installer wants the join key saved.
     pub env_file: Option<PathBuf>,
     /// The kind of node the installer says this is.
@@ -535,6 +559,8 @@ pub async fn login_command(
 ) -> Result<ExitCode, ErrorObject> {
     let LoginOptions {
         no_browser,
+        qr,
+        qr_format,
         env_file,
         kind,
         network,
@@ -680,6 +706,10 @@ pub async fn login_command(
     } else {
         for line in human_lines(&authorization) {
             eprintln!("{line}");
+        }
+        if let Some(block) = qr_stderr_block(authorization.link(), qr, qr_format, json_output) {
+            eprintln!();
+            eprintln!("{block}");
         }
     }
     if !no_browser
@@ -1550,6 +1580,31 @@ mod tests {
     }
 
     #[test]
+    fn qr_block_is_opt_in_and_suppressed_with_json() {
+        let authorization = authorization();
+        assert_eq!(
+            qr_stderr_block(authorization.link(), false, qr::QrFormat::Auto, false),
+            None
+        );
+        assert_eq!(
+            qr_stderr_block(authorization.link(), true, qr::QrFormat::Small, true),
+            None
+        );
+        let rendered = qr_stderr_block(authorization.link(), true, qr::QrFormat::Ascii, false)
+            .expect("qr block");
+        assert!(rendered.contains("##############"));
+        assert!(!rendered.contains("device-code-value"));
+    }
+
+    #[test]
+    fn qr_block_warns_instead_of_failing_on_oversized_link() {
+        let huge = format!("https://app.latchet.dev/device?code={}", "a".repeat(3000));
+        let warning = qr_stderr_block(&huge, true, qr::QrFormat::Small, false)
+            .expect("oversized link should emit a warning");
+        assert!(warning.contains("Could not render QR code"));
+    }
+
+    #[test]
     fn authorization_answers_are_checked() {
         let good = r#"{"device_code":"abc","user_code":"BCDF-GHJK","verification_uri":"https://app.latchet.dev/device","verification_uri_complete":"https://app.latchet.dev/device?code=BCDF-GHJK","interval":5,"expires_in":600}"#;
         let parsed = parse_authorization(good.as_bytes()).expect("parse");
@@ -1635,6 +1690,8 @@ mod tests {
         };
         let options = LoginOptions {
             no_browser: true,
+            qr: false,
+            qr_format: qr::QrFormat::Auto,
             env_file: None,
             kind: Some("tablet"),
             network: None,
