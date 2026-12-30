@@ -488,7 +488,7 @@ jobs:
           python-version: "3.12"
       - run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends binutils patchelf
+          sudo apt-get install -y --no-install-recommends binutils patchelf zopfli
           python3 -m venv "$RUNNER_TEMP/py"
           "$RUNNER_TEMP/py/bin/pip" install --no-cache-dir "maturin>=1.8,<2"
           echo "$RUNNER_TEMP/py/bin" >> "$GITHUB_PATH"
