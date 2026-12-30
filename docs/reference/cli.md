@@ -125,6 +125,7 @@ latchet services --json --state-dir /tmp/state-api
 latchet down --state-dir /tmp/state-api
 latchet logout --state-dir /tmp/state-api           # leave the network, then stop
 latchet update                                      # move this machine to the latest release
+latchet update --dry-run                            # preview the target release without updating
 latchet uninstall                                   # remove service and binary, keep state
 latchet uninstall --purge --yes --json              # also log out and delete state/config
 ```
@@ -982,6 +983,8 @@ Both commands are strictly read-only and advisory: they evaluate only what this 
 ```sh
 latchet update                                      # to the latest release
 latchet update --version 0.2.7                      # to a given release
+latchet update --dry-run                            # preview without updating or restarting
+latchet update --dry-run --json                     # structured preview for scripts
 ```
 
 It checks the signature of the release against the release keys in the program,
@@ -990,6 +993,10 @@ signature does not verify, nothing changes. The node keeps its identity, setting
 release is already installed, nothing changes and the node keeps running. A
 system install needs root, so `sudo` may ask for your password; in a script, run
 the command as root.
+
+Pass `--dry-run` to preview the current version, target version, install scope,
+and whether an update would run. `--dry-run` skips root elevation, installer
+downloads, and node restarts, and exits 0.
 
 Connections through the node end when it restarts. On Linux and macOS the update
 goes on even if your SSH session is one of them; connect again after a few
@@ -1012,6 +1019,15 @@ Output of `latchet update --json`:
 `updated` is `false` when the latest release already runs, or when the installer
 failed; the command then exits with a non-zero status. What the installer prints
 goes to standard error.
+
+Output of `latchet update --dry-run --json`:
+
+```json
+{"from": "0.2.7", "to": "0.2.8", "updated": false, "dry_run": true, "would_update": true, "scope": "system"}
+```
+
+`scope` is `"system"` or `"user"`, `would_update` is `false` when the target
+version already runs, and `updated` is always `false`.
 
 ## Uninstall
 

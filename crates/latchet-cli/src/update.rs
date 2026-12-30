@@ -139,7 +139,7 @@ pub fn installed_scope() -> Option<InstallScope> {
 }
 
 /// Runs `latchet update`.
-pub fn run(version: Option<String>, json: bool) -> Result<ExitCode, ErrorObject> {
+pub fn run(version: Option<String>, dry_run: bool, json: bool) -> Result<ExitCode, ErrorObject> {
     let given_base = std::env::var("LATCHET_DOWNLOAD_BASE")
         .ok()
         .filter(|base| !base.is_empty());
@@ -167,29 +167,25 @@ pub fn run(version: Option<String>, json: bool) -> Result<ExitCode, ErrorObject>
             naming::docs_base()
         ))
     })?;
-    let target = match version {
-        Some(version) => {
-            let version = version.trim_start_matches('v').to_owned();
-            if !is_release_version(&version) {
-                return Err(ErrorObject::new(
-                    ErrorCode::InvalidArgument,
-                    "The version is not a release number.",
-                )
-                .with_hint("Pass one such as 0.2.7, or leave --version out for the latest."));
-            }
-            (version != CURRENT).then_some(version)
+    let target = resolve_target(CURRENT, version, || {
+        if !json && io::stderr().is_terminal() {
+            eprintln!("Checking for the latest release.");
         }
-        None => {
-            if !json && io::stderr().is_terminal() {
-                eprintln!("Checking for the latest release.");
-            }
-            let text = sys_update::fetch(&format!("{base}/VERSION"))
-                .map_err(|reason| download_error(base, &reason))?;
-            let latest = published_version(&text)
-                .ok_or_else(|| download_error(base, "the download site did not name a release"))?;
-            is_newer_release(&latest, CURRENT).then_some(latest)
+        let text = sys_update::fetch(&format!("{base}/VERSION"))
+            .map_err(|reason| download_error(base, &reason))?;
+        published_version(&text)
+            .ok_or_else(|| download_error(base, "the download site did not name a release"))
+    })?;
+    if dry_run {
+        let to = target.as_deref().unwrap_or(CURRENT);
+        let would_update = target.is_some();
+        if json {
+            println!("{}", dry_run_json(CURRENT, to, would_update, scope));
+        } else {
+            print!("{}", dry_run_text(CURRENT, to, would_update, scope));
         }
-    };
+        return Ok(ExitCode::SUCCESS);
+    }
     let Some(target) = target else {
         if json {
             println!(
@@ -247,6 +243,63 @@ pub fn run(version: Option<String>, json: bool) -> Result<ExitCode, ErrorObject>
         );
     }
     Ok(ExitCode::SUCCESS)
+}
+
+/// Resolves the target release version from an explicit `--version` argument
+/// or by fetching the latest published release. Returns `None` when no update
+/// is needed.
+fn resolve_target(
+    current: &str,
+    version: Option<String>,
+    fetch_latest: impl FnOnce() -> Result<String, ErrorObject>,
+) -> Result<Option<String>, ErrorObject> {
+    match version {
+        Some(version) => {
+            let version = version.trim_start_matches('v').to_owned();
+            if !is_release_version(&version) {
+                return Err(ErrorObject::new(
+                    ErrorCode::InvalidArgument,
+                    "The version is not a release number.",
+                )
+                .with_hint("Pass one such as 0.2.7, or leave --version out for the latest."));
+            }
+            Ok((version != current).then_some(version))
+        }
+        None => {
+            let latest = fetch_latest()?;
+            Ok(is_newer_release(&latest, current).then_some(latest))
+        }
+    }
+}
+
+fn dry_run_text(from: &str, to: &str, would_update: bool, scope: InstallScope) -> String {
+    let scope_label = scope.label();
+    let status = if would_update {
+        format!(
+            "Would update Latchet {from} to {to} ({scope_label} installation). No changes were made."
+        )
+    } else {
+        format!("Latchet {from} is up to date ({scope_label} installation). No changes were made.")
+    };
+    format!(
+        "Current version: {from}\nTarget version: {to}\nInstall scope: {scope_label}\n{status}\n"
+    )
+}
+
+fn dry_run_json(
+    from: &str,
+    to: &str,
+    would_update: bool,
+    scope: InstallScope,
+) -> serde_json::Value {
+    json!({
+        "from": from,
+        "to": to,
+        "updated": false,
+        "dry_run": true,
+        "would_update": would_update,
+        "scope": scope,
+    })
 }
 
 /// Starts the installer of release `version` after checking it against the list
@@ -570,5 +623,117 @@ mod tests {
         assert_eq!(upgrade_command_for(&custom_bin, layout), None);
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn resolve_target_handles_latest_explicit_version_and_downgrade() {
+        // Latest newer than current -> Some(latest)
+        assert_eq!(
+            resolve_target("0.2.7", None, || Ok("0.2.8".to_owned())).unwrap(),
+            Some("0.2.8".to_owned())
+        );
+        // Latest equal to current -> None
+        assert_eq!(
+            resolve_target("0.2.7", None, || Ok("0.2.7".to_owned())).unwrap(),
+            None
+        );
+        // Latest older than current -> None
+        assert_eq!(
+            resolve_target("0.2.8", None, || Ok("0.2.7".to_owned())).unwrap(),
+            None
+        );
+        // Explicit --version upgrade with v prefix -> Some(version)
+        assert_eq!(
+            resolve_target("0.2.7", Some("v0.2.8".to_owned()), || unreachable!()).unwrap(),
+            Some("0.2.8".to_owned())
+        );
+        // Explicit --version downgrade -> Some(version)
+        assert_eq!(
+            resolve_target("0.2.8", Some("0.2.7".to_owned()), || unreachable!()).unwrap(),
+            Some("0.2.7".to_owned())
+        );
+        // Explicit --version equal to current -> None
+        assert_eq!(
+            resolve_target("0.2.7", Some("0.2.7".to_owned()), || unreachable!()).unwrap(),
+            None
+        );
+        // Invalid --version -> InvalidArgument
+        let err = resolve_target("0.2.7", Some("not-a-version".to_owned()), || unreachable!())
+            .unwrap_err();
+        assert_eq!(err.code, ErrorCode::InvalidArgument);
+    }
+
+    #[test]
+    fn dry_run_text_and_json_cover_upgrade_downgrade_and_up_to_date_for_both_scopes() {
+        for (scope, scope_label, scope_json) in [
+            (InstallScope::System, "system-wide", "system"),
+            (InstallScope::User, "per-user", "user"),
+        ] {
+            // Newer release available
+            let text = dry_run_text("0.2.7", "0.2.8", true, scope);
+            assert!(text.contains("Current version: 0.2.7\n"));
+            assert!(text.contains("Target version: 0.2.8\n"));
+            assert!(text.contains(&format!("Install scope: {scope_label}\n")));
+            assert!(text.contains(&format!(
+                "Would update Latchet 0.2.7 to 0.2.8 ({scope_label} installation). No changes were made."
+            )));
+
+            let value = dry_run_json("0.2.7", "0.2.8", true, scope);
+            assert_eq!(
+                value,
+                json!({
+                    "from": "0.2.7",
+                    "to": "0.2.8",
+                    "updated": false,
+                    "dry_run": true,
+                    "would_update": true,
+                    "scope": scope_json,
+                })
+            );
+
+            // Explicit --version downgrade
+            let downgrade_text = dry_run_text("0.2.8", "0.2.7", true, scope);
+            assert!(downgrade_text.contains("Current version: 0.2.8\n"));
+            assert!(downgrade_text.contains("Target version: 0.2.7\n"));
+            assert!(downgrade_text.contains(&format!("Install scope: {scope_label}\n")));
+            assert!(downgrade_text.contains(&format!(
+                "Would update Latchet 0.2.8 to 0.2.7 ({scope_label} installation). No changes were made."
+            )));
+
+            let downgrade_json = dry_run_json("0.2.8", "0.2.7", true, scope);
+            assert_eq!(
+                downgrade_json,
+                json!({
+                    "from": "0.2.8",
+                    "to": "0.2.7",
+                    "updated": false,
+                    "dry_run": true,
+                    "would_update": true,
+                    "scope": scope_json,
+                })
+            );
+
+            // Up to date
+            let current_text = dry_run_text("0.2.7", "0.2.7", false, scope);
+            assert!(current_text.contains("Current version: 0.2.7\n"));
+            assert!(current_text.contains("Target version: 0.2.7\n"));
+            assert!(current_text.contains(&format!("Install scope: {scope_label}\n")));
+            assert!(current_text.contains(&format!(
+                "Latchet 0.2.7 is up to date ({scope_label} installation). No changes were made."
+            )));
+
+            let current_json = dry_run_json("0.2.7", "0.2.7", false, scope);
+            assert_eq!(
+                current_json,
+                json!({
+                    "from": "0.2.7",
+                    "to": "0.2.7",
+                    "updated": false,
+                    "dry_run": true,
+                    "would_update": false,
+                    "scope": scope_json,
+                })
+            );
+        }
     }
 }

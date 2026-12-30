@@ -1,4 +1,4 @@
-<!-- source-sha256: 22d1ae7d43d093231efc832f46dea3e5d6bc39aaef0504850694da97cdd11924 -->
+<!-- source-sha256: 1125439e53f9bd885002fd3fe598fbf026ecfe85ffd39f4a3db5066326804ef1 -->
 # 更新记录
 
 每个版本对使用者有什么变化，新版本在前。升级可能改变哪些接口，见[哪些接口是稳定的](stability.md)。
@@ -30,6 +30,7 @@
 - `latchet nc <节点> <端口>` 把标准输入输出接到某个节点的端口，例如用作 SSH 的 `ProxyCommand`。
 - 运行 `latchet down` 之后，`latchet up` 会重新启动已安装的服务。
 - 用 Homebrew 或 WinGet 安装的，运行 `latchet update` 会给出对应包管理器的命令。
+- `latchet update --dry-run` 预览当前版本、目标版本和安装范围，不会提权、下载安装脚本或重启节点。
 
 ### 变化
 

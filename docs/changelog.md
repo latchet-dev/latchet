@@ -57,6 +57,9 @@ What changed for users, newest release first. [What is stable](stability.md) say
 - `latchet up` starts the installed service again after `latchet down`.
 - `latchet update` on an installation made by Homebrew or WinGet shows the command
   of that package manager.
+- `latchet update --dry-run` previews the current version, target version, and
+  install scope without asking for root, downloading the installer, or
+  restarting the node.
 
 ### Changed
 
