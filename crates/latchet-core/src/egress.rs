@@ -8,7 +8,7 @@
 //! socket the node opens for the outside world is marked here, in one place.
 //! macOS and Windows have no marks: there the sockets of the control connection,
 //! the paths and the relays are bound to the interface of the default route
-//! instead, see [set_transport_interface].
+//! instead, see [set_transport_interfaces].
 //! Even without a mark, TCP connections use Happy Eyeballs v2 so a blackholed
 //! address family does not starve the other.
 
@@ -106,13 +106,17 @@ pub fn mark_socket<S: Markable>(_socket: &S) -> io::Result<()> {
     Ok(())
 }
 
-/// The interface the sockets of the transport are bound to, zero for
+/// The interface the IPv4 sockets of the transport are bound to, zero for
 /// none. Process wide for the same reason as [MARK].
 #[cfg(feature = "daemon")]
 static INTERFACE: AtomicU32 = AtomicU32::new(0);
 
-/// The path sockets open now. The lock is held while [INTERFACE] changes, so a
-/// socket opened meanwhile is bound by one of the two.
+/// [INTERFACE] for IPv6.
+#[cfg(feature = "daemon")]
+static INTERFACE6: AtomicU32 = AtomicU32::new(0);
+
+/// The path sockets open now. The lock is held while [INTERFACE] and
+/// [INTERFACE6] change, so a socket opened meanwhile is bound by one of the two.
 #[cfg(feature = "daemon")]
 static PATH_SOCKETS: Mutex<Vec<Weak<UdpSocket>>> = Mutex::new(Vec::new());
 
@@ -126,45 +130,76 @@ static PATH_SOCKETS: Mutex<Vec<Weak<UdpSocket>>> = Mutex::new(Vec::new());
 /// (published services, routes, the proxy) are not bound.
 #[cfg(feature = "daemon")]
 pub fn set_transport_interface(name: Option<&str>) -> io::Result<()> {
-    let index = match name {
-        None => 0,
-        Some(name) => {
-            let all = if_addrs::get_if_addrs()?;
-            all.iter()
-                .find(|interface| interface.name == name)
-                .and_then(|interface| interface.index)
-                .or_else(|| {
-                    let parsed: u32 = name.parse().ok()?;
-                    (parsed != 0 && all.iter().any(|interface| interface.index == Some(parsed)))
-                        .then_some(parsed)
-                })
-                .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "no such interface"))?
-        }
+    set_transport_interfaces(name, name)
+}
+
+/// [set_transport_interface] with an interface for each address family.
+///
+/// Either family is bound even when the other cannot be: the interface of one
+/// may be gone while the other still has a way out. An error can therefore
+/// leave one of them bound.
+#[cfg(feature = "daemon")]
+pub fn set_transport_interfaces(v4: Option<&str>, v6: Option<&str>) -> io::Result<()> {
+    let all = match v4.or(v6) {
+        Some(_) => if_addrs::get_if_addrs()?,
+        None => Vec::new(),
     };
     let mut sockets = PATH_SOCKETS
         .lock()
         .unwrap_or_else(|error| error.into_inner());
-    let before = INTERFACE.load(Ordering::SeqCst);
+    sockets.retain(|socket| socket.strong_count() > 0);
+    let open: Vec<Arc<UdpSocket>> = sockets.iter().filter_map(Weak::upgrade).collect();
+    let v4 = interface_index(v4, &all).and_then(|index| rebind(false, index, &open));
+    let v6 = interface_index(v6, &all).and_then(|index| rebind(true, index, &open));
+    v4.and(v6)
+}
+
+/// The index of an interface given by its name or its index; zero for none.
+#[cfg(feature = "daemon")]
+fn interface_index(name: Option<&str>, all: &[if_addrs::Interface]) -> io::Result<u32> {
+    let Some(name) = name else {
+        return Ok(0);
+    };
+    all.iter()
+        .find(|interface| interface.name == name)
+        .and_then(|interface| interface.index)
+        .or_else(|| {
+            let parsed: u32 = name.parse().ok()?;
+            (parsed != 0 && all.iter().any(|interface| interface.index == Some(parsed)))
+                .then_some(parsed)
+        })
+        .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "no such interface"))
+}
+
+/// Moves the open sockets and the later ones of one address family.
+#[cfg(feature = "daemon")]
+fn rebind(ipv6: bool, index: u32, open: &[Arc<UdpSocket>]) -> io::Result<()> {
+    let (interface, loopback): (_, IpAddr) = if ipv6 {
+        (&INTERFACE6, Ipv6Addr::LOCALHOST.into())
+    } else {
+        (&INTERFACE, Ipv4Addr::LOCALHOST.into())
+    };
+    let before = interface.load(Ordering::SeqCst);
     if index == before {
         return Ok(());
     }
-    let probe = std::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, 0))?;
-    crate::sys::bind_to_interface(&probe, index)?;
-    sockets.retain(|socket| socket.strong_count() > 0);
-    let open: Vec<Arc<UdpSocket>> = sockets.iter().filter_map(Weak::upgrade).collect();
-    for socket in &open {
-        if let Err(error) = crate::sys::bind_to_interface(&**socket, index) {
-            for socket in &open {
-                let _ = crate::sys::bind_to_interface(&**socket, before);
+    // A host without this family has no sockets of it to bind either.
+    if let Ok(probe) = std::net::UdpSocket::bind((loopback, 0)) {
+        crate::sys::bind_to_interface(&probe, ipv6, index)?;
+    }
+    for socket in open {
+        if let Err(error) = crate::sys::bind_to_interface(&**socket, ipv6, index) {
+            for socket in open {
+                let _ = crate::sys::bind_to_interface(&**socket, ipv6, before);
             }
             return Err(error);
         }
     }
-    INTERFACE.store(index, Ordering::SeqCst);
+    interface.store(index, Ordering::SeqCst);
     Ok(())
 }
 
-/// The name of the interface set with [set_transport_interface].
+/// The name of the interface the IPv4 transport is bound to.
 #[cfg(feature = "daemon")]
 pub fn transport_interface() -> Option<String> {
     let index = INTERFACE.load(Ordering::SeqCst);
@@ -191,10 +226,13 @@ pub(crate) fn keep_path_socket(socket: &Arc<UdpSocket>) -> io::Result<()> {
 
 #[cfg(feature = "daemon")]
 fn bind_transport<S: Markable>(socket: &S) -> io::Result<()> {
-    match INTERFACE.load(Ordering::SeqCst) {
-        0 => Ok(()),
-        index => crate::sys::bind_to_interface(socket, index),
+    for (interface, ipv6) in [(&INTERFACE, false), (&INTERFACE6, true)] {
+        match interface.load(Ordering::SeqCst) {
+            0 => {}
+            index => crate::sys::bind_to_interface(socket, ipv6, index)?,
+        }
     }
+    Ok(())
 }
 
 /// Binds the socket of a relay or control connection to the interface that leads there
@@ -219,7 +257,9 @@ fn bind_to_way(socket: &TcpSocket, relay: SocketAddr) -> io::Result<()> {
         .into_iter()
         .find(|interface| interface.ip() == source)
         .and_then(|interface| interface.index);
-    index.map_or(Ok(()), |index| crate::sys::bind_to_interface(socket, index))
+    index.map_or(Ok(()), |index| {
+        crate::sys::bind_to_interface(socket, relay.is_ipv6(), index)
+    })
 }
 
 /// [route_source] as the paths and relays send: on their interface, when one
@@ -1441,6 +1481,39 @@ mod tests {
         let task =
             tokio::spawn(async move { while let Ok((_stream, _)) = listener.accept().await {} });
         (addr, task)
+    }
+
+    /// On the loopback interface, because the interfaces are those of the whole
+    /// process and the other tests talk to themselves.
+    #[cfg(feature = "daemon")]
+    #[test]
+    fn a_family_moves_although_the_interface_of_the_other_is_gone() {
+        if !crate::sys::BINDS_TO_INTERFACE {
+            return;
+        }
+        let loopback = if_addrs::get_if_addrs()
+            .expect("interfaces")
+            .into_iter()
+            .find(|interface| interface.is_loopback())
+            .and_then(|interface| interface.index)
+            .expect("loopback index");
+        let name = loopback.to_string();
+        let bound = || {
+            (
+                INTERFACE.load(Ordering::SeqCst),
+                INTERFACE6.load(Ordering::SeqCst),
+            )
+        };
+
+        assert!(set_transport_interfaces(Some(&name), Some("gone")).is_err());
+        assert_eq!(bound(), (loopback, 0));
+        set_transport_interfaces(None, None).expect("unbound");
+        assert_eq!(bound(), (0, 0));
+
+        assert!(set_transport_interfaces(Some("gone"), Some(&name)).is_err());
+        assert_eq!(bound(), (0, loopback));
+        set_transport_interfaces(None, None).expect("unbound");
+        assert_eq!(bound(), (0, 0));
     }
 
     /// The server names the addresses, so one could be in another network, where
