@@ -10,7 +10,7 @@ use serde_json::json;
 
 use latchet_mcu_gateway::code::fingerprint;
 use latchet_mcu_gateway::gateway::{link_identity, Gateway};
-use latchet_mcu_gateway::limits::OPEN_FILES_NEEDED;
+use latchet_mcu_gateway::limits::{open_files_needed, MAX_DEVICES};
 use latchet_mcu_gateway::local::{self, Answer, Command, Failure};
 use latchet_mcu_gateway::sys;
 
@@ -43,6 +43,9 @@ enum Action {
         /// Name of the gateway's own node, used at the first start.
         #[arg(long)]
         name: Option<String>,
+        /// Maximum number of approved devices this gateway serves (1 to 256).
+        #[arg(long, default_value_t = MAX_DEVICES, value_parser = max_devices)]
+        max_devices: usize,
     },
     /// Let new devices ask to be enrolled, or stop that.
     Claim {
@@ -86,6 +89,13 @@ fn published(text: &str) -> Result<u16, String> {
         .and_then(|port| port.parse().ok())
         .filter(|port| *port != 0)
         .ok_or_else(|| "write a port as tcp:PORT, for example tcp:80".to_owned())
+}
+
+fn max_devices(text: &str) -> Result<usize, String> {
+    text.parse::<usize>()
+        .ok()
+        .filter(|count| (1..=MAX_DEVICES).contains(count))
+        .ok_or_else(|| format!("choose a device limit from 1 to {MAX_DEVICES}"))
 }
 
 fn seconds(text: &str) -> Result<u64, String> {
@@ -179,6 +189,7 @@ async fn run(
     state_dir: &Path,
     listen: SocketAddr,
     name: Option<String>,
+    max_devices: usize,
     json: bool,
 ) -> Result<(), Failure> {
     let failed = |what: &str, error: std::io::Error| {
@@ -188,17 +199,19 @@ async fn run(
             "Check the state directory and that no other gateway uses it.",
         )
     };
+    let needed = open_files_needed(max_devices);
     if let Some(limit) = latchet_core::sys::raise_open_file_limit() {
-        if limit < OPEN_FILES_NEEDED {
+        if limit < needed {
             tracing::warn!(
                 limit,
-                needed = OPEN_FILES_NEEDED,
-                "the open file limit is too low to serve the maximum number of devices"
+                needed,
+                max_devices,
+                "the open file limit is too low to serve the configured number of devices"
             );
         }
     }
-    let gateway =
-        Gateway::open(state_dir).map_err(|e| failed("The state directory could not be used", e))?;
+    let gateway = Gateway::open_with_max_devices(state_dir, max_devices)
+        .map_err(|e| failed("The state directory could not be used", e))?;
     let devices = tokio::net::TcpListener::bind(listen)
         .await
         .map_err(|error| {
@@ -247,13 +260,17 @@ async fn main() -> ExitCode {
         );
     };
     let command = match cli.command {
-        Action::Run { listen, name } => {
+        Action::Run {
+            listen,
+            name,
+            max_devices,
+        } => {
             tracing_subscriber::fmt()
                 .with_writer(std::io::stderr)
                 .with_max_level(tracing::Level::INFO)
                 .with_ansi(false)
                 .init();
-            return match run(&state_dir, listen, name, json).await {
+            return match run(&state_dir, listen, name, max_devices, json).await {
                 Ok(()) => ExitCode::SUCCESS,
                 Err(failure) => report(&failure, json),
             };
@@ -314,5 +331,64 @@ async fn main() -> ExitCode {
             ExitCode::SUCCESS
         }
         Err(failure) => report(&failure, json),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use latchet_mcu_gateway::limits::OPEN_FILES_NEEDED;
+
+    #[test]
+    fn max_devices_cli_flag_defaults_and_validates_range() {
+        let default_cli = Cli::try_parse_from([
+            "latchet-mcu-gateway",
+            "--state-dir",
+            "/tmp/gw",
+            "run",
+            "--listen",
+            "127.0.0.1:7443",
+        ])
+        .unwrap();
+        match default_cli.command {
+            Action::Run { max_devices, .. } => assert_eq!(max_devices, MAX_DEVICES),
+            _ => panic!("expected Run subcommand"),
+        }
+
+        let capped_cli = Cli::try_parse_from([
+            "latchet-mcu-gateway",
+            "--state-dir",
+            "/tmp/gw",
+            "run",
+            "--listen",
+            "127.0.0.1:7443",
+            "--max-devices",
+            "32",
+        ])
+        .unwrap();
+        match capped_cli.command {
+            Action::Run { max_devices, .. } => assert_eq!(max_devices, 32),
+            _ => panic!("expected Run subcommand"),
+        }
+
+        for invalid in ["0", "257", "-1", "abc"] {
+            assert!(
+                Cli::try_parse_from([
+                    "latchet-mcu-gateway",
+                    "--state-dir",
+                    "/tmp/gw",
+                    "run",
+                    "--listen",
+                    "127.0.0.1:7443",
+                    "--max-devices",
+                    invalid,
+                ])
+                .is_err(),
+                "expected --max-devices {invalid} to be rejected"
+            );
+        }
+
+        assert_eq!(open_files_needed(MAX_DEVICES), OPEN_FILES_NEEDED);
+        assert_eq!(open_files_needed(32), 32 * 16 + 128 * 2 + 64);
     }
 }

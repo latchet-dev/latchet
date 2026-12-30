@@ -1,5 +1,5 @@
 {
-  "notes": "Measured SDK size increment, release artifact, and idle memory ceilings (~1.5% headroom on CI-measured SDK targets). Never raise sdk_size_increments without explicit reviewer approval and a commit message line 'SDK-BUDGET-APPROVED: <reason>'.",
+  "notes": "Measured SDK size increment, release artifact, and memory ceilings (~1.5% headroom on CI-measured targets). Never raise any budget in sdk_size_increments, release_artifacts, sdk_idle_memory_kb, or mcu_gateway_memory without explicit reviewer approval and a commit message line 'SDK-BUDGET-APPROVED: <reason>'.",
   "sdk_size_increments": {
     "rust": {
       "x86_64-unknown-linux-gnu": {
@@ -98,6 +98,10 @@
       "x86_64-pc-windows-msvc": 7850000,
       "aarch64-pc-windows-msvc": 7870000
     },
+    "mcu_gateway_binary_bytes": {
+      "x86_64-unknown-linux-gnu": 5750000,
+      "aarch64-unknown-linux-gnu": 5070000
+    },
     "installer_archive_bytes": {
       "latchet-linux-amd64.tar.gz": 4440000,
       "latchet-linux-arm64.tar.gz": 3910000,
@@ -133,6 +137,16 @@
         "swift": { "max_idle_increment_kb": 9500 },
         "android": { "max_idle_pss_increment_kb": 9500 }
       }
+    }
+  },
+  "mcu_gateway_memory": {
+    "idle": {
+      "max_per_node_mib": 2.0,
+      "max_total_mb": 150.0
+    },
+    "active": {
+      "max_per_node_mib": 2.0,
+      "max_total_mb": 150.0
     }
   }
 }

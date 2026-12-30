@@ -6,8 +6,8 @@ Usage:
                                 [--crate-attribution PATH] [--baseline-crate-attribution PATH]
                                 [--report-md PATH] [--release-dir PATH]
                                 [--installer-dir PATH] [--sdk-dir PATH] [--memory-json PATH]
-                                [--resource-json PATH] [--validate-budgets]
-                                [--guard-base-ref REF] [--strict] [--self-test]
+                                [--fleet-memory-json PATH] [--resource-json PATH]
+                                [--validate-budgets] [--guard-base-ref REF] [--strict] [--self-test]
 """
 
 from __future__ import annotations
@@ -76,6 +76,10 @@ REQUIRED_BUDGET_SCHEMA = {
             "x86_64-pc-windows-msvc",
             "aarch64-pc-windows-msvc",
         ),
+        "mcu_gateway_binary_bytes": (
+            "x86_64-unknown-linux-gnu",
+            "aarch64-unknown-linux-gnu",
+        ),
         "installer_archive_bytes": (
             "latchet-linux-amd64.tar.gz",
             "latchet-linux-arm64.tar.gz",
@@ -113,11 +117,26 @@ REQUIRED_BUDGET_SCHEMA = {
             },
         },
     },
+    "mcu_gateway_memory": {
+        "idle": ("max_per_node_mib", "max_total_mb"),
+        "active": ("max_per_node_mib", "max_total_mb"),
+    },
 }
+
+GUARDED_BUDGET_SECTIONS = (
+    "sdk_size_increments",
+    "release_artifacts",
+    "sdk_idle_memory_kb",
+    "mcu_gateway_memory",
+)
 
 
 def _positive_int(val: object) -> bool:
     return isinstance(val, int) and not isinstance(val, bool) and val > 0
+
+
+def _positive_number(val: object) -> bool:
+    return isinstance(val, (int, float)) and not isinstance(val, bool) and val > 0
 
 
 def validate_budgets_config(budgets: dict) -> list[str]:
@@ -183,6 +202,19 @@ def validate_budgets_config(budgets: dict) -> list[str]:
                     problems.append(
                         f"budgets: missing or invalid sdk_idle_memory_kb.network_sizes.{size_key}.{sdk}.{limit_key}"
                     )
+
+    gw_mem_cfg = budgets.get("mcu_gateway_memory")
+    if not isinstance(gw_mem_cfg, dict):
+        problems.append("budgets: missing mcu_gateway_memory object")
+    else:
+        for moment, keys in REQUIRED_BUDGET_SCHEMA["mcu_gateway_memory"].items():
+            m_cfg = gw_mem_cfg.get(moment)
+            if not isinstance(m_cfg, dict):
+                problems.append(f"budgets: missing mcu_gateway_memory.{moment}")
+                continue
+            for key in keys:
+                if not _positive_number(m_cfg.get(key)):
+                    problems.append(f"budgets: missing or invalid mcu_gateway_memory.{moment}.{key}")
 
     return problems
 
@@ -432,20 +464,25 @@ def check_release_dir(release_dir: pathlib.Path, budgets: dict, strict: bool = F
     problems: list[str] = []
     rel_cfg = budgets.get("release_artifacts", {})
     cli_budgets = rel_cfg.get("cli_binary_bytes", {})
+    gw_budgets = rel_cfg.get("mcu_gateway_binary_bytes", {})
     targets_dir = release_dir / "targets"
     if targets_dir.is_dir():
         for triple_dir in sorted(p for p in targets_dir.iterdir() if p.is_dir()):
             triple = triple_dir.name
-            limit = cli_budgets.get(triple)
-            for exe_name in ("latchet", "latchet.exe"):
-                exe = triple_dir / exe_name
-                if exe.is_file():
-                    if not _positive_int(limit):
-                        problems.append(f"release-dir cli[{triple}]: missing budget entry")
-                    elif exe.stat().st_size > limit:
-                        problems.append(
-                            f"release-dir targets/{triple}/{exe_name} size={exe.stat().st_size} exceeds budget {limit}"
-                        )
+            for exe_names, label, table in (
+                (("latchet", "latchet.exe"), "cli", cli_budgets),
+                (("latchet-mcu-gateway", "latchet-mcu-gateway.exe"), "mcu-gateway", gw_budgets),
+            ):
+                limit = table.get(triple)
+                for exe_name in exe_names:
+                    exe = triple_dir / exe_name
+                    if exe.is_file():
+                        if not _positive_int(limit):
+                            problems.append(f"release-dir {label}[{triple}]: missing budget entry")
+                        elif exe.stat().st_size > limit:
+                            problems.append(
+                                f"release-dir targets/{triple}/{exe_name} size={exe.stat().st_size} exceeds budget {limit}"
+                            )
     bindings_dir = release_dir / "bindings"
     if bindings_dir.is_dir():
         problems.extend(check_sdk_dir(bindings_dir, budgets, strict=strict))
@@ -453,17 +490,36 @@ def check_release_dir(release_dir: pathlib.Path, budgets: dict, strict: bool = F
 
 
 def check_binary(spec: str, budgets: dict) -> list[str]:
-    """Check one built CLI binary given as TRIPLE=PATH against cli_binary_bytes."""
-    triple, _, raw = spec.partition("=")
+    """Check one built binary given as [KIND:]TRIPLE=PATH against release_artifacts."""
+    lhs, _, raw = spec.partition("=")
     path = pathlib.Path(raw)
-    limit = budgets.get("release_artifacts", {}).get("cli_binary_bytes", {}).get(triple)
-    if not triple or not raw or not path.is_file():
-        return [f"binary {spec!r}: expected TRIPLE=PATH of an existing file"]
+    if not lhs or not raw or not path.is_file():
+        return [f"binary {spec!r}: expected [KIND:]TRIPLE=PATH of an existing file"]
+    if ":" in lhs:
+        kind, _, triple = lhs.partition(":")
+    else:
+        triple = lhs
+        kind = (
+            "mcu-gateway"
+            if path.name in ("latchet-mcu-gateway", "latchet-mcu-gateway.exe")
+            else "cli"
+        )
+    section_map = {
+        "cli": "cli_binary_bytes",
+        "mcu-gateway": "mcu_gateway_binary_bytes",
+    }
+    section = section_map.get(kind)
+    if not section or not triple:
+        return [f"binary {spec!r}: unsupported binary kind {kind!r} (expected 'cli' or 'mcu-gateway')"]
+    limit = budgets.get("release_artifacts", {}).get(section, {}).get(triple)
     if not _positive_int(limit):
-        return [f"binary cli[{triple}]: missing budget entry"]
+        return [f"binary {kind}[{triple}]: missing budget entry"]
     size = path.stat().st_size
     if size > limit:
-        return [f"binary {triple} {path.name} size={size} exceeds budget {limit} (release_artifacts.cli_binary_bytes in scripts/size-budgets.json)"]
+        return [
+            f"binary {triple} {path.name} size={size} exceeds budget {limit} "
+            f"(release_artifacts.{section} in scripts/size-budgets.json)"
+        ]
     return []
 
 
@@ -538,6 +594,58 @@ def check_memory_json(mem_data: dict, budgets: dict, strict: bool = False) -> li
                 problems.append(
                     f"{sdk}@{size_key} idle memory increment={inc} KiB (idle={entry['idle']} control={ctrl_idle}) exceeds budget {limit} KiB"
                 )
+    return problems
+
+
+def check_fleet_memory_json(fleet_data: dict, budgets: dict) -> list[str]:
+    """Check fleet-memory.json outputs against mcu_gateway_memory budgets."""
+    problems: list[str] = []
+    gw_budgets = budgets.get("mcu_gateway_memory")
+    if not isinstance(gw_budgets, dict):
+        return ["fleet-memory: missing mcu_gateway_memory budget section"]
+    sizes = fleet_data.get("sizes")
+    gates = fleet_data.get("gates")
+    if not isinstance(sizes, dict) and not isinstance(gates, dict):
+        return ["fleet-memory: missing sizes and gates maps"]
+
+    for moment in REQUIRED_BUDGET_SCHEMA["mcu_gateway_memory"]:
+        m_cfg = gw_budgets.get(moment)
+        if not isinstance(m_cfg, dict):
+            problems.append(f"fleet-memory[{moment}]: missing budget entry")
+            continue
+        max_per_node = m_cfg.get("max_per_node_mib")
+        max_total = m_cfg.get("max_total_mb")
+        if not _positive_number(max_per_node) or not _positive_number(max_total):
+            problems.append(f"fleet-memory[{moment}]: invalid budget limits")
+            continue
+
+        per_node_mib: float | None = None
+        total_mb: float | None = None
+        if isinstance(sizes, dict) and isinstance(sizes.get(moment), dict):
+            by_size = {int(k): v for k, v in sizes[moment].items()}
+            largest = max(by_size) if by_size else 0
+            if 1 not in by_size or largest <= 1:
+                problems.append(f"fleet-memory[{moment}]: requires measurements at size 1 and a size > 1")
+                continue
+            per_node_mib = (by_size[largest]["rss_kib"] - by_size[1]["rss_kib"]) / (largest - 1) / 1024.0
+            total_mb = by_size[largest]["rss_kib"] * 1024.0 / 1e6
+        elif isinstance(gates, dict) and isinstance(gates.get(moment), dict):
+            gate_entry = gates[moment]
+            if "per_node_mib" in gate_entry and "total_mb" in gate_entry:
+                per_node_mib = float(gate_entry["per_node_mib"])
+                total_mb = float(gate_entry["total_mb"])
+        if per_node_mib is None or total_mb is None:
+            problems.append(f"fleet-memory[{moment}]: missing measurement data")
+            continue
+
+        if per_node_mib > max_per_node:
+            problems.append(
+                f"fleet-memory[{moment}] per_node_mib={per_node_mib:.3f} exceeds budget {max_per_node} MiB"
+            )
+        if total_mb > max_total:
+            problems.append(
+                f"fleet-memory[{moment}] total_mb={total_mb:.1f} exceeds budget {max_total} MB"
+            )
     return problems
 
 
@@ -704,22 +812,41 @@ def build_size_report_md(
     return "\n".join(lines)
 
 
-def _iter_sdk_budget_leaves(obj: object, prefix: str = "sdk_size_increments") -> dict[str, int]:
-    leaves: dict[str, int] = {}
+def _iter_sdk_budget_leaves(
+    obj: object, prefix: str = "sdk_size_increments"
+) -> dict[str, int | float]:
+    leaves: dict[str, int | float] = {}
     if isinstance(obj, dict):
         for key, val in obj.items():
-            path = f"{prefix}.{key}"
-            if isinstance(val, int) and not isinstance(val, bool):
+            path = f"{prefix}.{key}" if prefix else key
+            if isinstance(val, (int, float)) and not isinstance(val, bool):
                 leaves[path] = val
             elif isinstance(val, dict):
                 leaves.update(_iter_sdk_budget_leaves(val, path))
     return leaves
 
 
-def find_sdk_budget_increases(base_budgets: dict, cur_budgets: dict) -> list[tuple[str, int, int]]:
-    base_leaves = _iter_sdk_budget_leaves(base_budgets.get("sdk_size_increments", {}))
-    cur_leaves = _iter_sdk_budget_leaves(cur_budgets.get("sdk_size_increments", {}))
-    increases: list[tuple[str, int, int]] = []
+def _budget_unit(key: str) -> str:
+    if key.endswith("_kb"):
+        return " KiB"
+    if key.endswith("_mib"):
+        return " MiB"
+    if key.endswith("_mb"):
+        return " MB"
+    if key.endswith("_bytes") or ".cli_binary_bytes." in key or ".mcu_gateway_binary_bytes." in key or ".installer_archive_bytes." in key:
+        return " B"
+    return ""
+
+
+def find_sdk_budget_increases(
+    base_budgets: dict, cur_budgets: dict
+) -> list[tuple[str, int | float, int | float]]:
+    base_leaves: dict[str, int | float] = {}
+    cur_leaves: dict[str, int | float] = {}
+    for section in GUARDED_BUDGET_SECTIONS:
+        base_leaves.update(_iter_sdk_budget_leaves(base_budgets.get(section, {}), section))
+        cur_leaves.update(_iter_sdk_budget_leaves(cur_budgets.get(section, {}), section))
+    increases: list[tuple[str, int | float, int | float]] = []
     for key in sorted(set(base_leaves) & set(cur_leaves)):
         if cur_leaves[key] > base_leaves[key]:
             increases.append((key, base_leaves[key], cur_leaves[key]))
@@ -734,8 +861,11 @@ def check_sdk_budget_increases(
         return []
     problems: list[str] = []
     for key, old_val, new_val in increases:
+        delta = new_val - old_val
+        delta_s = f"{delta:+}" if isinstance(delta, int) else f"{delta:+.3g}"
+        unit = _budget_unit(key)
         problems.append(
-            f"{key} increased {old_val} -> {new_val} ({new_val - old_val:+} B) without approval; "
+            f"{key} increased {old_val} -> {new_val} ({delta_s}{unit}) without approval; "
             "add a line 'SDK-BUDGET-APPROVED: <reason>' to the commit message (requires reviewer approval)"
         )
     return problems
@@ -806,6 +936,7 @@ def run_self_test() -> int:
         },
         "release_artifacts": {
             "cli_binary_bytes": {"x86_64-unknown-linux-gnu": 2000},
+            "mcu_gateway_binary_bytes": {"x86_64-unknown-linux-gnu": 1800},
             "installer_archive_bytes": {"latchet-linux-amd64.tar.gz": 1500},
         },
         "sdk_idle_memory_kb": {
@@ -815,6 +946,10 @@ def run_self_test() -> int:
                     "python": {"max_idle_increment_kb": 15000},
                 }
             }
+        },
+        "mcu_gateway_memory": {
+            "idle": {"max_per_node_mib": 2.0, "max_total_mb": 150.0},
+            "active": {"max_per_node_mib": 2.0, "max_total_mb": 150.0},
         },
     }
 
@@ -881,6 +1016,14 @@ def run_self_test() -> int:
         del broken["release_artifacts"]["cli_binary_bytes"]["x86_64-unknown-linux-gnu"]
         probs = validate_budgets_config(broken)
         assert probs and "cli_binary_bytes.x86_64-unknown-linux-gnu" in probs[0], "schema check must reject missing budget entry"
+        broken_gw = json.loads(json.dumps(real_budgets))
+        del broken_gw["release_artifacts"]["mcu_gateway_binary_bytes"]["x86_64-unknown-linux-gnu"]
+        probs = validate_budgets_config(broken_gw)
+        assert probs and "mcu_gateway_binary_bytes.x86_64-unknown-linux-gnu" in probs[0], "schema check must reject missing gateway binary entry"
+        broken_gw_mem = json.loads(json.dumps(real_budgets))
+        del broken_gw_mem["mcu_gateway_memory"]["active"]["max_per_node_mib"]
+        probs = validate_budgets_config(broken_gw_mem)
+        assert probs and "mcu_gateway_memory.active.max_per_node_mib" in probs[0], "schema check must reject missing gateway memory entry"
 
     with tempfile.TemporaryDirectory(prefix="latchet-budget-selftest.") as tmp_s:
         tmp = pathlib.Path(tmp_s)
@@ -949,6 +1092,18 @@ def run_self_test() -> int:
         cli.write_bytes(b"a" * 2001)
         probs = check_release_dir(rel_dir, budgets)
         assert probs and "size=2001" in probs[0], "over-budget CLI binary must fail"
+        cli.write_bytes(b"a" * 2000)
+
+        gw = rel_dir / "targets" / "x86_64-unknown-linux-gnu" / "latchet-mcu-gateway"
+        gw.write_bytes(b"g" * 1800)
+        assert not check_binary(f"x86_64-unknown-linux-gnu={gw}", budgets), "valid gateway binary under budget must pass"
+        assert not check_release_dir(rel_dir, budgets), "valid release dir with gateway binary must pass"
+        gw.write_bytes(b"g" * 1801)
+        probs = check_binary(f"x86_64-unknown-linux-gnu={gw}", budgets)
+        assert probs and "mcu_gateway_binary_bytes" in probs[0], "over-budget gateway binary must fail"
+        probs = check_release_dir(rel_dir, budgets)
+        assert probs and "latchet-mcu-gateway" in probs[0], "over-budget gateway binary in release dir must fail"
+        gw.unlink()
 
         inst_dir = tmp / "installer"
         inst_dir.mkdir()
@@ -978,7 +1133,33 @@ def run_self_test() -> int:
     assert "rust[x86_64-unknown-linux-gnu]" in md and "-100 B" in md, "report must include baseline delta"
     assert "Crate Delta vs Baseline" in md and "`latchet_core`" in md, "report must include crate attribution delta"
 
-    # Guard against unapproved increases to sdk_size_increments.
+    # Fleet memory JSON validation.
+    ok_fleet = {
+        "sizes": {
+            "idle": {
+                "1": {"rss_kib": 20000},
+                "50": {"rss_kib": 100000},
+            },
+            "active": {
+                "1": {"rss_kib": 22000},
+                "50": {"rss_kib": 110000},
+            },
+        }
+    }
+    assert not check_fleet_memory_json(ok_fleet, budgets), "valid fleet-memory.json must pass"
+
+    over_fleet_per_node = json.loads(json.dumps(ok_fleet))
+    over_fleet_per_node["sizes"]["active"]["50"]["rss_kib"] = 22000 + int(49 * 2.1 * 1024)
+    probs = check_fleet_memory_json(over_fleet_per_node, budgets)
+    assert probs and "fleet-memory[active] per_node_mib" in probs[0], "over-budget fleet per-node memory must fail"
+
+    over_fleet_total = json.loads(json.dumps(ok_fleet))
+    over_fleet_total["sizes"]["idle"]["1"]["rss_kib"] = 80000
+    over_fleet_total["sizes"]["idle"]["50"]["rss_kib"] = 150000  # ~153.6 MB > 150 MB
+    probs = check_fleet_memory_json(over_fleet_total, budgets)
+    assert probs and "fleet-memory[idle] total_mb" in probs[0], "over-budget fleet total memory must fail"
+
+    # Guard against unapproved increases across all budget sections.
     raised_sdk = json.loads(json.dumps(budgets))
     raised_sdk["sdk_size_increments"]["rust"]["x86_64-unknown-linux-gnu"]["max_increment_bytes"] = 1001
     probs = check_sdk_budget_increases(budgets, raised_sdk, "chore: bump budget")
@@ -1001,11 +1182,42 @@ def run_self_test() -> int:
     lowered_sdk["sdk_size_increments"]["rust"]["x86_64-unknown-linux-gnu"]["max_increment_bytes"] = 900
     assert not check_sdk_budget_increases(budgets, lowered_sdk, ""), "SDK budget decrease must pass without approval"
 
-    raised_cli_only = json.loads(json.dumps(budgets))
-    raised_cli_only["release_artifacts"]["cli_binary_bytes"]["x86_64-unknown-linux-gnu"] = 2500
+    raised_cli = json.loads(json.dumps(budgets))
+    raised_cli["release_artifacts"]["cli_binary_bytes"]["x86_64-unknown-linux-gnu"] = 2500
+    probs = check_sdk_budget_increases(budgets, raised_cli, "chore: bump cli")
+    assert probs and "release_artifacts.cli_binary_bytes.x86_64-unknown-linux-gnu" in probs[0], (
+        "unapproved release_artifacts.cli_binary_bytes increase must fail"
+    )
     assert not check_sdk_budget_increases(
-        budgets, raised_cli_only, ""
-    ), "non-sdk_size_increments increase must not trigger SDK budget guard"
+        budgets, raised_cli, "chore: bump cli\n\nSDK-BUDGET-APPROVED: reviewed"
+    ), "approved release_artifacts increase must pass"
+
+    raised_gw = json.loads(json.dumps(budgets))
+    raised_gw["release_artifacts"]["mcu_gateway_binary_bytes"]["x86_64-unknown-linux-gnu"] = 1900
+    probs = check_sdk_budget_increases(budgets, raised_gw, "")
+    assert probs and "release_artifacts.mcu_gateway_binary_bytes.x86_64-unknown-linux-gnu" in probs[0], (
+        "unapproved release_artifacts.mcu_gateway_binary_bytes increase must fail"
+    )
+
+    raised_idle = json.loads(json.dumps(budgets))
+    raised_idle["sdk_idle_memory_kb"]["network_sizes"]["10"]["rust"]["max_idle_increment_kb"] = 8100
+    probs = check_sdk_budget_increases(budgets, raised_idle, "")
+    assert probs and "sdk_idle_memory_kb.network_sizes.10.rust.max_idle_increment_kb" in probs[0], (
+        "unapproved sdk_idle_memory_kb increase must fail"
+    )
+    assert not check_sdk_budget_increases(
+        budgets, raised_idle, "SDK-BUDGET-APPROVED: reviewed"
+    ), "approved sdk_idle_memory_kb increase must pass"
+
+    raised_gw_mem = json.loads(json.dumps(budgets))
+    raised_gw_mem["mcu_gateway_memory"]["active"]["max_per_node_mib"] = 2.5
+    probs = check_sdk_budget_increases(budgets, raised_gw_mem, "")
+    assert probs and "mcu_gateway_memory.active.max_per_node_mib" in probs[0], (
+        "unapproved mcu_gateway_memory increase must fail"
+    )
+    assert not check_sdk_budget_increases(
+        budgets, raised_gw_mem, "SDK-BUDGET-APPROVED: reviewed"
+    ), "approved mcu_gateway_memory increase must pass"
 
     # End-to-end git guard check in an isolated temporary repository.
     with tempfile.TemporaryDirectory(prefix="latchet-budget-git-selftest.") as git_s:
@@ -1067,25 +1279,23 @@ def main(argv: list[str]) -> int:
     parser.add_argument("--report-md", type=pathlib.Path)
     parser.add_argument("--release-dir", type=pathlib.Path)
     parser.add_argument("--installer-dir", type=pathlib.Path)
-    parser.add_argument("--binary", action="append", default=[], metavar="TRIPLE=PATH",
-                        help="a built CLI binary to check against cli_binary_bytes (repeatable)")
+    parser.add_argument("--binary", action="append", default=[], metavar="[KIND:]TRIPLE=PATH",
+                        help="a built binary to check against release_artifacts (repeatable)")
     parser.add_argument("--sdk-dir", type=pathlib.Path)
     parser.add_argument("--memory-json", type=pathlib.Path)
+    parser.add_argument("--fleet-memory-json", type=pathlib.Path)
     parser.add_argument("--resource-json", type=pathlib.Path)
     parser.add_argument("--validate-budgets", action="store_true")
     parser.add_argument(
         "--guard-base-ref",
         metavar="REF",
-        help="fail if any sdk_size_increments budget increased vs REF without 'SDK-BUDGET-APPROVED: <reason>'",
+        help="fail if any budget increased vs REF without 'SDK-BUDGET-APPROVED: <reason>'",
     )
     parser.add_argument("--strict", action="store_true")
     parser.add_argument("--self-test", action="store_true")
     args = parser.parse_args(argv)
 
-    if args.self_test:
-        return run_self_test()
-
-    if not any(
+    has_target = any(
         (
             args.size_json,
             args.release_dir,
@@ -1093,14 +1303,23 @@ def main(argv: list[str]) -> int:
             args.binary,
             args.sdk_dir,
             args.memory_json,
+            args.fleet_memory_json,
             args.resource_json,
             args.validate_budgets,
             args.guard_base_ref,
         )
-    ):
+    )
+
+    if args.self_test:
+        rc = run_self_test()
+        if rc != 0 or not has_target:
+            return rc
+
+    if not has_target:
         parser.error(
             "pass at least one target (--size-json, --release-dir, --installer-dir, --sdk-dir, "
-            "--binary, --memory-json, --resource-json, --validate-budgets, --guard-base-ref) or --self-test"
+            "--binary, --memory-json, --fleet-memory-json, --resource-json, --validate-budgets, "
+            "--guard-base-ref) or --self-test"
         )
 
     budgets = json.loads(args.budgets.read_text(encoding="utf-8"))
@@ -1145,6 +1364,10 @@ def main(argv: list[str]) -> int:
     if args.memory_json:
         problems.extend(
             check_memory_json(json.loads(args.memory_json.read_text(encoding="utf-8")), budgets, strict=args.strict)
+        )
+    if args.fleet_memory_json:
+        problems.extend(
+            check_fleet_memory_json(json.loads(args.fleet_memory_json.read_text(encoding="utf-8")), budgets)
         )
     if args.resource_json:
         problems.extend(

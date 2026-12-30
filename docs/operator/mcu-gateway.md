@@ -39,7 +39,7 @@ On the gateway host, put the key in `LATCHET_JOIN` and start the gateway with
 the address devices will connect to. The key is needed for the first start only.
 
 ```sh
-latchet-mcu-gateway run --state-dir /var/lib/latchet-mcu --listen 192.0.2.10:7443
+latchet-mcu-gateway run --state-dir /var/lib/latchet-mcu --listen 192.0.2.10:7443 --max-devices 32
 ```
 
 `--listen` is the only port the gateway opens for devices. Anyone who can reach
@@ -47,6 +47,25 @@ it can try a TLS handshake. Only devices you approved get further. A new device
 gets as far as asking, and only while claim mode is open. Like every Latchet
 node, the gateway's node and each device's node also use a UDP port for their
 connections to peers.
+
+## Memory and device limit
+
+Each approved device runs its own Latchet node inside the gateway process.
+Budget 2 MiB of resident memory per extra device (the lab memory gate ceiling),
+plus about 20–30 MiB for the gateway process and its own node, and leave room
+for the operating system.
+
+Pass `--max-devices N` (1 to 256, default 256) to `latchet-mcu-gateway run` to
+cap how many devices the gateway approves. Approvals past the cap fail with
+`limit_reached`. Match `--delegable-max-children` on the join key if you want
+the server to enforce the same limit. The gateway also scales its startup
+open-file-descriptor warning to `--max-devices`.
+
+| Host RAM | Recommended `--max-devices` | Notes |
+|---|---|---|
+| 64 MiB | `8` | Up to ~16 MiB for device nodes, leaving room for the base process and OS. |
+| 128 MiB | `32` | Up to ~64 MiB for device nodes, plus base process and OS headroom. |
+| 256 MiB | `96` | Up to ~192 MiB for device nodes, plus base process and OS headroom. |
 
 Run the commands below on the same host, as the same user.
 

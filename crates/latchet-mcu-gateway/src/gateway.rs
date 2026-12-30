@@ -216,6 +216,7 @@ pub struct Gateway {
     acceptor: TlsAcceptor,
     handshakes: Handshakes,
     starts: Semaphore,
+    max_devices: usize,
     /// The gateway's own node.
     parent: Kept,
     abandoned_keys: Mutex<Vec<String>>,
@@ -227,6 +228,18 @@ impl Gateway {
     /// and finishes what an earlier process left half done. No node starts and
     /// nothing listens yet.
     pub fn open(state_dir: &Path) -> io::Result<Arc<Self>> {
+        Self::open_with_max_devices(state_dir, MAX_DEVICES)
+    }
+
+    /// Like [`Gateway::open`], with a configured cap on approved devices
+    /// (from 1 to [`MAX_DEVICES`]).
+    pub fn open_with_max_devices(state_dir: &Path, max_devices: usize) -> io::Result<Arc<Self>> {
+        if !(1..=MAX_DEVICES).contains(&max_devices) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("max_devices must be between 1 and {MAX_DEVICES}"),
+            ));
+        }
         sys::create_private_dir(state_dir)?;
         let state_lock = sys::lock_state(state_dir)?;
         let identity = link_identity(state_dir, true)?.ok_or_else(|| io::Error::other("no key"))?;
@@ -252,6 +265,7 @@ impl Gateway {
             acceptor: TlsAcceptor::from(Arc::new(config)),
             handshakes: Handshakes::default(),
             starts: Semaphore::new(CONCURRENT_STARTS),
+            max_devices,
             parent: Kept::default(),
             abandoned_keys: Mutex::new(found.abandoned_keys),
             _state_lock: state_lock,
@@ -714,11 +728,14 @@ impl Gateway {
                 "Choose another name, or forget that device first.",
             ));
         }
-        if registry.devices.len() >= MAX_DEVICES {
+        if registry.devices.len() >= self.max_devices {
             return Err(Failure::new(
                 "limit_reached",
-                "This gateway already serves as many devices as it can.",
-                "Forget a device first.",
+                &format!(
+                    "This gateway already serves its limit of {} devices.",
+                    self.max_devices
+                ),
+                "Forget a device first, or raise --max-devices if the host has enough memory.",
             ));
         }
         if registry.removing.contains(&device_id(&spki)) {
@@ -1287,6 +1304,63 @@ mod tests {
         assert!(gateway
             .admit(&code, "new", &["device".to_owned()], ports)
             .is_ok());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_configured_device_cap_rejects_approvals_above_it() {
+        let dir = std::env::temp_dir().join(format!("mcu-cap-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(
+            Gateway::open_with_max_devices(&dir, 0)
+                .err()
+                .map(|e| e.kind()),
+            Some(io::ErrorKind::InvalidInput)
+        );
+        assert_eq!(
+            Gateway::open_with_max_devices(&dir, MAX_DEVICES + 1)
+                .err()
+                .map(|e| e.kind()),
+            Some(io::ErrorKind::InvalidInput)
+        );
+
+        let cap = 32;
+        let gateway = Gateway::open_with_max_devices(&dir, cap).unwrap();
+        let address = IpAddr::from([192, 0, 2, 1]);
+        {
+            let mut registry = gateway.registry();
+            registry.claims.open(Instant::now(), MAX_CLAIM_MODE);
+            registry
+                .claims
+                .claim(Instant::now(), b"waiting-33", address);
+        }
+        let code = code::claim_code(b"waiting-33", &gateway.spki);
+        for index in 0..cap {
+            let spki = format!("capped-device-{index}").into_bytes();
+            let record = Record {
+                key: hex::encode(&spki),
+                name: format!("capped-{index}"),
+                tags: Vec::new(),
+                ports: Vec::new(),
+                status: Status::Active,
+                key_id: None,
+                address: None,
+            };
+            let device = Device::new(spki.clone(), record);
+            gateway.registry().devices.insert(spki, device);
+        }
+        let err = gateway
+            .admit(&code, "sensor-33", &["device".to_owned()], &[80])
+            .err()
+            .expect("33rd device should be rejected");
+        assert_eq!(err.code, "limit_reached");
+        assert!(err.message.contains("32"));
+
+        gateway.registry().devices.remove(&b"capped-device-0"[..]);
+        assert!(gateway
+            .admit(&code, "sensor-33", &["device".to_owned()], &[80])
+            .is_ok());
+        drop(gateway);
         std::fs::remove_dir_all(dir).unwrap();
     }
 }

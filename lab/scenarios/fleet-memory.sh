@@ -143,10 +143,11 @@ for size in $SIZES; do
 done
 
 if [ "$ok" = true ]; then
-    summary="$(python3 - "$ROWS" "$OUT_JSON" <<'PY'
+    summary="$(python3 - "$ROWS" "$OUT_JSON" "$ROOT_DIR/scripts/size-budgets.json" <<'PY'
 import json, sys
 
-rows, out = sys.argv[1], sys.argv[2]
+rows, out, budgets_path = sys.argv[1], sys.argv[2], sys.argv[3]
+budgets = json.load(open(budgets_path))["mcu_gateway_memory"]
 data = {}
 for line in open(rows):
     size, moment, rss, anon, heap, threads = line.split()
@@ -155,7 +156,6 @@ for line in open(rows):
         "heap_kib": int(heap), "threads": int(threads),
     }
 MIB = 1024
-gate_per_node_mib, gate_total_mb = 2.0, 150.0
 result = {"sizes": data, "gates": {}, "ok": True}
 parts = []
 for moment, by_size in data.items():
@@ -164,6 +164,9 @@ for moment, by_size in data.items():
         result["ok"] = False
         parts.append(f"{moment}:sizes-missing")
         continue
+    gate_cfg = budgets[moment]
+    gate_per_node_mib = gate_cfg["max_per_node_mib"]
+    gate_total_mb = gate_cfg["max_total_mb"]
     per_node = (by_size[largest]["rss_kib"] - by_size[1]["rss_kib"]) / (largest - 1) / MIB
     heap_per_node = (by_size[largest]["heap_kib"] - by_size[1]["heap_kib"]) / (largest - 1) / MIB
     total_mb = by_size[largest]["rss_kib"] * 1024 / 1e6
@@ -184,6 +187,13 @@ PY
     ok\ *) detail="${detail}${summary#ok };" ;;
     *) detail="${detail}${summary#fail };"; ok=false ;;
     esac
+    if ! budget_err="$(python3 "$ROOT_DIR/scripts/check-size-budgets.py" \
+        --budgets "$ROOT_DIR/scripts/size-budgets.json" \
+        --fleet-memory-json "$OUT_JSON" 2>&1)"; then
+        printf '%s\n' "$budget_err" >&2
+        detail="${detail}budget-check:FAIL;"
+        ok=false
+    fi
 fi
 
 lab_result "$SCENARIO" "$ok" "$detail"
