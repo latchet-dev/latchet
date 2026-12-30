@@ -18,6 +18,7 @@ pub mod login;
 mod network_report;
 pub mod peer_relay;
 pub mod policy;
+pub mod policy_remote;
 pub mod release;
 pub(crate) mod style;
 pub mod sys;

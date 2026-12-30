@@ -15,12 +15,38 @@ use rustls::{ClientConfig, RootCertStore};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio_rustls::TlsConnector;
 
-/// The largest response body or header block read.
+/// The largest response body or header block read for login calls.
 pub const MAX_RESPONSE_BYTES: usize = 64 * 1024;
+/// The largest response body read for remote policy API calls (accommodates 1 MiB policy documents plus metadata/diffs).
+pub const MAX_REMOTE_POLICY_RESPONSE_BYTES: usize = 2 * 1024 * 1024;
+/// Maximum HTTP response header block size allowed alongside a response body.
+const MAX_RESPONSE_HEADER_BYTES: usize = 64 * 1024;
 /// How long one request may take, connecting included.
 pub const REQUEST_TIMEOUT: Duration = Duration::from_secs(20);
 /// The longest server address accepted.
 const MAX_URL_BYTES: usize = 256;
+
+/// HTTP methods supported by the small JSON client.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HttpMethod {
+    /// HTTP GET without a request body.
+    Get,
+    /// HTTP POST with a JSON request body.
+    Post,
+    /// HTTP PUT with a JSON request body.
+    Put,
+}
+
+impl HttpMethod {
+    /// Wire method token.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            HttpMethod::Get => "GET",
+            HttpMethod::Post => "POST",
+            HttpMethod::Put => "PUT",
+        }
+    }
+}
 
 /// Where the sign-in server is.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -155,9 +181,30 @@ fn is_loopback(host: &str) -> bool {
 }
 
 impl Server {
-    /// Sends one JSON POST and returns the response.
+    /// Sends one JSON POST and returns the response (capped at `MAX_RESPONSE_BYTES`).
     pub async fn post_json(&self, path: &str, body: &str) -> Result<Response, HttpError> {
-        match tokio::time::timeout(REQUEST_TIMEOUT, self.exchange(path, body)).await {
+        self.request_json(HttpMethod::Post, path, None, Some(body), MAX_RESPONSE_BYTES)
+            .await
+    }
+
+    /// Sends one JSON HTTP/1.1 request (`GET`, `POST`, or `PUT`) with an optional
+    /// `Authorization: Bearer` header and a caller-chosen response body cap
+    /// (clamped to `MAX_REMOTE_POLICY_RESPONSE_BYTES`).
+    pub async fn request_json(
+        &self,
+        method: HttpMethod,
+        path: &str,
+        bearer_token: Option<&str>,
+        body: Option<&str>,
+        max_response_bytes: usize,
+    ) -> Result<Response, HttpError> {
+        let cap = max_response_bytes.clamp(1, MAX_REMOTE_POLICY_RESPONSE_BYTES);
+        match tokio::time::timeout(
+            REQUEST_TIMEOUT,
+            self.exchange(method, path, bearer_token, body, cap),
+        )
+        .await
+        {
             Ok(result) => result,
             Err(_) => Err(HttpError::Timeout),
         }
@@ -195,19 +242,47 @@ impl Server {
             .unwrap_or(false)
     }
 
-    async fn exchange(&self, path: &str, body: &str) -> Result<Response, HttpError> {
+    async fn exchange(
+        &self,
+        method: HttpMethod,
+        path: &str,
+        bearer_token: Option<&str>,
+        body: Option<&str>,
+        max_response_bytes: usize,
+    ) -> Result<Response, HttpError> {
+        if let Some(token) = bearer_token {
+            if token.is_empty()
+                || token
+                    .bytes()
+                    .any(|b| b == b'\r' || b == b'\n' || b == b'\0')
+            {
+                return Err(HttpError::Malformed);
+            }
+        }
         let stream = latchet_core::egress::connect_tcp((self.host.as_str(), self.port))
             .await
             .map_err(|error| HttpError::Connect(error.to_string()))?;
-        let request = format!(
-            "POST {}{} HTTP/1.1\r\nHost: {}\r\nUser-Agent: latchet/{}\r\nAccept: application/json\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+        let mut request = format!(
+            "{} {}{} HTTP/1.1\r\nHost: {}\r\nUser-Agent: latchet/{}\r\nAccept: application/json\r\n",
+            method.as_str(),
             self.prefix,
             path,
             self.origin(),
             latchet_proto::naming::PRODUCT_VERSION,
-            body.len(),
-            body
         );
+        if let Some(token) = bearer_token {
+            request.push_str("Authorization: Bearer ");
+            request.push_str(token);
+            request.push_str("\r\n");
+        }
+        if let Some(body) = body {
+            request.push_str("Content-Type: application/json\r\nContent-Length: ");
+            request.push_str(&body.len().to_string());
+            request.push_str("\r\nConnection: close\r\n\r\n");
+            request.push_str(body);
+        } else {
+            request.push_str("Connection: close\r\n\r\n");
+        }
         let raw = if self.tls {
             let name = ServerName::try_from(self.host.clone())
                 .map_err(|error| HttpError::Tls(error.to_string()))?;
@@ -215,12 +290,12 @@ impl Server {
                 .connect(name, stream)
                 .await
                 .map_err(|error| HttpError::Tls(error.to_string()))?;
-            send_and_read(&mut stream, request.as_bytes()).await?
+            send_and_read(&mut stream, request.as_bytes(), max_response_bytes).await?
         } else {
             let mut stream = stream;
-            send_and_read(&mut stream, request.as_bytes()).await?
+            send_and_read(&mut stream, request.as_bytes(), max_response_bytes).await?
         };
-        parse_response(&raw)
+        parse_response_with_limit(&raw, max_response_bytes)
     }
 }
 
@@ -237,7 +312,11 @@ fn tls_connector() -> Result<TlsConnector, HttpError> {
     Ok(TlsConnector::from(Arc::new(config)))
 }
 
-async fn send_and_read<S>(stream: &mut S, request: &[u8]) -> Result<Vec<u8>, HttpError>
+async fn send_and_read<S>(
+    stream: &mut S,
+    request: &[u8],
+    max_response_bytes: usize,
+) -> Result<Vec<u8>, HttpError>
 where
     S: AsyncReadExt + AsyncWriteExt + Unpin,
 {
@@ -246,26 +325,43 @@ where
         .await
         .map_err(|error| HttpError::Connect(error.to_string()))?;
     let mut raw = Vec::new();
-    // One byte over the limit tells an oversized answer from one that fits.
-    let mut limited = stream.take((2 * MAX_RESPONSE_BYTES + 1) as u64);
+    // Allow header block plus body (and chunk framing overhead) up to the limit;
+    // one extra byte distinguishes an oversized answer from one that fits.
+    let wire_limit = max_response_bytes
+        .saturating_add(MAX_RESPONSE_HEADER_BYTES)
+        .saturating_add(max_response_bytes / 16);
+    let mut limited = stream.take((wire_limit + 1) as u64);
     match limited.read_to_end(&mut raw).await {
         Ok(_) => {}
         // A server that closes without a TLS close-notify has still answered.
         Err(error) if error.kind() == std::io::ErrorKind::UnexpectedEof && !raw.is_empty() => {}
         Err(error) => return Err(HttpError::Connect(error.to_string())),
     }
-    if raw.len() > 2 * MAX_RESPONSE_BYTES {
+    if raw.len() > wire_limit {
         return Err(HttpError::Malformed);
     }
     Ok(raw)
 }
 
-/// Reads the status line, `Retry-After` and the body of one response.
+/// Reads the status line, `Retry-After` and the body of one response using the
+/// default 64 KiB login cap.
 pub fn parse_response(raw: &[u8]) -> Result<Response, HttpError> {
+    parse_response_with_limit(raw, MAX_RESPONSE_BYTES)
+}
+
+/// Reads the status line, `Retry-After` and the body of one response with a
+/// caller-specified maximum body size.
+pub fn parse_response_with_limit(
+    raw: &[u8],
+    max_response_bytes: usize,
+) -> Result<Response, HttpError> {
     let split = raw
         .windows(4)
         .position(|window| window == b"\r\n\r\n")
         .ok_or(HttpError::Malformed)?;
+    if split > MAX_RESPONSE_HEADER_BYTES {
+        return Err(HttpError::Malformed);
+    }
     let head = std::str::from_utf8(&raw[..split]).map_err(|_| HttpError::Malformed)?;
     let mut lines = head.split("\r\n");
     let status_line = lines.next().ok_or(HttpError::Malformed)?;
@@ -298,13 +394,16 @@ pub fn parse_response(raw: &[u8]) -> Result<Response, HttpError> {
     }
     let payload = &raw[split + 4..];
     let body = if chunked {
-        decode_chunked(payload)?
+        decode_chunked(payload, max_response_bytes)?
     } else if let Some(length) = length {
+        if length > max_response_bytes {
+            return Err(HttpError::Malformed);
+        }
         payload[..length.min(payload.len())].to_vec()
     } else {
         payload.to_vec()
     };
-    if body.len() > MAX_RESPONSE_BYTES {
+    if body.len() > max_response_bytes {
         return Err(HttpError::Malformed);
     }
     Ok(Response {
@@ -314,7 +413,7 @@ pub fn parse_response(raw: &[u8]) -> Result<Response, HttpError> {
     })
 }
 
-fn decode_chunked(mut payload: &[u8]) -> Result<Vec<u8>, HttpError> {
+fn decode_chunked(mut payload: &[u8], max_response_bytes: usize) -> Result<Vec<u8>, HttpError> {
     let mut body = Vec::new();
     loop {
         let end = payload
@@ -328,11 +427,11 @@ fn decode_chunked(mut payload: &[u8]) -> Result<Vec<u8>, HttpError> {
         if size == 0 {
             return Ok(body);
         }
-        if size > MAX_RESPONSE_BYTES || payload.len() < size + 2 {
+        if size > max_response_bytes || payload.len() < size + 2 {
             return Err(HttpError::Malformed);
         }
         body.extend_from_slice(&payload[..size]);
-        if body.len() > MAX_RESPONSE_BYTES {
+        if body.len() > max_response_bytes {
             return Err(HttpError::Malformed);
         }
         payload = &payload[size + 2..];
@@ -491,5 +590,105 @@ mod tests {
 
         assert!(!server.looks_like_control_plane().await);
         task.await.expect("listener finished");
+    }
+
+    #[tokio::test]
+    async fn request_json_supports_get_put_bearer_and_large_cap() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let large_body = format!("{{\"data\":\"{}\"}}", "a".repeat(128 * 1024));
+        let large_body_clone = large_body.clone();
+        let server_task = tokio::spawn(async move {
+            // 1. GET with Bearer token returning a >64 KiB body
+            let (mut stream, _) = listener.accept().await.expect("accept 1");
+            let mut buf = vec![0u8; 4096];
+            let n = stream.read(&mut buf).await.expect("read 1");
+            let req = String::from_utf8_lossy(&buf[..n]);
+            assert!(req.starts_with("GET /api/v1/test HTTP/1.1\r\n"), "{req}");
+            assert!(
+                req.contains("Authorization: Bearer secret-tok-123\r\n"),
+                "{req}"
+            );
+            assert!(!req.contains("Content-Length:"), "{req}");
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{}",
+                large_body_clone.len(),
+                large_body_clone
+            );
+            stream.write_all(resp.as_bytes()).await.expect("write 1");
+            drop(stream);
+
+            // 2. PUT with Bearer token and JSON body
+            let (mut stream, _) = listener.accept().await.expect("accept 2");
+            let mut buf = vec![0u8; 4096];
+            let n = stream.read(&mut buf).await.expect("read 2");
+            let req = String::from_utf8_lossy(&buf[..n]);
+            assert!(req.starts_with("PUT /api/v1/test HTTP/1.1\r\n"), "{req}");
+            assert!(
+                req.contains("Authorization: Bearer write-tok-456\r\n"),
+                "{req}"
+            );
+            assert!(req.ends_with("{\"ok\":true}"), "{req}");
+            let resp = "HTTP/1.1 200 OK\r\nContent-Length: 12\r\n\r\n{\"put\":true}";
+            stream.write_all(resp.as_bytes()).await.expect("write 2");
+        });
+
+        let server = Server::parse(&format!("http://127.0.0.1:{}", addr.port())).expect("server");
+        let resp = server
+            .request_json(
+                HttpMethod::Get,
+                "/api/v1/test",
+                Some("secret-tok-123"),
+                None,
+                MAX_REMOTE_POLICY_RESPONSE_BYTES,
+            )
+            .await
+            .expect("get large");
+        assert_eq!(resp.status, 200);
+        assert_eq!(resp.body, large_body.as_bytes());
+
+        let resp2 = server
+            .request_json(
+                HttpMethod::Put,
+                "/api/v1/test",
+                Some("write-tok-456"),
+                Some("{\"ok\":true}"),
+                MAX_REMOTE_POLICY_RESPONSE_BYTES,
+            )
+            .await
+            .expect("put");
+        assert_eq!(resp2.status, 200);
+        assert_eq!(resp2.body, b"{\"put\":true}");
+
+        // Header injection in bearer token is rejected without connecting.
+        assert_eq!(
+            server
+                .request_json(
+                    HttpMethod::Get,
+                    "/api/v1/test",
+                    Some("bad\r\nX-Injected: 1"),
+                    None,
+                    MAX_RESPONSE_BYTES,
+                )
+                .await,
+            Err(HttpError::Malformed)
+        );
+
+        server_task.await.expect("server finished");
+    }
+
+    #[test]
+    fn login_cap_stays_64_kib_while_remote_cap_allows_over_1_mib() {
+        let big = format!(
+            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{}",
+            1024 * 1024 + 512,
+            "x".repeat(1024 * 1024 + 512)
+        );
+        assert!(parse_response(big.as_bytes()).is_err());
+        let parsed = parse_response_with_limit(big.as_bytes(), MAX_REMOTE_POLICY_RESPONSE_BYTES)
+            .expect("remote cap accepts >1 MiB");
+        assert_eq!(parsed.body.len(), 1024 * 1024 + 512);
     }
 }

@@ -1,4 +1,4 @@
-<!-- source-sha256: 22d1ae7d43d093231efc832f46dea3e5d6bc39aaef0504850694da97cdd11924 -->
+<!-- source-sha256: bf86c7dafb36e518c25047552563f4f66ec97dc3568f30df388781b9383f946b -->
 # 更新记录
 
 每个版本对使用者有什么变化，新版本在前。升级可能改变哪些接口，见[哪些接口是稳定的](stability.md)。
@@ -11,6 +11,8 @@
 - `latchet-mcu-gateway`（需从源码构建）让局域网里的单片机各自成为一个节点，有自己的名字和访问规则。见 [MCU gateway](operator/mcu-gateway.md)。创建第一个带 `--delegable-persistent` 的密钥之后，服务端不能再退回 0.2.7，除非用在那之前做的备份恢复。核对记录了这类节点的审批日志导出，要用这个版本的 `latchet audit verify`。
 - `latchet status`、`peers`、`doctor` 等命令在终端里用颜色区分内容。设置 `NO_COLOR=1` 可以关掉。
 - `latchet policy draft-check --offline` 支持在没有运行守护进程时本地校验策略草案，可选 `--nodes <file>` 提供节点样例以运行自测。
+- `latchet policy remote pull`、`check`、`propose` 和 `apply` 使用带权限范围的 API 令牌（`LATCHET_API_TOKEN` 或 `--token-file`）和 `--base-version` 乐观并发控制来管理托管 Latchet Cloud 策略。
+- `docs/spec/policy.schema.json` 发布了 `PolicyDocument` 的静态 JSON Schema，编辑器可在 CI 运行前校验策略文件。
 - 一台设备可以同时加入多个网络：再运行一次 `latchet login` 就会加入另一个。见 [Several networks](reference/cli.md#several-networks)。
 - `latchet completion bash|zsh|fish|powershell` 输出对应 shell 的补全脚本。
 - `--join -` 从标准输入读取加入密钥，密钥不会出现在命令行里。

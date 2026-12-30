@@ -20,6 +20,11 @@ What changed for users, newest release first. [What is stable](stability.md) say
   Set `NO_COLOR=1` to turn it off.
 - `latchet policy draft-check --offline` validates policy drafts without a
   running daemon, with optional `--nodes <file>` fixtures for self tests.
+- `latchet policy remote pull`, `check`, `propose`, and `apply` manage hosted
+  Latchet Cloud policies using scoped API tokens (`LATCHET_API_TOKEN` or
+  `--token-file`) and `--base-version` optimistic concurrency.
+- `docs/spec/policy.schema.json` publishes a static JSON Schema for
+  `PolicyDocument` so editors can validate policy files before CI runs.
 - One device can be in several networks at once: run `latchet login` again to
   add one. See [Several networks](reference/cli.md#several-networks).
 - `latchet completion bash|zsh|fish|powershell` prints a completion script for

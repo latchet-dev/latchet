@@ -518,7 +518,7 @@ pub enum Command {
         #[command(flatten)]
         network: NetworkArg,
     },
-    /// Read-only policy diagnostics from this node's network map.
+    /// Local policy diagnostics and token-gated remote policy management.
     Policy {
         #[command(subcommand)]
         action: PolicyCommand,
@@ -932,6 +932,80 @@ pub enum PolicyCommand {
         /// Path to a JSON node fixture file (`[{"name": "...", "tags": [...]}]`) for offline self tests.
         #[arg(long, value_name = "FILE", requires = "offline")]
         nodes: Option<PathBuf>,
+    },
+    /// Pull, check, propose, or apply policies on hosted Latchet Cloud using a scoped API token.
+    ///
+    /// Authenticate with `LATCHET_API_TOKEN` or `--token-file <PATH>`. Never reads
+    /// local node keys, daemon sockets, or saved node credentials.
+    Remote {
+        #[command(subcommand)]
+        action: PolicyRemoteCommand,
+    },
+}
+
+/// Shared connection and authentication options for `latchet policy remote`.
+///
+/// `--network <NETWORK>` is inherited from `latchet policy` and is required for
+/// every remote policy subcommand.
+#[derive(Debug, clap::Args)]
+pub struct PolicyRemoteArgs {
+    /// Organization slug or UUID on hosted Latchet Cloud.
+    #[arg(long, value_name = "ORG")]
+    pub org: String,
+    /// Path to a file containing a scoped Latchet Cloud API token (overrides `LATCHET_API_TOKEN`).
+    #[arg(long, value_name = "PATH")]
+    pub token_file: Option<PathBuf>,
+    /// Hosted Latchet Cloud API base URL (defaults to `https://app.latchet.dev`).
+    #[arg(long, env = crate::policy_remote::API_URL_ENV, value_name = "URL")]
+    pub api_url: Option<String>,
+}
+
+/// Token-gated remote policy subcommands for hosted Latchet Cloud.
+#[derive(Debug, Subcommand)]
+pub enum PolicyRemoteCommand {
+    /// Pull the current effective policy document (requires a `read` token).
+    Pull {
+        #[command(flatten)]
+        remote: PolicyRemoteArgs,
+        /// Write the policy document JSON to FILE instead of stdout.
+        #[arg(long, value_name = "FILE")]
+        out: Option<PathBuf>,
+    },
+    /// Run a cloud draft check against the live network without writing (requires a `read` token).
+    Check {
+        #[command(flatten)]
+        remote: PolicyRemoteArgs,
+        /// Path to a JSON policy draft file, or `-` for standard input.
+        #[arg(value_name = "FILE")]
+        file: Option<PathBuf>,
+    },
+    /// Submit a pending policy proposal for human approval (requires a `propose` token).
+    Propose {
+        #[command(flatten)]
+        remote: PolicyRemoteArgs,
+        /// Path to a JSON policy draft file, or `-` for standard input.
+        #[arg(value_name = "FILE")]
+        file: Option<PathBuf>,
+        /// Expected current `policy_version_id` UUID; fails with exit code 3 on `409 policy_stale`.
+        #[arg(long, value_name = "UUID")]
+        base_version: Option<String>,
+        /// Optional plain-text note (at most 500 characters) attached to the proposal.
+        #[arg(long, value_name = "TEXT")]
+        note: Option<String>,
+    },
+    /// Directly apply a policy document to the network (requires a `policy:write` token).
+    Apply {
+        #[command(flatten)]
+        remote: PolicyRemoteArgs,
+        /// Path to a JSON policy draft file, or `-` for standard input.
+        #[arg(value_name = "FILE")]
+        file: Option<PathBuf>,
+        /// Expected current `policy_version_id` UUID; fails with exit code 3 on `409 policy_stale`.
+        #[arg(long, value_name = "UUID")]
+        base_version: Option<String>,
+        /// Optional plain-text note (at most 500 characters) recorded in the audit log.
+        #[arg(long, value_name = "TEXT")]
+        note: Option<String>,
     },
 }
 
@@ -1953,6 +2027,15 @@ async fn run(cli: Cli) -> Result<ExitCode, ErrorObject> {
     if let Command::Update { version } = cli.command {
         return crate::update::run(version, cli.json);
     }
+    if let Command::Policy {
+        action: PolicyCommand::Remote { action },
+        network,
+    } = cli.command
+    {
+        // Strict privilege separation: return before touching state_dir,
+        // join keys, node identity keys, or daemon IPC sockets.
+        return run_policy_remote(cli.json, network.network.as_deref(), action).await;
+    }
     if let Command::Uninstall {
         user,
         system,
@@ -2949,6 +3032,11 @@ async fn run(cli: Cli) -> Result<ExitCode, ErrorObject> {
                 } else {
                     ExitCode::FAILURE
                 })
+            }
+            PolicyCommand::Remote { action } => {
+                // Strict privilege separation: never touch state_dir, daemon IPC,
+                // or node credentials here.
+                run_policy_remote(json, network.network.as_deref(), action).await
             }
         },
         Command::Audit { command } => match command {
@@ -7081,8 +7169,111 @@ fn print_routes(routes: &[RouteView]) {
     }
 }
 
-/// Largest policy draft file or stdin payload accepted by `latchet policy draft-check`.
+/// Largest policy draft file or stdin payload accepted by `latchet policy draft-check`
+/// and `latchet policy remote`.
 const MAX_POLICY_DRAFT_BYTES: usize = 1024 * 1024;
+
+async fn run_policy_remote(
+    json: bool,
+    network: Option<&str>,
+    action: PolicyRemoteCommand,
+) -> Result<ExitCode, ErrorObject> {
+    use crate::policy_remote::{self, RemoteClient, RemoteError};
+
+    let parse_draft_json = |file: Option<&Path>| -> Result<Value, ErrorObject> {
+        let bytes = read_policy_draft_bytes(file)?;
+        serde_json::from_slice(&bytes).map_err(|error| {
+            ErrorObject::new(
+                ErrorCode::InvalidPolicy,
+                format!("The policy draft is not valid JSON: {error}."),
+            )
+            .with_hint("Fix the JSON syntax in the policy file and retry.")
+        })
+    };
+
+    let outcome = match action {
+        PolicyRemoteCommand::Pull { remote, out } => {
+            let client = RemoteClient::new(
+                remote.api_url.as_deref(),
+                &remote.org,
+                network,
+                remote.token_file.as_deref(),
+            )?;
+            client.pull().await.and_then(|resp| {
+                policy_remote::print_pull(json, &resp, out.as_deref())?;
+                Ok(ExitCode::SUCCESS)
+            })
+        }
+        PolicyRemoteCommand::Check { remote, file } => {
+            let client = RemoteClient::new(
+                remote.api_url.as_deref(),
+                &remote.org,
+                network,
+                remote.token_file.as_deref(),
+            )?;
+            let doc = parse_draft_json(file.as_deref())?;
+            client.check(&doc).await.map(|resp| {
+                policy_remote::print_check(json, &resp);
+                let valid = resp.get("valid").and_then(Value::as_bool).unwrap_or(false);
+                if valid {
+                    ExitCode::SUCCESS
+                } else {
+                    ExitCode::FAILURE
+                }
+            })
+        }
+        PolicyRemoteCommand::Propose {
+            remote,
+            file,
+            base_version,
+            note,
+        } => {
+            let client = RemoteClient::new(
+                remote.api_url.as_deref(),
+                &remote.org,
+                network,
+                remote.token_file.as_deref(),
+            )?;
+            let doc = parse_draft_json(file.as_deref())?;
+            client
+                .propose(&doc, base_version.as_deref(), note.as_deref())
+                .await
+                .map(|resp| {
+                    policy_remote::print_propose(json, &resp);
+                    ExitCode::SUCCESS
+                })
+        }
+        PolicyRemoteCommand::Apply {
+            remote,
+            file,
+            base_version,
+            note,
+        } => {
+            let client = RemoteClient::new(
+                remote.api_url.as_deref(),
+                &remote.org,
+                network,
+                remote.token_file.as_deref(),
+            )?;
+            let doc = parse_draft_json(file.as_deref())?;
+            client
+                .apply(&doc, base_version.as_deref(), note.as_deref())
+                .await
+                .map(|resp| {
+                    policy_remote::print_apply(json, &resp);
+                    ExitCode::SUCCESS
+                })
+        }
+    };
+
+    match outcome {
+        Ok(code) => Ok(code),
+        Err(RemoteError::PolicyStale { message, hint }) => {
+            Ok(policy_remote::handle_policy_stale(json, &message, &hint))
+        }
+        Err(RemoteError::Other(err)) => Err(err),
+    }
+}
 
 fn read_policy_draft_bytes(file: Option<&Path>) -> Result<Vec<u8>, ErrorObject> {
     use std::io::Read as _;
@@ -9218,6 +9409,151 @@ mod tests {
             nodes_without_offline.is_err(),
             "--nodes must require --offline"
         );
+    }
+
+    #[test]
+    fn policy_remote_subcommands_parse_args() {
+        let pull = Cli::try_parse_from([
+            "latchet",
+            "policy",
+            "remote",
+            "pull",
+            "--org",
+            "acme",
+            "--network",
+            "prod",
+            "--token-file",
+            "/tmp/tok",
+            "--api-url",
+            "http://127.0.0.1:8080",
+            "--out",
+            "policy.json",
+            "--json",
+        ])
+        .expect("remote pull");
+        assert!(pull.json);
+        match pull.command {
+            Command::Policy {
+                network,
+                action:
+                    PolicyCommand::Remote {
+                        action: PolicyRemoteCommand::Pull { remote, out },
+                    },
+            } => {
+                assert_eq!(network.network.as_deref(), Some("prod"));
+                assert_eq!(remote.org, "acme");
+                assert_eq!(remote.token_file.as_deref(), Some(Path::new("/tmp/tok")));
+                assert_eq!(remote.api_url.as_deref(), Some("http://127.0.0.1:8080"));
+                assert_eq!(out.as_deref(), Some(Path::new("policy.json")));
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+
+        let check = Cli::try_parse_from([
+            "latchet",
+            "policy",
+            "remote",
+            "check",
+            "--org",
+            "acme",
+            "--network",
+            "prod",
+            "policy.json",
+        ])
+        .expect("remote check");
+        match check.command {
+            Command::Policy {
+                network,
+                action:
+                    PolicyCommand::Remote {
+                        action: PolicyRemoteCommand::Check { remote, file },
+                    },
+            } => {
+                assert_eq!(network.network.as_deref(), Some("prod"));
+                assert_eq!(remote.org, "acme");
+                assert_eq!(file.as_deref(), Some(Path::new("policy.json")));
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+
+        let propose = Cli::try_parse_from([
+            "latchet",
+            "policy",
+            "remote",
+            "propose",
+            "--org",
+            "acme",
+            "--network",
+            "prod",
+            "--base-version",
+            "11111111-2222-3333-4444-555555555555",
+            "--note",
+            "CI PR #7",
+            "policy.json",
+        ])
+        .expect("remote propose");
+        match propose.command {
+            Command::Policy {
+                action:
+                    PolicyCommand::Remote {
+                        action:
+                            PolicyRemoteCommand::Propose {
+                                base_version,
+                                note,
+                                file,
+                                ..
+                            },
+                    },
+                ..
+            } => {
+                assert_eq!(
+                    base_version.as_deref(),
+                    Some("11111111-2222-3333-4444-555555555555")
+                );
+                assert_eq!(note.as_deref(), Some("CI PR #7"));
+                assert_eq!(file.as_deref(), Some(Path::new("policy.json")));
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+
+        let apply = Cli::try_parse_from([
+            "latchet",
+            "policy",
+            "remote",
+            "apply",
+            "--org",
+            "acme",
+            "--network",
+            "prod",
+            "--base-version",
+            "11111111-2222-3333-4444-555555555555",
+            "policy.json",
+        ])
+        .expect("remote apply");
+        assert!(matches!(
+            apply.command,
+            Command::Policy {
+                action: PolicyCommand::Remote {
+                    action: PolicyRemoteCommand::Apply { .. }
+                },
+                ..
+            }
+        ));
+
+        // Raw token must never be accepted as a CLI flag.
+        assert!(Cli::try_parse_from([
+            "latchet",
+            "policy",
+            "remote",
+            "pull",
+            "--org",
+            "acme",
+            "--network",
+            "prod",
+            "--token",
+            "secret",
+        ])
+        .is_err());
     }
 
     #[test]

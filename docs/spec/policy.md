@@ -27,6 +27,22 @@ or unknown members (nesting depth <= 32). `rules`, `tests`, and `endpoints` are
 required; `routes` is optional (section 7). Violations fail with
 `invalid_policy`.
 
+A static JSON Schema for editors lives at [`policy.schema.json`](policy.schema.json).
+Because unknown members (including `$schema`) are rejected on the wire, bind the
+schema in editor settings (for example `.vscode/settings.json` `json.schemas`)
+rather than adding a `$schema` key to the policy file:
+
+~~~json
+{
+  "json.schemas": [
+    {
+      "fileMatch": ["**/policy.json", "**/latchet-policy.json"],
+      "url": "https://docs.latchet.dev/spec/policy.schema.json"
+    }
+  ]
+}
+~~~
+
 | Member | Type | Required | Meaning |
 |---|---|---|---|
 | `rules` | array | yes | Allow rules (`[]` denies all node-to-node traffic) |
