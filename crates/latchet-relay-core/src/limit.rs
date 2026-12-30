@@ -178,7 +178,6 @@ impl SessionRates {
 pub struct SourceEntry {
     last_seen_ms: u64,
     packets: TokenBucket,
-    hellos: TokenBucket,
     auth_failures: u32,
     auth_window_start_ms: u64,
     auth_failure_limit: u32,
@@ -192,10 +191,6 @@ impl SourceEntry {
                 u64::from(limits.preauth_packets_burst),
                 u64::from(limits.preauth_packets_per_sec),
             ),
-            hellos: TokenBucket::new(
-                u64::from(limits.hellos_burst),
-                u64::from(limits.hellos_per_sec),
-            ),
             auth_failures: 0,
             auth_window_start_ms: now_ms,
             auth_failure_limit: limits.auth_failures_per_minute,
@@ -205,11 +200,6 @@ impl SourceEntry {
     /// Charges one datagram.
     pub fn take_datagram(&mut self, now_ms: u64) -> bool {
         self.packets.try_take(now_ms, 1.0)
-    }
-
-    /// Charges one `HELLO`.
-    pub fn take_hello(&mut self, now_ms: u64) -> bool {
-        self.hellos.try_take(now_ms, 1.0)
     }
 
     /// True when another `AUTH` may be processed at all.

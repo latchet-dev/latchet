@@ -45,10 +45,6 @@ pub struct RelayLimits {
     pub preauth_packets_per_sec: u32,
     /// Burst of pre-authentication datagrams per source address.
     pub preauth_packets_burst: u32,
-    /// HELLO messages per source address, per second.
-    pub hellos_per_sec: u32,
-    /// Burst of HELLO messages per source address.
-    pub hellos_burst: u32,
     /// Failed AUTH messages per source address, per minute.
     pub auth_failures_per_minute: u32,
     /// Forwarded packets per session, per second.
@@ -117,8 +113,6 @@ impl Default for RelayLimits {
         Self {
             preauth_packets_per_sec: 100,
             preauth_packets_burst: 200,
-            hellos_per_sec: 20,
-            hellos_burst: 40,
             auth_failures_per_minute: 10,
             // The relay only forwards sessions admitted with a ticket signed by
             // this network's server, so these buckets bound a member's own nodes,
@@ -164,8 +158,6 @@ impl RelayLimits {
         ForwardLimits {
             preauth_packets_per_sec: self.preauth_packets_per_sec,
             preauth_packets_burst: self.preauth_packets_burst,
-            hellos_per_sec: self.hellos_per_sec,
-            hellos_burst: self.hellos_burst,
             auth_failures_per_minute: self.auth_failures_per_minute,
             unproven_packets_per_sec: unproven,
             unproven_packets_burst: unproven,
@@ -370,8 +362,6 @@ mod tests {
         limits.validate().unwrap();
         assert_eq!(limits.preauth_packets_per_sec, 100);
         assert_eq!(limits.preauth_packets_burst, 200);
-        assert_eq!(limits.hellos_per_sec, 20);
-        assert_eq!(limits.hellos_burst, 40);
         assert_eq!(limits.auth_failures_per_minute, 10);
         assert_eq!(limits.session_packets_per_sec, 20_000);
         assert_eq!(limits.session_packets_burst, 2_000);
