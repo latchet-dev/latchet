@@ -30,11 +30,11 @@
 //! sees the matching error, and connections to peers that left the map are
 //! closed.
 
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::fmt;
 use std::future::Future;
 use std::io;
-use std::net::Ipv4Addr;
+use std::net::{Ipv4Addr, SocketAddr};
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, RwLock, Weak};
@@ -5207,25 +5207,75 @@ pub struct TcpListener {
     registration: ListenerRegistration,
 }
 
+/// Local addresses in use by the connections to published services.
+///
+/// The system can give connections to two services the same local address, and
+/// a service asks by that address who is connected. It therefore stands for one
+/// connection only, among all nodes of the process.
+static SOURCES: Mutex<BTreeSet<SocketAddr>> = Mutex::new(BTreeSet::new());
+
+/// How often a connection is made anew to get a local address of its own.
+const SOURCE_ATTEMPTS: usize = 8;
+
+/// Holds a local address in [`SOURCES`]. Drop it after the socket.
+struct Source(SocketAddr);
+
+impl Source {
+    fn claim(address: SocketAddr) -> Option<Self> {
+        // Lazily: a value made for nothing would free the address when dropped.
+        lock(&SOURCES).insert(address).then(|| Self(address))
+    }
+}
+
+impl Drop for Source {
+    fn drop(&mut self) {
+        lock(&SOURCES).remove(&self.0);
+    }
+}
+
+/// Connects until the local address belongs to no other connection.
+async fn connect_from_own_source<F>(
+    mut connect: impl FnMut() -> F,
+) -> Option<(tokio::net::TcpStream, Source)>
+where
+    F: Future<Output = std::io::Result<tokio::net::TcpStream>>,
+{
+    // Kept open, or the system could hand out the same address again.
+    let mut taken = Vec::new();
+    while taken.len() < SOURCE_ATTEMPTS {
+        let socket = connect().await.ok()?;
+        match Source::claim(socket.local_addr().ok()?) {
+            Some(source) => return Some((socket, source)),
+            None => taken.push(socket),
+        }
+    }
+    None
+}
+
 async fn connect_backend(
     target: crate::services::LocalTarget,
     permits: Arc<Semaphore>,
     node: Option<LocalSocket>,
 ) -> Option<(tokio::net::TcpStream, BackendPermit)> {
-    let capacity = BackendPermit {
-        _port: permits.try_acquire_owned().ok()?,
-        _node: node?,
-    };
+    let port = permits.try_acquire_owned().ok()?;
+    let node = node?;
     // Reply before a reused 0.2.x session times out (5s) and drops other streams.
-    let socket = tokio::time::timeout(Duration::from_secs(1), target.connect())
-        .await
-        .ok()?
-        .ok()?;
+    let (socket, source) = tokio::time::timeout(
+        Duration::from_secs(1),
+        connect_from_own_source(|| target.connect()),
+    )
+    .await
+    .ok()??;
     // A loopback connection to a free port can pick that port as its own source
     // and reach itself, which looks like a service that echoes.
-    if socket.local_addr().ok()? == socket.peer_addr().ok()? {
+    if source.0 == socket.peer_addr().ok()? {
         return None;
     }
+    let capacity = BackendPermit {
+        _source: source,
+        _port: port,
+        _node: node,
+    };
     Some((socket, capacity))
 }
 
@@ -5259,9 +5309,10 @@ pub fn limit_connections(count: usize) {
 #[derive(Debug)]
 pub struct LocalSocket(#[allow(dead_code)] OwnedSemaphorePermit);
 
-/// What a connection to a published port holds: a place of the port and one of
-/// the node.
+/// What a connection to a published port holds: its local address, a place of
+/// the port and one of the node.
 pub(crate) struct BackendPermit {
+    _source: Source,
     _port: OwnedSemaphorePermit,
     _node: LocalSocket,
 }
@@ -6631,6 +6682,37 @@ fn write<T>(lock: &RwLock<T>) -> std::sync::RwLockWriteGuard<'_, T> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn a_local_address_in_use_is_not_given_to_a_second_connection() {
+        let service = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+            .await
+            .expect("bind the local service");
+        let address = service.local_addr().expect("address");
+        let mut other = None;
+        let (socket, source) = connect_from_own_source(|| {
+            let first = other.is_none();
+            let socket = std::net::TcpStream::connect(address).expect("connect");
+            socket.set_nonblocking(true).expect("nonblocking");
+            if first {
+                // Another service got this address in the meantime.
+                other = Source::claim(socket.local_addr().expect("address"));
+            }
+            async move { tokio::net::TcpStream::from_std(socket) }
+        })
+        .await
+        .expect("a connection");
+        let other = other.expect("claimed");
+        assert_eq!(source.0, socket.local_addr().expect("address"));
+        assert_ne!(source.0, other.0);
+
+        // It is free again once its connection is gone.
+        let freed = source.0;
+        drop(socket);
+        drop(source);
+        assert!(Source::claim(freed).is_some());
+        assert!(Source::claim(other.0).is_none());
+    }
 
     #[test]
     fn schedule_constants_are_fixed() {

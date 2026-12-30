@@ -22,6 +22,7 @@ const (
 	probeTimeout       = 2 * time.Second
 	resolveTimeout     = 3 * time.Second
 	maxExposed         = 1024
+	sourceAttempts     = 8
 	forwardConnections = 256
 	maxWhois           = 4096
 	maxEndpointText    = 128
@@ -218,7 +219,57 @@ type backendConn struct {
 
 func (c *backendConn) Close() error {
 	c.release()
-	return c.TCPConn.Close()
+	err := c.TCPConn.Close()
+	sources.release(c)
+	return err
+}
+
+// sources are the local addresses in use by the connections to exposed
+// services. The system can give connections to two services the same one, and a
+// service asks by that address who is connected. It therefore stands for one
+// connection only, among all nodes of the process.
+var sources = sourceTable{held: map[string]*backendConn{}}
+
+type sourceTable struct {
+	mu   sync.Mutex
+	held map[string]*backendConn
+}
+
+func (t *sourceTable) claim(c *backendConn) bool {
+	key := addressKey(c.LocalAddr())
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if t.held[key] != nil {
+		return false
+	}
+	t.held[key] = c
+	return true
+}
+
+func (t *sourceTable) release(c *backendConn) {
+	key := addressKey(c.LocalAddr())
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if t.held[key] == c {
+		delete(t.held, key)
+	}
+}
+
+// dialBackend connects until the local address belongs to no other connection.
+func dialBackend(dial func() (*net.TCPConn, error), release func()) (*backendConn, error) {
+	for range sourceAttempts {
+		conn, err := dial()
+		if err != nil {
+			return nil, err
+		}
+		backend := &backendConn{conn, release}
+		if sources.claim(backend) {
+			return backend, nil
+		}
+		// Open until the end, or the system could hand out the same address again.
+		defer conn.Close()
+	}
+	return nil, errFull
 }
 
 var errFull = errors.New("too many connections")
@@ -246,12 +297,12 @@ func (n *Node) Expose(ctx context.Context, port uint16, local string) (io.Closer
 			release()
 			return nil, errFull
 		}
-		conn, err := dialLocal(ctx, address)
+		conn, err := dialBackend(func() (*net.TCPConn, error) { return dialLocal(ctx, address) }, release)
 		if err != nil {
 			release()
 			return nil, err
 		}
-		return &backendConn{conn, release}, nil
+		return conn, nil
 	})
 	if err != nil {
 		return nil, err

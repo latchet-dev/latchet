@@ -79,6 +79,8 @@ What changed for users, newest release first. [What is stable](stability.md) say
 
 ### Fixed
 
+- `whois()` in the SDKs names the right node when several published services
+  have many connections at the same time.
 - A program that stops a node and goes on running no longer keeps the node's UDP
   socket and memory.
 - A self-hosted server whose disk fails in the middle of a save no longer answers
