@@ -162,9 +162,10 @@ disconnecting child nodes that already joined.
 ## Observe
 
 ```go
-status, err := node.Status()   // state, node id, name, ip6, peers, map version
+status, err := node.Status()   // state, node id, name, ip6, peers (with Services), map version
 peers, err := node.Peers()
 name, err := node.Name()
+err = node.Ping(ctx, "db")              // session round trip, needs no published port
 peer, err := node.Whois(localAddress)   // caller behind an exposed connection
 // with both addresses the answer is for exactly this connection
 peer, err = node.Whois(conn.RemoteAddr().String(), conn.LocalAddr().String())

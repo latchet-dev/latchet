@@ -495,7 +495,7 @@ func (s *Session) routerReady(peer *wire.Peer) bool {
 		s.run(func() {
 			ctx, cancel := context.WithTimeout(s.ctx, routerProbeEvery)
 			defer cancel()
-			if s.ping(ctx, key) == nil {
+			if s.Ping(ctx, key) == nil {
 				s.routerAnswered(key)
 			}
 		})
@@ -503,7 +503,8 @@ func (s *Session) routerReady(peer *wire.Peer) bool {
 	return false
 }
 
-func (s *Session) ping(ctx context.Context, peer wire.NodeID) *wire.Error {
+// Ping round trips a small encrypted message to peer, opening a session if needed.
+func (s *Session) Ping(ctx context.Context, peer wire.NodeID) *wire.Error {
 	c, _, err := s.connection(ctx, peer)
 	if err != nil {
 		return err

@@ -97,6 +97,9 @@ func TestUnknownHandleIsReported(t *testing.T) {
 	if _, err := node.Status(); err == nil {
 		t.Fatal("status with an unknown handle succeeded")
 	}
+	if err := node.Ping(context.Background(), "db"); err == nil {
+		t.Fatal("ping with an unknown handle succeeded")
+	}
 	if _, err := node.Whois("127.0.0.1:1234"); err == nil {
 		t.Fatal("whois with an unknown handle succeeded")
 	}
@@ -138,6 +141,9 @@ func TestClosedNodeIsClosed(t *testing.T) {
 	if _, err := node.Listen(8000); !errors.Is(err, ErrClosed) {
 		t.Fatalf("expected ErrClosed, got %v", err)
 	}
+	if err := node.Ping(context.Background(), "db"); !errors.Is(err, ErrClosed) {
+		t.Fatalf("expected ErrClosed from Ping, got %v", err)
+	}
 	if err := node.Close(); err != nil {
 		t.Fatalf("closing an empty node: %v", err)
 	}
@@ -152,6 +158,12 @@ func TestArgumentValidationNeedsNoNetwork(t *testing.T) {
 		{"empty target", func() error {
 			_, err := node.Dial(context.Background(), "", 80)
 			return err
+		}},
+		{"empty ping target", func() error {
+			return node.Ping(context.Background(), "")
+		}},
+		{"whitespace ping target", func() error {
+			return node.Ping(context.Background(), "   ")
 		}},
 		{"zero dial port", func() error {
 			_, err := node.Dial(context.Background(), "db", 0)
@@ -223,6 +235,72 @@ func TestChildKeyRedactsToken(t *testing.T) {
 		if !strings.Contains(rendered, "<redacted>") || !strings.Contains(rendered, "k42") {
 			t.Fatalf("formatted ChildKey missing redacted marker or key id: %s", rendered)
 		}
+	}
+}
+
+func TestPingRespectsCancelledContext(t *testing.T) {
+	node := &Node{handle: unknownHandle}
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if err := node.Ping(ctx, "db"); !errors.Is(err, context.Canceled) {
+		t.Fatalf("expected context.Canceled, got %v", err)
+	}
+}
+
+func TestPeerStatusServicesJSONDecoding(t *testing.T) {
+	raw := `{
+		"state": "registered",
+		"node_id": "aa",
+		"name": "me",
+		"ip6": "fd81::1",
+		"map_version": 2,
+		"peers": [
+			{
+				"key": "bb",
+				"name": "db",
+				"tags": [],
+				"ip6": "fd81::2",
+				"online": true,
+				"paused": false,
+				"services": [
+					{"proto": "tcp", "port": 5432, "available": true},
+					{"proto": "udp", "port": 5353},
+					{"proto": "tcp", "port": 8080, "available": false}
+				]
+			},
+			{
+				"key": "cc",
+				"name": "empty",
+				"tags": [],
+				"ip6": "fd81::3",
+				"online": true,
+				"paused": false,
+				"services": []
+			}
+		]
+	}`
+	var status Status
+	if err := json.Unmarshal([]byte(raw), &status); err != nil {
+		t.Fatalf("unmarshal status: %v", err)
+	}
+	if len(status.Peers) != 2 {
+		t.Fatalf("expected 2 peers, got %d", len(status.Peers))
+	}
+	svcs := status.Peers[0].Services
+	if len(svcs) != 3 {
+		t.Fatalf("expected 3 services, got %d", len(svcs))
+	}
+	if svcs[0].Proto != "tcp" || svcs[0].Port != 5432 || svcs[0].Available == nil || !*svcs[0].Available {
+		t.Fatalf("unexpected first service: %+v", svcs[0])
+	}
+	if svcs[1].Proto != "udp" || svcs[1].Port != 5353 || svcs[1].Available != nil {
+		t.Fatalf("unexpected second service: %+v", svcs[1])
+	}
+	if svcs[2].Proto != "tcp" || svcs[2].Port != 8080 || svcs[2].Available == nil || *svcs[2].Available {
+		t.Fatalf("unexpected third service: %+v", svcs[2])
+	}
+	if len(status.Peers[1].Services) != 0 {
+		t.Fatalf("expected empty services for second peer, got %+v", status.Peers[1].Services)
 	}
 }
 

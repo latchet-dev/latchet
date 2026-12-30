@@ -1,4 +1,4 @@
-<!-- source-sha256: 8863d9b9557fa3a857eca5c71040b0cc29a1a3838f121b6db61765b976f92d8e -->
+<!-- source-sha256: 4c26ec1ad4f47adce5ae4ee7825062493bcc9aa92017009f0022d3bb2e28bd55 -->
 # 更新记录
 
 每个版本对使用者有什么变化，新版本在前。升级可能改变哪些接口，见[哪些接口是稳定的](stability.md)。
@@ -24,7 +24,7 @@
 - SDK：路径事件现在会说明流量为什么走中继（Node.js、Swift 和 Kotlin 里是 `fallbackReason`，Python 里是 `fallback_reason`，Go 里是 `FallbackReason`）。
 - SDK：Python 和 Node.js 程序现在可以作为子网路由节点运行，并在运行中切换路由角色（`set_router` / `setRouter`）。
 - SDK：节点可以撤销它为子节点生成的加入密钥。服务端也要是同一版本。
-- Kotlin 和 C ABI 可以 ping 其他节点；Rust 和 Kotlin 可以列出每个节点发布的端口。
+- 所有 SDK 和 C ABI 都可以 ping 其他节点，并列出每个节点发布的端口。
 - Packet 模式：支持节点之间的 IPv6，可以选择出口节点，一个接口可以承载多个网络。
 - `latchet exit-node list` 列出可用的出口节点，`latchet set exit-node <名字>` 固定使用其中一个。它离线时，互联网流量会被拦住，不会直接出去。
 - Windows 设备也可以使用出口节点。开着时，发往互联网的 IPv6 流量会被拦住，macOS 现在也一样。

@@ -554,6 +554,19 @@ final class LabTests: XCTestCase {
             XCTAssertEqual(results.count, 8)
         }
     }
+
+    func testPeerServicesAndPing() async throws {
+        let (_, client) = try await LabNodes.shared.nodes()
+        let status = try await client.status()
+        let entry = try XCTUnwrap(status.peers.first(where: { $0.peer.name == echoTarget }))
+        XCTAssertTrue(
+            entry.services.contains(where: { $0.proto == "tcp" && $0.port == echoPort }),
+            "expected tcp:\(echoPort) in \(entry.services)"
+        )
+        try await client.ping(echoTarget, timeout: 20)
+        await expectCode("invalid_argument") { try await client.ping("   ") }
+        await expectCode("not_found") { try await client.ping("does-not-exist") }
+    }
 }
 
 /// A value set once by a service thread and read by the test.
