@@ -401,6 +401,18 @@ pub fn compile_routes(
     document: &PolicyDocument,
     index: &NodeIndex<'_>,
 ) -> Result<Vec<CompiledRoute>, PolicyError> {
+    let mut routes = authored_routes(document, index)?;
+    routes.retain(|route| !route.sources.is_empty());
+    Ok(routes)
+}
+
+/// The routes of [compile_routes] and those whose src matches no node yet,
+/// with an empty source list. A reviewer has to see them: the first node that
+/// matches gets the route without another review.
+fn authored_routes(
+    document: &PolicyDocument,
+    index: &NodeIndex<'_>,
+) -> Result<Vec<CompiledRoute>, PolicyError> {
     let mut routes = Vec::with_capacity(document.routes.len());
     for spec in &document.routes {
         // A router that was removed or expired after the policy was applied is
@@ -428,9 +440,6 @@ pub fn compile_routes(
             .map(|node| node.id)
             .filter(|id| routers.iter().all(|router| router.id != *id))
             .collect();
-        if sources.is_empty() {
-            continue;
-        }
         let mut targets: Vec<RouteTarget> = spec.targets.clone();
         targets.sort_unstable();
         targets.dedup();
@@ -550,6 +559,7 @@ pub fn diff(
     // Skip the per-pair port bound on `before` so an already-stored over-limit
     // policy (for example one accepted before the bound counted the last
     // overlapping group) can still be diffed and replaced by a valid `after`.
+    let (old_document, new_document) = (before, after);
     let before = compile_applied(before, nodes, now_unix)?;
     let after = compile(after, nodes, now_unix)?;
     // The pairs are streamed source by source: for each source either document
@@ -672,19 +682,19 @@ pub fn diff(
             endpoints_removed.push(entry.clone());
         }
     }
-    let before_routes = route_summaries(&before, &index)?;
-    let after_routes = route_summaries(&after, &index)?;
+    let old_routes = authored_routes(old_document, &index)?;
+    let new_routes = authored_routes(new_document, &index)?;
+    let before_routes = route_summaries(&old_routes, &index)?;
+    let after_routes = route_summaries(&new_routes, &index)?;
     let mut routes_added = Vec::new();
     let mut routes_removed = Vec::new();
     let mut routes_changed = Vec::new();
     let mut routes_widened = false;
-    let before_compiled: BTreeMap<&str, &CompiledRoute> = before
-        .routes()
+    let before_compiled: BTreeMap<&str, &CompiledRoute> = old_routes
         .iter()
         .map(|route| (route.name.as_str(), route))
         .collect();
-    let after_compiled: BTreeMap<&str, &CompiledRoute> = after
-        .routes()
+    let after_compiled: BTreeMap<&str, &CompiledRoute> = new_routes
         .iter()
         .map(|route| (route.name.as_str(), route))
         .collect();
@@ -776,13 +786,13 @@ fn route_widens(old: &CompiledRoute, new: &CompiledRoute) -> bool {
         .all(|source| old.sources.contains(source))
 }
 
-/// The routes of a compiled policy in authored terms, by name.
+/// Compiled routes in authored terms, by name.
 fn route_summaries(
-    compiled: &CompiledPolicy,
+    routes: &[CompiledRoute],
     index: &NodeIndex<'_>,
 ) -> Result<BTreeMap<String, RouteSummary>, PolicyError> {
     let mut summaries = BTreeMap::new();
-    for route in compiled.routes() {
+    for route in routes {
         let via = name_of(index, route.via)?.clone();
         let standby = route
             .standby
