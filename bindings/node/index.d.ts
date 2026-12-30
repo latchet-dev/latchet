@@ -528,9 +528,11 @@ export declare class Node {
    *
    * Pass the peer address the local service saw, for example
    * node.whois('127.0.0.1', 53122). whois only knows connections that arrived
-   * through an expose() handle and that are still open.
+   * through an expose() handle and that are still open. localHost and localPort
+   * are the address the service accepted the connection on; with both addresses
+   * the answer is for exactly this connection.
    */
-  whois(host: string, port: number): PeerInfo
+  whois(host: string, port: number, localHost?: string, localPort?: number): PeerInfo
   /** The peers this node can see, in network map order. */
   peers(): PeerInfo[]
   /** A snapshot of the node and the path to each peer. */

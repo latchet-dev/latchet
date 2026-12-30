@@ -9,6 +9,8 @@ application can read it: `scope["state"]["latchet_peer"]`.
 from __future__ import annotations
 
 from collections.abc import Awaitable, Callable, MutableMapping
+from inspect import signature
+from ipaddress import ip_address
 from typing import Any, Optional
 
 from ._latchet import LatchetError
@@ -58,9 +60,34 @@ class PeerMiddleware:
         if not client:
             return None
         try:
-            info = self.node.whois(tuple(client))
+            local = _local_address(scope)
+            if local is None or not _takes_local(self.node.whois):
+                info = self.node.whois(tuple(client))
+            else:
+                info = self.node.whois(tuple(client), local)
         except LatchetError:
             # A connection that did not come through the exposed service has no
             # network peer; that is not an error for the request itself.
             return None
         return info.as_dict()
+
+
+def _takes_local(whois: Callable[..., Any]) -> bool:
+    """False for an application's own object that only knows whois(address)."""
+    try:
+        return len(signature(whois).parameters) > 1
+    except (TypeError, ValueError):
+        return True
+
+
+def _local_address(scope: Scope) -> Optional[tuple[str, int]]:
+    """The address the server accepted on, when the scope names it as an IP."""
+    server = scope.get("server")
+    try:
+        host, port = server  # type: ignore[misc]
+        ip_address(str(host))
+    except (TypeError, ValueError):
+        return None
+    if not isinstance(host, str) or not isinstance(port, int):
+        return None
+    return host, port

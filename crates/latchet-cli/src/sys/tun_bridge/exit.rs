@@ -697,6 +697,13 @@ impl NextHop {
             _ => None,
         }
     }
+
+    fn from_bsd_gateway(gateway: Option<&str>, interface: &str) -> Self {
+        match gateway.and_then(|text| text.parse().ok()) {
+            Some(address) => NextHop::Gateway(address),
+            None => NextHop::Interface(interface.to_owned()),
+        }
+    }
 }
 
 /// How the original IPv6 default route leaves the machine on macOS.
@@ -732,6 +739,16 @@ impl NextHop6 {
                 valid_interface(name).then(|| NextHop6::Interface(name.to_owned()))
             }
             _ => None,
+        }
+    }
+
+    fn from_bsd_gateway(gateway: Option<&str>, interface: &str) -> Self {
+        match gateway.and_then(parse_ipv6_gateway) {
+            Some(NextHop6::Gateway(addr, None)) if is_link_local_v6(addr) => {
+                NextHop6::Gateway(addr, Some(interface.to_owned()))
+            }
+            Some(hop) => hop,
+            None => NextHop6::Interface(interface.to_owned()),
         }
     }
 }
@@ -923,7 +940,8 @@ impl ExitRules {
                         .map(str::to_owned)
                 })?;
                 // The half route is there and goes into that device.
-                (half_holder(HALVES[0], runner).as_ref() == Some(&device)).then_some(device)?
+                (half_holder(Family::V4, HALVES[0], runner).as_ref() == Some(&device))
+                    .then_some(device)?
             }
             RouteTool::Netsh => return None,
         };
@@ -1005,8 +1023,8 @@ impl ExitRules {
         if self.tool != RouteTool::Netsh || !self.installed {
             return None;
         }
-        let routes = netsh_routes(runner);
-        let routes6 = netsh_routes6(runner);
+        let routes = netsh_routes(Family::V4, runner, parse_netsh_routes);
+        let routes6 = netsh_routes(Family::V6, runner, parse_netsh_routes6);
         if routes.is_none() && routes6.is_none() {
             return None;
         }
@@ -1029,7 +1047,7 @@ impl ExitRules {
         };
         let (interface6, missing_halves6) = if let Some(ref routes6) = routes6 {
             let metrics6 = netsh_interface_metrics6(runner);
-            let own_idx6 = own_idx.or_else(|| self.own_netsh_interface6(routes6));
+            let own_idx6 = own_idx.or_else(|| self.own_netsh_interface(routes6));
             let interface6 = self
                 .original_netsh_interface6(routes6, &metrics6, own_idx6)
                 .filter(|idx| idx.to_string() != self.split.interface6);
@@ -1037,8 +1055,8 @@ impl ExitRules {
                 HALVES6
                     .into_iter()
                     .filter(|half| {
-                        !self.has_own_netsh_half6(half, routes6, own_idx6)
-                            && self.netsh_half6_conflict(half, routes6, own_idx6).is_none()
+                        !self.has_own_netsh_half(half, routes6, own_idx6)
+                            && self.netsh_half_conflict(half, routes6, own_idx6).is_none()
                     })
                     .collect()
             } else {
@@ -1116,7 +1134,7 @@ impl ExitRules {
         if self.tool != RouteTool::Bsd || !self.installed {
             return None;
         }
-        let current_v4 = self.original_route(runner);
+        let current_v4 = self.original_route(Family::V4, runner, NextHop::from_bsd_gateway);
         let v4_present = current_v4.is_some();
         let v4 = current_v4.filter(|(next_hop, interface)| {
             Some(next_hop) != self.split.next_hop.as_ref()
@@ -1125,7 +1143,7 @@ impl ExitRules {
                 || self.has_scoped(runner) == Some(false)
         });
         let v6 = if self.ipv6_installed {
-            match self.original_route6(runner) {
+            match self.original_route(Family::V6, runner, NextHop6::from_bsd_gateway) {
                 Some((next_hop6, interface6)) => {
                     let changed = Some(&next_hop6) != self.split.next_hop6.as_ref()
                         || interface6 != self.split.interface6
@@ -1139,7 +1157,7 @@ impl ExitRules {
         } else if !v4_present {
             // The transport follows to a network with IPv6 alone also while
             // another program holds the IPv6 halves.
-            self.original_route6(runner)
+            self.original_route(Family::V6, runner, NextHop6::from_bsd_gateway)
                 .filter(|(_, interface6)| *interface6 != self.split.bound_interface)
                 .map(Some)
         } else {
@@ -1159,18 +1177,18 @@ impl ExitRules {
             .map(|(_, interface6)| interface6.clone())
             .next();
         if let Some((next_hop, interface)) = change.v4 {
-            self.change_scoped(false, runner);
+            self.change_scoped(Family::V4, false, runner);
             self.split.interface = interface;
             self.split.next_hop = Some(next_hop);
-            self.change_scoped(true, runner);
+            self.change_scoped(Family::V4, true, runner);
         }
         if let Some(next_v6) = change.v6.filter(|_| self.ipv6_installed) {
-            self.change_scoped6(false, runner);
+            self.change_scoped(Family::V6, false, runner);
             match next_v6 {
                 Some((next_hop6, interface6)) => {
                     self.split.interface6 = interface6;
                     self.split.next_hop6 = Some(next_hop6);
-                    self.change_scoped6(true, runner);
+                    self.change_scoped(Family::V6, true, runner);
                 }
                 None => {
                     self.split.interface6.clear();
@@ -1485,7 +1503,9 @@ impl ExitRules {
     }
 
     fn install_split(&mut self, runner: &dyn CommandRunner) {
-        let Some((next_hop, interface)) = self.original_route(runner) else {
+        let Some((next_hop, interface)) =
+            self.original_route(Family::V4, runner, NextHop::from_bsd_gateway)
+        else {
             self.fail(String::from(
                 "this machine has no default route to keep the daemon's own traffic on",
             ));
@@ -1494,7 +1514,7 @@ impl ExitRules {
         // Another program's half would be replaced, or removed with ours.
         for half in HALVES {
             if let Some(other) =
-                half_holder(half, runner).filter(|interface| *interface != self.device)
+                half_holder(Family::V4, half, runner).filter(|interface| *interface != self.device)
             {
                 self.fail(format!(
                     "{other} already carries {half}, which another VPN or proxy app routed there. Turn off that app's TUN mode or full tunnel"
@@ -1512,7 +1532,7 @@ impl ExitRules {
         self.split.interface = interface;
         self.split.next_hop = Some(next_hop);
         self.write_record();
-        self.change_scoped(true, runner);
+        self.change_scoped(Family::V4, true, runner);
         if self.has_scoped(runner) != Some(true) {
             self.fail(String::from(
                 "the routes of the daemon's own traffic could not be installed",
@@ -1523,8 +1543,10 @@ impl ExitRules {
         for half in HALVES {
             // macOS's route can fail and still exit with success, so what
             // counts is the route itself.
-            let added = run(runner, "route", &self.half_command(half, true));
-            if added.is_err() || half_holder(half, runner).as_ref() != Some(&self.device) {
+            let added = run(runner, "route", &self.half_command(Family::V4, half, true));
+            if added.is_err()
+                || half_holder(Family::V4, half, runner).as_ref() != Some(&self.device)
+            {
                 self.fail(format!("the route for {half} could not be installed"));
                 self.remove_split(runner);
                 return;
@@ -1550,7 +1572,7 @@ impl ExitRules {
     fn install_split_ipv6(&mut self, runner: &dyn CommandRunner, quiet: bool) {
         for half in HALVES6 {
             if let Some(other) =
-                half_holder6(half, runner).filter(|interface| *interface != self.device)
+                half_holder(Family::V6, half, runner).filter(|interface| *interface != self.device)
             {
                 self.ipv6_installed = false;
                 if !quiet {
@@ -1563,17 +1585,19 @@ impl ExitRules {
                 return;
             }
         }
-        if let Some((next_hop6, interface6)) = self.original_route6(runner) {
+        if let Some((next_hop6, interface6)) =
+            self.original_route(Family::V6, runner, NextHop6::from_bsd_gateway)
+        {
             if Some(&next_hop6) != self.split.next_hop6.as_ref()
                 || interface6 != self.split.interface6
             {
-                self.change_scoped6(false, runner);
+                self.change_scoped(Family::V6, false, runner);
                 self.split.interface6 = interface6;
                 self.split.next_hop6 = Some(next_hop6);
                 self.write_record();
             }
             if self.has_scoped6(runner) != Some(true) {
-                self.change_scoped6(true, runner);
+                self.change_scoped(Family::V6, true, runner);
                 if self.has_scoped6(runner) != Some(true) {
                     if !quiet {
                         warn!(
@@ -1585,17 +1609,19 @@ impl ExitRules {
                 }
             }
         } else if self.split.next_hop6.is_some() {
-            self.change_scoped6(false, runner);
+            self.change_scoped(Family::V6, false, runner);
             self.split.next_hop6 = None;
             self.split.interface6.clear();
             self.write_record();
         }
         for half in HALVES6 {
-            if half_holder6(half, runner).as_ref() == Some(&self.device) {
+            if half_holder(Family::V6, half, runner).as_ref() == Some(&self.device) {
                 continue;
             }
-            let added = run(runner, "route", &self.half_command6(half, true));
-            if added.is_err() || half_holder6(half, runner).as_ref() != Some(&self.device) {
+            let added = run(runner, "route", &self.half_command(Family::V6, half, true));
+            if added.is_err()
+                || half_holder(Family::V6, half, runner).as_ref() != Some(&self.device)
+            {
                 if !quiet {
                     warn!(
                         %half,
@@ -1612,11 +1638,11 @@ impl ExitRules {
 
     fn remove_split_ipv6(&mut self, runner: &dyn CommandRunner, rewrite_record: bool) {
         for half in HALVES6 {
-            if half_holder6(half, runner).as_ref() == Some(&self.device) {
-                let _ = run(runner, "route", &self.half_command6(half, false));
+            if half_holder(Family::V6, half, runner).as_ref() == Some(&self.device) {
+                let _ = run(runner, "route", &self.half_command(Family::V6, half, false));
             }
         }
-        self.change_scoped6(false, runner);
+        self.change_scoped(Family::V6, false, runner);
         self.split.next_hop6 = None;
         self.split.interface6.clear();
         self.ipv6_installed = false;
@@ -1626,26 +1652,26 @@ impl ExitRules {
     }
 
     /// Adds or removes the halves only bound sockets use.
-    fn change_scoped(&self, add: bool, runner: &dyn CommandRunner) {
-        let Some(next_hop) = &self.split.next_hop else {
-            return;
+    fn change_scoped(&self, family: Family, add: bool, runner: &dyn CommandRunner) {
+        let (halves, interface, hop_args) = match family {
+            Family::V4 => {
+                let Some(next_hop) = &self.split.next_hop else {
+                    return;
+                };
+                (HALVES, self.split.interface.as_str(), next_hop.args())
+            }
+            Family::V6 => {
+                let Some(next_hop6) = &self.split.next_hop6 else {
+                    return;
+                };
+                if self.split.interface6.is_empty() {
+                    return;
+                }
+                (HALVES6, self.split.interface6.as_str(), next_hop6.args())
+            }
         };
-        for half in HALVES {
-            let args = scoped_command(half, &self.split.interface, next_hop, add);
-            let _ = run(runner, "route", &args);
-        }
-    }
-
-    /// Adds or removes the IPv6 halves only bound sockets use.
-    fn change_scoped6(&self, add: bool, runner: &dyn CommandRunner) {
-        let Some(next_hop6) = &self.split.next_hop6 else {
-            return;
-        };
-        if self.split.interface6.is_empty() {
-            return;
-        }
-        for half in HALVES6 {
-            let args = scoped_command6(half, &self.split.interface6, next_hop6, add);
+        for half in halves {
+            let args = scoped_command(family, half, interface, &hop_args, add);
             let _ = run(runner, "route", &args);
         }
     }
@@ -1699,42 +1725,26 @@ impl ExitRules {
         }))
     }
 
-    /// The next hop and interface of the default route, unless it already is
-    /// this device.
-    fn original_route(&self, runner: &dyn CommandRunner) -> Option<(NextHop, String)> {
+    /// The next hop and interface of the original default route, unless it
+    /// already is this device.
+    fn original_route<H>(
+        &self,
+        family: Family,
+        runner: &dyn CommandRunner,
+        parse_gateway: impl FnOnce(Option<&str>, &str) -> H,
+    ) -> Option<(H, String)> {
         let output = runner
-            .run("route", &strings(&["-n", "get", "-inet", "default"]))
+            .run(
+                "route",
+                &strings(&["-n", "get", family.bsd_flag(), "default"]),
+            )
             .ok()
             .filter(|output| output.success)?;
         let route = BsdRoute::parse(&output.stdout)?;
         let interface = route
             .interface
             .filter(|name| valid_interface(name) && *name != self.device)?;
-        let next_hop = match route.gateway.as_deref().and_then(|text| text.parse().ok()) {
-            Some(gateway) => NextHop::Gateway(gateway),
-            None => NextHop::Interface(interface.clone()),
-        };
-        Some((next_hop, interface))
-    }
-
-    /// The next hop and interface of the original IPv6 default route, unless
-    /// it already is this device.
-    fn original_route6(&self, runner: &dyn CommandRunner) -> Option<(NextHop6, String)> {
-        let output = runner
-            .run("route", &strings(&["-n", "get", "-inet6", "default"]))
-            .ok()
-            .filter(|output| output.success)?;
-        let route = BsdRoute::parse(&output.stdout)?;
-        let interface = route
-            .interface
-            .filter(|name| valid_interface(name) && *name != self.device)?;
-        let next_hop = match route.gateway.as_deref().and_then(parse_ipv6_gateway) {
-            Some(NextHop6::Gateway(addr, None)) if is_link_local_v6(addr) => {
-                NextHop6::Gateway(addr, Some(interface.clone()))
-            }
-            Some(gateway) => gateway,
-            None => NextHop6::Interface(interface.clone()),
-        };
+        let next_hop = parse_gateway(route.gateway.as_deref(), &interface);
         Some((next_hop, interface))
     }
 
@@ -1745,11 +1755,11 @@ impl ExitRules {
         for half in HALVES {
             // The system removes a route by its destination alone, so one that
             // another program put in its place must be left out here.
-            if half_holder(half, runner).as_ref() == Some(&self.device) {
-                let _ = run(runner, "route", &self.half_command(half, false));
+            if half_holder(Family::V4, half, runner).as_ref() == Some(&self.device) {
+                let _ = run(runner, "route", &self.half_command(Family::V4, half, false));
             }
         }
-        self.change_scoped(false, runner);
+        self.change_scoped(Family::V4, false, runner);
         self.split.next_hop = None;
         self.split.bound_interface.clear();
         // Last, or the transport would enter the device that still has the
@@ -1776,8 +1786,9 @@ impl ExitRules {
                     continue;
                 };
                 if valid_interface(target) {
+                    let hop_args = next_hop6.args();
                     for half in HALVES6 {
-                        let args = scoped_command6(half, target, &next_hop6, false);
+                        let args = scoped_command(Family::V6, half, target, &hop_args, false);
                         let _ = run(runner, "route", &args);
                     }
                 }
@@ -1797,8 +1808,9 @@ impl ExitRules {
                 continue;
             };
             if scoped && valid_interface(target) {
+                let hop_args = next_hop.args();
                 for half in HALVES {
-                    let args = scoped_command(half, target, &next_hop, false);
+                    let args = scoped_command(Family::V4, half, target, &hop_args, false);
                     let _ = run(runner, "route", &args);
                 }
                 continue;
@@ -1814,8 +1826,8 @@ impl ExitRules {
     }
 
     fn install_netsh(&mut self, runner: &dyn CommandRunner) {
-        let routes = netsh_routes(runner);
-        let routes6 = netsh_routes6(runner);
+        let routes = netsh_routes(Family::V4, runner, parse_netsh_routes);
+        let routes6 = netsh_routes(Family::V6, runner, parse_netsh_routes6);
         if routes.is_none() && routes6.is_none() {
             self.fail(String::from(
                 "this machine's routing table could not be read",
@@ -1832,7 +1844,7 @@ impl ExitRules {
         let own_idx6 = own_idx.or_else(|| {
             routes6
                 .as_deref()
-                .and_then(|routes6| self.own_netsh_interface6(routes6))
+                .and_then(|routes6| self.own_netsh_interface(routes6))
         });
         let interface_v6 = routes6.as_deref().and_then(|routes6| {
             let metrics6 = netsh_interface_metrics6(runner);
@@ -1919,15 +1931,15 @@ impl ExitRules {
         runner: &dyn CommandRunner,
         own_idx: Option<u32>,
     ) -> Result<(), String> {
-        let Some(routes6) = netsh_routes6(runner) else {
+        let Some(routes6) = netsh_routes(Family::V6, runner, parse_netsh_routes6) else {
             self.ipv6_installed = false;
             return Err(String::from(
                 "this machine's IPv6 routing table could not be read",
             ));
         };
-        let own_idx6 = own_idx.or_else(|| self.own_netsh_interface6(&routes6));
+        let own_idx6 = own_idx.or_else(|| self.own_netsh_interface(&routes6));
         for half in HALVES6 {
-            if let Some(other) = self.netsh_half6_conflict(half, &routes6, own_idx6) {
+            if let Some(other) = self.netsh_half_conflict(half, &routes6, own_idx6) {
                 self.ipv6_installed = false;
                 return Err(format!(
                     "{other} already carries {half}, which another VPN or proxy app routed there. Turn off that app's TUN mode or full tunnel"
@@ -1992,18 +2004,11 @@ impl ExitRules {
         self.split.interface6.clear();
     }
 
-    fn own_netsh_interface(&self, routes: &[NetshRoute]) -> Option<u32> {
+    fn own_netsh_interface<R: NetshRouteEntry>(&self, routes: &[R]) -> Option<u32> {
         routes
             .iter()
-            .find(|route| route.interface_name.as_deref() == Some(self.device.as_str()))
-            .map(|route| route.interface)
-    }
-
-    fn own_netsh_interface6(&self, routes: &[NetshRoute6]) -> Option<u32> {
-        routes
-            .iter()
-            .find(|route| route.interface_name.as_deref() == Some(self.device.as_str()))
-            .map(|route| route.interface)
+            .find(|route| route.interface_name() == Some(self.device.as_str()))
+            .map(NetshRouteEntry::interface)
     }
 
     /// The interface index (`Idx`) of Windows' active IPv4 default route,
@@ -2054,67 +2059,38 @@ impl ExitRules {
             .map(|route| route.interface)
     }
 
-    fn has_own_netsh_half(&self, half: &str, routes: &[NetshRoute], own_idx: Option<u32>) -> bool {
-        routes.iter().any(|route| {
-            route.cidr.to_string() == half
-                && (Some(route.interface) == own_idx
-                    || route.interface_name.as_deref() == Some(self.device.as_str()))
-        })
-    }
-
-    fn has_own_netsh_half6(
+    fn has_own_netsh_half<R: NetshRouteEntry>(
         &self,
         half: &str,
-        routes: &[NetshRoute6],
+        routes: &[R],
         own_idx: Option<u32>,
     ) -> bool {
         routes.iter().any(|route| {
-            route.prefix == half
-                && (Some(route.interface) == own_idx
-                    || route.interface_name.as_deref() == Some(self.device.as_str()))
+            route.matches_prefix(half)
+                && (Some(route.interface()) == own_idx
+                    || route.interface_name() == Some(self.device.as_str()))
         })
     }
 
-    fn netsh_half_conflict(
+    fn netsh_half_conflict<R: NetshRouteEntry>(
         &self,
         half: &str,
-        routes: &[NetshRoute],
+        routes: &[R],
         own_idx: Option<u32>,
     ) -> Option<String> {
         routes
             .iter()
             .find(|route| {
-                route.cidr.to_string() == half
-                    && Some(route.interface) != own_idx
-                    && route.interface_name.as_deref() != Some(self.device.as_str())
+                route.matches_prefix(half)
+                    && Some(route.interface()) != own_idx
+                    && route.interface_name() != Some(self.device.as_str())
             })
             .map(|route| {
                 route
-                    .interface_name
-                    .clone()
-                    .or_else(|| route.gateway.map(|gateway| gateway.to_string()))
-                    .unwrap_or_else(|| format!("interface {}", route.interface))
-            })
-    }
-
-    fn netsh_half6_conflict(
-        &self,
-        half: &str,
-        routes: &[NetshRoute6],
-        own_idx: Option<u32>,
-    ) -> Option<String> {
-        routes
-            .iter()
-            .find(|route| {
-                route.prefix == half
-                    && Some(route.interface) != own_idx
-                    && route.interface_name.as_deref() != Some(self.device.as_str())
-            })
-            .map(|route| {
-                route
-                    .interface_name
-                    .clone()
-                    .unwrap_or_else(|| format!("interface {}", route.interface))
+                    .interface_name()
+                    .map(str::to_owned)
+                    .or_else(|| route.gateway_label())
+                    .unwrap_or_else(|| format!("interface {}", route.interface()))
             })
     }
 
@@ -2144,23 +2120,11 @@ impl ExitRules {
         }
     }
 
-    fn half_command(&self, half: &str, add: bool) -> Vec<String> {
+    fn half_command(&self, family: Family, half: &str, add: bool) -> Vec<String> {
         strings(&[
             "-n",
             if add { "add" } else { "delete" },
-            "-inet",
-            "-net",
-            half,
-            "-interface",
-            &self.device,
-        ])
-    }
-
-    fn half_command6(&self, half: &str, add: bool) -> Vec<String> {
-        strings(&[
-            "-n",
-            if add { "add" } else { "delete" },
-            "-inet6",
+            family.bsd_flag(),
             "-net",
             half,
             "-interface",
@@ -2169,80 +2133,98 @@ impl ExitRules {
     }
 }
 
-/// The interface of the route for exactly this half, when macOS has one.
-fn half_holder(half: &str, runner: &dyn CommandRunner) -> Option<String> {
-    let output = runner
-        .run("netstat", &strings(&["-rn", "-f", "inet"]))
-        .ok()
-        .filter(|output| output.success)?;
-    let (routes, _) = parse_netstat_routes(&output.stdout);
-    routes
-        .into_iter()
-        .find(|route| route.cidr.to_string() == half)
-        .map(|route| route.device)
+/// Minimal accessors over Windows `netsh` IPv4 and IPv6 route rows.
+trait NetshRouteEntry {
+    fn interface(&self) -> u32;
+    fn interface_name(&self) -> Option<&str>;
+    fn matches_prefix(&self, half: &str) -> bool;
+    fn gateway_label(&self) -> Option<String> {
+        None
+    }
 }
 
-/// The interface of the unscoped IPv6 route for exactly this half, when macOS
-/// has one.
-fn half_holder6(half: &str, runner: &dyn CommandRunner) -> Option<String> {
-    let output = runner
-        .run("netstat", &strings(&["-rn", "-f", "inet6"]))
-        .ok()
-        .filter(|output| output.success)?;
-    parse_netstat_routes6(&output.stdout)
-        .into_iter()
-        .find(|route| !route.scoped && route.prefix == half)
-        .map(|route| route.device)
+impl NetshRouteEntry for NetshRoute {
+    fn interface(&self) -> u32 {
+        self.interface
+    }
+    fn interface_name(&self) -> Option<&str> {
+        self.interface_name.as_deref()
+    }
+    fn matches_prefix(&self, half: &str) -> bool {
+        self.cidr.to_string() == half
+    }
+    fn gateway_label(&self) -> Option<String> {
+        self.gateway.map(|gateway| gateway.to_string())
+    }
 }
 
-fn scoped_command(half: &str, interface: &str, next_hop: &NextHop, add: bool) -> Vec<String> {
+impl NetshRouteEntry for NetshRoute6 {
+    fn interface(&self) -> u32 {
+        self.interface
+    }
+    fn interface_name(&self) -> Option<&str> {
+        self.interface_name.as_deref()
+    }
+    fn matches_prefix(&self, half: &str) -> bool {
+        self.prefix == half
+    }
+}
+
+/// The interface of the unscoped route for exactly this half, when macOS has
+/// one.
+fn half_holder(family: Family, half: &str, runner: &dyn CommandRunner) -> Option<String> {
+    let output = runner
+        .run("netstat", &strings(&["-rn", "-f", family.netstat_family()]))
+        .ok()
+        .filter(|output| output.success)?;
+    match family {
+        Family::V4 => {
+            let (routes, _) = parse_netstat_routes(&output.stdout);
+            routes
+                .into_iter()
+                .find(|route| route.cidr.to_string() == half)
+                .map(|route| route.device)
+        }
+        Family::V6 => parse_netstat_routes6(&output.stdout)
+            .into_iter()
+            .find(|route| !route.scoped && route.prefix == half)
+            .map(|route| route.device),
+    }
+}
+
+fn scoped_command(
+    family: Family,
+    half: &str,
+    interface: &str,
+    next_hop_args: &[String],
+    add: bool,
+) -> Vec<String> {
     let mut args = strings(&[
         "-n",
         if add { "add" } else { "delete" },
-        "-inet",
+        family.bsd_flag(),
         "-ifscope",
         interface,
         "-net",
         half,
     ]);
-    args.extend(next_hop.args());
+    args.extend(next_hop_args.iter().cloned());
     args
 }
 
-fn scoped_command6(half: &str, interface: &str, next_hop: &NextHop6, add: bool) -> Vec<String> {
-    let mut args = strings(&[
-        "-n",
-        if add { "add" } else { "delete" },
-        "-inet6",
-        "-ifscope",
-        interface,
-        "-net",
-        half,
-    ]);
-    args.extend(next_hop.args());
-    args
-}
-
-fn netsh_routes(runner: &dyn CommandRunner) -> Option<Vec<NetshRoute>> {
+fn netsh_routes<T>(
+    family: Family,
+    runner: &dyn CommandRunner,
+    parse: impl FnOnce(&str) -> Vec<T>,
+) -> Option<Vec<T>> {
     let output = runner
         .run(
             &crate::sys::tun::netsh(),
-            &strings(&["interface", "ipv4", "show", "route"]),
+            &strings(&["interface", family.netsh_protocol(), "show", "route"]),
         )
         .ok()
         .filter(|output| output.success)?;
-    Some(parse_netsh_routes(&output.stdout))
-}
-
-fn netsh_routes6(runner: &dyn CommandRunner) -> Option<Vec<NetshRoute6>> {
-    let output = runner
-        .run(
-            &crate::sys::tun::netsh(),
-            &strings(&["interface", "ipv6", "show", "route"]),
-        )
-        .ok()
-        .filter(|output| output.success)?;
-    Some(parse_netsh_routes6(&output.stdout))
+    Some(parse(&output.stdout))
 }
 
 fn netsh_interface_metrics(runner: &dyn CommandRunner) -> HashMap<u32, u32> {
@@ -2289,7 +2271,7 @@ fn strings(items: &[&str]) -> Vec<String> {
     items.iter().map(|item| (*item).to_owned()).collect()
 }
 
-/// Address family for Linux `ip` policy routing.
+/// Address family for exit-node routing.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Family {
     V4,
@@ -2302,6 +2284,21 @@ impl Family {
             Self::V4 => "ipv4",
             Self::V6 => "ipv6",
         }
+    }
+
+    fn bsd_flag(self) -> &'static str {
+        match self {
+            Self::V4 => "-inet",
+            Self::V6 => "-inet6",
+        }
+    }
+
+    fn netstat_family(self) -> &'static str {
+        self.addr_key()
+    }
+
+    fn netsh_protocol(self) -> &'static str {
+        self.label()
     }
 
     fn prefix_text(self) -> &'static str {

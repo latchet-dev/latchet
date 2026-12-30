@@ -821,14 +821,13 @@ pub struct NetshRoute {
     pub interface_name: Option<String>,
 }
 
-/// Parses Windows `netsh interface ipv4 show route` in a locale-safe way.
-///
-/// The headings and the first two columns (`Publish`, `Type`) are translated on
-/// localised systems and may vary in word count, so each row is anchored on its
-/// `a.b.c.d/p` prefix column: the token before it is the metric, the token
-/// after it is the interface index, and the trimmed remainder is either the
-/// gateway address or the interface alias.
-pub fn parse_netsh_routes(text: &str) -> Vec<NetshRoute> {
+/// Parses rows of a Windows `netsh interface ipv4|ipv6 show route` table in a
+/// locale-safe way by anchoring each row on its CIDR column.
+fn parse_netsh_table<C, T>(
+    text: &str,
+    parse_cidr: impl Fn(&str) -> Option<C>,
+    build: impl Fn(C, u32, u32, &str) -> T,
+) -> Vec<T> {
     let mut routes = Vec::new();
     for line in text.lines().take(MAX_LINES) {
         let mut tokens: Vec<(usize, &str)> = Vec::new();
@@ -841,18 +840,16 @@ pub fn parse_netsh_routes(text: &str) -> Vec<NetshRoute> {
             tokens.push((start, part));
             offset = start + part.len();
         }
-        let Some(cidr_pos) = tokens
+        let Some((cidr_pos, cidr)) = tokens
             .iter()
-            .position(|(_, token)| parse_ipv4_cidr_strict(token).is_some())
+            .enumerate()
+            .find_map(|(pos, (_, token))| parse_cidr(token).map(|c| (pos, c)))
         else {
             continue;
         };
         if cidr_pos == 0 || cidr_pos + 1 >= tokens.len() {
             continue;
         }
-        let Some(cidr) = parse_ipv4_cidr_strict(tokens[cidr_pos].1) else {
-            continue;
-        };
         let Ok(metric) = tokens[cidr_pos - 1].1.parse::<u32>() else {
             continue;
         };
@@ -861,26 +858,43 @@ pub fn parse_netsh_routes(text: &str) -> Vec<NetshRoute> {
             continue;
         };
         let tail = line[idx_start + idx_str.len()..].trim();
-        let (gateway, interface_name) = if tail.is_empty() {
-            (None, None)
-        } else if let Ok(address) = tail.parse::<Ipv4Addr>() {
-            if address.is_unspecified() {
-                (None, None)
-            } else {
-                (Some(address), None)
-            }
-        } else {
-            (None, Some(tail.to_owned()))
-        };
-        routes.push(NetshRoute {
-            cidr,
-            metric,
-            interface,
-            gateway,
-            interface_name,
-        });
+        routes.push(build(cidr, metric, interface, tail));
     }
     routes
+}
+
+/// Parses Windows `netsh interface ipv4 show route` in a locale-safe way.
+///
+/// The headings and the first two columns (`Publish`, `Type`) are translated on
+/// localised systems and may vary in word count, so each row is anchored on its
+/// `a.b.c.d/p` prefix column: the token before it is the metric, the token
+/// after it is the interface index, and the trimmed remainder is either the
+/// gateway address or the interface alias.
+pub fn parse_netsh_routes(text: &str) -> Vec<NetshRoute> {
+    parse_netsh_table(
+        text,
+        parse_ipv4_cidr_strict,
+        |cidr, metric, interface, tail| {
+            let (gateway, interface_name) = if tail.is_empty() {
+                (None, None)
+            } else if let Ok(address) = tail.parse::<Ipv4Addr>() {
+                if address.is_unspecified() {
+                    (None, None)
+                } else {
+                    (Some(address), None)
+                }
+            } else {
+                (None, Some(tail.to_owned()))
+            };
+            NetshRoute {
+                cidr,
+                metric,
+                interface,
+                gateway,
+                interface_name,
+            }
+        },
+    )
 }
 
 fn parse_ipv4_cidr_strict(text: &str) -> Option<Ipv4Cidr> {
@@ -909,49 +923,23 @@ pub struct NetshRoute6 {
 /// column, with the metric immediately before it and the interface index
 /// immediately after it.
 pub fn parse_netsh_routes6(text: &str) -> Vec<NetshRoute6> {
-    let mut routes = Vec::new();
-    for line in text.lines().take(MAX_LINES) {
-        let mut tokens: Vec<(usize, &str)> = Vec::new();
-        let mut offset = 0;
-        for part in line.split_whitespace() {
-            let start = line[offset..]
-                .find(part)
-                .map(|at| offset + at)
-                .unwrap_or(offset);
-            tokens.push((start, part));
-            offset = start + part.len();
-        }
-        let Some((cidr_pos, prefix)) = tokens
-            .iter()
-            .enumerate()
-            .find_map(|(pos, (_, token))| parse_ipv6_cidr_strict(token).map(|p| (pos, p)))
-        else {
-            continue;
-        };
-        if cidr_pos == 0 || cidr_pos + 1 >= tokens.len() {
-            continue;
-        }
-        let Ok(metric) = tokens[cidr_pos - 1].1.parse::<u32>() else {
-            continue;
-        };
-        let (idx_start, idx_str) = tokens[cidr_pos + 1];
-        let Ok(interface) = idx_str.parse::<u32>() else {
-            continue;
-        };
-        let tail = line[idx_start + idx_str.len()..].trim();
-        let interface_name = if tail.is_empty() || tail.parse::<Ipv6Addr>().is_ok() {
-            None
-        } else {
-            Some(tail.to_owned())
-        };
-        routes.push(NetshRoute6 {
-            prefix,
-            metric,
-            interface,
-            interface_name,
-        });
-    }
-    routes
+    parse_netsh_table(
+        text,
+        parse_ipv6_cidr_strict,
+        |prefix, metric, interface, tail| {
+            let interface_name = if tail.is_empty() || tail.parse::<Ipv6Addr>().is_ok() {
+                None
+            } else {
+                Some(tail.to_owned())
+            };
+            NetshRoute6 {
+                prefix,
+                metric,
+                interface,
+                interface_name,
+            }
+        },
+    )
 }
 
 fn parse_ipv6_cidr_strict(text: &str) -> Option<String> {
