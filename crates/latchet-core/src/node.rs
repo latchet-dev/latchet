@@ -819,7 +819,8 @@ impl Join {
 }
 
 struct Inner {
-    _map: crate::netmap_view::MapHolder,
+    /// Until the node stopped: a replacement may start before this one is dropped.
+    map_holder: Mutex<Option<crate::netmap_view::MapHolder>>,
     replicas: Mutex<Replicas>,
     identity: Arc<Identity>,
     location: StateLocation,
@@ -1529,7 +1530,7 @@ impl Node {
 
         let node = Node {
             inner: Arc::new(Inner {
-                _map: crate::netmap_view::MapHolder::default(),
+                map_holder: Mutex::new(Some(crate::netmap_view::MapHolder::default())),
                 replicas: Mutex::default(),
                 identity,
                 location: config.location,
@@ -3442,6 +3443,7 @@ impl Node {
             .emit(NodeEvent::Control(ConnectionState::Stopped));
         self.inner.connection.send_replace(ConnectionState::Stopped);
         *lock(&self.inner.sdk_lock) = None;
+        *lock(&self.inner.map_holder) = None;
         if logout {
             logout_result
         } else {

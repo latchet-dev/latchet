@@ -1649,6 +1649,8 @@ the package manager. Read [Before you upgrade](changelog.md#before-you-upgrade) 
   keeps at most 4,096 connections with nodes of one network, fewer on a machine
   with less than 2 GB of memory, and updates of a very large network are taken in
   with pauses.
+- Revoking a join key that may make keys for child nodes also ends the unused keys
+  made with it. Children that already joined stay.
 - A node whose server has another key than before keeps trying and says so in
   `latchet status`.
 - `latchet-relay` ignores `--hellos-per-sec` and `--hellos-burst`. They never had
@@ -1658,6 +1660,8 @@ the package manager. Read [Before you upgrade](changelog.md#before-you-upgrade) 
 
 - `whois()` in the SDKs names the right node when several published services
   have many connections at the same time.
+- `whois()` also finds the node when your service listens on IPv6 and IPv4 with one
+  socket, as Node.js does by default.
 - A program that stops a node and goes on running no longer keeps the node's UDP
   socket and memory.
 - A self-hosted server whose disk fails in the middle of a save no longer answers
