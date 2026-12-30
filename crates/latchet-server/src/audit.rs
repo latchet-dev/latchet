@@ -17,8 +17,10 @@
 //! two writes) is replaced, while a checkpoint that is ahead, malformed or
 //! signed by another key refuses the start. That keeps the append-only property
 //! checkable after a restart without inventing a second source of truth.
+//! Unreadable bytes after the prefix a checkpoint covers are what an interrupted
+//! in-place append leaves, so the start truncates them once that prefix verifies.
 
-use std::collections::BTreeSet;
+use std::collections::HashSet;
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -41,6 +43,10 @@ pub struct AuditLog {
     origin: String,
     /// Encoded entries, in log order.
     leaves: Vec<Vec<u8>>,
+    /// Leaf hashes of every entry in `leaves`, for O(1) duplicate checks.
+    leaf_hashes: HashSet<[u8; 32]>,
+    /// Most recent policy leaf in `leaves`, cached for O(1) reconciliation.
+    latest_policy: Option<Leaf>,
     /// Size of the leaves file. A file above [`MAX_EXPORT_BYTES`] could neither
     /// be read at the next start nor be verified.
     bytes: usize,
@@ -86,6 +92,8 @@ impl AuditLog {
             key,
             origin: origin_of(network_id),
             leaves: Vec::new(),
+            leaf_hashes: HashSet::new(),
+            latest_policy: None,
             bytes: LEAVES_FILE_PREFIX.len(),
             tree: MerkleAccumulator::new(),
             checkpoint: Vec::new(),
@@ -120,20 +128,12 @@ impl AuditLog {
             }
             generate_and_store_key(data_dir)?
         };
-        let leaves = if leaves_path.exists() {
+        let public_key = public_key_bytes(&key);
+        let (leaves, latest_policy) = if leaves_path.exists() {
             let bytes = fs::read(&leaves_path).map_err(|error| {
                 io_error(format!("The approval log file could not be read: {error}."))
             })?;
-            let entries = parse_leaves_file(&bytes, MAX_LEAVES)
-                .map_err(|error| corrupt(&format!("The approval log is not readable: {error}.")))?;
-            for (index, entry) in entries.iter().enumerate() {
-                Leaf::decode_kind(entry).map_err(|error| {
-                    corrupt(&format!(
-                        "Approval log entry {index} is not a valid record: {error}."
-                    ))
-                })?;
-            }
-            entries
+            load_or_recover_leaves(&bytes, &leaves_path, &checkpoint_path, &public_key)?
         } else {
             // An empty file would stop the next start.
             write_atomic_private(&leaves_path, LEAVES_FILE_PREFIX).map_err(|error| {
@@ -141,13 +141,16 @@ impl AuditLog {
                     "The approval log file could not be created: {error}."
                 ))
             })?;
-            Vec::new()
+            (Vec::new(), None)
         };
         // The tree is rebuilt from the raw entries on every start, so the head
         // checked below is the one the entries on disk produce.
         let mut tree = MerkleAccumulator::new();
+        let mut leaf_hashes = HashSet::with_capacity(leaves.len());
         for entry in &leaves {
-            tree.push(leaf_hash(entry));
+            let hash = leaf_hash(entry);
+            tree.push(hash);
+            leaf_hashes.insert(hash);
         }
         let mut log = Self {
             data_dir: data_dir.to_path_buf(),
@@ -156,10 +159,11 @@ impl AuditLog {
             bytes: LEAVES_FILE_PREFIX.len()
                 + leaves.iter().map(|leaf| 4 + leaf.len()).sum::<usize>(),
             leaves,
+            leaf_hashes,
+            latest_policy,
             tree,
             checkpoint: Vec::new(),
         };
-        let public_key = public_key_bytes(&log.key);
         let recomputed_root = log.root();
         let checkpoint_ok = if checkpoint_path.exists() {
             let bytes = fs::read(&checkpoint_path).map_err(|error| {
@@ -262,14 +266,27 @@ impl AuditLog {
         signed_digest: Option<&str>,
         committed: Option<&latchet_audit::Leaf>,
     ) -> Result<(), ErrorObject> {
-        let latest = self
-            .leaves
-            .iter()
-            .rev()
-            .find_map(|bytes| match Leaf::decode_kind(bytes) {
-                Ok(latchet_audit::LeafKind::Policy(leaf)) => Some(leaf),
-                _ => None,
-            });
+        self.reconcile_policy_inner(version, digest, signed_digest, committed, false)
+    }
+
+    pub(crate) fn reconcile_policy_snapshot(
+        &mut self,
+        version: u64,
+        digest: &str,
+        signed_digest: Option<&str>,
+        committed: Option<&latchet_audit::Leaf>,
+    ) -> Result<(), ErrorObject> {
+        self.reconcile_policy_inner(version, digest, signed_digest, committed, true)
+    }
+
+    fn reconcile_policy_inner(
+        &mut self,
+        version: u64,
+        digest: &str,
+        signed_digest: Option<&str>,
+        committed: Option<&latchet_audit::Leaf>,
+        allow_newer_policy: bool,
+    ) -> Result<(), ErrorObject> {
         if let Some(leaf) = committed {
             if leaf.policy_version != version
                 || hex::encode(leaf.policy_sha256) != signed_digest.unwrap_or(digest)
@@ -278,13 +295,19 @@ impl AuditLog {
                     "The stored approval does not match the active policy.",
                 ));
             }
-            if latest.as_ref() == Some(leaf) {
+            if self.latest_policy.as_ref() == Some(leaf)
+                || (allow_newer_policy
+                    && self
+                        .latest_policy
+                        .as_ref()
+                        .is_some_and(|last| last.policy_version > version))
+            {
                 if self.checkpoint.is_empty() {
                     self.write_checkpoint()?;
                 }
                 return Ok(());
             }
-            if latest.as_ref().is_some_and(|last| {
+            if self.latest_policy.as_ref().is_some_and(|last| {
                 if signed_digest.is_some() {
                     last.policy_version >= version
                 } else {
@@ -299,7 +322,18 @@ impl AuditLog {
             self.flush_directory()?;
             return self.append(leaf);
         }
-        if latest.is_some_and(|last| {
+        if allow_newer_policy
+            && self
+                .latest_policy
+                .as_ref()
+                .is_some_and(|last| last.policy_version > version)
+        {
+            if self.checkpoint.is_empty() {
+                self.write_checkpoint()?;
+            }
+            return Ok(());
+        }
+        if self.latest_policy.as_ref().is_some_and(|last| {
             let logged_digest = hex::encode(last.policy_sha256);
             last.policy_version != version
                 || (logged_digest != digest && signed_digest != Some(logged_digest.as_str()))
@@ -325,21 +359,18 @@ impl AuditLog {
     /// The state file names them first, so after a crash or a failed write the
     /// next call finds out here which of them were written.
     pub(crate) fn append_missing(&mut self, leaves: &[Vec<u8>]) -> Result<(), ErrorObject> {
-        let mut missing: BTreeSet<&Vec<u8>> = leaves.iter().collect();
-        for entry in self.leaves.iter().rev() {
-            if missing.is_empty() {
-                break;
-            }
-            missing.remove(entry);
-        }
-        if missing.is_empty() {
-            return Ok(());
-        }
-        let batch = leaves
+        let mut seen = HashSet::new();
+        let batch: Vec<Vec<u8>> = leaves
             .iter()
-            .filter(|leaf| missing.contains(leaf))
+            .filter(|leaf| {
+                let hash = leaf_hash(leaf);
+                !self.leaf_hashes.contains(&hash) && seen.insert(hash)
+            })
             .cloned()
             .collect();
+        if batch.is_empty() {
+            return Ok(());
+        }
         self.flush_directory()?;
         self.append_batch(batch)
     }
@@ -363,8 +394,13 @@ impl AuditLog {
             return Err(error);
         }
         self.bytes += added;
-        for leaf in &self.leaves[before..] {
-            self.tree.push(leaf_hash(leaf));
+        for payload in &self.leaves[before..] {
+            let hash = leaf_hash(payload);
+            if let Ok(latchet_audit::LeafKind::Policy(policy)) = Leaf::decode_kind(payload) {
+                self.latest_policy = Some(policy);
+            }
+            self.tree.push(hash);
+            self.leaf_hashes.insert(hash);
         }
         self.checkpoint.clear();
         self.write_checkpoint()
@@ -445,7 +481,9 @@ impl AuditLog {
             )));
         }
         self.bytes += entry.len();
-        self.tree.push(leaf_hash(&payload));
+        let hash = leaf_hash(&payload);
+        self.tree.push(hash);
+        self.leaf_hashes.insert(hash);
         self.leaves.push(payload);
         self.checkpoint.clear();
         self.write_checkpoint()
@@ -527,6 +565,134 @@ impl AuditLog {
 
 fn origin_of(network_id: &str) -> String {
     format!("{network_id}{}", naming::AUDIT_ORIGIN_SUFFIX)
+}
+
+type LoadedLeaves = (Vec<Vec<u8>>, Option<Leaf>);
+
+fn decode_leaves(entries: &[Vec<u8>]) -> Result<Option<Leaf>, ErrorObject> {
+    let mut latest_policy = None;
+    for (index, entry) in entries.iter().enumerate() {
+        let kind = Leaf::decode_kind(entry).map_err(|error| {
+            corrupt(&format!(
+                "Approval log entry {index} is not a valid record: {error}."
+            ))
+        })?;
+        if let latchet_audit::LeafKind::Policy(leaf) = kind {
+            latest_policy = Some(leaf);
+        }
+    }
+    Ok(latest_policy)
+}
+
+fn load_or_recover_leaves(
+    bytes: &[u8],
+    leaves_path: &Path,
+    checkpoint_path: &Path,
+    public_key: &[u8; 32],
+) -> Result<LoadedLeaves, ErrorObject> {
+    let parse_result = parse_leaves_file(bytes, MAX_LEAVES)
+        .map_err(|error| corrupt(&format!("The approval log is not readable: {error}.")))
+        .and_then(|entries| {
+            let latest_policy = decode_leaves(&entries)?;
+            Ok((entries, latest_policy))
+        });
+    match parse_result {
+        Ok(parsed) => Ok(parsed),
+        Err(original_error) => {
+            if let Some(recovered) =
+                recover_torn_tail(bytes, leaves_path, checkpoint_path, public_key)?
+            {
+                return Ok(recovered);
+            }
+            Err(original_error)
+        }
+    }
+}
+
+/// Truncates trailing uncommitted bytes left by a crash mid-append only after
+/// verifying that the checkpointed prefix is intact and hashes to the signed
+/// checkpoint root.
+fn recover_torn_tail(
+    bytes: &[u8],
+    leaves_path: &Path,
+    checkpoint_path: &Path,
+    public_key: &[u8; 32],
+) -> Result<Option<LoadedLeaves>, ErrorObject> {
+    if bytes.len() > MAX_EXPORT_BYTES || !bytes.starts_with(LEAVES_FILE_PREFIX) {
+        return Ok(None);
+    }
+    if !checkpoint_path.exists() {
+        return Ok(None);
+    }
+    let cp_bytes = fs::read(checkpoint_path).map_err(|error| {
+        io_error(format!(
+            "The approval log checkpoint could not be read: {error}."
+        ))
+    })?;
+    let Ok(checkpoint) = verify_checkpoint(&cp_bytes, public_key) else {
+        return Ok(None);
+    };
+    let Some(target_count) = usize::try_from(checkpoint.size)
+        .ok()
+        .filter(|&count| count <= MAX_LEAVES)
+    else {
+        return Ok(None);
+    };
+    let mut entries = Vec::with_capacity(target_count);
+    let mut hashes = Vec::with_capacity(target_count);
+    let mut latest_policy = None;
+    let mut offset = LEAVES_FILE_PREFIX.len();
+    for _ in 0..target_count {
+        if bytes.len() - offset < 4 {
+            return Ok(None);
+        }
+        let length = u32::from_be_bytes(
+            bytes[offset..offset + 4]
+                .try_into()
+                .expect("four bytes in range"),
+        ) as usize;
+        offset += 4;
+        if length == 0 || length > MAX_LEAF_BYTES || bytes.len() - offset < length {
+            return Ok(None);
+        }
+        let payload = bytes[offset..offset + length].to_vec();
+        let Ok(kind) = Leaf::decode_kind(&payload) else {
+            return Ok(None);
+        };
+        if let latchet_audit::LeafKind::Policy(leaf) = kind {
+            latest_policy = Some(leaf);
+        }
+        hashes.push(leaf_hash(&payload));
+        entries.push(payload);
+        offset += length;
+    }
+    if offset >= bytes.len() || root_hash(&hashes) != checkpoint.root {
+        return Ok(None);
+    }
+    let file = OpenOptions::new()
+        .write(true)
+        .open(leaves_path)
+        .map_err(|error| {
+            io_error(format!(
+                "The approval log file could not be opened for recovery: {error}."
+            ))
+        })?;
+    file.set_len(offset as u64).map_err(|error| {
+        io_error(format!(
+            "The approval log file could not be truncated during recovery: {error}."
+        ))
+    })?;
+    file.sync_data().map_err(|error| {
+        io_error(format!(
+            "The approval log file could not be flushed during recovery: {error}."
+        ))
+    })?;
+    tracing::warn!(
+        truncated_bytes = bytes.len() - offset,
+        checkpoint_size = checkpoint.size,
+        "truncated uncommitted trailing bytes from the approval log"
+    );
+    Ok(Some((entries, latest_policy)))
 }
 
 /// Generates the log key, writes its PKCS#8 document to the data directory and
@@ -745,6 +911,130 @@ mod tests {
             Err(error) => error,
         };
         assert!(matches!(error, crate::state::StartupError::Corrupt(_)));
+        let _ = std::fs::remove_dir_all(&directory);
+    }
+
+    fn child_leaf(index: u64) -> Vec<u8> {
+        let mut child = [0u8; 32];
+        child[..8].copy_from_slice(&index.to_be_bytes());
+        latchet_audit::PersistentChildLeaf {
+            event: latchet_audit::ChildEvent::Admitted,
+            parent: [0x11; 32],
+            child,
+            key_id: index + 1,
+            tags_sha256: [0x22; 32],
+            operator_uid: latchet_audit::NODE_OPERATOR_UID,
+            recorded_at: 1_760_000_000 + index,
+        }
+        .encode()
+    }
+
+    fn policy_leaf(version: u64, fill: u8) -> Leaf {
+        Leaf {
+            policy_version: version,
+            policy_sha256: [fill; 32],
+            proposal_id: version,
+            applied_at: 1_760_000_000 + version,
+            operator_uid: 1000,
+        }
+    }
+
+    #[test]
+    fn the_next_batch_replaces_what_a_failed_write_left_behind() {
+        let (directory, server, _) = initialized("failed-write-leftover");
+        propose_and_apply(&server, 1);
+        // A write that failed and could not be rolled back: the start of an
+        // entry after the checkpointed prefix, which the running server does
+        // not know about.
+        let mut file = std::fs::OpenOptions::new()
+            .append(true)
+            .open(directory.join(naming::AUDIT_LEAVES_FILE))
+            .expect("open leaves");
+        file.write_all(&[0x00, 0x00, 0x00, 0x40, 0xde, 0xad, 0xbe])
+            .expect("write leftover");
+        drop(file);
+
+        propose_and_apply(&server, 2);
+        drop(server);
+
+        let reopened = Server::open(&directory).expect("reopen");
+        assert_eq!(reopened.audit_summary().leaves, 2);
+        let bytes = std::fs::read(directory.join(naming::AUDIT_LEAVES_FILE)).expect("leaves");
+        assert_eq!(parse_leaves_file(&bytes, 16).expect("entries").len(), 2);
+        let _ = std::fs::remove_dir_all(&directory);
+    }
+
+    #[test]
+    fn open_recovers_torn_tail_beyond_verified_checkpoint_and_rejects_prefix_tamper() {
+        let directory = test_directory("torn-tail");
+        std::fs::create_dir_all(&directory).expect("dir");
+        let mut log = AuditLog::create(&directory, "net-torn").expect("create");
+        log.append_missing(&[child_leaf(1), child_leaf(2)])
+            .expect("append two");
+        let expected_root = log.summary().root;
+        drop(log);
+
+        let leaves_path = directory.join(naming::AUDIT_LEAVES_FILE);
+        let clean_bytes = std::fs::read(&leaves_path).expect("clean leaves");
+
+        // Append truncated uncommitted bytes after the checkpointed prefix.
+        let mut torn = clean_bytes.clone();
+        torn.extend_from_slice(&[0x00, 0x00, 0x00, 0x40, 0xde, 0xad, 0xbe]);
+        std::fs::write(&leaves_path, &torn).expect("write torn tail");
+
+        let recovered = AuditLog::open(&directory, "net-torn").expect("recover torn tail");
+        assert_eq!(recovered.summary().leaves, 2);
+        assert_eq!(recovered.summary().root, expected_root);
+        assert_eq!(
+            std::fs::read(&leaves_path).expect("truncated leaves"),
+            clean_bytes,
+            "recovery must truncate only the uncommitted trailing bytes"
+        );
+        drop(recovered);
+
+        // Corrupt a length byte inside the checkpointed prefix: must still fail.
+        let mut bad_prefix = clean_bytes.clone();
+        bad_prefix[LEAVES_FILE_PREFIX.len() + 3] ^= 0x0f;
+        std::fs::write(&leaves_path, &bad_prefix).expect("write bad prefix");
+        let err = AuditLog::open(&directory, "net-torn")
+            .err()
+            .expect("tampered prefix must be rejected");
+        assert_eq!(err.code, ErrorCode::StateCorrupt);
+
+        let _ = std::fs::remove_dir_all(&directory);
+    }
+
+    #[test]
+    fn reconcile_policy_snapshot_accepts_newer_logged_policy_while_strict_rejects_it() {
+        let directory = test_directory("snapshot-policy");
+        std::fs::create_dir_all(&directory).expect("dir");
+        let mut log = AuditLog::create(&directory, "net-snap").expect("create");
+        let p2 = policy_leaf(2, 0x22);
+        let p3 = policy_leaf(3, 0x33);
+        let d2 = hex::encode(p2.policy_sha256);
+        let d1 = hex::encode([0x11u8; 32]);
+
+        log.append(&p2).expect("append v2");
+        log.append(&p3).expect("append v3");
+
+        // Strict reconcile_policy rejects older policy versions (both with and without committed leaf).
+        assert_eq!(
+            log.reconcile_policy(2, &d2, None, Some(&p2))
+                .unwrap_err()
+                .code,
+            ErrorCode::StateCorrupt
+        );
+        assert_eq!(
+            log.reconcile_policy(1, &d1, None, None).unwrap_err().code,
+            ErrorCode::StateCorrupt
+        );
+
+        // Snapshot reconcile_policy_snapshot treats already-logged newer versions as satisfied.
+        log.reconcile_policy_snapshot(2, &d2, None, Some(&p2))
+            .expect("snapshot v2 satisfied by logged v3");
+        log.reconcile_policy_snapshot(1, &d1, None, None)
+            .expect("snapshot v1 satisfied by logged v3");
+
         let _ = std::fs::remove_dir_all(&directory);
     }
 }
