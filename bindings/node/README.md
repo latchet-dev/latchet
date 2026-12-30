@@ -146,8 +146,9 @@ never log it or commit it. A child cannot mint further tokens.
   targetPort)` — bridge local services.
 - `node.proxy()` and `node.socks5Proxy()` — shared loopback HTTP CONNECT and
   SOCKS5 proxy URLs.
-- `node.whois(host, port)` — who is behind a local address of an exposed
-  connection.
+- `node.whois(host, port, localHost?, localPort?)` — who is behind a local
+  address of an exposed connection. With both addresses the answer is for
+  exactly this connection.
 - `node.bindUdp(port)` and `node.dialUdp(target, port)` — UDP datagrams, with
   `recvFrom`/`sendTo` on the listener and `send`/`recv` on the association.
 - `node.routes()`, `node.dialVia(router, target, port)` and

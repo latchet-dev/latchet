@@ -1,4 +1,4 @@
-<!-- source-sha256: bf86c7dafb36e518c25047552563f4f66ec97dc3568f30df388781b9383f946b -->
+<!-- source-sha256: e8c27618045b814c92a2ca0ca97252fd1aeca1b6f2701ab19edbe30f27fc1582 -->
 # 更新记录
 
 每个版本对使用者有什么变化，新版本在前。升级可能改变哪些接口，见[哪些接口是稳定的](stability.md)。
@@ -7,6 +7,7 @@
 
 ### 新增
 
+- SDK：`whois` 还可以传入服务接受这条连接时使用的本地地址（Rust 里是 `whois_on`）。两个地址都传时，回答只针对这一条连接。Python 的 `PeerMiddleware` 会自动这样做；如果传给它的是自己写的对象，请给它的 `whois` 加上第二个参数 `local`。
 - 装不了 Latchet 的机器（比如打印机）可以通过同一局域网里的节点使用网络里的某一个服务：`latchet forward add 10.0.1.10:5432 db:5432`。见 [Forwards for other machines](reference/cli.md#forwards-for-other-machines-on-the-local-network)。
 - `latchet-mcu-gateway`（需从源码构建）让局域网里的单片机各自成为一个节点，有自己的名字和访问规则。见 [MCU gateway](operator/mcu-gateway.md)。创建第一个带 `--delegable-persistent` 的密钥之后，服务端不能再退回 0.2.7，除非用在那之前做的备份恢复。核对记录了这类节点的审批日志导出，要用这个版本的 `latchet audit verify`。
 - `latchet status`、`peers`、`doctor` 等命令在终端里用颜色区分内容。设置 `NO_COLOR=1` 可以关掉。
@@ -44,6 +45,7 @@
 
 ### 修复
 
+- 多个已发布的服务同时有很多连接时，SDK 的 `whois()` 也能给出正确的节点。
 - 程序停止一个节点后继续运行时，不再一直占着这个节点的 UDP 套接字和内存。
 - 自建服务端保存到一半遇到磁盘故障时，不会再用比磁盘上更旧的数据回答。
 - 经子网路由的连接，刚建立时或之后不会再停住几秒。以前路由节点自己的地址落在它转发的网段里时会这样。

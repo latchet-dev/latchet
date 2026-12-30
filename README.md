@@ -2,23 +2,51 @@
 
 English | [Simplified Chinese](README.zh.md)
 
-Latchet gives applications and AI agents a private network. A process joins
-through an SDK or the local daemon; traffic is encrypted end to end. A port
-that is not published is unreachable. Who can reach a published port is set by
-the access rules. The first network the hosted panel creates starts with a rule
-that lets every node reach every other node (a self-hosted network from
-`latchet-server init` starts the same way). A network created through the hosted
-API starts with no rule.
-Neither the SDK nor loopback mode needs root, a virtual network adapter, or a
-public port.
+Latchet lets your app reach services on other machines over a private,
+end-to-end encrypted network. The app joins by importing a library. It runs
+without root or a virtual network adapter, and you open no port to the internet.
 
-SDKs are available for Rust, Python, Node.js, and Go from their package
-managers. For Android and iOS there are Kotlin and Swift bindings, which you
-build from source. The CLI publishes existing services without code changes.
-The control server and relay, which you run to have a network of your own, are
-in this repository too.
+```python
+import psycopg
+from latchet import sync
+
+with sync.up(name="app", state_dir="./latchet-state") as node:  # reads LATCHET_JOIN
+    forward = node.forward(15432, "db", 5432)  # port 5432 on the node "db"
+    with psycopg.connect("host=127.0.0.1 port=15432 user=app") as conn:
+        print(conn.execute("select 1").fetchone())
+```
+
+- **SDKs** for Rust, Python, Node.js and Go come from their package managers.
+  Kotlin and Swift bindings for Android and iOS are built from source.
+- **No code change:** the `latchet` command publishes and reaches existing
+  services.
+- **Access:** a port that is not published cannot be reached. Access rules
+  decide who reaches a published one. The first network, hosted or your own,
+  starts with one rule that lets every node reach every other node; a network
+  created through the hosted API starts with none.
+- **Hosted or your own:** use [app.latchet.dev](https://app.latchet.dev), or run
+  the control server and relay from this repository.
 
 The SDK and CLI use Apache-2.0. The server and relay use AGPL-3.0.
+
+## Try it without an account
+
+With Docker, this starts a control server, a Postgres that listens only on
+`127.0.0.1` in its container, and an app that queries it through Latchet:
+
+```sh
+git clone --depth 1 https://github.com/latchet-dev/latchet
+cd latchet/examples/private-database
+docker compose run --rm app
+```
+
+```text
+plain TCP to the database: Connection refused
+through Latchet: PostgreSQL 17.12
+a port nobody published: port_not_published
+```
+
+[What it runs and how to remove it](examples/private-database/README.md).
 
 ## Install
 

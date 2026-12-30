@@ -97,6 +97,8 @@ node.peers();                 // Vec<PeerInfo> { key, name, tags, ip6, shared }
 node.status();                // Status { state, node_id, name, ip6, network, map_version, peers }
 node.status().peers[0].services.clone(); // PeerStatus::services: the ports it published
 node.whois(source_addr)?;     // peer behind a local address of an exposed stream
+// with both addresses the answer is for exactly this connection
+node.whois_on(source_addr, local_addr)?;
 latchet::version();           // product version string
 latchet::commit();            // short build commit
 node.ping("db").await?;       // session round trip

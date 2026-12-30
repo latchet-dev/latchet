@@ -6,6 +6,10 @@ What changed for users, newest release first. [What is stable](stability.md) say
 
 ### New
 
+- SDK: `whois` also takes the local address a service accepted the connection on
+  (`whois_on` in Rust). With both addresses the answer is for exactly this
+  connection. The Python `PeerMiddleware` does this by itself; if you pass it
+  an object of your own, give its `whois` a second argument `local`.
 - Machines that cannot run Latchet, such as printers, can use one service of the
   network through a node on their local network:
   `latchet forward add 10.0.1.10:5432 db:5432`. See
@@ -84,6 +88,8 @@ What changed for users, newest release first. [What is stable](stability.md) say
 
 ### Fixed
 
+- `whois()` in the SDKs names the right node when several published services
+  have many connections at the same time.
 - A program that stops a node and goes on running no longer keeps the node's UDP
   socket and memory.
 - A self-hosted server whose disk fails in the middle of a save no longer answers

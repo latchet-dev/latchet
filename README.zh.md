@@ -2,11 +2,42 @@
 
 [English](README.md) | 简体中文
 
-Latchet 给应用和 AI Agent 提供私有网络。进程引入 SDK 或运行本机守护进程就能加入网络，流量端到端加密。未发布的端口不可达，已发布端口的访问权限由访问规则决定。托管面板创建的第一个网络默认允许网内所有节点互通（用 `latchet-server init` 自建的网络初始规则相同）；通过托管 API 创建的网络初始没有任何规则。SDK 和守护进程的回环模式都不需要 root、虚拟网卡或公网端口。
+Latchet 让你的应用通过端到端加密的私有网络访问其他机器上的服务。应用引入一个库就能加入，不需要 root 或虚拟网卡，也不用对公网开放端口。
 
-SDK 支持 Rust、Python、Node.js 和 Go，可以从各自的包管理器安装。Android 和 iOS 用 Kotlin 和 Swift 绑定，需要从源码构建。也可以直接用 CLI 发布现有服务，不用改应用代码。想自己运行网络的话，控制服务器和中继也在这个仓库里。
+```python
+import psycopg
+from latchet import sync
+
+with sync.up(name="app", state_dir="./latchet-state") as node:  # 读取 LATCHET_JOIN
+    forward = node.forward(15432, "db", 5432)  # 节点 db 的 5432 端口
+    with psycopg.connect("host=127.0.0.1 port=15432 user=app") as conn:
+        print(conn.execute("select 1").fetchone())
+```
+
+- **SDK**：Rust、Python、Node.js 和 Go 可以从各自的包管理器安装。Android 和 iOS 用 Kotlin 和 Swift 绑定，需要从源码构建。
+- **不改代码**：用 `latchet` 命令发布和访问现有服务。
+- **访问权限**：没有发布的端口无法访问，已发布的端口由访问规则决定谁能访问。第一个网络（托管或自建）自带一条允许所有节点互通的规则，通过托管 API 创建的网络没有任何规则。
+- **托管或自建**：可以用 [app.latchet.dev](https://app.latchet.dev)，也可以自己运行本仓库里的控制服务器和中继。
 
 SDK 和 CLI 使用 Apache-2.0，服务端和中继使用 AGPL-3.0。
+
+## 不注册先试一下
+
+有 Docker 就行。下面的命令会启动一个控制服务器、一个只监听自己容器 `127.0.0.1` 的 Postgres，以及一个通过 Latchet 查询它的应用：
+
+```sh
+git clone --depth 1 https://github.com/latchet-dev/latchet
+cd latchet/examples/private-database
+docker compose run --rm app
+```
+
+```text
+plain TCP to the database: Connection refused
+through Latchet: PostgreSQL 17.12
+a port nobody published: port_not_published
+```
+
+[它运行了什么、怎么删除](examples/private-database/README.md)（英文）。
 
 ## 安装
 
