@@ -1391,10 +1391,10 @@ latchet-mcu-gateway run --state-dir /var/lib/latchet-mcu --listen 10.0.1.10:7443
 of this host, not `0.0.0.0` or `::`. On a private address, only machines in the
 same subnet may connect. To name other ranges instead, pass `--from`, once for
 each, such as `--from 10.0.2.0/24`. A public address needs `--from`. Anyone the
-gateway lets connect can try a TLS handshake. Only devices you approved get further. A new device
-gets as far as asking, and only while claim mode is open. Like every Latchet
-node, the gateway's node and each device's node also use a UDP port for their
-connections to peers.
+gateway lets connect can try a TLS handshake. Only devices you approved get
+further. A new device gets as far as asking, and only while claim mode is open.
+Like every Latchet node, the gateway's node and each device's node also use a UDP
+port for their connections to peers.
 
 Run the commands below on the same host, as the same user.
 
