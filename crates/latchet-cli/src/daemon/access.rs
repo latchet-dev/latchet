@@ -67,16 +67,6 @@ impl Access {
         self.now().tun.as_ref().map(|tun| tun.device.clone())
     }
 
-    #[cfg(test)]
-    pub(super) fn set_tun_for_test(&self, tun: Option<TunView>) {
-        let mut now = self.now();
-        if tun.is_some() {
-            now.view.mode = String::from("tun");
-            now.view.wanted = String::from("tun");
-        }
-        now.tun = tun;
-    }
-
     /// The TUN view with the conflict checks as they are now, while the bridge
     /// runs.
     pub fn tun_view(&self) -> Option<TunView> {
