@@ -41,7 +41,8 @@ type lockNameView struct {
 // the same on every machine and never moves.
 func resolve(netmap *wire.Netmap, names *lockNameView, target string) (keys []wire.NodeID, shared bool, failure *wire.Error) {
 	hidden := func(what string) *wire.Error {
-		return wire.Errorf(wire.CodeNotFound, "No peer matching %s is visible in the current network map.", what)
+		return wire.Errorf(wire.CodeNotFound, "No peer matching %s is visible in the current network map.", what).
+			WithHint("Check the name. A node this one has no access to is not visible either: ask an administrator to allow it.")
 	}
 	if key, err := wire.ParseNodeID(target); err == nil {
 		if netmap.Peer(key) == nil {

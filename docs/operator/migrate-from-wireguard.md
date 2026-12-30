@@ -28,9 +28,10 @@ Full CLI options: [Command line reference](../reference/cli.md).
 
 ## What to know first
 
-- **The first network starts open.** The first network created in the panel, and
-  a network created with `latchet-server init`, start with one allow-all rule
-  (`*` to `*` on `*`). Replace it before publishing a port.
+- **Nothing is allowed at first.** A hosted network starts with no rule. Allow
+  each access you need, or select **Can reach every node** when you approve your
+  own computer. A network created with `latchet-server init` starts with one
+  allow-all rule (`*` to `*` on `*`); replace it before publishing a port.
 - **Policy selectors are `*`, `tag:`, and `node:`.** There are no users or
   groups.
 - **Published services default to and see `127.0.0.1`.** `latchet expose add <port>`

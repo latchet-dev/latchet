@@ -442,7 +442,7 @@ fn not_visible(what: &str) -> ErrorObject {
         ErrorCode::NotFound,
         format!("No peer matching {what} is visible in the current network map."),
     )
-    .with_hint("Check the name. A node this one has no access to is not visible either: ask an administrator to allow it.")
+    .with_hint("Check the name. A node this one has no access to is not visible either: run latchet request <node>:<port>, or ask an administrator to allow it.")
 }
 
 /// The error for a dial to a peer the map shows as offline, `None` otherwise.
