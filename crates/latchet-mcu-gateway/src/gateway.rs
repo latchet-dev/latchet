@@ -9,6 +9,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
 use latchet::{ConnectionState, ErrorCode, Node, NodeEvent};
+use latchet_core::lan::Sources;
 use latchet_core::node::Target;
 use latchet_core::session;
 use latchet_proto::identity::NodeName;
@@ -983,7 +984,7 @@ impl Gateway {
     // ------------------------------------------------------------ device link
 
     /// Serves devices on `listener` until the task is dropped.
-    pub async fn serve_devices(self: Arc<Self>, listener: TcpListener) {
+    pub async fn serve_devices(self: Arc<Self>, listener: TcpListener, sources: Arc<Sources>) {
         loop {
             let (stream, address) = match listener.accept().await {
                 Ok(accepted) => accepted,
@@ -993,6 +994,10 @@ impl Gateway {
                     continue;
                 }
             };
+            // Before a handshake slot, which a refused source must not take.
+            if !sources.allows(address.ip()) {
+                continue;
+            }
             let slot = self
                 .handshakes
                 .enter(address.ip(), || self.approved_addresses());

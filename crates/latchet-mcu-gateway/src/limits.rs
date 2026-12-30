@@ -32,6 +32,8 @@ pub const MAX_CERTIFICATE_LEN: usize = 1024;
 pub const MAX_RECORD_PLAINTEXT: usize = 4096;
 /// Ports one device publishes.
 pub const MAX_PUBLISHED_PORTS: usize = 4;
+/// Maximum number of `--from` source ranges allowed on `--listen`.
+pub const MAX_FROM: usize = 16;
 /// Idle time before the first TCP keepalive probe.
 pub const KEEPALIVE_IDLE: Duration = Duration::from_secs(60);
 /// Time between TCP keepalive probes.
