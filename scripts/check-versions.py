@@ -8,6 +8,9 @@ release it recommends; a binding or crate that drifts would be told to upgrade
 to the version it already runs. Every shipped binary, crate, and language SDK
 must share one clean SemVer version (`X.Y.Z` or `X.Y.Z-rc.N`). Python writes
 `X.Y.ZrcN` in pyproject.toml for Cargo/npm `X.Y.Z-rc.N`.
+
+It also checks that the lists of crates to publish name every crate after the
+ones it needs: crates.io refuses a crate whose dependency is not there yet.
 """
 import json
 import pathlib
@@ -100,6 +103,31 @@ def compose_service_image_version(path, service_name, expected_repo):
     if not image.startswith(prefix):
         return f"service {service_name!r} has wrong image repo {image!r} (expected {prefix}<version>)"
     return image[len(prefix):]
+
+
+PUBLISH_LISTS = (
+    "scripts/publish-crates.sh",
+    "scripts/crates-dry-run.sh",
+    ".github/workflows/release-packages.yml",
+)
+
+
+def publish_order_problems():
+    problems = []
+    for path in PUBLISH_LISTS:
+        text = (ROOT / path).read_text(encoding="utf-8")
+        lists = re.findall(r'(?:CRATES="|for crate in )(latchet-proto [a-z -]+)', text)
+        if not lists:
+            problems.append(f"{path}: the list of crates to publish was not found")
+        for crates in (found.split() for found in lists):
+            for place, crate in enumerate(crates):
+                manifest = tomllib.loads(
+                    (ROOT / f"crates/{crate}/Cargo.toml").read_text(encoding="utf-8")
+                )
+                for name, needs in manifest.get("dependencies", {}).items():
+                    if isinstance(needs, dict) and "path" in needs and name not in crates[:place]:
+                        problems.append(f"{path}: {crate} is listed before {name}, which it needs")
+    return problems
 
 
 def main():
@@ -225,6 +253,7 @@ def main():
     for path, version in sorted(found.items()):
         if version != expected:
             problems.append(f"{path}: {version!r}, expected {expected!r}")
+    problems += publish_order_problems()
     for problem in problems:
         print(problem, file=sys.stderr)
     if problems:
