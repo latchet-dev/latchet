@@ -1,7 +1,7 @@
 //! The running gateway: the device listener, the child nodes and the changes a
 //! person makes on this host.
 
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{HashMap, HashSet};
 use std::io;
 use std::net::{IpAddr, SocketAddr};
 use std::path::{Path, PathBuf};
@@ -80,6 +80,18 @@ pub fn link_identity(state_dir: &Path, create: bool) -> io::Result<Option<LinkId
 /// A stream from a peer and its name, for the accept session that takes it.
 type Inbound = (PeerStream<session::TcpStream>, String);
 
+/// Hands a stream to the newest session that still waits for it. An older one
+/// may be left from before a restart of the device, which nothing has noticed
+/// yet.
+fn hand_over<T>(waiters: &mut Vec<oneshot::Sender<T>>, mut inbound: T) {
+    while let Some(waiter) = waiters.pop() {
+        match waiter.send(inbound) {
+            Ok(()) => return,
+            Err(back) => inbound = back,
+        }
+    }
+}
+
 /// A node that is built again when it stops, and what is known about it.
 #[derive(Default)]
 struct Kept {
@@ -121,7 +133,7 @@ struct Device {
     files: Mutex<()>,
     kept: Kept,
     sessions: Sessions,
-    waiters: Mutex<HashMap<u16, VecDeque<oneshot::Sender<Inbound>>>>,
+    waiters: Mutex<HashMap<u16, Vec<oneshot::Sender<Inbound>>>>,
     claimed_at: Mutex<Option<Instant>>,
     /// The address in the record on disk, and when this run wrote it.
     address_written: Mutex<(Option<IpAddr>, Option<Instant>)>,
@@ -171,16 +183,9 @@ impl Device {
 
     /// Hands a peer's stream to a waiting accept session, or resets it: the
     /// gateway buffers nothing.
-    fn deliver(&self, port: u16, mut inbound: Inbound) {
-        let mut waiters = lock(&self.waiters);
-        let Some(queue) = waiters.get_mut(&port) else {
-            return;
-        };
-        while let Some(waiter) = queue.pop_front() {
-            match waiter.send(inbound) {
-                Ok(()) => return,
-                Err(back) => inbound = back,
-            }
+    fn deliver(&self, port: u16, inbound: Inbound) {
+        if let Some(waiters) = lock(&self.waiters).get_mut(&port) {
+            hand_over(waiters, inbound);
         }
     }
 
@@ -189,7 +194,7 @@ impl Device {
         let mut waiters = lock(&self.waiters);
         let queue = waiters.entry(port).or_default();
         queue.retain(|waiter| !waiter.is_closed());
-        queue.push_back(sender);
+        queue.push(sender);
         receiver
     }
 }
@@ -1260,6 +1265,20 @@ mod tests {
             Ok(device) => panic!("approved {}", device.name()),
             Err(failure) => failure.code,
         }
+    }
+
+    #[test]
+    fn the_newest_waiting_session_is_served_first() {
+        let mut waiters = Vec::new();
+        let (sender, mut older) = oneshot::channel();
+        waiters.push(sender);
+        let (sender, mut newer) = oneshot::channel();
+        waiters.push(sender);
+        hand_over(&mut waiters, 1);
+        assert_eq!(newer.try_recv(), Ok(1));
+        assert!(older.try_recv().is_err());
+        hand_over(&mut waiters, 2);
+        assert_eq!(older.try_recv(), Ok(2));
     }
 
     #[tokio::test]
