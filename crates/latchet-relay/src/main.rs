@@ -124,13 +124,11 @@ struct RunArgs {
     #[arg(long, value_name = "N", default_value_t = RelayLimits::default().preauth_packets_burst)]
     preauth_packets_burst: u32,
 
-    /// HELLO messages per source address per second.
-    #[arg(long, value_name = "N", default_value_t = RelayLimits::default().hellos_per_sec)]
-    hellos_per_sec: u32,
-
-    /// HELLO burst per source address.
-    #[arg(long, value_name = "N", default_value_t = RelayLimits::default().hellos_burst)]
-    hellos_burst: u32,
+    // These two never had an effect. A start command that has them keeps working.
+    #[arg(long, hide = true)]
+    hellos_per_sec: Option<u32>,
+    #[arg(long, hide = true)]
+    hellos_burst: Option<u32>,
 
     /// Failed AUTH messages per source address per minute; further AUTH
     /// messages are dropped until the minute is over.
@@ -218,8 +216,6 @@ impl RunArgs {
             max_tcp_connections: self.max_tcp_connections,
             preauth_packets_per_sec: self.preauth_packets_per_sec,
             preauth_packets_burst: self.preauth_packets_burst,
-            hellos_per_sec: self.hellos_per_sec,
-            hellos_burst: self.hellos_burst,
             auth_failures_per_minute: self.auth_failures_per_minute,
             session_packets_per_sec: self.session_packets_per_sec,
             session_packets_burst: self.session_packets_burst,

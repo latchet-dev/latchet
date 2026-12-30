@@ -21,9 +21,9 @@ with sync.up(name="app", state_dir="./latchet-state") as node:  # reads LATCHET_
 - **No code change:** the `latchet` command publishes and reaches existing
   services.
 - **Access:** a port that is not published cannot be reached. Access rules
-  decide who reaches a published one. The first network, hosted or your own,
-  starts with one rule that lets every node reach every other node; a network
-  created through the hosted API starts with none.
+  decide who reaches a published one. A hosted network starts with no rule, so
+  nothing gets through until you allow it. `latchet-server init` starts your own
+  with one rule that lets every node reach every other node.
 - **Hosted or your own:** use [app.latchet.dev](https://app.latchet.dev), or run
   the control server and relay from this repository.
 

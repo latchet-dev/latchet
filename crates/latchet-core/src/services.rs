@@ -53,8 +53,6 @@ const MAX_ENDPOINT_TEXT: usize = 128;
 pub(crate) const FORWARD_CONNECTIONS: usize = 256;
 /// Most tunnel connections one proxy carries at the same time.
 const PROXY_TUNNELS: usize = 64;
-/// Most entries kept in the whois table.
-const WHOIS_ENTRIES: usize = 4096;
 /// Random bytes behind the proxy token.
 const TOKEN_BYTES: usize = 16;
 /// SOCKS5 protocol version.
@@ -209,10 +207,10 @@ impl Services {
         local: Option<SocketAddr>,
     ) -> Result<PeerInfo, ErrorObject> {
         // A dual stack listener reports IPv4 addresses in their mapped form.
-        let ends = |addr: SocketAddr| (addr.ip().to_canonical(), addr.port());
+        let plain = |addr: SocketAddr| SocketAddr::new(addr.ip().to_canonical(), addr.port());
         let found = read(&self.whois)
-            .get(&addr)
-            .filter(|(_, to)| local.is_none_or(|local| ends(local) == ends(*to)))
+            .get(&plain(addr))
+            .filter(|(_, to)| local.is_none_or(|local| plain(local) == plain(*to)))
             .map(|(peer, _)| peer.clone());
         found.ok_or_else(|| {
             ErrorObject::new(
@@ -226,15 +224,8 @@ impl Services {
     }
 
     fn remember(&self, addr: SocketAddr, to: SocketAddr, peer: PeerInfo) {
-        let mut table = write(&self.whois);
-        if table.len() >= WHOIS_ENTRIES {
-            // A stale entry is far less harmful than an unbounded table; the
-            // oldest entries belong to connections that are most likely gone.
-            if let Some(oldest) = table.keys().next().copied() {
-                table.remove(&oldest);
-            }
-        }
-        table.insert(addr, (peer, to));
+        // An entry goes with its connection, and each port limits those.
+        write(&self.whois).insert(addr, (peer, to));
     }
 
     fn forget(&self, addr: SocketAddr) {

@@ -31,6 +31,7 @@ PUBLIC_NAMES = [
     "Node",
     "PeerInfo",
     "PeerMiddleware",
+    "PeerService",
     "PeerStatus",
     "Status",
     "LatchetError",
@@ -55,6 +56,8 @@ def test_public_surface_is_exported():
     for name in PUBLIC_NAMES:
         assert hasattr(latchet, name), f"latchet.{name} is missing"
         assert name in latchet.__all__, f"latchet.{name} is missing from __all__"
+    assert hasattr(latchet.Node, "ping"), "latchet.Node.ping is missing"
+    assert hasattr(latchet.sync.Node, "ping"), "latchet.sync.Node.ping is missing"
     # The Rust SDK names the error type Error; Python code written against that
     # documentation must get the same class.
     assert latchet.Error is latchet.LatchetError
@@ -83,6 +86,10 @@ def test_stub_declares_the_public_classes():
         "class ConnReader",
         "class ConnWriter",
         "class PeerInfo",
+        "class PeerService",
+        "class PeerStatus",
+        "services: list[PeerService]",
+        "async def ping(",
         "class Status",
         "class LatchetError",
         "class UdpDatagram",
@@ -198,6 +205,8 @@ def test_asgi_middleware_puts_the_peer_in_state():
         (("127.0.0.1", 8000), ("127.0.0.1", 8000)),
         (["::1", 8000], ("::1", 8000)),
         (("testserver", 80), None),
+        (("0.0.0.0", 8000), None),
+        (("::", 8000), None),
         (("/run/app.sock", None), None),
         (None, None),
     ],

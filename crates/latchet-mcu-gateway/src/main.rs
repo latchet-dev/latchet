@@ -6,11 +6,13 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use clap::{Parser, Subcommand};
+use latchet_core::lan::Sources;
 use serde_json::json;
 
 use latchet_mcu_gateway::code::fingerprint;
 use latchet_mcu_gateway::gateway::{link_identity, Gateway};
 use latchet_mcu_gateway::limits::OPEN_FILES_NEEDED;
+use latchet_mcu_gateway::listen;
 use latchet_mcu_gateway::local::{self, Answer, Command, Failure};
 use latchet_mcu_gateway::sys;
 
@@ -40,6 +42,10 @@ enum Action {
         /// while claim mode is open. Use the address of the device network.
         #[arg(long, value_name = "IP:PORT")]
         listen: SocketAddr,
+        /// Range of addresses that may connect to `--listen`, as ADDRESS/BITS;
+        /// repeat for more.
+        #[arg(long = "from", value_name = "CIDR")]
+        from: Vec<String>,
         /// Name of the gateway's own node, used at the first start.
         #[arg(long)]
         name: Option<String>,
@@ -178,9 +184,11 @@ fn print(answer: &Answer, json: bool) {
 async fn run(
     state_dir: &Path,
     listen: SocketAddr,
+    from: &[String],
     name: Option<String>,
     json: bool,
 ) -> Result<(), Failure> {
+    let allowed = listen::resolve_allowed(listen, from)?;
     let failed = |what: &str, error: std::io::Error| {
         Failure::new(
             "io_error",
@@ -216,6 +224,7 @@ async fn run(
         .map_err(|error| Failure::new(error.code.as_str(), &error.message, &error.hint))?;
     gateway.start_children();
     let address = devices.local_addr().map_or(listen, |address| address);
+    let sources = Sources::new(address, allowed);
     if json {
         println!("{}", json!({"event": "listening", "address": address}));
     } else {
@@ -223,7 +232,7 @@ async fn run(
     }
     tokio::spawn(local::serve(gateway.clone(), socket));
     tokio::select! {
-        () = gateway.clone().serve_devices(devices) => {}
+        () = gateway.clone().serve_devices(devices, sources) => {}
         result = sys::shutdown_signal() => {
             result.map_err(|e| failed("Signals could not be watched", e))?;
         }
@@ -247,13 +256,13 @@ async fn main() -> ExitCode {
         );
     };
     let command = match cli.command {
-        Action::Run { listen, name } => {
+        Action::Run { listen, from, name } => {
             tracing_subscriber::fmt()
                 .with_writer(std::io::stderr)
                 .with_max_level(tracing::Level::INFO)
                 .with_ansi(false)
                 .init();
-            return match run(&state_dir, listen, name, json).await {
+            return match run(&state_dir, listen, &from, name, json).await {
                 Ok(()) => ExitCode::SUCCESS,
                 Err(failure) => report(&failure, json),
             };
@@ -314,5 +323,34 @@ async fn main() -> ExitCode {
             ExitCode::SUCCESS
         }
         Err(failure) => report(&failure, json),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn run_parses_repeatable_from_flags() {
+        let cli = Cli::try_parse_from([
+            "latchet-mcu-gateway",
+            "--state-dir",
+            "/tmp/mcu",
+            "run",
+            "--listen",
+            "10.0.1.10:7443",
+            "--from",
+            "10.0.1.0/24",
+            "--from",
+            "10.0.2.5/32",
+        ])
+        .unwrap();
+        match cli.command {
+            Action::Run { listen, from, .. } => {
+                assert_eq!(listen, "10.0.1.10:7443".parse::<SocketAddr>().unwrap());
+                assert_eq!(from, vec!["10.0.1.0/24", "10.0.2.5/32"]);
+            }
+            _ => panic!("expected Run"),
+        }
     }
 }

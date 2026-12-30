@@ -1795,7 +1795,7 @@ impl Server {
         Ok(result)
     }
 
-    /// Publishes a candidate only after its generation has reached disk.
+    /// Publishes a candidate once the state file holds it.
     fn commit_candidate(
         &self,
         state: &mut ServerState,
@@ -1806,7 +1806,16 @@ impl Server {
             candidate.netmap_version = candidate.netmap_version.saturating_add(1);
         }
         let generation = self.write_generation.load(Ordering::Acquire) + 1;
-        self.persist(&candidate, generation)?;
+        let bytes = self.encode_state(&candidate)?;
+        match self.write_state(generation, &bytes) {
+            Ok(()) => {}
+            Err(StateWriteError::NotReplaced(error)) => return Err(error),
+            // Refused now, the change would still be there after a restart. The
+            // background writer keeps trying to save it.
+            Err(StateWriteError::NotSynced(error)) => {
+                tracing::warn!(error = %error.message, "a change is in effect but not safely stored yet");
+            }
+        }
         self.mark_changed();
         *state = candidate;
         if bump_maps {
@@ -1942,12 +1951,6 @@ impl Server {
         self.persisted_generation
             .store(generation, std::sync::atomic::Ordering::Release);
         Ok(())
-    }
-
-    /// Writes the state file atomically.
-    fn persist(&self, state: &ServerState, generation: u64) -> Result<(), ErrorObject> {
-        let bytes = self.encode_state(state)?;
-        Ok(self.write_state(generation, &bytes)?)
     }
 
     fn flush_with_commit_gate(&self, _commit: &MutexGuard<'_, ()>) -> Result<(), ErrorObject> {
@@ -3814,18 +3817,20 @@ impl Server {
                 let changes = self.reap_locked(state, now)?;
                 added = state.child_leaves.len() > waiting;
                 Ok((changes, changes > 0))
-            })?;
+            });
             drop(commit);
             changes
         } else {
-            0
+            Ok(0)
         };
+        // Not only after a commit: with a disk that cannot be written the same
+        // node is due in every pass, and the others wait for these.
         if added || unix_millis() >= self.child_log_retry_ms.load(Ordering::Relaxed) {
             let _ = self.log_child_leaves();
         }
         self.retry_lagging_builds();
         self.retry_peer_relays();
-        Ok(changes)
+        changes
     }
 
     /// Raises the map generation once a deferred build may run again.
@@ -14864,145 +14869,6 @@ mod tests {
     }
 
     #[test]
-    fn child_audit_io_does_not_hold_server_locks() {
-        let (directory, server) = gateway_with("child-audit-unlocked", &[]);
-        let checks = Arc::new(AtomicU64::new(0));
-        {
-            let hook_server = Arc::clone(&server);
-            let checks = Arc::clone(&checks);
-            *server
-                .on_before_child_audit_io
-                .lock()
-                .expect("child audit hook") = Some(Arc::new(move || {
-                assert!(
-                    hook_server.state.try_lock().is_ok(),
-                    "Server::state must not be held during child audit I/O"
-                );
-                assert!(
-                    hook_server.live_connections.try_lock().is_ok(),
-                    "live_connections must not be held during child audit I/O"
-                );
-                assert!(
-                    hook_server.commit_gate.try_lock().is_ok(),
-                    "commit_gate must not be held during child audit I/O"
-                );
-                checks.fetch_add(1, Ordering::SeqCst);
-            }));
-        }
-
-        // 1. commit_registrations (persistent child join)
-        register_node(&server, 2, "sensor-a", child_secret(&server).as_str());
-        register_node(&server, 3, "sensor-b", child_secret(&server).as_str());
-        register_node(&server, 4, "sensor-c", child_secret(&server).as_str());
-        assert_eq!(checks.load(Ordering::SeqCst), 3);
-
-        // 2. remove_node
-        server
-            .remove_node(&node_name("sensor-a"), 1000)
-            .expect("remove");
-        assert_eq!(checks.load(Ordering::SeqCst), 4);
-
-        // 3. expire_node
-        server
-            .expire_node(&node_name("sensor-b"), 1000)
-            .expect("expire");
-        assert_eq!(checks.load(Ordering::SeqCst), 5);
-
-        // 4. reap
-        for node in &mut server.lock().nodes {
-            if node.name.as_str() == "sensor-c" {
-                node.expires_at = Some(1);
-            }
-        }
-        assert_eq!(server.reap().expect("reap"), 1);
-        assert_eq!(checks.load(Ordering::SeqCst), 6);
-
-        *server
-            .on_before_child_audit_io
-            .lock()
-            .expect("child audit hook") = None;
-        assert_eq!(verified_child_events(&server, &directory).len(), 6);
-        let _ = fs::remove_dir_all(&directory);
-    }
-
-    #[test]
-    fn concurrent_child_log_snapshot_and_policy_apply_completes_without_false_corruption() {
-        let (directory, server) = gateway_with("child-policy-race", &[(2, "sensor-a")]);
-        let extra_leaf = latchet_audit::PersistentChildLeaf {
-            event: latchet_audit::ChildEvent::Admitted,
-            parent: key(1),
-            child: key(99),
-            key_id: 99,
-            tags_sha256: tags_digest(&[tag("device")]),
-            operator_uid: latchet_audit::NODE_OPERATOR_UID,
-            recorded_at: unix_now() + 99,
-        }
-        .encode();
-
-        // Phase 1: snapshot taken at v1 (policy_approval = None), while a concurrent
-        // policy apply advances to v2 and another child leaf arrives in state.child_leaves.
-        {
-            let hook_server = Arc::clone(&server);
-            let extra_leaf = extra_leaf.clone();
-            let ran = Arc::new(std::sync::atomic::AtomicBool::new(false));
-            *server
-                .on_before_child_audit_io
-                .lock()
-                .expect("child audit hook") = Some(Arc::new(move || {
-                if ran.swap(true, Ordering::SeqCst) {
-                    return;
-                }
-                let body = br#"{"rules":[{"src":["*"],"dst":["*"],"ports":["tcp:80"]}],"tests":[],"endpoints":[]}"#;
-                let proposal = hook_server.propose(body).expect("propose v2");
-                hook_server
-                    .apply_proposal(proposal.id, &proposal.policy_sha256, unix_now(), 1000)
-                    .expect("apply v2");
-                // Simulate a concurrent child leaf queued after the snapshot was taken.
-                hook_server.lock().child_leaves.push(extra_leaf.clone());
-            }));
-        }
-        register_node(&server, 3, "sensor-b", child_secret(&server).as_str());
-        *server
-            .on_before_child_audit_io
-            .lock()
-            .expect("child audit hook") = None;
-        // Only the flushed snapshot entries were pruned; the concurrently added leaf stays queued.
-        assert_eq!(server.lock().child_leaves, vec![extra_leaf.clone()]);
-
-        // Phase 2: snapshot taken at v2 (policy_approval = Some(v2)), while a concurrent
-        // policy apply advances to v3.
-        {
-            let hook_server = Arc::clone(&server);
-            let ran = Arc::new(std::sync::atomic::AtomicBool::new(false));
-            *server
-                .on_before_child_audit_io
-                .lock()
-                .expect("child audit hook") = Some(Arc::new(move || {
-                if ran.swap(true, Ordering::SeqCst) {
-                    return;
-                }
-                let body = br#"{"rules":[{"src":["*"],"dst":["*"],"ports":["tcp:443"]}],"tests":[],"endpoints":[]}"#;
-                let proposal = hook_server.propose(body).expect("propose v3");
-                hook_server
-                    .apply_proposal(proposal.id, &proposal.policy_sha256, unix_now(), 1000)
-                    .expect("apply v3");
-            }));
-        }
-        server
-            .log_child_leaves()
-            .expect("snapshot v2 must succeed after concurrent v3 apply");
-        *server
-            .on_before_child_audit_io
-            .lock()
-            .expect("child audit hook") = None;
-        assert!(server.lock().child_leaves.is_empty());
-
-        let events = verified_child_events(&server, &directory);
-        assert_eq!(events.len(), 3);
-        let _ = fs::remove_dir_all(&directory);
-    }
-
-    #[test]
     fn idle_reap_does_not_clone_state_or_acquire_commit_gate() {
         let (directory, report) = initialized("idle-reap-no-clone");
         let secret = secret_from_token(&report.token);
@@ -15289,6 +15155,44 @@ mod tests {
     }
 
     #[test]
+    fn a_reap_that_cannot_be_saved_still_runs_the_deferred_work() {
+        let (directory, report) = initialized("failed-reap-maintenance");
+        let secret = secret_from_token(&report.token);
+        let server = Server::open(&directory).expect("open");
+        register_node(&server, 1, "gone", secret.as_str());
+        server.lock().nodes[0].expires_at = Some(1);
+        for _ in 0..2 {
+            let before = server.current_netmap_version();
+            server.compile_due_ms.store(1, Ordering::Relaxed);
+            server.fail_next_write.store(true, Ordering::Release);
+            assert_eq!(server.reap().unwrap_err().code, ErrorCode::IoError);
+            assert_eq!(server.snapshot().nodes.len(), 1);
+            assert!(server.current_netmap_version() > before);
+        }
+        assert_eq!(server.reap().expect("the disk is back"), 1);
+        let _ = fs::remove_dir_all(&directory);
+    }
+
+    #[test]
+    fn a_join_that_was_written_but_not_flushed_holds() {
+        let (directory, report) = initialized("unflushed-join");
+        let secret = secret_from_token(&report.token);
+        let server = Server::open(&directory).expect("open");
+        server.fail_next_sync.store(true, Ordering::Release);
+        try_register(&server, 1, secret.as_str()).expect("the state file holds the node");
+        assert_eq!(server.snapshot().nodes.len(), 1);
+        assert!(
+            server.persisted_generation.load(Ordering::Acquire)
+                < server.write_generation.load(Ordering::Acquire)
+        );
+        server.flush_dirty().expect("retry");
+        drop(server);
+        let server = Server::open(&directory).expect("open again");
+        assert_eq!(server.snapshot().nodes.len(), 1);
+        let _ = fs::remove_dir_all(&directory);
+    }
+
+    #[test]
     fn durable_commit_shares_events_arc_and_preserves_concurrent_reports() {
         let (directory, report) = initialized("shared-events-arc");
         let secret = secret_from_token(&report.token);
@@ -15395,6 +15299,145 @@ mod tests {
         let reopened_after = Server::open(&directory).expect("reopen after flush");
         assert_eq!(reopened_after.event_summaries().len(), 2);
 
+        let _ = fs::remove_dir_all(&directory);
+    }
+
+    #[test]
+    fn child_audit_io_does_not_hold_server_locks() {
+        let (directory, server) = gateway_with("child-audit-unlocked", &[]);
+        let checks = Arc::new(AtomicU64::new(0));
+        {
+            let hook_server = Arc::clone(&server);
+            let checks = Arc::clone(&checks);
+            *server
+                .on_before_child_audit_io
+                .lock()
+                .expect("child audit hook") = Some(Arc::new(move || {
+                assert!(
+                    hook_server.state.try_lock().is_ok(),
+                    "Server::state must not be held during child audit I/O"
+                );
+                assert!(
+                    hook_server.live_connections.try_lock().is_ok(),
+                    "live_connections must not be held during child audit I/O"
+                );
+                assert!(
+                    hook_server.commit_gate.try_lock().is_ok(),
+                    "commit_gate must not be held during child audit I/O"
+                );
+                checks.fetch_add(1, Ordering::SeqCst);
+            }));
+        }
+
+        // 1. commit_registrations (persistent child join)
+        register_node(&server, 2, "sensor-a", child_secret(&server).as_str());
+        register_node(&server, 3, "sensor-b", child_secret(&server).as_str());
+        register_node(&server, 4, "sensor-c", child_secret(&server).as_str());
+        assert_eq!(checks.load(Ordering::SeqCst), 3);
+
+        // 2. remove_node
+        server
+            .remove_node(&node_name("sensor-a"), 1000)
+            .expect("remove");
+        assert_eq!(checks.load(Ordering::SeqCst), 4);
+
+        // 3. expire_node
+        server
+            .expire_node(&node_name("sensor-b"), 1000)
+            .expect("expire");
+        assert_eq!(checks.load(Ordering::SeqCst), 5);
+
+        // 4. reap
+        for node in &mut server.lock().nodes {
+            if node.name.as_str() == "sensor-c" {
+                node.expires_at = Some(1);
+            }
+        }
+        assert_eq!(server.reap().expect("reap"), 1);
+        assert_eq!(checks.load(Ordering::SeqCst), 6);
+
+        *server
+            .on_before_child_audit_io
+            .lock()
+            .expect("child audit hook") = None;
+        assert_eq!(verified_child_events(&server, &directory).len(), 6);
+        let _ = fs::remove_dir_all(&directory);
+    }
+
+    #[test]
+    fn concurrent_child_log_snapshot_and_policy_apply_completes_without_false_corruption() {
+        let (directory, server) = gateway_with("child-policy-race", &[(2, "sensor-a")]);
+        let extra_leaf = latchet_audit::PersistentChildLeaf {
+            event: latchet_audit::ChildEvent::Admitted,
+            parent: key(1),
+            child: key(99),
+            key_id: 99,
+            tags_sha256: tags_digest(&[tag("device")]),
+            operator_uid: latchet_audit::NODE_OPERATOR_UID,
+            recorded_at: unix_now() + 99,
+        }
+        .encode();
+
+        // Phase 1: snapshot taken at v1 (policy_approval = None), while a concurrent
+        // policy apply advances to v2 and another child leaf arrives in state.child_leaves.
+        {
+            let hook_server = Arc::clone(&server);
+            let extra_leaf = extra_leaf.clone();
+            let ran = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            *server
+                .on_before_child_audit_io
+                .lock()
+                .expect("child audit hook") = Some(Arc::new(move || {
+                if ran.swap(true, Ordering::SeqCst) {
+                    return;
+                }
+                let body = br#"{"rules":[{"src":["*"],"dst":["*"],"ports":["tcp:80"]}],"tests":[],"endpoints":[]}"#;
+                let proposal = hook_server.propose(body).expect("propose v2");
+                hook_server
+                    .apply_proposal(proposal.id, &proposal.policy_sha256, unix_now(), 1000)
+                    .expect("apply v2");
+                // Simulate a concurrent child leaf queued after the snapshot was taken.
+                hook_server.lock().child_leaves.push(extra_leaf.clone());
+            }));
+        }
+        register_node(&server, 3, "sensor-b", child_secret(&server).as_str());
+        *server
+            .on_before_child_audit_io
+            .lock()
+            .expect("child audit hook") = None;
+        // Only the flushed snapshot entries were pruned; the concurrently added leaf stays queued.
+        assert_eq!(server.lock().child_leaves, vec![extra_leaf.clone()]);
+
+        // Phase 2: snapshot taken at v2 (policy_approval = Some(v2)), while a concurrent
+        // policy apply advances to v3.
+        {
+            let hook_server = Arc::clone(&server);
+            let ran = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            *server
+                .on_before_child_audit_io
+                .lock()
+                .expect("child audit hook") = Some(Arc::new(move || {
+                if ran.swap(true, Ordering::SeqCst) {
+                    return;
+                }
+                let body = br#"{"rules":[{"src":["*"],"dst":["*"],"ports":["tcp:443"]}],"tests":[],"endpoints":[]}"#;
+                let proposal = hook_server.propose(body).expect("propose v3");
+                hook_server
+                    .apply_proposal(proposal.id, &proposal.policy_sha256, unix_now(), 1000)
+                    .expect("apply v3");
+            }));
+        }
+        server
+            .log_child_leaves()
+            .expect("snapshot v2 must succeed after concurrent v3 apply");
+        *server
+            .on_before_child_audit_io
+            .lock()
+            .expect("child audit hook") = None;
+        assert!(server.lock().child_leaves.is_empty());
+
+        let events = verified_child_events(&server, &directory);
+        assert_eq!(events.len(), 3);
         let _ = fs::remove_dir_all(&directory);
     }
 }

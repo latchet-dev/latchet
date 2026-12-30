@@ -41,6 +41,16 @@ export type ConnectionState =
   | 'failed'
   | 'stopped'
 
+/** A port a peer published to the network. */
+export interface PeerService {
+  /** Transport protocol ("tcp" or "udp"). */
+  readonly proto: 'tcp' | 'udp'
+  /** Published port number, 1..65535. */
+  readonly port: number
+  /** Whether the peer's local health probe currently reaches the service, when reported. */
+  readonly available: boolean | null
+}
+
 /** The path this node uses to reach one peer. */
 export interface PeerStatus {
   readonly peer: PeerInfo
@@ -50,6 +60,13 @@ export interface PeerStatus {
   readonly path: string | null
   /** Smoothed round trip time of the path in milliseconds, when measured. */
   readonly rttMs: number | null
+  /**
+   * Ports the peer published to the network, in netmap order.
+   *
+   * The list can include ports the policy does not let this node reach, and
+   * leaves out the ports opened with `latchet expose add all`.
+   */
+  readonly services: readonly PeerService[]
 }
 
 /** One route this node may use. */
@@ -537,6 +554,14 @@ export declare class Node {
   peers(): PeerInfo[]
   /** A snapshot of the node and the path to each peer. */
   status(): NodeStatus
+  /**
+   * Round trips a small encrypted message to another member.
+   *
+   * Opens the session to the peer if there is none, checking the path, the
+   * peer identity, and that the peer answers without requiring a published
+   * port. target may be a member name, a suffixed name, or a NodeId.
+   */
+  ping(target: string): Promise<void>
   /** UDP drop counters since the node started. */
   stats(): NodeStats
   /**

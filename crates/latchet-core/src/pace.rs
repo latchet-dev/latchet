@@ -21,8 +21,9 @@ impl Default for Pace {
 }
 
 impl Pace {
-    /// Longest wait before the next piece of work.
-    const LONGEST: Duration = Duration::from_secs(5);
+    /// Longest wait before the next piece of work. A map goes through two of these
+    /// waits, and access that ended has to be gone within five seconds.
+    const LONGEST: Duration = Duration::from_secs(2);
     /// Shorter waits add up instead, for a timer is not more exact than that.
     const SHORTEST: Duration = Duration::from_millis(2);
 

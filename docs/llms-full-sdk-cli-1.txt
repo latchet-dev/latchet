@@ -311,7 +311,9 @@ socks = await node.socks5_proxy() # SOCKS5 URL, for plain http:// targets
 peer = node.whois(("127.0.0.1", 53122))  # who arrived on an exposed connection
 # with both addresses the answer is for exactly this connection
 peer = node.whois(("127.0.0.1", 53122), ("127.0.0.1", 8000))
-node.peers(); node.status(); node.events()
+node.peers(); status = node.status(); node.events()
+[p.services for p in status.peers]       # PeerStatus.services: ports each peer published
+await node.ping("db")                    # session round trip, needs no published port
 # The event stream is bounded. An iterator that falls behind loses the oldest
 # events and gets {"kind": "lagged", "missed": n}: read node.status() then.
 await node.shutdown()
@@ -514,7 +516,9 @@ node.whois('127.0.0.1', 53122)           // peer behind an exposed connection
 // with both addresses the answer is for exactly this connection
 node.whois('127.0.0.1', 53122, '127.0.0.1', 8000)
 node.peers()                            // PeerInfo[]
-node.status()                           // { state, nodeId, name, ip6, network, mapVersion, peers }
+const status = node.status()            // { state, nodeId, name, ip6, network, mapVersion, peers }
+status.peers.map((p) => p.services)     // PeerStatus.services: ports each peer published
+await node.ping('db')                   // session round trip, needs no published port
 for await (const event of node.events()) { /* 'connection', 'path_changed', ... */ }
 // The stream is bounded. An iterator that falls behind loses the oldest events
 // and gets { type: 'lagged', missed } in their place: read node.status() then.
@@ -619,7 +623,7 @@ Measured footprint on Linux x64 (`v0.2.0` sizes, `v0.2.7` memory): **5.1 MiB** n
 
 Module: `latchet.dev/latchet` (Apache-2.0). `v0.2.3` and older need Go 1.21 and
 cgo; later releases need Go 1.24 and build [with or without cgo](reference/api-go.md#builds).
-Install per [Installing an SDK](reference/install-sdk.md) with `go get latchet.dev/latchet@v0.2.7`.
+Install per [Installing an SDK](reference/install-sdk.md) with `go get latchet.dev/latchet@v0.2.8`.
 
 ## Join
 
@@ -779,12 +783,13 @@ disconnecting child nodes that already joined.
 ## Observe
 
 ```go
-status, err := node.Status()   // state, node id, name, ip6, peers, map version
+status, err := node.Status()   // state, node id, name, ip6, peers (with Services), map version
 peers, err := node.Peers()
 name, err := node.Name()
+err = node.Ping(ctx, "db")              // session round trip, needs no published port
 peer, err := node.Whois(localAddress)   // caller behind an exposed connection
 // with both addresses the answer is for exactly this connection
-peer, err = node.Whois(conn.RemoteAddr().String(), conn.LocalAddr().String())
+peer, err = node.WhoisOn(conn.RemoteAddr().String(), conn.LocalAddr().String())
 version := latchet.Version()
 commit := latchet.Commit()
 
@@ -1168,6 +1173,8 @@ let name = try await node.name()       // assigned node name (may carry a -2 suf
 let status = try await node.status()   // state, node id, name, ip6, peers with path and rtt
 try await node.peers()
 let routes = try await node.routes()   // [RouteInfo] { name, via, targets, ports, standby }
+status.peers.map(\.services)           // PeerStatus.services: the ports each peer published
+try await node.ping("db")              // session round trip, needs no published port
 try await node.whois("127.0.0.1:51234")   // the member behind a connection an exposed service saw
 // with both addresses the answer is for exactly this connection
 try await node.whois("127.0.0.1:51234", local: "127.0.0.1:8000")

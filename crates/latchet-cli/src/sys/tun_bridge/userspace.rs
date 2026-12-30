@@ -273,6 +273,7 @@ impl Attached {
     /// records, the name files through the name task, the routed target routes
     /// and the exit rules.
     fn apply_map(&mut self) {
+        let former = self.networks.view().exit_network();
         let view = self.networks.refresh();
         self.mapped |= view.is_known();
         if self.mapped {
@@ -299,6 +300,9 @@ impl Attached {
         }
         self.guard.set_active(self.names.active());
         self.guard.recheck();
+        if view.exit_network() != former {
+            self.exit.end_open_flows();
+        }
     }
 
     /// Takes IPv6 off the device after the guard found its overlay leaking:

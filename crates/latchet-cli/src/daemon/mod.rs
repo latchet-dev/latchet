@@ -818,12 +818,14 @@ async fn run_session(
             Networks::new(vec![member], None)
         }
     };
-    networks.set_exit_on(
-        options
-            .exit_node
-            .as_ref()
-            .is_some_and(settings::ExitNodeStart::is_enabled)
-            && options.tun,
+    networks.set_exit_use(
+        exit.exit_use(
+            options
+                .exit_node
+                .as_ref()
+                .is_some_and(settings::ExitNodeStart::is_enabled)
+                && options.tun,
+        ),
     );
     let carrying = Arc::downgrade(&networks);
     latchet_core::egress::set_carrier(Box::new(move |address| {
@@ -1445,6 +1447,7 @@ fn spawn_config_reconciler(
     static_config: DeclarativeConfig,
     mut last_hash: Option<[u8; 32]>,
     mut current_desired: DeclarativeConfig,
+    set_relay: impl Fn(bool) + Send + 'static,
     mut shutdown_rx: watch::Receiver<bool>,
 ) -> JoinHandle<()> {
     tokio::spawn(async move {
@@ -1506,6 +1509,10 @@ fn spawn_config_reconciler(
                                 "reloaded declarative node configuration"
                             );
                         }
+                    }
+                    if config_changed {
+                        // The file speaks for the machine, not for one network.
+                        set_relay(state.inner.node.peer_relay_offer_host());
                     }
                 }
             }
@@ -2340,6 +2347,14 @@ impl DaemonState {
         view
     }
 
+    /// Relays for the other nodes of this network, or stops it.
+    fn set_relay(&self, on: bool) {
+        if self.inner.node.peer_relay_offer_host() != on {
+            self.inner.peer_relay_host.set_local_enabled(on);
+            self.inner.node.set_peer_relay_offer_host(on);
+        }
+    }
+
     /// Reconciles active declarative publications and router consent to `desired`.
     ///
     /// Entries added via ad-hoc CLI commands are never removed. On startup
@@ -2391,10 +2406,7 @@ impl DaemonState {
                 None => None,
             };
             if let Some(on) = relay {
-                if self.inner.node.peer_relay_offer_host() != on {
-                    self.inner.peer_relay_host.set_local_enabled(on);
-                    self.inner.node.set_peer_relay_offer_host(on);
-                }
+                self.set_relay(on);
             }
         }
 

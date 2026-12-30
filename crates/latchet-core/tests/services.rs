@@ -9,7 +9,7 @@
 use std::collections::BTreeSet;
 #[cfg(feature = "daemon")]
 use std::net::Ipv6Addr;
-use std::net::{Ipv4Addr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 #[cfg(feature = "daemon")]
 use std::path::PathBuf;
 #[cfg(feature = "daemon")]
@@ -549,6 +549,13 @@ async fn expose_forwards_to_a_local_service_and_whois_names_the_peer() {
     assert_eq!(handle.local(), LocalTarget::Addr(local));
 
     let both = services.whois(source, Some(local)).expect("both ends");
+    assert_eq!(both.key, pair.b.id());
+    // What a dual stack listener sees.
+    let IpAddr::V4(plain) = source.ip() else {
+        panic!("the local service is reached over IPv4");
+    };
+    let mapped = SocketAddr::new(plain.to_ipv6_mapped().into(), source.port());
+    let both = services.whois(mapped, None).expect("a mapped source");
     assert_eq!(both.key, pair.b.id());
     let other = SocketAddr::new(local.ip(), local.port() ^ 1);
     let error = services

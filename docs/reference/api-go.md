@@ -3,7 +3,7 @@
 
 Module: `latchet.dev/latchet` (Apache-2.0). `v0.2.3` and older need Go 1.21 and
 cgo; later releases need Go 1.24 and build [with or without cgo](#builds).
-Install per [Installing an SDK](install-sdk.md) with `go get latchet.dev/latchet@v0.2.7`.
+Install per [Installing an SDK](install-sdk.md) with `go get latchet.dev/latchet@v0.2.8`.
 
 ## Join
 
@@ -163,12 +163,13 @@ disconnecting child nodes that already joined.
 ## Observe
 
 ```go
-status, err := node.Status()   // state, node id, name, ip6, peers, map version
+status, err := node.Status()   // state, node id, name, ip6, peers (with Services), map version
 peers, err := node.Peers()
 name, err := node.Name()
+err = node.Ping(ctx, "db")              // session round trip, needs no published port
 peer, err := node.Whois(localAddress)   // caller behind an exposed connection
 // with both addresses the answer is for exactly this connection
-peer, err = node.Whois(conn.RemoteAddr().String(), conn.LocalAddr().String())
+peer, err = node.WhoisOn(conn.RemoteAddr().String(), conn.LocalAddr().String())
 version := latchet.Version()
 commit := latchet.Commit()
 

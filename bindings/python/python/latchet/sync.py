@@ -452,6 +452,15 @@ class Node:
         """A snapshot of the node."""
         return self._node.status()
 
+    def ping(self, target: str) -> None:
+        """Round trips a small encrypted message to another member.
+
+        Opens the session to the peer if there is none, checking the path, the
+        peer identity, and that the peer answers without requiring a published
+        port. `target` may be a member name, a suffixed name, or a NodeId.
+        """
+        self._loop.call(self._node.ping, target)
+
     def stats(self) -> NodeStats:
         """UDP drop counters since the node started."""
         return self._node.stats()

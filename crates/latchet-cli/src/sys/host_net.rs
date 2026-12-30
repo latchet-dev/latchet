@@ -909,6 +909,8 @@ fn parse_ipv4_cidr_strict(text: &str) -> Option<Ipv4Cidr> {
 pub struct NetshRoute6 {
     /// Canonical `addr/prefix` string (e.g. `::/1`, `8000::/1`).
     pub prefix: String,
+    /// Route metric (`Met`).
+    pub metric: u32,
     /// Windows interface index (`Idx`).
     pub interface: u32,
     /// Interface name when the route is on-link and Windows printed the alias.
@@ -924,7 +926,7 @@ pub fn parse_netsh_routes6(text: &str) -> Vec<NetshRoute6> {
     parse_netsh_table(
         text,
         parse_ipv6_cidr_strict,
-        |prefix, _, interface, tail| {
+        |prefix, metric, interface, tail| {
             let interface_name = if tail.is_empty() || tail.parse::<Ipv6Addr>().is_ok() {
                 None
             } else {
@@ -932,6 +934,7 @@ pub fn parse_netsh_routes6(text: &str) -> Vec<NetshRoute6> {
             };
             NetshRoute6 {
                 prefix,
+                metric,
                 interface,
                 interface_name,
             }
@@ -946,8 +949,8 @@ fn parse_ipv6_cidr_strict(text: &str) -> Option<String> {
     (prefix <= 128).then(|| format!("{addr}/{prefix}"))
 }
 
-/// Parses Windows `netsh interface ipv4 show interfaces` in a locale-safe way,
-/// returning a map of interface index (`Idx`) to interface metric (`Met`).
+/// Parses Windows `netsh interface ipv4|ipv6 show interfaces` in a locale-safe
+/// way, returning a map of interface index (`Idx`) to interface metric (`Met`).
 ///
 /// Windows selects routes by `route metric + interface metric`. Every data row
 /// starts with three unsigned integers (`Idx`, `Met`, `MTU`) regardless of
@@ -1732,12 +1735,15 @@ Nein         Manuell  1    ::/0                       12  fe80::1
         let routes = parse_netsh_routes6(text);
         assert_eq!(routes.len(), 3);
         assert_eq!(routes[0].prefix, "::/1");
+        assert_eq!(routes[0].metric, 5);
         assert_eq!(routes[0].interface, 19);
         assert_eq!(routes[0].interface_name.as_deref(), Some("latchet0"));
         assert_eq!(routes[1].prefix, "8000::/1");
+        assert_eq!(routes[1].metric, 5);
         assert_eq!(routes[1].interface, 19);
         assert_eq!(routes[1].interface_name.as_deref(), Some("latchet0"));
         assert_eq!(routes[2].prefix, "::/0");
+        assert_eq!(routes[2].metric, 1);
         assert_eq!(routes[2].interface, 12);
         assert_eq!(routes[2].interface_name, None);
     }

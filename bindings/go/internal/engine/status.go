@@ -26,14 +26,22 @@ func Describe(peer *wire.Peer) PeerInfo {
 	return PeerInfo{Key: peer.Key.String(), Name: peer.Name, Tags: tags, IP6: peer.IP6.String()}
 }
 
+// PeerService is a port a peer published to the network.
+type PeerService struct {
+	Proto     string `json:"proto"`
+	Port      uint16 `json:"port"`
+	Available *bool  `json:"available,omitempty"`
+}
+
 // PeerStatus is a member with the path to it.
 type PeerStatus struct {
 	PeerInfo
-	Online      bool    `json:"online"`
-	Paused      bool    `json:"paused"`
-	Path        *string `json:"path"`
-	RTT         *uint32 `json:"rtt_ms"`
-	KeyExchange string  `json:"kx,omitempty"`
+	Online      bool          `json:"online"`
+	Paused      bool          `json:"paused"`
+	Path        *string       `json:"path"`
+	RTT         *uint32       `json:"rtt_ms"`
+	KeyExchange string        `json:"kx,omitempty"`
+	Services    []PeerService `json:"services"`
 }
 
 // NetworkInfo names the network.
@@ -110,24 +118,43 @@ func (n *Node) Status() Status {
 	out.Network = &NetworkInfo{netmap.Network.String(), netmap.Suffix}
 	for i := range netmap.Peers {
 		peer := &netmap.Peers[i]
-		entry := PeerStatus{PeerInfo: Describe(peer), Online: peer.Online, Paused: peer.Paused}
-		if kind, rtt := n.path.Info(peer.Key); kind != "" {
-			entry.Path = &kind
-			if rtt > 0 {
-				entry.RTT = &rtt
+		services := make([]PeerService, 0, len(peer.Services))
+		for _, svc := range peer.Services {
+			var available *bool
+			if svc.Available != nil {
+				value := *svc.Available
+				available = &value
+			}
+			services = append(services, PeerService{
+				Proto:     svc.Proto.String(),
+				Port:      svc.Port,
+				Available: available,
+			})
+		}
+		entry := PeerStatus{PeerInfo: Describe(peer), Online: peer.Online, Paused: peer.Paused, Services: services}
+		if n.path != nil {
+			if kind, rtt := n.path.Info(peer.Key); kind != "" {
+				entry.Path = &kind
+				if rtt > 0 {
+					entry.RTT = &rtt
+				}
 			}
 		}
-		if _, exchange, connected := n.session.Peer(peer.Key); connected {
-			entry.KeyExchange = exchange
+		if n.session != nil {
+			if _, exchange, connected := n.session.Peer(peer.Key); connected {
+				entry.KeyExchange = exchange
+			}
 		}
 		out.Peers = append(out.Peers, entry)
 	}
-	out.Stats = Stats{
-		ReassemblyTimeout: n.session.Dropped(session.DropReassemblyTimeout),
-		ReassemblyLimit:   n.session.Dropped(session.DropReassemblyLimit),
-		InvalidFragment:   n.session.Dropped(session.DropInvalidFragment),
-		SendDropped:       n.session.Dropped(session.DropSend),
-		ReceiveDropped:    n.session.Dropped(session.DropReceive),
+	if n.session != nil {
+		out.Stats = Stats{
+			ReassemblyTimeout: n.session.Dropped(session.DropReassemblyTimeout),
+			ReassemblyLimit:   n.session.Dropped(session.DropReassemblyLimit),
+			InvalidFragment:   n.session.Dropped(session.DropInvalidFragment),
+			SendDropped:       n.session.Dropped(session.DropSend),
+			ReceiveDropped:    n.session.Dropped(session.DropReceive),
+		}
 	}
 	return out
 }

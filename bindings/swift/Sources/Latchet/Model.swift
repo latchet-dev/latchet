@@ -63,6 +63,28 @@ public enum PowerMode: Sendable {
     case silent
 }
 
+/// A port a peer published to the network.
+public struct PeerService: Hashable, Sendable {
+    /// Transport protocol (`tcp` or `udp`).
+    public let proto: String
+    /// Published port number, 1..65535.
+    public let port: Int
+    /// Whether the peer's local health probe currently reaches the service, when reported.
+    public let available: Bool?
+
+    public init(proto: String, port: Int, available: Bool? = nil) {
+        self.proto = proto
+        self.port = port
+        self.available = available
+    }
+
+    init(object: [String: Any]) {
+        self.proto = object.text("proto")
+        self.port = object.int("port")
+        self.available = object["available"] as? Bool
+    }
+}
+
 /// One visible peer with the path and round trip time to it.
 public struct PeerStatus: Hashable, Sendable {
     public let peer: Peer
@@ -72,13 +94,26 @@ public struct PeerStatus: Hashable, Sendable {
     public let rttMs: Int?
     /// Whether the peer intentionally paused its connections in silent power mode.
     public let paused: Bool
+    /// Ports the peer published to the network, in netmap order.
+    ///
+    /// The list can include ports the policy does not let this node reach, and
+    /// leaves out the ports opened with `latchet expose add all`.
+    public let services: [PeerService]
 
-    public init(peer: Peer, online: Bool, path: String?, rttMs: Int?, paused: Bool = false) {
+    public init(
+        peer: Peer,
+        online: Bool,
+        path: String?,
+        rttMs: Int?,
+        paused: Bool = false,
+        services: [PeerService] = []
+    ) {
         self.peer = peer
         self.online = online
         self.path = path
         self.rttMs = rttMs
         self.paused = paused
+        self.services = services
     }
 }
 
@@ -129,7 +164,8 @@ public struct Status: Hashable, Sendable {
                 online: (peer["online"] as? Bool) ?? false,
                 path: peer["path"] as? String,
                 rttMs: (peer["rtt_ms"] as? NSNumber)?.intValue,
-                paused: (peer["paused"] as? Bool) ?? false
+                paused: (peer["paused"] as? Bool) ?? false,
+                services: (peer["services"] as? [[String: Any]] ?? []).map(PeerService.init(object:))
             )
         }
         self.stats = NodeStats(

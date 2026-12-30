@@ -17,6 +17,8 @@
 //! two writes) is replaced, while a checkpoint that is ahead, malformed or
 //! signed by another key refuses the start. That keeps the append-only property
 //! checkable after a restart without inventing a second source of truth.
+//! Unreadable bytes after the prefix a checkpoint covers are what an interrupted
+//! in-place append leaves, so the start truncates them once that prefix verifies.
 
 use std::collections::HashSet;
 use std::fs::{self, OpenOptions};
@@ -383,59 +385,35 @@ impl AuditLog {
     }
 
     fn append_batch(&mut self, batch: Vec<Vec<u8>>) -> Result<(), ErrorObject> {
-        if batch.is_empty() {
-            return Ok(());
-        }
         let added = batch.iter().map(|leaf| 4 + leaf.len()).sum::<usize>();
         self.check_fits(batch.len(), added)?;
-        let mut encoded = Vec::with_capacity(added);
-        for payload in &batch {
-            let entry = leaf_entry(payload).map_err(|error| {
-                internal(&format!("The approval log entry is not usable: {error}."))
-            })?;
-            encoded.extend_from_slice(&entry);
+        let before = self.leaves.len();
+        self.leaves.extend(batch);
+        if let Err(error) = self.write_leaves() {
+            self.leaves.truncate(before);
+            return Err(error);
         }
-        let path = self.data_dir.join(naming::AUDIT_LEAVES_FILE);
-        let mut file = OpenOptions::new()
-            .append(true)
-            .open(&path)
-            .map_err(|error| {
-                io_error(format!(
-                    "The approval log file could not be opened: {error}."
-                ))
-            })?;
-        let length_before = file
-            .metadata()
-            .map_err(|error| io_error(format!("The approval log file is not readable: {error}.")))?
-            .len();
-        if let Err(error) = file.write_all(&encoded) {
-            // A short write would leave a truncated entry that makes the whole
-            // log unreadable on the next start; roll the file back instead.
-            let _ = file.set_len(length_before);
-            return Err(io_error(format!(
-                "The approval log entry could not be written: {error}."
-            )));
-        }
-        // The log is audit evidence: flush it before the checkpoint that
-        // covers it is published.
-        if let Err(error) = file.sync_data() {
-            let _ = file.set_len(length_before);
-            return Err(io_error(format!(
-                "The approval log entry could not be flushed: {error}."
-            )));
-        }
-        self.bytes += encoded.len();
-        for payload in batch {
-            let hash = leaf_hash(&payload);
-            if let Ok(latchet_audit::LeafKind::Policy(policy)) = Leaf::decode_kind(&payload) {
+        self.bytes += added;
+        for payload in &self.leaves[before..] {
+            let hash = leaf_hash(payload);
+            if let Ok(latchet_audit::LeafKind::Policy(policy)) = Leaf::decode_kind(payload) {
                 self.latest_policy = Some(policy);
             }
             self.tree.push(hash);
             self.leaf_hashes.insert(hash);
-            self.leaves.push(payload);
         }
         self.checkpoint.clear();
         self.write_checkpoint()
+    }
+
+    // Atomic replacement lets restart see either the whole batch or none of
+    // it, so what the state file recorded can be replayed after either outcome.
+    fn write_leaves(&self) -> Result<(), ErrorObject> {
+        let leaves = encode_leaves_file(&self.leaves).map_err(|error| {
+            internal(&format!("The approval log could not be encoded: {error}."))
+        })?;
+        write_atomic_private(&self.data_dir.join(naming::AUDIT_LEAVES_FILE), &leaves)
+            .map_err(|error| io_error(format!("The approval log could not be written: {error}.")))
     }
 
     /// Appends one cross-organization approval entry.
@@ -469,7 +447,46 @@ impl AuditLog {
 
     /// Appends one entry that the state file does not record.
     fn append_raw(&mut self, payload: Vec<u8>) -> Result<(), ErrorObject> {
-        self.append_batch(vec![payload])
+        self.check_fits(1, 4 + payload.len())?;
+        let entry = leaf_entry(&payload).map_err(|error| {
+            internal(&format!("The approval log entry is not usable: {error}."))
+        })?;
+        let path = self.data_dir.join(naming::AUDIT_LEAVES_FILE);
+        let mut file = OpenOptions::new()
+            .append(true)
+            .open(&path)
+            .map_err(|error| {
+                io_error(format!(
+                    "The approval log file could not be opened: {error}."
+                ))
+            })?;
+        let length_before = file
+            .metadata()
+            .map_err(|error| io_error(format!("The approval log file is not readable: {error}.")))?
+            .len();
+        if let Err(error) = file.write_all(&entry) {
+            // A short write would leave a truncated entry that makes the whole
+            // log unreadable on the next start; roll the file back instead.
+            let _ = file.set_len(length_before);
+            return Err(io_error(format!(
+                "The approval log entry could not be written: {error}."
+            )));
+        }
+        // The log is audit evidence: flush it before the checkpoint that
+        // covers it is published.
+        if let Err(error) = file.sync_data() {
+            let _ = file.set_len(length_before);
+            return Err(io_error(format!(
+                "The approval log entry could not be flushed: {error}."
+            )));
+        }
+        self.bytes += entry.len();
+        let hash = leaf_hash(&payload);
+        self.tree.push(hash);
+        self.leaf_hashes.insert(hash);
+        self.leaves.push(payload);
+        self.checkpoint.clear();
+        self.write_checkpoint()
     }
 
     /// Writes the export of the whole log to `out`.
@@ -923,120 +940,27 @@ mod tests {
     }
 
     #[test]
-    fn append_batch_appends_incrementally_without_rewriting_file() {
-        use std::os::unix::fs::MetadataExt;
+    fn the_next_batch_replaces_what_a_failed_write_left_behind() {
+        let (directory, server, _) = initialized("failed-write-leftover");
+        propose_and_apply(&server, 1);
+        // A write that failed and could not be rolled back: the start of an
+        // entry after the checkpointed prefix, which the running server does
+        // not know about.
+        let mut file = std::fs::OpenOptions::new()
+            .append(true)
+            .open(directory.join(naming::AUDIT_LEAVES_FILE))
+            .expect("open leaves");
+        file.write_all(&[0x00, 0x00, 0x00, 0x40, 0xde, 0xad, 0xbe])
+            .expect("write leftover");
+        drop(file);
 
-        let directory = test_directory("incremental-batch");
-        std::fs::create_dir_all(&directory).expect("dir");
-        let mut log = AuditLog::create(&directory, "net-inc").expect("create");
-        let initial = vec![child_leaf(1), child_leaf(2)];
-        log.append_missing(&initial).expect("initial batch");
+        propose_and_apply(&server, 2);
+        drop(server);
 
-        let leaves_path = directory.join(naming::AUDIT_LEAVES_FILE);
-        let meta_before = std::fs::metadata(&leaves_path).expect("meta before");
-        let ino_before = meta_before.ino();
-        let len_before = meta_before.len();
-
-        let next = vec![child_leaf(2), child_leaf(3), child_leaf(4)];
-        let expected_added: u64 = [child_leaf(3), child_leaf(4)]
-            .iter()
-            .map(|leaf| (4 + leaf.len()) as u64)
-            .sum();
-        log.append_missing(&next).expect("second batch");
-
-        let meta_after = std::fs::metadata(&leaves_path).expect("meta after");
-        assert_eq!(
-            meta_after.ino(),
-            ino_before,
-            "append_batch must append in place rather than replacing the file"
-        );
-        assert_eq!(
-            meta_after.len(),
-            len_before + expected_added,
-            "append_batch must write only the newly added records"
-        );
-        assert_eq!(log.summary().leaves, 4);
-
-        // Re-running with already-logged leaves is a no-op.
-        log.append_missing(&next).expect("idempotent");
-        assert_eq!(
-            std::fs::metadata(&leaves_path).expect("meta").len(),
-            len_before + expected_added
-        );
-
-        let reopened = AuditLog::open(&directory, "net-inc").expect("reopen");
-        assert_eq!(reopened.summary().leaves, 4);
-        assert_eq!(reopened.summary().root, log.summary().root);
-        let _ = std::fs::remove_dir_all(&directory);
-    }
-
-    #[test]
-    fn append_missing_scales_at_ten_thousand_leaves_without_full_rewrite() {
-        use std::os::unix::fs::MetadataExt;
-        use std::time::Instant;
-
-        let directory = test_directory("scale-10k");
-        std::fs::create_dir_all(&directory).expect("dir");
-        let _ = AuditLog::create(&directory, "net-scale").expect("create");
-
-        // Pre-populate 10,001 leaves: 1 policy leaf at index 0 + 10,000 child leaves.
-        let p2 = policy_leaf(2, 0xaa);
-        let mut entries = Vec::with_capacity(10_001);
-        entries.push(p2.encode());
-        for i in 0..10_000u64 {
-            entries.push(child_leaf(i));
-        }
-        let leaves_path = directory.join(naming::AUDIT_LEAVES_FILE);
-        let encoded_all = encode_leaves_file(&entries).expect("encode 10k");
-        std::fs::write(&leaves_path, &encoded_all).expect("write 10k");
-
-        let mut log = AuditLog::open(&directory, "net-scale").expect("open 10k");
-        assert_eq!(log.summary().leaves, 10_001);
-
-        let meta_before = std::fs::metadata(&leaves_path).expect("meta before");
-        let ino_before = meta_before.ino();
-        let len_before = meta_before.len();
-
-        let digest_hex = hex::encode(p2.policy_sha256);
-        let batch = vec![
-            child_leaf(0),
-            child_leaf(9_999),
-            child_leaf(10_000),
-            child_leaf(10_001),
-            child_leaf(10_002),
-        ];
-        let expected_added: u64 = [child_leaf(10_000), child_leaf(10_001), child_leaf(10_002)]
-            .iter()
-            .map(|leaf| (4 + leaf.len()) as u64)
-            .sum();
-
-        let started = Instant::now();
-        log.reconcile_policy(2, &digest_hex, None, Some(&p2))
-            .expect("reconcile policy O(1)");
-        log.append_missing(&batch).expect("append_missing O(batch)");
-        let elapsed = started.elapsed();
-        println!(
-            "10,001-leaf log: reconcile_policy + append_missing(3 new / 2 dup) took {:.2} ms, wrote {expected_added} bytes (file size {} bytes)",
-            elapsed.as_secs_f64() * 1e3,
-            len_before + expected_added
-        );
-
-        let meta_after = std::fs::metadata(&leaves_path).expect("meta after");
-        assert_eq!(
-            meta_after.ino(),
-            ino_before,
-            "file must be appended in place, not rewritten"
-        );
-        assert_eq!(
-            meta_after.len(),
-            len_before + expected_added,
-            "only the 3 new leaves may be written"
-        );
-        assert_eq!(log.summary().leaves, 10_004);
-
-        let reopened = AuditLog::open(&directory, "net-scale").expect("reopen after 10k append");
-        assert_eq!(reopened.summary().leaves, 10_004);
-        assert_eq!(reopened.summary().root, log.summary().root);
+        let reopened = Server::open(&directory).expect("reopen");
+        assert_eq!(reopened.audit_summary().leaves, 2);
+        let bytes = std::fs::read(directory.join(naming::AUDIT_LEAVES_FILE)).expect("leaves");
+        assert_eq!(parse_leaves_file(&bytes, 16).expect("entries").len(), 2);
         let _ = std::fs::remove_dir_all(&directory);
     }
 

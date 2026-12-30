@@ -1,4 +1,4 @@
-<!-- source-sha256: 44110bfc39542101bad5bd33c04c340403806dcf13c67e3c6db53812f275b32f -->
+<!-- source-sha256: 8e6bb267451e2be6a735ea38d0241ccbf7adca193aa689bbbc03bb069b7307f8 -->
 # 快速开始
 
 把两个 Python 进程接入你的网络，并让一个进程访问另一个进程提供的 HTTP 服务。需要 Python 3.9 或更新版本，以及一个邮箱地址。
@@ -6,18 +6,17 @@
 ## 1. 打开你的网络
 
 1. 打开 <https://app.latchet.dev>，用邮箱地址登录。
-2. 打开面板为你创建好的网络。未发布的端口不可达；面板创建的第一个网络默认带有一条允许网内节点互相访问已发布端口的规则，方便你立刻跑通本指南（之后按[策略指南](reference/policy-guide.md)收紧权限）。
+2. 打开面板为你创建好的网络。没有规则允许之前，节点之间互不相通。
 
-## 2. 创建两把加入密钥
+## 2. 连通两个节点
 
-加入密钥让一个进程加入网络。每个进程各创建一把。
+空网络会显示**连通两个节点**。它给两个进程各生成一把加入密钥，再加一条规则，只允许前者访问后者的一个端口。
 
-1. 打开这个网络，选择**加入密钥**，再选择**新建密钥**。
-2. 输入名称，**使用次数**保持为**一个节点（单次使用）**，选择**创建密钥**。
-3. 复制密钥。面板只显示一次。
-4. 重复一次，创建第二把。
+1. 选择**Agent 调用内部服务**。
+2. **谁去连接**填 `client`，**连接到**填 `web`，**端口**填 `8000`，然后选择**生成命令**。
+3. 两步都选 **Python**。`export LATCHET_JOIN="..."` 这一行里就是密钥。面板只显示一次。
 
-在两个终端里，各按提示粘贴一把密钥。密钥不会写进文件或 shell 历史。
+在两个终端里，各按提示粘贴一把密钥（引号里的部分）：第一个终端用 `web` 的，第二个用 `client` 的。密钥不会写进文件或 shell 历史。
 
 ```sh
 read -rs LATCHET_JOIN && export LATCHET_JOIN
@@ -121,7 +120,7 @@ trap cleanup EXIT
 
 ### 2. 创建网络
 
-初始化网络并启动控制服务器。加入密钥放在 `LATCHET_JOIN` 里，不写进文件。和托管面板的第一个网络一样，新初始化的网络默认带有一条允许网内互通已发布端口的规则；接入正式环境前请用 `admin policy propose` 和 `admin policy apply` 收紧规则。
+初始化网络并启动控制服务器。加入密钥放在 `LATCHET_JOIN` 里，不写进文件。和托管的网络不同，新初始化的网络默认带有一条允许网内互通已发布端口的规则；接入正式环境前请用 `admin policy propose` 和 `admin policy apply` 收紧规则。
 
 ```sh
 LATCHET_JOIN="$(latchet-server --json --data "$DEMO/server" init \
@@ -201,5 +200,5 @@ rm -r -- "${DEMO:?}"
 ## 下一步
 
 - 用[安装 Latchet 节点](operator/install.md)接入真实的 Linux、macOS 或 Windows 主机（页面里也有卸载命令）。
-- 接入更多机器之前，先用[策略规则](reference/policy-guide.md)限制谁能访问什么。
+- 接入更多机器时，用[策略规则](reference/policy-guide.md)允许更多访问。
 - 连不通时，看[故障排查](troubleshooting.md)，或者运行 `latchet doctor --report`。

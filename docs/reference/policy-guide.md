@@ -11,13 +11,17 @@ The policy is a **full document**, not a patch. A proposal replaces it:
 - if no rule in the document matches a connection, access is denied;
 - there are no deny rules and no rule order. The union of rules is the policy.
 
-**Starting policy:** the first network created in the hosted panel and a
-self-hosted network created by `latchet-server init` start with one open rule
-(`{"src": ["*"], "dst": ["*"], "ports": ["*"]}`) so initial nodes can reach each
-other's published ports right away. A network created through the hosted API
-starts with no rules. To tighten an open starting network, replace the document
-with least-privilege rules using the workflow below (or `admin policy propose`
-and `admin policy apply` under [Self-hosted](#self-hosted)).
+**Starting policy:** a hosted network starts with no rules. **Connect two
+nodes** in the panel makes two join keys and one rule between their tags. A
+device you approve in the browser can be given access to every node: it gets the
+tag `full-access`, and one rule lets that tag reach everything. The tag is
+reserved, so join keys and API tokens cannot carry it.
+
+A self-hosted network created by `latchet-server init` starts with one open rule
+(`{"src": ["*"], "dst": ["*"], "ports": ["*"]}`). Older hosted networks may
+still have this rule. To tighten one, replace the document with least-privilege rules using the workflow below (or
+`admin policy propose` and `admin policy apply` under
+[Self-hosted](#self-hosted)).
 In the hosted panel, **Allow one by one** on the network's **Access** tab does
 this for you: it lists the access nodes have used, and only what you keep
 selected stays allowed.

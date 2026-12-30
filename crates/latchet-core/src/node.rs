@@ -442,7 +442,7 @@ fn not_visible(what: &str) -> ErrorObject {
         ErrorCode::NotFound,
         format!("No peer matching {what} is visible in the current network map."),
     )
-    .with_hint("Check the name. A node this one has no access to is not visible either: ask an administrator to allow it.")
+    .with_hint("Check the name. A node this one has no access to is not visible either: run latchet request <node>:<port>, or ask an administrator to allow it.")
 }
 
 /// The error for a dial to a peer the map shows as offline, `None` otherwise.
@@ -819,7 +819,8 @@ impl Join {
 }
 
 struct Inner {
-    _map: crate::netmap_view::MapHolder,
+    /// Until the node stopped: a replacement may start before this one is dropped.
+    map_holder: Mutex<Option<crate::netmap_view::MapHolder>>,
     replicas: Mutex<Replicas>,
     identity: Arc<Identity>,
     location: StateLocation,
@@ -1529,7 +1530,7 @@ impl Node {
 
         let node = Node {
             inner: Arc::new(Inner {
-                _map: crate::netmap_view::MapHolder::default(),
+                map_holder: Mutex::new(Some(crate::netmap_view::MapHolder::default())),
                 replicas: Mutex::default(),
                 identity,
                 location: config.location,
@@ -3442,6 +3443,7 @@ impl Node {
             .emit(NodeEvent::Control(ConnectionState::Stopped));
         self.inner.connection.send_replace(ConnectionState::Stopped);
         *lock(&self.inner.sdk_lock) = None;
+        *lock(&self.inner.map_holder) = None;
         if logout {
             logout_result
         } else {
