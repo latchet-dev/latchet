@@ -76,6 +76,7 @@ REQUIRED_BUDGET_SCHEMA = {
             "x86_64-pc-windows-msvc",
             "aarch64-pc-windows-msvc",
         ),
+        "mcu_gateway_binary_bytes": ("x86_64-unknown-linux-gnu",),
         "installer_archive_bytes": (
             "latchet-linux-amd64.tar.gz",
             "latchet-linux-arm64.tar.gz",
@@ -453,17 +454,22 @@ def check_release_dir(release_dir: pathlib.Path, budgets: dict, strict: bool = F
 
 
 def check_binary(spec: str, budgets: dict) -> list[str]:
-    """Check one built CLI binary given as TRIPLE=PATH against cli_binary_bytes."""
+    """Check one built binary given as TRIPLE=PATH; the file name says which limit."""
     triple, _, raw = spec.partition("=")
     path = pathlib.Path(raw)
-    limit = budgets.get("release_artifacts", {}).get("cli_binary_bytes", {}).get(triple)
+    kind, section = (
+        ("mcu-gateway", "mcu_gateway_binary_bytes")
+        if path.name == "latchet-mcu-gateway"
+        else ("cli", "cli_binary_bytes")
+    )
+    limit = budgets.get("release_artifacts", {}).get(section, {}).get(triple)
     if not triple or not raw or not path.is_file():
         return [f"binary {spec!r}: expected TRIPLE=PATH of an existing file"]
     if not _positive_int(limit):
-        return [f"binary cli[{triple}]: missing budget entry"]
+        return [f"binary {kind}[{triple}]: missing budget entry"]
     size = path.stat().st_size
     if size > limit:
-        return [f"binary {triple} {path.name} size={size} exceeds budget {limit} (release_artifacts.cli_binary_bytes in scripts/size-budgets.json)"]
+        return [f"binary {triple} {path.name} size={size} exceeds budget {limit} (release_artifacts.{section} in scripts/size-budgets.json)"]
     return []
 
 
@@ -806,6 +812,7 @@ def run_self_test() -> int:
         },
         "release_artifacts": {
             "cli_binary_bytes": {"x86_64-unknown-linux-gnu": 2000},
+            "mcu_gateway_binary_bytes": {"x86_64-unknown-linux-gnu": 1800},
             "installer_archive_bytes": {"latchet-linux-amd64.tar.gz": 1500},
         },
         "sdk_idle_memory_kb": {
@@ -950,6 +957,13 @@ def run_self_test() -> int:
         probs = check_release_dir(rel_dir, budgets)
         assert probs and "size=2001" in probs[0], "over-budget CLI binary must fail"
 
+        gw = tmp / "latchet-mcu-gateway"
+        gw.write_bytes(b"g" * 1800)
+        assert not check_binary(f"x86_64-unknown-linux-gnu={gw}", budgets), "gateway binary at its limit must pass"
+        gw.write_bytes(b"g" * 1801)
+        probs = check_binary(f"x86_64-unknown-linux-gnu={gw}", budgets)
+        assert probs and "mcu_gateway_binary_bytes" in probs[0], "over-budget gateway binary must fail"
+
         inst_dir = tmp / "installer"
         inst_dir.mkdir()
         arc = inst_dir / "latchet-linux-amd64.tar.gz"
@@ -1068,7 +1082,7 @@ def main(argv: list[str]) -> int:
     parser.add_argument("--release-dir", type=pathlib.Path)
     parser.add_argument("--installer-dir", type=pathlib.Path)
     parser.add_argument("--binary", action="append", default=[], metavar="TRIPLE=PATH",
-                        help="a built CLI binary to check against cli_binary_bytes (repeatable)")
+                        help="a built CLI or MCU gateway binary to check against its size limit (repeatable)")
     parser.add_argument("--sdk-dir", type=pathlib.Path)
     parser.add_argument("--memory-json", type=pathlib.Path)
     parser.add_argument("--resource-json", type=pathlib.Path)

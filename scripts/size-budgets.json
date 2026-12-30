@@ -98,6 +98,9 @@
       "x86_64-pc-windows-msvc": 7850000,
       "aarch64-pc-windows-msvc": 7870000
     },
+    "mcu_gateway_binary_bytes": {
+      "x86_64-unknown-linux-gnu": 5980000
+    },
     "installer_archive_bytes": {
       "latchet-linux-amd64.tar.gz": 4440000,
       "latchet-linux-arm64.tar.gz": 3910000,

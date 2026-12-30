@@ -9,12 +9,14 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use fake_control::FakeControl;
+use latchet_core::lan::{IpNet, Sources};
 use latchet_mcu_gateway::cert::{generate_key, subject_public_key, LinkIdentity};
 use latchet_mcu_gateway::code::claim_code;
 use latchet_mcu_gateway::gateway::{link_identity, Gateway};
 use latchet_mcu_gateway::limits::{
     MAX_HANDSHAKES, MAX_HANDSHAKES_PER_ADDRESS, MAX_RECORD_PLAINTEXT,
 };
+use latchet_mcu_gateway::listen;
 use latchet_mcu_gateway::local::{self, Answer, ApprovedDevice, Command, Devices};
 use latchet_mcu_gateway::store::{device_id, Record, Status, Store};
 use latchet_mcu_gateway::sys;
@@ -148,9 +150,10 @@ async fn serve(dir: PathBuf, devices: Vec<LinkIdentity>) -> (Arc<Gateway>, Fixtu
     let gateway = Gateway::open(&dir).unwrap();
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
+    let sources = listen::resolve_sources(address, &[]).unwrap();
     let socket = sys::bind_local(&local::socket_path(&dir)).unwrap();
     tokio::spawn(local::serve(gateway.clone(), socket));
-    tokio::spawn(gateway.clone().serve_devices(listener));
+    tokio::spawn(gateway.clone().serve_devices(listener, sources));
     let spki = link_identity(&dir, false).unwrap().unwrap().spki;
     let fixture = Fixture {
         dir,
@@ -920,4 +923,60 @@ async fn forget_names_the_node_as_its_own_state_does() {
         "latchet-server admin node remove sensor-2"
     );
     assert_eq!(node_key, Some(child.short()));
+}
+
+#[tokio::test]
+async fn disallowed_sources_are_dropped_before_handshake_slots() {
+    let dir = temporary("sources");
+    sys::create_private_dir(&dir).unwrap();
+    let device = identity();
+    approve_on_disk(&dir, &device.spki, "sensor-0", &[80]);
+    let gateway = Gateway::open(&dir).unwrap();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    // Only allow 127.0.0.1/32; 127.0.1.x must be dropped before entering Handshakes.
+    let allowed: IpNet = "127.0.0.1/32".parse().unwrap();
+    let sources = Sources::new(address, vec![allowed]);
+    tokio::spawn(gateway.clone().serve_devices(listener, sources));
+    let spki = link_identity(&dir, false).unwrap().unwrap().spki;
+
+    // Open a full set of silent connections from the allowed IP so any
+    // additional handshake slot consumed would evict one of them.
+    let mut allowed_stalled = Vec::new();
+    for _ in 0..MAX_HANDSHAKES_PER_ADDRESS {
+        let socket = TcpSocket::new_v4().unwrap();
+        socket
+            .bind(SocketAddr::new(IpAddr::from([127, 0, 0, 1]), 0))
+            .unwrap();
+        allowed_stalled.push(socket.connect(address).await.unwrap());
+    }
+    tokio::time::sleep(Duration::from_millis(100)).await;
+
+    // Flood from disallowed loopback addresses; each must be closed immediately
+    // and must not evict any allowed handshake slot.
+    for last in 1..=16u8 {
+        let socket = TcpSocket::new_v4().unwrap();
+        socket
+            .bind(SocketAddr::new(IpAddr::from([127, 0, 1, last]), 0))
+            .unwrap();
+        let mut refused = socket.connect(address).await.unwrap();
+        assert!(
+            is_ended(&mut refused).await,
+            "disallowed source 127.0.1.{last} should be closed immediately"
+        );
+    }
+    // None of the allowed stalled handshakes were evicted.
+    assert!(!is_ended(&mut allowed_stalled[0]).await);
+
+    // An allowed device still completes its handshake and gets its answer.
+    let client_cfg = config(
+        &spki,
+        Some((device.certificate.clone(), device.pkcs8.to_vec())),
+        Some(ALPN),
+    );
+    let reply = answer(connect(address, client_cfg).await, ACCEPT_81)
+        .await
+        .unwrap();
+    assert_eq!(reply, [0x02]);
+    let _ = std::fs::remove_dir_all(&dir);
 }
