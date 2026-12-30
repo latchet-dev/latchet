@@ -20,10 +20,6 @@ pub struct ForwardLimits {
     pub preauth_packets_per_sec: u32,
     /// Burst of pre-authentication datagrams per source key.
     pub preauth_packets_burst: u32,
-    /// HELLO messages per source key, per second.
-    pub hellos_per_sec: u32,
-    /// Burst of HELLO messages per source key.
-    pub hellos_burst: u32,
     /// Failed AUTH messages per source key, per minute.
     pub auth_failures_per_minute: u32,
     /// Coarse global datagram rate for unproven (pre-cookie) traffic, per second.
@@ -75,8 +71,6 @@ impl ForwardLimits {
         Self {
             preauth_packets_per_sec,
             preauth_packets_burst: 200,
-            hellos_per_sec: 20,
-            hellos_burst: 40,
             auth_failures_per_minute: 10,
             unproven_packets_per_sec: unproven,
             unproven_packets_burst: unproven,
@@ -109,8 +103,6 @@ impl ForwardLimits {
         Self {
             preauth_packets_per_sec: 50,
             preauth_packets_burst: 100,
-            hellos_per_sec: 10,
-            hellos_burst: 20,
             auth_failures_per_minute: 10,
             unproven_packets_per_sec: 500,
             unproven_packets_burst: 1_000,
@@ -159,8 +151,6 @@ impl ForwardLimits {
         let rates = [
             self.preauth_packets_per_sec,
             self.preauth_packets_burst,
-            self.hellos_per_sec,
-            self.hellos_burst,
             self.auth_failures_per_minute,
             self.session_packets_per_sec,
             self.session_packets_burst,

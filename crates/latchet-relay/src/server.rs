@@ -1781,8 +1781,6 @@ mod tests {
             session_bytes_burst: 1_000_000_000,
             preauth_packets_per_sec: 1_000_000,
             preauth_packets_burst: 1_000_000,
-            hellos_per_sec: 1_000_000,
-            hellos_burst: 1_000_000,
             auth_failures_per_minute: 1_000_000,
             ..RelayLimits::default()
         };
