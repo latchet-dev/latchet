@@ -25,6 +25,5 @@ volume, where the two nodes read it. The network starts with one rule that lets
 every node reach every published port. To limit that, see the
 [policy guide](../../docs/reference/policy-guide.md).
 
-Stop the containers with `docker compose stop`. To remove them and the demo
-network, run `docker compose rm -fsv` and then
-`docker volume rm latchet-private-database_network`.
+`docker compose stop` stops the containers. `docker compose down --volumes`
+removes them together with the demo network.
