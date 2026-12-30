@@ -129,6 +129,8 @@ let status = try await node.status()   // state, node id, name, ip6, peers with 
 try await node.peers()
 let routes = try await node.routes()   // [RouteInfo] { name, via, targets, ports, standby }
 try await node.whois("127.0.0.1:51234")   // the member behind a connection an exposed service saw
+// with both addresses the answer is for exactly this connection
+try await node.whois("127.0.0.1:51234", local: "127.0.0.1:8000")
 Latchet.version
 Latchet.commit
 

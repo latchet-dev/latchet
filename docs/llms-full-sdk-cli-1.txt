@@ -103,6 +103,8 @@ node.peers();                 // Vec<PeerInfo> { key, name, tags, ip6, shared }
 node.status();                // Status { state, node_id, name, ip6, network, map_version, peers }
 node.status().peers[0].services.clone(); // PeerStatus::services: the ports it published
 node.whois(source_addr)?;     // peer behind a local address of an exposed stream
+// with both addresses the answer is for exactly this connection
+node.whois_on(source_addr, local_addr)?;
 latchet::version();           // product version string
 latchet::commit();            // short build commit
 node.ping("db").await?;       // session round trip
@@ -307,6 +309,8 @@ url = await node.proxy()          # HTTP CONNECT URL with a random token
 socks = await node.socks5_proxy() # SOCKS5 URL, for plain http:// targets
 
 peer = node.whois(("127.0.0.1", 53122))  # who arrived on an exposed connection
+# with both addresses the answer is for exactly this connection
+peer = node.whois(("127.0.0.1", 53122), ("127.0.0.1", 8000))
 node.peers(); node.status(); node.events()
 # The event stream is bounded. An iterator that falls behind loses the oldest
 # events and gets {"kind": "lagged", "missed": n}: read node.status() then.
@@ -507,6 +511,8 @@ const proxyUrl = await node.proxy()        // HTTP CONNECT URL with a token
 const socksUrl = await node.socks5Proxy()  // SOCKS5 URL on the same loopback port
 
 node.whois('127.0.0.1', 53122)           // peer behind an exposed connection
+// with both addresses the answer is for exactly this connection
+node.whois('127.0.0.1', 53122, '127.0.0.1', 8000)
 node.peers()                            // PeerInfo[]
 node.status()                           // { state, nodeId, name, ip6, network, mapVersion, peers }
 for await (const event of node.events()) { /* 'connection', 'path_changed', ... */ }
@@ -777,6 +783,8 @@ status, err := node.Status()   // state, node id, name, ip6, peers, map version
 peers, err := node.Peers()
 name, err := node.Name()
 peer, err := node.Whois(localAddress)   // caller behind an exposed connection
+// with both addresses the answer is for exactly this connection
+peer, err = node.Whois(conn.RemoteAddr().String(), conn.LocalAddr().String())
 version := latchet.Version()
 commit := latchet.Commit()
 
@@ -966,6 +974,8 @@ val routes = node.routes()          // List<RouteInfo> { name, via, targets, por
 status.peers.map { it.services }    // PeerStatus.services: the ports each peer published
 node.ping("db")                     // session round trip, needs no published port
 node.whois("127.0.0.1:51234")       // the member behind a connection an exposed service saw
+// with both addresses the answer is for exactly this connection
+node.whois("127.0.0.1:51234", local = "127.0.0.1:8000")
 Latchet.version
 Latchet.commit
 
@@ -1159,6 +1169,8 @@ let status = try await node.status()   // state, node id, name, ip6, peers with 
 try await node.peers()
 let routes = try await node.routes()   // [RouteInfo] { name, via, targets, ports, standby }
 try await node.whois("127.0.0.1:51234")   // the member behind a connection an exposed service saw
+// with both addresses the answer is for exactly this connection
+try await node.whois("127.0.0.1:51234", local: "127.0.0.1:8000")
 Latchet.version
 Latchet.commit
 
