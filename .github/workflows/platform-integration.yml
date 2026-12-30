@@ -460,9 +460,21 @@ jobs:
             sudo "$BIN/latchet" routes --state-dir "$D/client" | grep -q '0\.0\.0\.0/0' && break
             sleep 1
           done
+          # GitHub cancels a run whose machine it cannot reach for a while, so
+          # everything but the ranges of the addresses checked here (1.0.0.0/8
+          # and 9.0.0.0/8) and private ranges keeps a direct way.
+          GATEWAY="$(route -n get -inet default | awk '/gateway:/ {print $2}')"
+          sudo bash -c '
+            for n in $(seq 2 223); do
+              case $n in 9|10|100|127|169|172|192) ;; *) route -qn add -net "$n.0.0.0/8" "$1" ;; esac
+            done
+            route -qn add -net 172.128.0.0/9 "$1"
+            route -qn add -net 192.30.252.0/22 "$1"
+          ' _ "$GATEWAY" > /dev/null
           sudo "$BIN/latchet" set exit-node on --state-dir "$D/client"
           TUNNEL="$(leaves_by 9.9.9.9)"
           case "$TUNNEL" in utun*) ;; *) echo "::error::the exit node is not in use: 9.9.9.9 leaves by $TUNNEL"; exit 1 ;; esac
+          curl -fsS -o /dev/null --max-time 10 --retry 2 https://github.com/robots.txt || { echo "::error::this machine lost GitHub with the exit node on"; exit 1; }
           sudo tcpdump -ni "$TUNNEL" -w "$D/inside.pcap" "udp and dst host $FAR and dst port 7301" 2>> "$D/tcpdump.log" &
           sleep 3
           # The relay is listed only now, so every packet to it was sent with
