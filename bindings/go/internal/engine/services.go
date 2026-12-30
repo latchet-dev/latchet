@@ -22,6 +22,7 @@ const (
 	probeTimeout       = 2 * time.Second
 	resolveTimeout     = 3 * time.Second
 	maxExposed         = 1024
+	sourceAttempts     = 8
 	forwardConnections = 256
 	maxWhois           = 4096
 	maxEndpointText    = 128
@@ -218,7 +219,57 @@ type backendConn struct {
 
 func (c *backendConn) Close() error {
 	c.release()
-	return c.TCPConn.Close()
+	err := c.TCPConn.Close()
+	sources.release(c)
+	return err
+}
+
+// sources are the local addresses in use by the connections to exposed
+// services. The system can give connections to two services the same one, and a
+// service asks by that address who is connected. It therefore stands for one
+// connection only, among all nodes of the process.
+var sources = sourceTable{held: map[string]*backendConn{}}
+
+type sourceTable struct {
+	mu   sync.Mutex
+	held map[string]*backendConn
+}
+
+func (t *sourceTable) claim(c *backendConn) bool {
+	key := addressKey(c.LocalAddr())
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if t.held[key] != nil {
+		return false
+	}
+	t.held[key] = c
+	return true
+}
+
+func (t *sourceTable) release(c *backendConn) {
+	key := addressKey(c.LocalAddr())
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if t.held[key] == c {
+		delete(t.held, key)
+	}
+}
+
+// dialBackend connects until the local address belongs to no other connection.
+func dialBackend(dial func() (*net.TCPConn, error), release func()) (*backendConn, error) {
+	for range sourceAttempts {
+		conn, err := dial()
+		if err != nil {
+			return nil, err
+		}
+		backend := &backendConn{conn, release}
+		if sources.claim(backend) {
+			return backend, nil
+		}
+		// Open until the end, or the system could hand out the same address again.
+		defer conn.Close()
+	}
+	return nil, errFull
 }
 
 var errFull = errors.New("too many connections")
@@ -246,12 +297,12 @@ func (n *Node) Expose(ctx context.Context, port uint16, local string) (io.Closer
 			release()
 			return nil, errFull
 		}
-		conn, err := dialLocal(ctx, address)
+		conn, err := dialBackend(func() (*net.TCPConn, error) { return dialLocal(ctx, address) }, release)
 		if err != nil {
 			release()
 			return nil, err
 		}
-		return &backendConn{conn, release}, nil
+		return conn, nil
 	})
 	if err != nil {
 		return nil, err
@@ -282,7 +333,7 @@ func (n *Node) serveExposed(listener *Listener) {
 				n.forget(source)
 				release()
 			})
-			n.remember(source, in.Peer)
+			n.remember(source, addressKey(backend.RemoteAddr()), in.Peer)
 			n.splice(in.Stream, backend)
 		}) {
 			in.Stream.Close()
@@ -318,13 +369,23 @@ func (n *Node) probe(ctx context.Context, s service, address string) {
 
 func addressKey(addr net.Addr) string {
 	if tcp, ok := addr.(*net.TCPAddr); ok {
-		address := tcp.AddrPort()
-		return netip.AddrPortFrom(address.Addr().Unmap(), address.Port()).String()
+		return canonical(tcp.AddrPort())
 	}
 	return addr.String()
 }
 
-func (n *Node) remember(source string, peer *wire.Peer) {
+func canonical(address netip.AddrPort) string {
+	return netip.AddrPortFrom(address.Addr().Unmap(), address.Port()).String()
+}
+
+// forwarded is the peer behind one local connection and the address that
+// connection was made to.
+type forwarded struct {
+	peer *wire.Peer
+	to   string
+}
+
+func (n *Node) remember(source, to string, peer *wire.Peer) {
 	n.mu.Lock()
 	defer n.mu.Unlock()
 	if len(n.whois) >= maxWhois {
@@ -333,7 +394,7 @@ func (n *Node) remember(source string, peer *wire.Peer) {
 			break
 		}
 	}
-	n.whois[source] = peer
+	n.whois[source] = forwarded{peer, to}
 }
 
 func (n *Node) forget(source string) {
@@ -343,11 +404,13 @@ func (n *Node) forget(source string) {
 }
 
 // Whois tells which member is behind a connection an exposed service accepted.
-func (n *Node) Whois(source netip.AddrPort) (*wire.Peer, *wire.Error) {
+// A valid local, the address the service accepted it on, has to match as well.
+func (n *Node) Whois(source, local netip.AddrPort) (*wire.Peer, *wire.Error) {
 	n.mu.Lock()
-	peer := n.whois[netip.AddrPortFrom(source.Addr().Unmap(), source.Port()).String()]
+	entry := n.whois[canonical(source)]
 	n.mu.Unlock()
-	if peer == nil {
+	peer := entry.peer
+	if peer == nil || local.IsValid() && canonical(local) != entry.to {
 		return nil, wire.Errorf(wire.CodeNotFound, "No network peer is using the local address %s.", source).
 			WithHint("Pass the local peer address accepted by your service; whois only tracks connections forwarded through an exposed TCP service.")
 	}

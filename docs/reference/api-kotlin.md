@@ -123,6 +123,8 @@ val routes = node.routes()          // List<RouteInfo> { name, via, targets, por
 status.peers.map { it.services }    // PeerStatus.services: the ports each peer published
 node.ping("db")                     // session round trip, needs no published port
 node.whois("127.0.0.1:51234")       // the member behind a connection an exposed service saw
+// with both addresses the answer is for exactly this connection
+node.whois("127.0.0.1:51234", local = "127.0.0.1:8000")
 Latchet.version
 Latchet.commit
 

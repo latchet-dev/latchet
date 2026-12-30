@@ -3034,7 +3034,17 @@ impl Node {
     /// connection arrived through an expose_tcp handle. An address this node never
     /// used for an exposed connection is reported as not found.
     pub fn whois(&self, peer_addr: SocketAddr) -> Result<PeerInfo, ErrorObject> {
-        self.services()?.whois(peer_addr)
+        self.services()?.whois(peer_addr, None)
+    }
+
+    /// Like [Node::whois], but answers only when `local`, the address the local
+    /// service accepted the connection on, matches as well.
+    pub fn whois_on(
+        &self,
+        peer_addr: SocketAddr,
+        local: SocketAddr,
+    ) -> Result<PeerInfo, ErrorObject> {
+        self.services()?.whois(peer_addr, Some(local))
     }
 
     /// Publishes a UDP port on this node and accepts datagrams on it.

@@ -105,6 +105,8 @@ url = await node.proxy()          # HTTP CONNECT URL with a random token
 socks = await node.socks5_proxy() # SOCKS5 URL, for plain http:// targets
 
 peer = node.whois(("127.0.0.1", 53122))  # who arrived on an exposed connection
+# with both addresses the answer is for exactly this connection
+peer = node.whois(("127.0.0.1", 53122), ("127.0.0.1", 8000))
 node.peers(); status = node.status(); node.events()
 [p.services for p in status.peers]       # PeerStatus.services: ports each peer published
 await node.ping("db")                    # session round trip, needs no published port

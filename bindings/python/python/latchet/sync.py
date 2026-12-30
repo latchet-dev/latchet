@@ -440,9 +440,9 @@ class Node:
         """Returns the SOCKS5 proxy URL, including its token."""
         return self._loop.call(self._node.socks5_proxy)
 
-    def whois(self, address: Any) -> PeerInfo:
+    def whois(self, address: Any, local: Any = None) -> PeerInfo:
         """Finds out which peer is behind a local address of an exposed connection."""
-        return self._node.whois(address)
+        return self._node.whois(address, local)
 
     def peers(self) -> list[PeerInfo]:
         """The peers this node can see."""

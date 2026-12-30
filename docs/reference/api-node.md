@@ -93,6 +93,8 @@ const proxyUrl = await node.proxy()        // HTTP CONNECT URL with a token
 const socksUrl = await node.socks5Proxy()  // SOCKS5 URL on the same loopback port
 
 node.whois('127.0.0.1', 53122)           // peer behind an exposed connection
+// with both addresses the answer is for exactly this connection
+node.whois('127.0.0.1', 53122, '127.0.0.1', 8000)
 node.peers()                            // PeerInfo[]
 const status = node.status()            // { state, nodeId, name, ip6, network, mapVersion, peers }
 status.peers.map((p) => p.services)     // PeerStatus.services: ports each peer published

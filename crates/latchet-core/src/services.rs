@@ -176,7 +176,9 @@ pub struct ExposeOptions {
 #[derive(Debug)]
 pub struct Services {
     host: Arc<dyn ServiceHost>,
-    whois: RwLock<HashMap<SocketAddr, PeerInfo>>,
+    /// Source address of each forwarded connection, with the peer behind it and
+    /// the address it was made to.
+    whois: RwLock<HashMap<SocketAddr, (PeerInfo, SocketAddr)>>,
 }
 
 impl Services {
@@ -198,8 +200,21 @@ impl Services {
     /// The address is the one the local service sees as its peer: this node
     /// connects out to the local service, so the application can pass the address
     /// it read from its own listener to find out who is on the other end.
-    pub fn whois(&self, addr: SocketAddr) -> Result<PeerInfo, ErrorObject> {
-        read(&self.whois).get(&addr).cloned().ok_or_else(|| {
+    ///
+    /// With `local`, the address the service accepted the connection on, the
+    /// answer is given only when both ends match the forwarded connection.
+    pub fn whois(
+        &self,
+        addr: SocketAddr,
+        local: Option<SocketAddr>,
+    ) -> Result<PeerInfo, ErrorObject> {
+        // A dual stack listener reports IPv4 addresses in their mapped form.
+        let ends = |addr: SocketAddr| (addr.ip().to_canonical(), addr.port());
+        let found = read(&self.whois)
+            .get(&addr)
+            .filter(|(_, to)| local.is_none_or(|local| ends(local) == ends(*to)))
+            .map(|(peer, _)| peer.clone());
+        found.ok_or_else(|| {
             ErrorObject::new(
                 ErrorCode::NotFound,
                 format!("No network peer is using the local address {addr}."),
@@ -210,7 +225,7 @@ impl Services {
         })
     }
 
-    fn remember(&self, addr: SocketAddr, peer: PeerInfo) {
+    fn remember(&self, addr: SocketAddr, to: SocketAddr, peer: PeerInfo) {
         let mut table = write(&self.whois);
         if table.len() >= WHOIS_ENTRIES {
             // A stale entry is far less harmful than an unbounded table; the
@@ -219,7 +234,7 @@ impl Services {
                 table.remove(&oldest);
             }
         }
-        table.insert(addr, peer);
+        table.insert(addr, (peer, to));
     }
 
     fn forget(&self, addr: SocketAddr) {
@@ -1059,8 +1074,11 @@ async fn forward_to_local(
     options: ExposeOptions,
 ) {
     // The local service sees this address as its peer; it is the key whois uses.
-    let source = match local_stream.local_addr() {
-        Ok(address) => address,
+    let (source, target) = match local_stream
+        .local_addr()
+        .and_then(|source| Ok((source, local_stream.peer_addr()?)))
+    {
+        Ok(ends) => ends,
         Err(error) => {
             debug!(%error, "expose: the local source address is unknown");
             return;
@@ -1077,7 +1095,7 @@ async fn forward_to_local(
     });
     #[cfg(not(feature = "daemon"))]
     let _ = (&options, port);
-    services.remember(source, peer);
+    services.remember(source, target, peer);
     #[cfg(feature = "daemon")]
     if let Some(header) = header {
         if let Err(error) = local_stream.write_all(&header).await {

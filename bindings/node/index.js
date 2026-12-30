@@ -864,9 +864,11 @@ class Node {
    *
    * Pass the peer address the local service saw, for example
    * node.whois('127.0.0.1', 53122). whois only knows connections that arrived
-   * through an expose() handle and that are still open.
+   * through an expose() handle and that are still open. localHost and localPort
+   * are the address the service accepted the connection on; with both addresses
+   * the answer is for exactly this connection.
    */
-  whois(host, port) {
+  whois(host, port, localHost, localPort) {
     this.#assertOpen('look up a peer')
     if (typeof host !== 'string' || host.length === 0) {
       throw new LatchetError(
@@ -882,7 +884,23 @@ class Node {
         'Pass the port the local service saw.',
       )
     }
-    return call(() => this.#native.whois(host, port))
+    if (localHost !== undefined || localPort !== undefined) {
+      if (typeof localHost !== 'string' || localHost.length === 0) {
+        throw new LatchetError(
+          'invalid_argument',
+          'The local address must be a literal IP address string.',
+          'Pass both the local address and the local port, or neither.',
+        )
+      }
+      if (!Number.isInteger(localPort) || localPort < 1 || localPort > 65535) {
+        throw new LatchetError(
+          'invalid_argument',
+          'The local port must be an integer between 1 and 65535.',
+          'Pass both the local address and the local port, or neither.',
+        )
+      }
+    }
+    return call(() => this.#native.whois(host, port, localHost, localPort))
   }
 
   /** The peers this node can see, in network map order. */

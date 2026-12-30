@@ -143,6 +143,8 @@ async function useApi(): Promise<void> {
   await udpSocket.close()
 
   const peer: PeerInfo = node.whois('127.0.0.1', 53122)
+  const samePeer: PeerInfo = node.whois('127.0.0.1', 53122, '127.0.0.1', 8000)
+  void samePeer
   const peers: PeerInfo[] = node.peers()
   const status: NodeStatus = node.status()
   const peersFromStatus: readonly PeerStatus[] = status.peers

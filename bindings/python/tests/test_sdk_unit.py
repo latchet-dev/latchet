@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import ast
 import asyncio
+import inspect
 import pathlib
 import typing
 
@@ -196,6 +197,41 @@ def test_asgi_middleware_puts_the_peer_in_state():
     scope = {"type": "http", "client": ("127.0.0.1", 53122)}
     result = asyncio.run(_run_middleware(_Node(_Peer("client")), scope))
     assert result["state"]["latchet_peer"]["name"] == "client"
+
+
+@pytest.mark.parametrize(
+    "server, passed",
+    [
+        (("127.0.0.1", 8000), ("127.0.0.1", 8000)),
+        (["::1", 8000], ("::1", 8000)),
+        (("testserver", 80), None),
+        (("/run/app.sock", None), None),
+        (None, None),
+    ],
+)
+def test_asgi_middleware_passes_the_server_address(server, passed):
+    calls = []
+
+    class Recording:
+        def whois(self, address, local=None):
+            calls.append(local)
+            return _Peer("client")
+
+    scope = {"type": "http", "client": ("127.0.0.1", 53122), "server": server}
+    asyncio.run(_run_middleware(Recording(), scope))
+    assert calls == [passed]
+
+
+def test_asgi_middleware_still_takes_a_whois_of_one_address():
+    scope = {"type": "http", "client": ("127.0.0.1", 53122), "server": ("127.0.0.1", 8000)}
+    result = asyncio.run(_run_middleware(_Node(_Peer("client")), scope))
+    assert result["state"]["latchet_peer"]["name"] == "client"
+
+
+def test_the_nodes_take_the_local_address():
+    # The middleware decides by the signature, so both nodes have to show it.
+    for node in (latchet.Node, latchet.sync.Node):
+        assert "local" in inspect.signature(node.whois).parameters
 
 
 def test_asgi_middleware_custom_state_key():
