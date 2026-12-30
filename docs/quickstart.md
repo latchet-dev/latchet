@@ -6,23 +6,23 @@ to the other. You need Python 3.9 or newer and an email address.
 ## 1. Open your network
 
 1. Open <https://app.latchet.dev> and sign in with your email address.
-2. Open the network the panel created for you. Unpublished ports stay
-   unreachable; the first network starts with one rule that lets nodes reach
-   each other's published ports so this walkthrough works right away (see
-   [Policy guide](reference/policy-guide.md) to tighten access later).
+2. Open the network the panel created for you. Nodes in it cannot reach each
+   other until a rule allows it.
 
-## 2. Create two join keys
+## 2. Connect two nodes
 
-A join key lets one process join the network. Create one for each process.
+The empty network shows **Connect two nodes**. It makes a join key for each
+process and one rule that lets the first reach the second on one port.
 
-1. Open the network and select **Join keys**, then **New key**.
-2. Enter a name, leave **Uses** at **One node (single use)**, and select
-   **Create key**.
-3. Copy the key. The panel shows it once.
-4. Repeat for the second key.
+1. Select **An agent to an internal service**.
+2. Set **Connects from** to `client`, **Connects to** to `web` and **Port** to
+   `8000`, then select **Get the commands**.
+3. Select **Python** in both steps. The line `export LATCHET_JOIN="..."` holds
+   the key. The panel shows each key once.
 
-In each of two terminals, paste one key when prompted. The key stays out of
-files and shell history.
+In each of two terminals, paste one key (the text between the quotes) when
+prompted: the key for `web` in the first, the key for `client` in the second.
+It stays out of files and shell history.
 
 ```sh
 read -rs LATCHET_JOIN && export LATCHET_JOIN
@@ -140,9 +140,8 @@ trap cleanup EXIT
 ### 2. Create a network
 
 Initialize the network and start the control server. The join key goes in
-`LATCHET_JOIN`, not in a file. Like the first hosted network, a newly
-initialized network starts with one allow-all rule for published ports; tighten
-it with `admin policy propose` / `admin policy apply` before production use.
+`LATCHET_JOIN`, not in a file. Unlike a hosted network, a newly initialized
+network starts with one allow-all rule for published ports; tighten it with `admin policy propose` / `admin policy apply` before production use.
 
 ```sh
 LATCHET_JOIN="$(latchet-server --json --data "$DEMO/server" init \
@@ -223,7 +222,7 @@ rm -r -- "${DEMO:?}"
 
 - Connect real Linux, macOS, or Windows hosts with
   [Install a Latchet node](operator/install.md) (including uninstall commands).
-- Limit who can reach what with [policy rules](reference/policy-guide.md)
-  before adding more hosts.
+- Allow more access with [policy rules](reference/policy-guide.md) as you add
+  hosts.
 - For connection problems, see [Troubleshooting](troubleshooting.md) or run
   `latchet doctor --report`.

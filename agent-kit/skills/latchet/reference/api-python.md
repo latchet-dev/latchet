@@ -106,7 +106,9 @@ socks = await node.socks5_proxy() # SOCKS5 URL, for plain http:// targets
 peer = node.whois(("127.0.0.1", 53122))  # who arrived on an exposed connection
 # with both addresses the answer is for exactly this connection
 peer = node.whois(("127.0.0.1", 53122), ("127.0.0.1", 8000))
-node.peers(); node.status(); node.events()
+node.peers(); status = node.status(); node.events()
+[p.services for p in status.peers]       # PeerStatus.services: ports each peer published
+await node.ping("db")                    # session round trip, needs no published port
 # The event stream is bounded. An iterator that falls behind loses the oldest
 # events and gets {"kind": "lagged", "missed": n}: read node.status() then.
 await node.shutdown()

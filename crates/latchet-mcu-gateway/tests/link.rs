@@ -9,12 +9,14 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use fake_control::FakeControl;
+use latchet_core::lan::{IpNet, Sources};
 use latchet_mcu_gateway::cert::{generate_key, subject_public_key, LinkIdentity};
 use latchet_mcu_gateway::code::claim_code;
 use latchet_mcu_gateway::gateway::{link_identity, Gateway};
 use latchet_mcu_gateway::limits::{
     MAX_HANDSHAKES, MAX_HANDSHAKES_PER_ADDRESS, MAX_RECORD_PLAINTEXT,
 };
+use latchet_mcu_gateway::listen;
 use latchet_mcu_gateway::local::{self, Answer, ApprovedDevice, Command, Devices};
 use latchet_mcu_gateway::store::{device_id, Record, Status, Store};
 use latchet_mcu_gateway::sys;
@@ -148,9 +150,10 @@ async fn serve(dir: PathBuf, devices: Vec<LinkIdentity>) -> (Arc<Gateway>, Fixtu
     let gateway = Gateway::open(&dir).unwrap();
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
+    let sources = listen::resolve_sources(address, &[]).unwrap();
     let socket = sys::bind_local(&local::socket_path(&dir)).unwrap();
     tokio::spawn(local::serve(gateway.clone(), socket));
-    tokio::spawn(gateway.clone().serve_devices(listener));
+    tokio::spawn(gateway.clone().serve_devices(listener, sources));
     let spki = link_identity(&dir, false).unwrap().unwrap().spki;
     let fixture = Fixture {
         dir,
@@ -356,6 +359,9 @@ async fn tls_1_2_is_refused() {
     record.extend((hello.len() as u16).to_be_bytes());
     record.extend(hello);
 
+    // More than the gateway reads before it refuses: closing with these unread
+    // would reset the connection.
+    record.resize(record.len() + 32 * 1024, 0);
     let mut tcp = TcpStream::connect(fixture.address).await.unwrap();
     tcp.write_all(&record).await.unwrap();
     let mut reply = Vec::new();
@@ -461,8 +467,9 @@ async fn an_unknown_key_needs_claim_mode_and_gets_only_a_claim() {
     assert_eq!(fixture.devices().await.pending.len(), 1);
 }
 
+/// A device that restarts still holds the sessions of its last run.
 #[tokio::test]
-async fn a_third_session_is_closed_and_a_slot_comes_back() {
+async fn a_third_session_ends_the_oldest_one() {
     let fixture = gateway("third", 1).await;
     let device = &fixture.devices[0];
     let mut held = Vec::new();
@@ -470,17 +477,18 @@ async fn a_third_session_is_closed_and_a_slot_comes_back() {
         let mut session = fixture.session(device).await.unwrap();
         session.write_all(ACCEPT_80).await.unwrap();
         held.push(session);
+        tokio::time::sleep(Duration::from_millis(100)).await;
     }
-    tokio::time::sleep(Duration::from_millis(200)).await;
-    // Closed properly although its request was never read: no reset.
     let third = answer(fixture.session(device).await, ACCEPT_81).await;
-    assert_eq!(third.unwrap(), [0u8; 0]);
-    held.pop().unwrap().shutdown().await.unwrap();
-    tokio::time::sleep(Duration::from_millis(200)).await;
-    let next = answer(fixture.session(device).await, ACCEPT_81)
-        .await
-        .unwrap();
-    assert_eq!(next, [0x02]);
+    assert_eq!(third.unwrap(), [0x02]);
+    // Cut off, not finished: no close_notify.
+    let mut reply = Vec::new();
+    let oldest = held[0].read_to_end(&mut reply);
+    let oldest = tokio::time::timeout(Duration::from_secs(2), oldest).await;
+    assert!(oldest.expect("the oldest session ends").is_err());
+    let mut byte = [0; 1];
+    let other = tokio::time::timeout(Duration::from_millis(500), held[1].read(&mut byte));
+    assert!(other.await.is_err(), "the newer session stays");
 }
 
 #[tokio::test]
@@ -662,6 +670,27 @@ async fn forgetting_a_device_ends_its_sessions_and_deletes_its_files() {
         .join(device_id(&device.spki))
         .exists());
     assert!(answer(fixture.session(device).await, CLAIM).await.is_err());
+}
+
+#[tokio::test]
+async fn a_forget_that_failed_can_be_run_again() {
+    let fixture = gateway("stuck", 1).await;
+    let device = &fixture.devices[0];
+    let id = device_id(&device.spki);
+    // A file where the removal puts the directory makes the removal fail.
+    let blocker = fixture.dir.join("devices").join(format!("{id}.removing"));
+    std::fs::write(&blocker, b"in the way").unwrap();
+    let command = Command::Forget {
+        name: "sensor-0".to_owned(),
+    };
+    let failed = local::call(&fixture.dir, &command).await.unwrap_err();
+    assert_eq!(failed.code, "io_error");
+    // Not served meanwhile.
+    assert!(answer(fixture.session(device).await, CLAIM).await.is_err());
+
+    std::fs::remove_file(&blocker).unwrap();
+    forget(&fixture, "sensor-0").await;
+    assert!(!fixture.dir.join("devices").join(&id).exists());
 }
 
 async fn wait_for(fixture: &Fixture, what: &str, wanted: impl Fn(&ApprovedDevice) -> bool) {
@@ -859,8 +888,16 @@ async fn a_child_node_that_stops_is_shown_and_built_again() {
 
     wait_for(&fixture, "ready device", |d| d.state == "ready").await;
     wait_for(&fixture, "assigned name", |d| d.name == "sensor-2").await;
-    let records = Store::open(&fixture.dir).unwrap().recover().unwrap();
-    assert_eq!(records.devices[0].name, "sensor-2");
+    // The name is shown before it is written.
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let saved = || {
+        let records = Store::open(&fixture.dir).unwrap().recover().unwrap();
+        records.devices[0].name.clone()
+    };
+    while saved() != "sensor-2" {
+        assert!(Instant::now() < deadline, "saved as {}", saved());
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
 
     control.refuse(Some(ErrorCode::VersionUnsupported));
     control.drop_connections();
@@ -920,4 +957,60 @@ async fn forget_names_the_node_as_its_own_state_does() {
         "latchet-server admin node remove sensor-2"
     );
     assert_eq!(node_key, Some(child.short()));
+}
+
+#[tokio::test]
+async fn disallowed_sources_are_dropped_before_handshake_slots() {
+    let dir = temporary("sources");
+    sys::create_private_dir(&dir).unwrap();
+    let device = identity();
+    approve_on_disk(&dir, &device.spki, "sensor-0", &[80]);
+    let gateway = Gateway::open(&dir).unwrap();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    // Only allow 127.0.0.1/32; 127.0.1.x must be dropped before entering Handshakes.
+    let allowed: IpNet = "127.0.0.1/32".parse().unwrap();
+    let sources = Sources::new(address, vec![allowed]);
+    tokio::spawn(gateway.clone().serve_devices(listener, sources));
+    let spki = link_identity(&dir, false).unwrap().unwrap().spki;
+
+    // Open a full set of silent connections from the allowed IP so any
+    // additional handshake slot consumed would evict one of them.
+    let mut allowed_stalled = Vec::new();
+    for _ in 0..MAX_HANDSHAKES_PER_ADDRESS {
+        let socket = TcpSocket::new_v4().unwrap();
+        socket
+            .bind(SocketAddr::new(IpAddr::from([127, 0, 0, 1]), 0))
+            .unwrap();
+        allowed_stalled.push(socket.connect(address).await.unwrap());
+    }
+    tokio::time::sleep(Duration::from_millis(100)).await;
+
+    // Flood from disallowed loopback addresses; each must be closed immediately
+    // and must not evict any allowed handshake slot.
+    for last in 1..=16u8 {
+        let socket = TcpSocket::new_v4().unwrap();
+        socket
+            .bind(SocketAddr::new(IpAddr::from([127, 0, 1, last]), 0))
+            .unwrap();
+        let mut refused = socket.connect(address).await.unwrap();
+        assert!(
+            is_ended(&mut refused).await,
+            "disallowed source 127.0.1.{last} should be closed immediately"
+        );
+    }
+    // None of the allowed stalled handshakes were evicted.
+    assert!(!is_ended(&mut allowed_stalled[0]).await);
+
+    // An allowed device still completes its handshake and gets its answer.
+    let client_cfg = config(
+        &spki,
+        Some((device.certificate.clone(), device.pkcs8.to_vec())),
+        Some(ALPN),
+    );
+    let reply = answer(connect(address, client_cfg).await, ACCEPT_81)
+        .await
+        .unwrap();
+    assert_eq!(reply, [0x02]);
+    let _ = std::fs::remove_dir_all(&dir);
 }

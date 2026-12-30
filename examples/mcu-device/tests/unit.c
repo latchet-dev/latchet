@@ -441,6 +441,14 @@ static struct report gateway_stop(void)
 static latchet_mcu_device dev, gw, other;
 static latchet_mcu_session session;
 
+/* A call that fails must leave a session that never held anything closed. */
+#define CHECK_REFUSED(expr, want)                \
+    do {                                         \
+        memset(&session, 0xa5, sizeof(session)); \
+        CHECK_ERR(expr, want);                   \
+        CHECK(session.state == 0);               \
+    } while (0)
+
 static void new_identity(latchet_mcu_device *d, const uint8_t *pin)
 {
     uint8_t key[LATCHET_MCU_KEY_LEN];
@@ -518,13 +526,13 @@ static void test_arguments(void)
     conn.fd = -1;
     conn.calls = 0;
     set_pin(1);
-    CHECK_ERR(latchet_mcu_dial(&session, &dev, &io, "nas", 0), LATCHET_MCU_ERR_ARGUMENT);
-    CHECK_ERR(latchet_mcu_dial(&session, &dev, &io, "", 22), LATCHET_MCU_ERR_ARGUMENT);
-    CHECK_ERR(latchet_mcu_dial(&session, &dev, &io, long_name, 22), LATCHET_MCU_ERR_ARGUMENT);
-    CHECK_ERR(latchet_mcu_dial(&session, &dev, &io, "a b", 22), LATCHET_MCU_ERR_ARGUMENT);
-    CHECK_ERR(latchet_mcu_dial(&session, &dev, &io, "a\nb", 22), LATCHET_MCU_ERR_ARGUMENT);
-    CHECK_ERR(latchet_mcu_accept(&session, &dev, &io, 0), LATCHET_MCU_ERR_ARGUMENT);
-    CHECK_ERR(latchet_mcu_claim(&session, &dev, NULL, &result), LATCHET_MCU_ERR_ARGUMENT);
+    CHECK_REFUSED(latchet_mcu_dial(&session, &dev, &io, "nas", 0), LATCHET_MCU_ERR_ARGUMENT);
+    CHECK_REFUSED(latchet_mcu_dial(&session, &dev, &io, "", 22), LATCHET_MCU_ERR_ARGUMENT);
+    CHECK_REFUSED(latchet_mcu_dial(&session, &dev, &io, long_name, 22), LATCHET_MCU_ERR_ARGUMENT);
+    CHECK_REFUSED(latchet_mcu_dial(&session, &dev, &io, "a b", 22), LATCHET_MCU_ERR_ARGUMENT);
+    CHECK_REFUSED(latchet_mcu_dial(&session, &dev, &io, "a\nb", 22), LATCHET_MCU_ERR_ARGUMENT);
+    CHECK_REFUSED(latchet_mcu_accept(&session, &dev, &io, 0), LATCHET_MCU_ERR_ARGUMENT);
+    CHECK_REFUSED(latchet_mcu_claim(&session, &dev, NULL, &result), LATCHET_MCU_ERR_ARGUMENT);
     session.state = 0;
     CHECK_ERR(latchet_mcu_read(&session, &byte, 1, &n, 0), LATCHET_MCU_ERR_ARGUMENT);
     CHECK_ERR(latchet_mcu_write(&session, &byte, 1, &n, 0), LATCHET_MCU_ERR_ARGUMENT);
@@ -535,8 +543,8 @@ static void test_arguments(void)
 
     /* Without a pinned key only claim is possible, and nothing is sent. */
     set_pin(0);
-    CHECK_ERR(latchet_mcu_dial(&session, &dev, &io, "nas", 22), LATCHET_MCU_ERR_NOT_ENROLLED);
-    CHECK_ERR(latchet_mcu_accept(&session, &dev, &io, 22), LATCHET_MCU_ERR_NOT_ENROLLED);
+    CHECK_REFUSED(latchet_mcu_dial(&session, &dev, &io, "nas", 22), LATCHET_MCU_ERR_NOT_ENROLLED);
+    CHECK_REFUSED(latchet_mcu_accept(&session, &dev, &io, 22), LATCHET_MCU_ERR_NOT_ENROLLED);
     CHECK(conn.calls == 0);
 }
 

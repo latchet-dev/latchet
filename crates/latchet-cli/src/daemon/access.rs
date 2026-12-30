@@ -30,7 +30,7 @@ use crate::sys::tun_bridge::{self, Bridge, Fallback, StartError, TunSettings};
 use crate::tun_check::SharedChecks;
 use crate::tun_guard::BlockMove;
 use crate::tun_names::LocalNames;
-use latchet_tun::networks::Networks;
+use latchet_tun::networks::{ExitUse, Networks};
 
 /// Where the local proxy listens when TUN mode falls back and none was
 /// configured.
@@ -408,7 +408,7 @@ impl Runner {
         // Without the device no address is behind it, and no exit node carries
         // the traffic that the routes of other networks may then have.
         latchet_core::routes::set_own_block(None);
-        self.networks.set_exit_on(false);
+        self.networks.set_exit_use(ExitUse::Off);
         let fallback = error.fallback();
         let reason = fallback_reason(error);
         let blocked = match error {

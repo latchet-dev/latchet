@@ -85,7 +85,8 @@ def _local_address(scope: Scope) -> Optional[tuple[str, int]]:
     server = scope.get("server")
     try:
         host, port = server  # type: ignore[misc]
-        ip_address(str(host))
+        if ip_address(str(host)).is_unspecified:
+            return None  # What the server listens on, not where this connection came in.
     except (TypeError, ValueError):
         return None
     if not isinstance(host, str) or not isinstance(port, int):

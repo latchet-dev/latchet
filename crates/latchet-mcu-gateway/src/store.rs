@@ -52,9 +52,22 @@ pub fn device_id(spki: &[u8]) -> String {
     hex::encode(&digest(&SHA256, spki).as_ref()[..16])
 }
 
+#[cfg(test)]
+#[derive(Clone)]
+struct IoHook(std::sync::Arc<dyn Fn() + Send + Sync>);
+
+#[cfg(test)]
+impl std::fmt::Debug for IoHook {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("IoHook")
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct Store {
     devices: PathBuf,
+    #[cfg(test)]
+    io_hook: Option<IoHook>,
 }
 
 /// What a start found on disk.
@@ -71,7 +84,16 @@ impl Store {
     pub fn open(state_dir: &Path) -> io::Result<Self> {
         let devices = state_dir.join("devices");
         sys::create_private_dir(&devices)?;
-        Ok(Self { devices })
+        Ok(Self {
+            devices,
+            #[cfg(test)]
+            io_hook: None,
+        })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_io_hook(&mut self, hook: Option<std::sync::Arc<dyn Fn() + Send + Sync>>) {
+        self.io_hook = hook.map(IoHook);
     }
 
     fn dir(&self, id: &str) -> PathBuf {
@@ -97,6 +119,10 @@ impl Store {
     }
 
     pub fn save(&self, id: &str, record: &Record) -> io::Result<()> {
+        #[cfg(test)]
+        if let Some(hook) = &self.io_hook {
+            (hook.0)();
+        }
         sys::create_private_dir(&self.dir(id))?;
         // The directory itself has to survive a crash, not only the file in it.
         sys::sync_parent(&self.dir(id))?;
@@ -118,6 +144,10 @@ impl Store {
     /// The rename makes the deletion one step: a crash leaves either the whole
     /// device or a directory the next start deletes.
     pub fn remove(&self, id: &str) -> io::Result<()> {
+        #[cfg(test)]
+        if let Some(hook) = &self.io_hook {
+            (hook.0)();
+        }
         let doomed = self.devices.join(format!("{id}{REMOVING_SUFFIX}"));
         sys::remove_dir(&doomed)?;
         match sys::rename_durably(&self.dir(id), &doomed) {

@@ -460,7 +460,7 @@ func TestExposeAndWhois(t *testing.T) {
 		t.Fatalf("local listener: %v", err)
 	}
 	defer local.Close()
-	peers := make(chan string, 1)
+	peers := make(chan [2]string, 1)
 	go func() {
 		// The node probes a published service from itself to keep its map
 		// entry honest; that probe connects from a loopback address and must
@@ -482,7 +482,7 @@ func TestExposeAndWhois(t *testing.T) {
 					return
 				}
 				select {
-				case peers <- conn.RemoteAddr().String():
+				case peers <- [2]string{conn.RemoteAddr().String(), conn.LocalAddr().String()}:
 				default:
 				}
 				_, _ = conn.Write(first[:1])
@@ -504,15 +504,21 @@ func TestExposeAndWhois(t *testing.T) {
 	// Ask whois while the connection is still open: the node forgets the local
 	// address when the exposed connection ends, which is the documented
 	// lifetime of the answer.
-	var address string
+	var ends [2]string
 	select {
-	case address = <-peers:
+	case ends = <-peers:
 	case <-time.After(time.Minute):
 		t.Fatal("the local service never saw the forwarded connection")
 	}
-	peer := whoisWithRetry(t, server, address)
+	peer := whoisWithRetry(t, server, ends[0])
 	if name := labName(t, client); peer.Name != name {
 		t.Fatalf("expected %q, got %+v", name, peer)
+	}
+	if on, err := server.WhoisOn(ends[0], ends[1]); err != nil || on.Name != peer.Name {
+		t.Fatalf("whois with both addresses: %+v, %v", on, err)
+	}
+	if on, err := server.WhoisOn(ends[0], "127.0.0.1:1"); err == nil {
+		t.Fatalf("whois for another connection answered %+v", on)
 	}
 	clientStatus, err := client.Status()
 	if err != nil {
@@ -1199,5 +1205,43 @@ func TestRoutesAndDialUDPViaLive(t *testing.T) {
 	}
 	if !bytes.Equal(reply, msg) {
 		t.Fatalf("routed UDP echo mismatch: got %q, want %q", reply, msg)
+	}
+}
+
+// TestPeerServicesAndPingLive verifies PeerStatus.Services and Node.Ping against a live peer.
+func TestPeerServicesAndPingLive(t *testing.T) {
+	_, client := labNodes(t)
+	target := env("LATCHET_ECHO_TARGET", "rustecho")
+	port := uint16(envInt("LATCHET_ECHO_PORT", 9100))
+
+	status, err := client.Status()
+	if err != nil {
+		t.Fatalf("status: %v", err)
+	}
+	var found bool
+	for _, peer := range status.Peers {
+		if peer.Name != target {
+			continue
+		}
+		for _, svc := range peer.Services {
+			if svc.Proto == "tcp" && svc.Port == port {
+				found = true
+				break
+			}
+		}
+	}
+	if !found {
+		t.Fatalf("expected peer %q to list tcp:%d in status.Peers[].Services", target, port)
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	if err := client.Ping(ctx, target); err != nil {
+		t.Fatalf("ping %q: %v", target, err)
+	}
+	err = client.Ping(ctx, "does-not-exist")
+	var failure *Error
+	if !errors.As(err, &failure) || failure.Code != "not_found" {
+		t.Fatalf("expected not_found for unknown peer ping, got %v", err)
 	}
 }

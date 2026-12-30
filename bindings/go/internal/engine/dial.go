@@ -41,7 +41,8 @@ type lockNameView struct {
 // the same on every machine and never moves.
 func resolve(netmap *wire.Netmap, names *lockNameView, target string) (keys []wire.NodeID, shared bool, failure *wire.Error) {
 	hidden := func(what string) *wire.Error {
-		return wire.Errorf(wire.CodeNotFound, "No peer matching %s is visible in the current network map.", what)
+		return wire.Errorf(wire.CodeNotFound, "No peer matching %s is visible in the current network map.", what).
+			WithHint("Check the name. A node this one has no access to is not visible either: ask an administrator to allow it.")
 	}
 	if key, err := wire.ParseNodeID(target); err == nil {
 		if netmap.Peer(key) == nil {
@@ -318,6 +319,22 @@ func (n *Node) DialVia(ctx context.Context, router, target string, port uint16) 
 		return nil, err
 	}
 	return n.session.DialTCPVia(ctx, key, via, port)
+}
+
+// Ping round trips a small encrypted message to another member.
+//
+// This opens the session to the peer if there is none, checking the path, the
+// peer identity, and that the peer answers without requiring a published port.
+func (n *Node) Ping(ctx context.Context, target string) *wire.Error {
+	if strings.TrimSpace(target) == "" {
+		return wire.Errorf(wire.CodeInvalidArgument, "target must not be empty.").
+			WithHint("Pass a member name, a suffixed name or a node id.")
+	}
+	key, err := n.router(target)
+	if err != nil {
+		return err
+	}
+	return n.dialError(key, n.session.Ping(ctx, key))
 }
 
 // dialAny opens a connection for the proxy, whose clients only know a host: a

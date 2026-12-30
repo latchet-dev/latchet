@@ -69,17 +69,22 @@ fn a_network_that_is_away_keeps_its_names() {
     assert_eq!(away.held_suffix(first.member.id), Some("home.example"));
 
     // The exit node it offered is remembered too.
-    assert!(away.exit_held().is_none() && !both.exit_offered());
+    assert!(away.exit_held(false).is_none() && !both.exit_offered());
+    // A chosen one holds the traffic also after the network withdrew it.
+    assert!(away.exit_held(true).is_some());
     let offered = Claims { exit: true, ..had };
     claims::save(&dir, first.member.id, &offered).unwrap();
     let mut first = fixture(1, "home.example", Some(&dir));
     first.member.control_host = String::from("control.example");
     let networks = [(&first, false), (&second, true)];
-    assert_eq!(view(&networks, None).exit_held(), Some("control.example"));
+    assert_eq!(
+        view(&networks, None).exit_held(false),
+        Some("control.example")
+    );
     assert!(view(&networks, Some(second.member.id))
-        .exit_held()
+        .exit_held(true)
         .is_none());
-    assert!(view(&[(&first, true)], None).exit_held().is_none());
+    assert!(view(&[(&first, true)], None).exit_held(true).is_none());
 
     // The file of another network says nothing about this one.
     assert_eq!(claims::load(&dir, second.member.id, ""), None);

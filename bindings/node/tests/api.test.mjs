@@ -741,3 +741,36 @@ test('proxy() and socks5Proxy() retry after a failed start and close on shutdown
   await shuttingDown
   assert.equal(closes, 1)
 })
+
+test('ping() validates target, delegates to native, and fails after shutdown', async () => {
+  const seen = []
+  const node = new Node({
+    ping: async (target) => {
+      seen.push(target)
+      if (target === 'missing') {
+        throw new Error('not_found\u001fPeer not found.\u001fCheck the peer name.')
+      }
+    },
+    shutdown: async () => {},
+  })
+
+  for (const bad of ['', '   ', null, 42]) {
+    const error = await rejected(node.ping(bad))
+    assert.ok(error instanceof LatchetError)
+    assert.equal(error.code, 'invalid_argument')
+    assert.ok(error.hint.length > 0)
+  }
+
+  await node.ping('db')
+  assert.deepEqual(seen, ['db'])
+
+  const missing = await rejected(node.ping('missing'))
+  assert.ok(missing instanceof LatchetError)
+  assert.equal(missing.code, 'not_found')
+
+  await node.shutdown()
+  const afterClose = await rejected(node.ping('db'))
+  assert.ok(afterClose instanceof LatchetError)
+  assert.equal(afterClose.code, 'cancelled')
+})
+

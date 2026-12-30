@@ -247,7 +247,7 @@ echoes tcp "$GATE_IP" "$ONLY" "$STRANGER_IP"
 echoes udp "$GATE_IP" "$ONLY" "$STRANGER_IP"
 refused tcp "$GATE_IP" "$ONLY"
 refused udp "$GATE_IP" "$ONLY"
-lab_compose exec -T node_a grep -q "refused an address" "$GATE_STATE.log"
+lab_compose exec -T node_a grep -qF "from an address that is not allowed" "$GATE_STATE.log"
 
 step=policy
 gate forward add "$GATE_IP:$DENIED" "fl-db:$DENIED" >/dev/null

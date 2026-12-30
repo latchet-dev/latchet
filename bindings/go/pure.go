@@ -638,3 +638,14 @@ func ffiRevokeChildKey(id uint64, keyID string, timeoutMS int32) *Error {
 	})
 	return failure
 }
+
+func ffiPing(id uint64, target string, timeoutMS int32) *Error {
+	node, failure := nodeOf(id)
+	if failure != nil {
+		return failure
+	}
+	_, failure = within(timeoutMS, defaultTimeout, "Pinging the member", func(ctx context.Context) (struct{}, *wire.Error) {
+		return struct{}{}, node.Ping(ctx, target)
+	})
+	return failure
+}

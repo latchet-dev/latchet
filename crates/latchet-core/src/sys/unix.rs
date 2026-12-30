@@ -58,23 +58,32 @@ pub(crate) fn set_socket_mark<S: std::os::fd::AsFd>(_socket: &S, _mark: u32) -> 
 #[cfg(feature = "daemon")]
 pub(crate) const BINDS_TO_INTERFACE: bool = cfg!(target_os = "macos");
 
-/// Keeps what a socket sends on one interface, whatever the routing table says;
-/// index zero undoes it.
+/// Keeps what a socket sends with one address family on one interface, whatever
+/// the routing table says; index zero undoes it. A socket of the other family
+/// is left alone.
 #[cfg(all(target_os = "macos", feature = "daemon"))]
-pub(crate) fn bind_to_interface<S: std::os::fd::AsFd>(socket: &S, index: u32) -> io::Result<()> {
+pub(crate) fn bind_to_interface<S: std::os::fd::AsFd>(
+    socket: &S,
+    ipv6: bool,
+    index: u32,
+) -> io::Result<()> {
     let socket = socket2::SockRef::from(socket);
     let index = std::num::NonZeroU32::new(index);
-    if socket.local_addr()?.is_ipv6() {
-        socket.bind_device_by_index_v6(index)
-    } else {
-        socket.bind_device_by_index_v4(index)
+    match (socket.local_addr()?.is_ipv6(), ipv6) {
+        (true, true) => socket.bind_device_by_index_v6(index),
+        (false, false) => socket.bind_device_by_index_v4(index),
+        _ => Ok(()),
     }
 }
 
 /// The other systems keep the transport out of the tunnel by a socket mark or
 /// have no exit routing.
 #[cfg(all(not(target_os = "macos"), feature = "daemon"))]
-pub(crate) fn bind_to_interface<S: std::os::fd::AsFd>(_socket: &S, _index: u32) -> io::Result<()> {
+pub(crate) fn bind_to_interface<S: std::os::fd::AsFd>(
+    _socket: &S,
+    _ipv6: bool,
+    _index: u32,
+) -> io::Result<()> {
     Err(io::Error::from(io::ErrorKind::Unsupported))
 }
 
@@ -583,9 +592,12 @@ mod icmp_tests {
                 .expect("index")
                 .map_or(0, u32::from)
             };
-            bind_to_interface(&socket, index).expect("bound");
+            let ipv6 = any.starts_with('[');
+            bind_to_interface(&socket, !ipv6, index).expect("left alone");
+            assert_eq!(read(), 0);
+            bind_to_interface(&socket, ipv6, index).expect("bound");
             assert_eq!(read(), index);
-            bind_to_interface(&socket, 0).expect("unbound");
+            bind_to_interface(&socket, ipv6, 0).expect("unbound");
             assert_eq!(read(), 0);
         }
     }

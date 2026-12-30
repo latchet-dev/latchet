@@ -1,4 +1,4 @@
-<!-- source-sha256: eeadae7172530fe92cd00b952803ec798b7319466a06c967babdbc90b5faf3a0 -->
+<!-- source-sha256: 3fd0f5ede994100eeb7dafe886fba34d64e7c9ae7a441af0ab04b1dc555f042b -->
 # 从 WireGuard 迁移
 
 你可以在同一台主机上并行运行 Latchet 和 `wg0`，按服务逐个切换，全部验证通过后再下线 `wg0.conf`。修改应用连接地址会重新建立连接，所以在每个服务验证通过前请保留 `wg0`。
@@ -23,7 +23,7 @@
 
 ## 迁移前需要了解的差异
 
-- **首个网络默认全放行。** 面板中创建的第一个网络，以及用 `latchet-server init` 初始化的网络，默认带有一条允许所有流量的规则（`*` 到 `*` 的 `*` 端口）。发布端口前请先替换为最小权限策略。
+- **一开始什么都不通。** 托管的网络没有任何规则，需要什么访问就允许什么；批准自己的电脑加入时，可以勾选**可以访问所有节点**。用 `latchet-server init` 创建的网络自带一条允许所有流量的规则（`*` 到 `*` 的 `*` 端口），发布端口前先替换掉它。
 - **策略选择器只有 `*`、`tag:` 和 `node:`。** 没有用户或分组。
 - **已发布服务默认转发到 `127.0.0.1`，且看到的来源地址也是 `127.0.0.1`。** `latchet expose add <port>` 未指定 `--target <host:port>` 时会转发到 `127.0.0.1:<port>`，因此仅监听 `wg0` 地址的服务在 `expose add` 后无法访问，需让服务同时监听 `127.0.0.1` 或传入 `--target`。如果 `--target` 指向 `wg0` 地址，停用 `wg0` 后会失效：停用前需先让服务监听 `127.0.0.1`，再运行 `sudo latchet expose del <port>` 和 `sudo latchet expose add <port>`。此外，服务看到的来源地址是 `127.0.0.1`，会影响 `pg_hba.conf`、IP 白名单和访问日志；如果服务支持 PROXY protocol v2，可加上 `--proxy-protocol`（见 [PROXY protocol 示例](../reference/recipe-proxy-protocol.md)）。
 - **只转发 TCP、UDP 和 ping。** 不支持完整的 site-to-site。要让路由节点后面的机器访问某一个服务，在路由节点上开一个转发：`latchet forward add 10.0.1.10:5432 db:5432`，其中 `10.0.1.10` 是路由节点在那个局域网里的地址。

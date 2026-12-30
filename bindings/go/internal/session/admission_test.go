@@ -200,7 +200,7 @@ func TestLiveSessionStreamExpiryLeavesOpenStreamsRunning(t *testing.T) {
 	}
 
 	// 3. Peer PING on the existing connection still succeeds.
-	if werr := b.ping(shortCtx, a.id.ID); werr != nil {
+	if werr := b.Ping(shortCtx, a.id.ID); werr != nil {
 		t.Fatalf("expected peer PING on existing connection to succeed after deadline, got %v", werr)
 	}
 
@@ -312,7 +312,7 @@ func TestStreamChecksIgnoreVersionMismatchAndPauseWhileNewSessionsEnforceThem(t 
 	if got, err := assoc.Receive(time.After(500 * time.Millisecond)); err != nil || string(got) != "u1" {
 		t.Fatalf("open UDP association stopped receiving after Pause(): %q err=%v", got, err)
 	}
-	if werr := b.ping(shortCtx, a.id.ID); werr != nil {
+	if werr := b.Ping(shortCtx, a.id.ID); werr != nil {
 		t.Fatalf("peer PING failed after Pause(): %v", werr)
 	}
 	if s, werr := c.DialTCP(shortCtx, a.id.ID, 80, true); werr == nil {

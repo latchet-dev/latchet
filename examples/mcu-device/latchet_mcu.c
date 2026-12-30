@@ -647,7 +647,11 @@ latchet_mcu_error latchet_mcu_claim(latchet_mcu_session *s, latchet_mcu_device *
     static const uint8_t request[] = {VERSION, KIND_CLAIM};
     latchet_mcu_error result;
 
-    if (s == NULL || device == NULL || device->cert_len == 0 || io == NULL || io->send == NULL ||
+    if (s == NULL) {
+        return LATCHET_MCU_ERR_ARGUMENT;
+    }
+    s->state = STATE_CLOSED;
+    if (device == NULL || device->cert_len == 0 || io == NULL || io->send == NULL ||
         io->recv == NULL || out == NULL) {
         return LATCHET_MCU_ERR_ARGUMENT;
     }
@@ -709,7 +713,11 @@ latchet_mcu_error latchet_mcu_dial(latchet_mcu_session *s, latchet_mcu_device *d
     size_t len = 0;
     latchet_mcu_error result;
 
-    if (s == NULL || device == NULL || device->cert_len == 0 || io == NULL || io->send == NULL ||
+    if (s == NULL) {
+        return LATCHET_MCU_ERR_ARGUMENT;
+    }
+    s->state = STATE_CLOSED;
+    if (device == NULL || device->cert_len == 0 || io == NULL || io->send == NULL ||
         io->recv == NULL || target == NULL || port == 0) {
         return LATCHET_MCU_ERR_ARGUMENT;
     }
@@ -750,7 +758,11 @@ latchet_mcu_error latchet_mcu_accept(latchet_mcu_session *s, latchet_mcu_device 
     uint8_t request[4];
     latchet_mcu_error result;
 
-    if (s == NULL || device == NULL || device->cert_len == 0 || io == NULL || io->send == NULL ||
+    if (s == NULL) {
+        return LATCHET_MCU_ERR_ARGUMENT;
+    }
+    s->state = STATE_CLOSED;
+    if (device == NULL || device->cert_len == 0 || io == NULL || io->send == NULL ||
         io->recv == NULL || port == 0) {
         return LATCHET_MCU_ERR_ARGUMENT;
     }
