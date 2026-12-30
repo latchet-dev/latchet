@@ -679,6 +679,9 @@ pub enum Command {
         /// Install this release instead of the latest, which can be an older one.
         #[arg(long, value_name = "VERSION")]
         version: Option<String>,
+        /// Show the current version, target version, and install scope without updating.
+        #[arg(long)]
+        dry_run: bool,
     },
     /// Uninstall Latchet from this machine.
     ///
@@ -1950,8 +1953,8 @@ fn join_key_line(input: impl std::io::Read) -> Result<String, ErrorObject> {
 }
 
 async fn run(cli: Cli) -> Result<ExitCode, ErrorObject> {
-    if let Command::Update { version } = cli.command {
-        return crate::update::run(version, cli.json);
+    if let Command::Update { version, dry_run } = cli.command {
+        return crate::update::run(version, dry_run, cli.json);
     }
     if let Command::Uninstall {
         user,
@@ -12136,5 +12139,44 @@ mod tests {
         assert_eq!(all[0]["network"]["suffix"], "away-owl");
         assert_eq!(all[1]["all"], true);
         assert_eq!(all[1]["network"]["suffix"], "home-cat");
+    }
+
+    #[test]
+    fn update_flags_parse_dry_run_and_version() {
+        let plain = Cli::try_parse_from(["latchet", "update"]).expect("plain update");
+        assert!(matches!(
+            plain.command,
+            Command::Update {
+                version: None,
+                dry_run: false,
+            }
+        ));
+
+        let dry = Cli::try_parse_from(["latchet", "update", "--dry-run"]).expect("update dry-run");
+        assert!(matches!(
+            dry.command,
+            Command::Update {
+                version: None,
+                dry_run: true,
+            }
+        ));
+
+        let dry_json = Cli::try_parse_from([
+            "latchet",
+            "update",
+            "--version",
+            "0.2.8",
+            "--dry-run",
+            "--json",
+        ])
+        .expect("update dry-run json");
+        assert!(dry_json.json);
+        assert!(matches!(
+            dry_json.command,
+            Command::Update {
+                version: Some(ref version),
+                dry_run: true,
+            } if version == "0.2.8"
+        ));
     }
 }

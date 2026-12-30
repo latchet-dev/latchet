@@ -224,7 +224,7 @@ impl Sources {
             let mut logged = self.logged.lock().unwrap_or_else(PoisonError::into_inner);
             if logged.is_none_or(|at| at.elapsed() >= LOG_EVERY) {
                 *logged = Some(Instant::now());
-                warn!(%source, listen = %self.listen, "a forward refused an address that is not allowed to use it");
+                warn!(%source, listen = %self.listen, "refused a connection from an address that is not allowed");
             }
         }
         allowed

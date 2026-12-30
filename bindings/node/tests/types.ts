@@ -8,6 +8,7 @@ import type {
   NodeEvent,
   NodeStatus,
   PeerInfo,
+  PeerService,
   PeerStream,
   PeerStatus,
   RouteInfo,
@@ -148,10 +149,20 @@ async function useApi(): Promise<void> {
   const status: NodeStatus = node.status()
   const peersFromStatus: readonly PeerStatus[] = status.peers
   const peerPaused: boolean = peersFromStatus[0]?.paused ?? false
+  const peerServices: readonly PeerService[] = peersFromStatus[0]?.services ?? []
+  const firstServiceProto: 'tcp' | 'udp' | undefined = peerServices[0]?.proto
+  const firstServicePort: number | undefined = peerServices[0]?.port
+  const firstServiceAvailable: boolean | null | undefined = peerServices[0]?.available
+  await node.ping('db')
+  // @ts-expect-error ping target must be a string
+  await node.ping(42)
   void peer
   void peers
   void peersFromStatus
   void peerPaused
+  void firstServiceProto
+  void firstServicePort
+  void firstServiceAvailable
 
   const events: AsyncIterable<NodeEvent> = node.events()
   for await (const event of events) {

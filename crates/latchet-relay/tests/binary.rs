@@ -169,6 +169,9 @@ fn the_binary_reports_no_tcp_listener_when_it_is_disabled() {
         OsString::from("--listen"),
         OsString::from("127.0.0.1:0"),
         OsString::from("--no-tcp"),
+        // Without effect, but older start commands have them.
+        OsString::from("--hellos-per-sec=5"),
+        OsString::from("--hellos-burst=5"),
         OsString::from("--key-file"),
         key_file.into_os_string(),
     ]);

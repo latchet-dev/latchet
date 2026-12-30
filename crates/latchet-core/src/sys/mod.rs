@@ -123,10 +123,11 @@ mod windows;
 #[cfg(all(windows, feature = "daemon"))]
 pub(crate) use windows::{bind_to_interface, set_socket_mark, BINDS_TO_INTERFACE};
 /// Whether an interface leads only to containers and virtual machines of this
-/// host. The exit node, which this is for, is not available on Windows.
+/// host. Another switch than the ones Windows makes for them can be joined to a
+/// network card.
 #[cfg(all(windows, feature = "daemon"))]
-pub(crate) fn leads_to_guests(_name: &str) -> bool {
-    false
+pub(crate) fn leads_to_guests(name: &str) -> bool {
+    name.starts_with("vEthernet (WSL") || name == "vEthernet (Default Switch)"
 }
 #[cfg(all(windows, feature = "daemon"))]
 pub use windows::{

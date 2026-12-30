@@ -11,7 +11,8 @@ The gateway holds the keys of every device's node and sees their traffic. Run
 it on a host you control. See the
 [threat model](../threat-model.md#64-a-compromised-mcu-gateway).
 
-A locked network does not support a gateway.
+You need your own [server](server.md); hosted networks do not support a gateway
+yet. Neither does a locked network.
 
 ## Build
 
@@ -27,7 +28,7 @@ On the server, create a join key that may make device nodes. `device` is the
 tag your devices get. The child limit is the most devices this gateway serves.
 
 ```sh
-latchet-server --data /var/lib/latchet admin key create --tags gateway \
+latchet-server --data /var/lib/latchet admin key create --tags mcu-gateway \
     --delegable-tags device --delegable-max-ttl 10m \
     --delegable-max-children 32 --delegable-persistent --yes-delegable
 ```
@@ -39,14 +40,17 @@ On the gateway host, put the key in `LATCHET_JOIN` and start the gateway with
 the address devices will connect to. The key is needed for the first start only.
 
 ```sh
-latchet-mcu-gateway run --state-dir /var/lib/latchet-mcu --listen 192.0.2.10:7443
+latchet-mcu-gateway run --state-dir /var/lib/latchet-mcu --listen 10.0.1.10:7443
 ```
 
-`--listen` is the only port the gateway opens for devices. Anyone who can reach
-it can try a TLS handshake. Only devices you approved get further. A new device
-gets as far as asking, and only while claim mode is open. Like every Latchet
-node, the gateway's node and each device's node also use a UDP port for their
-connections to peers.
+`--listen` is the only port the gateway opens for devices. It takes one address
+of this host, not `0.0.0.0` or `::`. On a private address, only machines in the
+same subnet may connect. To name other ranges instead, pass `--from`, once for
+each, such as `--from 10.0.2.0/24`. A public address needs `--from`. Anyone the
+gateway lets connect can try a TLS handshake. Only devices you approved get
+further. A new device gets as far as asking, and only while claim mode is open.
+Like every Latchet node, the gateway's node and each device's node also use a UDP
+port for their connections to peers.
 
 Run the commands below on the same host, as the same user.
 
@@ -134,5 +138,9 @@ latchet-mcu-gateway forget sensor-1 --state-dir /var/lib/latchet-mcu
 
 Removing the gateway node removes all of its device nodes. If you no longer trust
 the gateway host, remove the gateway node, not single devices.
+
+Restoring a server backup removes the devices approved after the backup: the
+gateway deletes their keys, even if it was stopped during the restore. Approve
+them again.
 
 Every command takes `--json`.

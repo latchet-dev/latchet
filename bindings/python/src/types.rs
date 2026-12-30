@@ -104,6 +104,61 @@ impl PeerInfo {
     }
 }
 
+/// A port a peer published to the network.
+#[derive(Clone, PartialEq, Eq)]
+#[pyclass(module = "latchet._latchet", frozen)]
+pub struct PeerService {
+    proto: String,
+    port: u16,
+    available: Option<bool>,
+}
+
+impl PeerService {
+    pub fn from_service(service: &latchet::PeerService) -> Self {
+        Self {
+            proto: service.proto.as_str().to_owned(),
+            port: service.port,
+            available: service.available,
+        }
+    }
+}
+
+#[pymethods]
+impl PeerService {
+    /// Transport protocol ("tcp" or "udp").
+    #[getter]
+    pub fn proto(&self) -> &str {
+        &self.proto
+    }
+
+    /// Published port number, 1..65535.
+    #[getter]
+    pub fn port(&self) -> u16 {
+        self.port
+    }
+
+    /// Whether the peer's local health probe currently reaches the service, when reported.
+    #[getter]
+    pub fn available(&self) -> Option<bool> {
+        self.available
+    }
+
+    fn __repr__(&self) -> String {
+        let available = match self.available {
+            Some(value) => py_bool(value),
+            None => "None",
+        };
+        format!(
+            "PeerService(proto={:?}, port={}, available={available})",
+            self.proto, self.port
+        )
+    }
+
+    fn __eq__(&self, other: PyRef<'_, PeerService>) -> bool {
+        self.proto == other.proto && self.port == other.port && self.available == other.available
+    }
+}
+
 /// One peer in a status snapshot, with its path and round trip time.
 #[derive(Clone)]
 #[pyclass(module = "latchet._latchet", frozen)]
@@ -113,6 +168,7 @@ pub struct PeerStatus {
     paused: bool,
     path: Option<String>,
     rtt_ms: Option<u32>,
+    services: Vec<PeerService>,
 }
 
 #[pymethods]
@@ -145,6 +201,12 @@ impl PeerStatus {
     #[getter]
     pub fn rtt_ms(&self) -> Option<u32> {
         self.rtt_ms
+    }
+
+    /// Ports the peer published to the network, in netmap order.
+    #[getter]
+    pub fn services(&self) -> Vec<PeerService> {
+        self.services.clone()
     }
 
     fn __repr__(&self) -> String {
@@ -218,6 +280,11 @@ impl Status {
                     paused: peer.paused,
                     path: peer.path.as_ref().map(|path| path.kind.to_string()),
                     rtt_ms: peer.path.as_ref().and_then(|path| path.rtt_ms),
+                    services: peer
+                        .services
+                        .iter()
+                        .map(PeerService::from_service)
+                        .collect(),
                 })
                 .collect(),
         }

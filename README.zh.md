@@ -16,7 +16,7 @@ with sync.up(name="app", state_dir="./latchet-state") as node:  # 读取 LATCHET
 
 - **SDK**：Rust、Python、Node.js 和 Go 可以从各自的包管理器安装。Android 和 iOS 用 Kotlin 和 Swift 绑定，需要从源码构建。
 - **不改代码**：用 `latchet` 命令发布和访问现有服务。
-- **访问权限**：没有发布的端口无法访问，已发布的端口由访问规则决定谁能访问。第一个网络（托管或自建）自带一条允许所有节点互通的规则，通过托管 API 创建的网络没有任何规则。
+- **访问权限**：没有发布的端口无法访问，已发布的端口由访问规则决定谁能访问。托管的网络一开始没有任何规则，你允许了什么才通什么。自建的网络由 `latchet-server init` 创建，自带一条允许所有节点互通的规则。
 - **托管或自建**：可以用 [app.latchet.dev](https://app.latchet.dev)，也可以自己运行本仓库里的控制服务器和中继。
 
 SDK 和 CLI 使用 Apache-2.0，服务端和中继使用 AGPL-3.0。

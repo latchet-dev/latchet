@@ -37,8 +37,6 @@ fn high_capacity_limits() -> RelayLimits {
         total_bytes_burst: 0,
         preauth_packets_per_sec: 1_000_000,
         preauth_packets_burst: 1_000_000,
-        hellos_per_sec: 1_000_000,
-        hellos_burst: 1_000_000,
         auth_failures_per_minute: 1_000_000,
         source_table_capacity: 4_096,
         ..RelayLimits::default()

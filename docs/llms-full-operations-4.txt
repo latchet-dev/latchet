@@ -381,8 +381,7 @@ node runs, or upgrade the node to the release the control plane runs. For
 a command and a daemon from different releases, restart the daemon with the
 installed binary: restart its service (for example `systemctl restart latchet`), or end the old
 `latchet` process and start it again with `latchet up`. Running the installer
-again does this too. A `latchet down` from the new binary cannot stop a daemon of
-another release.
+again does this too. `latchet down` also stops a daemon of 0.2.7.
 
 ### `frame_too_large`
 
@@ -1029,7 +1028,8 @@ validation on the node. The node refuses to apply data it cannot trust.
 code, and the node log names the rejected version.
 
 **What to do.** Report it to the network operator. A node cannot repair data the
-control plane produced.
+control plane produced. When the message says that the server put this node in
+another network, leave with `latchet logout` and join again with a new key.
 
 ### `netmap_too_large`
 

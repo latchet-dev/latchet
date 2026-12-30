@@ -96,6 +96,7 @@ status_of() { run_on "$1" "$2" --json --state-dir "$STATE" status 2>/dev/null; }
 control_state() { status_of "$1" "$2" | python3 -c 'import json, sys; print(json.load(sys.stdin)["control"]["state"])' 2>/dev/null; }
 node_id() { status_of node_a "$1" | json_field node; }
 # Every path in the status, without the values.
+# Without the notice that a newer version exists: only the old one shows it.
 shape() {
     status_of node_a "$1" | python3 -c '
 import json, sys
@@ -107,7 +108,9 @@ def walk(value, path):
     elif isinstance(value, list):
         for below in value:
             yield from walk(below, path + "[]")
-print("\n".join(sorted(set(walk(json.load(sys.stdin), "")))))'
+status = json.load(sys.stdin)
+status.pop("update_available", None)
+print("\n".join(sorted(set(walk(status, "")))))'
 }
 # Without the link-local address, which is new at every start, and the fixed
 # address the device has had since it can be in several networks.

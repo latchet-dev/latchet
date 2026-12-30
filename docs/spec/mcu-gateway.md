@@ -51,8 +51,8 @@ peer.
 * `close_notify` is the half-close of each direction. A TCP connection that ends
   without it is a truncated stream and MUST be treated as an error.
 * The gateway sends `close_notify` whenever it ends a stream normally. When it
-  refuses a certificate, a third session or a request, it also closes
-  gracefully: the alert, then FIN, without a TCP reset.
+  refuses a certificate or a request, it also closes gracefully: the alert,
+  then FIN, without a TCP reset.
 
 This link is the only place Latchet uses ECDSA P-256, because the hardware and
 TLS stacks of small devices support it and not Ed25519. Node identities,
@@ -95,8 +95,11 @@ any, MUST NOT affect authentication.
 
 One TLS session carries one stream. Every name in a request or an answer is
 1 to 253 bytes of printable ASCII without spaces. There are no multiplexing frames: a device
-that needs two streams opens two sessions. A device has at most 2 sessions at a
-time; the gateway closes a third right after the handshake.
+that needs two streams opens two sessions. The gateway serves at most 2 sessions
+of one device at a time. When a device opens a third, the gateway ends that
+device's oldest session, without `close_notify` and with a reset of its stream
+toward the peer, and serves the new one. A device that restarted is therefore
+not held up by the sessions of its last run.
 
 After the handshake the device sends one request, at most 258 bytes, within 10
 seconds. All integers are big-endian.
@@ -143,7 +146,8 @@ over when both directions are closed. A device connection that ends without
 connection without one. The device opens a new session for the next stream; a device that serves inbound streams keeps
 one accept session open. A peer can leave a stream it opened idle, and that stream
 holds one of the device's 2 sessions, so a device SHOULD end an inbound stream that
-has carried nothing for a while.
+has carried nothing for a while, rather than have the gateway end its oldest
+session.
 
 TLS records the gateway sends carry at most 4096 bytes of plaintext, so the
 device's receive buffer can stay small. Devices SHOULD send records of the

@@ -1,9 +1,9 @@
-//! What one gateway holds only so many of. A slot is returned when its guard is
-//! dropped, so no exit path, a cancelled task included, can leak one.
+//! What one gateway holds only so many of. A slot is returned when what its
+//! holder got is dropped, so no exit path, a cancelled task included, can leak
+//! one.
 
 use std::collections::{HashSet, VecDeque};
 use std::net::IpAddr;
-use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use ring::rand::{SecureRandom, SystemRandom};
@@ -107,26 +107,23 @@ impl Drop for HandshakeSlot {
     }
 }
 
-#[derive(Debug, Default, Clone)]
-pub(crate) struct Sessions(Arc<AtomicUsize>);
-
-#[derive(Debug)]
-pub(crate) struct SessionSlot(Arc<AtomicUsize>);
+/// The sessions of one device, oldest first.
+#[derive(Debug, Default)]
+pub(crate) struct Sessions(Mutex<VecDeque<oneshot::Sender<()>>>);
 
 impl Sessions {
-    pub fn enter(&self) -> Option<SessionSlot> {
-        self.0
-            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |held| {
-                (held < SESSIONS_PER_DEVICE).then_some(held + 1)
-            })
-            .ok()
-            .map(|_| SessionSlot(self.0.clone()))
-    }
-}
-
-impl Drop for SessionSlot {
-    fn drop(&mut self) {
-        self.0.fetch_sub(1, Ordering::AcqRel);
+    /// Returns what the new session holds while it lasts, and what resolves
+    /// when a newer session takes its place. A device that restarted cannot
+    /// end its old sessions, so the oldest one makes room.
+    pub fn enter(&self) -> oneshot::Receiver<()> {
+        let mut held = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        held.retain(|end| !end.is_closed());
+        if held.len() >= SESSIONS_PER_DEVICE {
+            held.pop_front();
+        }
+        let (end, ended) = oneshot::channel();
+        held.push_back(end);
+        ended
     }
 }
 
@@ -197,23 +194,19 @@ mod tests {
         assert_eq!(handshakes.lock().held.len(), MAX_HANDSHAKES);
     }
 
-    #[tokio::test]
-    async fn a_cancelled_task_returns_its_session_slot() {
+    #[test]
+    fn a_new_session_ends_the_oldest_one_that_still_lasts() {
+        let ended = |slot: &mut oneshot::Receiver<()>| {
+            !matches!(slot.try_recv(), Err(oneshot::error::TryRecvError::Empty))
+        };
         let sessions = Sessions::default();
-        let tasks: Vec<_> = (0..SESSIONS_PER_DEVICE)
-            .map(|_| {
-                let slot = sessions.enter().expect("slot");
-                tokio::spawn(async move {
-                    let _slot = slot;
-                    std::future::pending::<()>().await;
-                })
-            })
-            .collect();
-        assert!(sessions.enter().is_none());
-        for task in tasks {
-            task.abort();
-            let _ = task.await;
-        }
-        assert!(sessions.enter().is_some());
+        let mut held: Vec<_> = (0..SESSIONS_PER_DEVICE).map(|_| sessions.enter()).collect();
+        // One that is over leaves room.
+        drop(held.pop());
+        held.push(sessions.enter());
+        assert!(!held.iter_mut().any(ended));
+        held.push(sessions.enter());
+        let gone: Vec<_> = held.iter_mut().map(ended).collect();
+        assert_eq!(gone, [true, false, false]);
     }
 }

@@ -488,7 +488,7 @@ jobs:
           python-version: "3.12"
       - run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends binutils patchelf
+          sudo apt-get install -y --no-install-recommends binutils patchelf zopfli
           python3 -m venv "$RUNNER_TEMP/py"
           "$RUNNER_TEMP/py/bin/pip" install --no-cache-dir "maturin>=1.8,<2"
           echo "$RUNNER_TEMP/py/bin" >> "$GITHUB_PATH"
@@ -590,3 +590,7 @@ jobs:
         run: |
           RELEASE_NATIVE=1 scripts/build-release.sh --build-linux x86_64-unknown-linux-gnu -p latchet-cli --locked
           python3 scripts/check-size-budgets.py --binary x86_64-unknown-linux-gnu=target/x86_64-unknown-linux-gnu/release/latchet
+      - name: Check MCU gateway size budget (Linux x86_64)
+        run: |
+          RELEASE_NATIVE=1 scripts/build-release.sh --build-linux x86_64-unknown-linux-gnu -p latchet-mcu-gateway --locked
+          python3 scripts/check-size-budgets.py --binary x86_64-unknown-linux-gnu=target/x86_64-unknown-linux-gnu/release/latchet-mcu-gateway

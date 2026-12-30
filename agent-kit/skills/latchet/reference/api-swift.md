@@ -127,6 +127,8 @@ let name = try await node.name()       // assigned node name (may carry a -2 suf
 let status = try await node.status()   // state, node id, name, ip6, peers with path and rtt
 try await node.peers()
 let routes = try await node.routes()   // [RouteInfo] { name, via, targets, ports, standby }
+status.peers.map(\.services)           // PeerStatus.services: the ports each peer published
+try await node.ping("db")              // session round trip, needs no published port
 try await node.whois("127.0.0.1:51234")   // the member behind a connection an exposed service saw
 // with both addresses the answer is for exactly this connection
 try await node.whois("127.0.0.1:51234", local: "127.0.0.1:8000")

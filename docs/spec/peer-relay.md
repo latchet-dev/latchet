@@ -757,7 +757,7 @@ priority and shares spare capacity among authenticated sender sessions.
 | Per-session CPU protection | 80,000 packets/s (burst 1,600) | 80,000 packets/s |
 | Pre-auth unproven global datagram rate | 500 pkt/s (burst 1,000) | 2,000 pkt/s |
 | Pre-auth source table capacity (`source_table_capacity`, keyed by `PreAuthSourceKey::{UdpIp(IpAddr), PlatformPeer(NodeId)}`) | 256 | 512 |
-| Pre-auth per-source datagrams / `HELLO`s | 50/s (burst 100) / 10/s (burst 20) | 100/s / 20/s |
+| Pre-auth per-source datagrams | 50/s (burst 100) | 100/s |
 | Failed `AUTH` attempts per source key per minute | 10 / min | 10 / min |
 | `PEER_GONE` rate | 1/s per `(src, dst)`, 10/s per `src`, pair table 32 | 1/s / 10/s |
 | Control-triggered NAT punch outbound rate | 10 pkt/s global (burst 20), `<= 4` addrs/event | 10 pkt/s |

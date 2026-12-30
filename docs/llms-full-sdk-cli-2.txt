@@ -129,7 +129,7 @@ latchet peers --json --state-dir /tmp/state-api
 latchet services --json --state-dir /tmp/state-api
 latchet down --state-dir /tmp/state-api
 latchet logout --state-dir /tmp/state-api           # leave the network, then stop
-latchet update                                      # move this machine to the latest release
+latchet update [--dry-run]                          # move to the latest release (or preview)
 latchet uninstall                                   # remove service and binary, keep state
 latchet uninstall --purge --yes --json              # also log out and delete state/config
 ```
@@ -231,8 +231,9 @@ machine, the exit node carries what the proxy sends:
 
 An exit node carries what no network has a name or a route for. While it
 does, no other network gives routes to public addresses, but their names still
-lead to them, also names under public domains. When its network stops offering
-it, those routes are used again, and other public addresses go the ordinary way.
+lead to them, also names under public domains. With automatic selection, when its
+network stops offering it, those routes are used again, and other public
+addresses go the ordinary way. With a chosen exit node they stay blocked.
 
 Nodes of one network cannot reach another network through this device. Each
 network has its own node key and its own list of published ports. The operators
@@ -341,7 +342,7 @@ Output of `latchet status --json`, trimmed to the fields explained below:
 
 ```json
 {
-  "version": "0.2.7",
+  "version": "0.2.8",
   "node": "<node-id>",
   "name": "api",
   "ip6": "fd66:7ced:345f:fe6f:c4bb:5270:641a:4b75",
@@ -986,27 +987,27 @@ Both commands are strictly read-only and advisory: they evaluate only what this 
 
 ```sh
 latchet update                                      # to the latest release
-latchet update --version 0.2.7                      # to a given release
+latchet update --version 0.2.8                      # to a given release
+latchet update --dry-run [--json]                   # preview without updating
 ```
 
-It checks the signature of the release against the release keys in the program,
-then runs the installer of that release, which restarts the node. If the
-signature does not verify, nothing changes. The node keeps its identity, settings and published ports. When the latest
-release is already installed, nothing changes and the node keeps running. A
-system install needs root, so `sudo` may ask for your password; in a script, run
-the command as root.
+It checks the release signature against the built-in keys, then runs that
+release's installer, which restarts the node. If the signature fails or the
+latest release is already installed, nothing changes. The node keeps its
+identity, settings and published ports. A system install needs root, so `sudo`
+may prompt; in a script, run as root.
 
-Connections through the node end when it restarts. On Linux and macOS the update
-goes on even if your SSH session is one of them; connect again after a few
-seconds.
+`--dry-run` only says which release would be installed. It fails like the update
+where this machine cannot update; it does not check the release itself.
 
-When the control plane knows a newer release, `latchet status` names it and
-prints the command (`update_available` in `--json`, absent when there is none).
+Connections end on restart. On Linux and macOS the update continues even over
+SSH; reconnect after a few seconds.
 
-Releases before 0.2.7 cannot be installed this way; use the installer for them.
+When a newer release exists, `latchet status` prints the update command
+(`update_available` in `--json`, omitted otherwise).
 
-Only an installation made by the installer can update itself. Anything else,
-such as a container, answers `unsupported`; pull the new image there.
+Releases before 0.2.7 need the installer directly. Only installer-made installs
+can self-update; others (such as containers) return `unsupported`.
 
 Output of `latchet update --json`:
 
@@ -1016,7 +1017,9 @@ Output of `latchet update --json`:
 
 `updated` is `false` when the latest release already runs, or when the installer
 failed; the command then exits with a non-zero status. What the installer prints
-goes to standard error.
+goes to standard error. With `--dry-run --json`, `updated` is `false` and the
+object adds `"dry_run": true`, `"would_update"`, and `"scope"` (`"system"` or
+`"user"`).
 
 ## Uninstall
 
@@ -1235,8 +1238,8 @@ its own style, so `dial_via` is `dialVia` in Node.js, Kotlin and Swift and `Dial
 | Mint a child join key (token only) | `mint_join_token` | `mint_join_token` | `mintJoinToken` | `MintJoinToken` | `mintJoinToken` | `mintJoinToken` | `latchet_mint_join_token` |
 | Revoke an unused child join key | `revoke_child_key` | `revoke_child_key` | `revokeChildKey` | `RevokeChildKey` | `revokeChildKey` | `revokeChildKey` | `latchet_revoke_child_key` |
 | Set power mode | `set_power_mode` | not available | not available | `SetPowerMode` | `setPowerMode` | `setPowerMode` | `latchet_set_power_mode` |
-| Check that a member answers | `ping` | not available | not available | not available | `ping` | not available | `latchet_ping` |
-| Ports a member published | `PeerStatus::services` | not available | not available | not available | `PeerStatus.services` | not available | in `latchet_status_json` |
+| Check that a member answers | `ping` | `ping` | `ping` | `Ping` | `ping` | `ping` | `latchet_ping` |
+| Ports a member published | `PeerStatus::services` | `PeerStatus.services` | `PeerStatus.services` | `PeerStatus.Services` | `PeerStatus.services` | `PeerStatus.services` | in `latchet_status_json` |
 | Event stream | `events` | `events` | `events` | `Events` | `events`, `nativeEvents` | `events`, `nativeEvents` | `latchet_events_subscribe`, `latchet_events_next`, `latchet_events_close` |
 
 The options that start a node also share their names: the join key (`join_token`
@@ -1480,7 +1483,8 @@ from a fresh call.
 
 The `packet-extension` build is for a system extension with little memory. It
 takes a network map of up to 1 MiB, which is about 2,000 devices with three
-addresses and three published ports each. A node whose map is larger fails with
+addresses and three published ports each. Several networks share that room
+equally. A node whose map is larger fails with
 `netmap_too_large`; other networks on the interface go on.
 
 Each peer name keeps its address across restarts when the node has a state

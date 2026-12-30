@@ -25,7 +25,7 @@ final class UnitTests: XCTestCase {
         XCTAssertEqual(Peer(json: nil), Peer())
         let status = try Status(json: """
             {"state":"reconnecting","node_id":"id","name":"me","ip6":"fd81:a0f3:8d5a::1","network":{"id":"n1","suffix":"lab-net","name":"lab"},
-             "map_version":3,"peers":[{"key":"p","name":"q","tags":[],"ip6":"fd81:a0f3:8d5a::3","online":true,"path":"relay","rtt_ms":12},{"key":"p2","name":"r","shared":true,"tags":[],"ip6":"fd81:a0f3:8d5a::4","online":false,"paused":true,"path":null,"rtt_ms":null}],
+             "map_version":3,"peers":[{"key":"p","name":"q","tags":[],"ip6":"fd81:a0f3:8d5a::3","online":true,"path":"relay","rtt_ms":12,"services":[{"proto":"tcp","port":5432,"available":true},{"proto":"udp","port":5353},{"proto":"tcp","port":8080,"available":false}]},{"key":"p2","name":"r","shared":true,"tags":[],"ip6":"fd81:a0f3:8d5a::4","online":false,"paused":true,"path":null,"rtt_ms":null,"services":[]}],
              "stats":{"udp_send_dropped":2},"attempt":4,"delay_ms":500,"code":"network"}
             """)
         XCTAssertEqual(status.state, "reconnecting")
@@ -33,8 +33,17 @@ final class UnitTests: XCTestCase {
         XCTAssertEqual(status.peers.first?.rttMs, 12)
         XCTAssertEqual(status.peers.first?.path, "relay")
         XCTAssertEqual(status.peers.first?.paused, false)
+        XCTAssertEqual(status.peers.first?.services, [
+            PeerService(proto: "tcp", port: 5432, available: true),
+            PeerService(proto: "udp", port: 5353, available: nil),
+            PeerService(proto: "tcp", port: 8080, available: false),
+        ])
         XCTAssertEqual(status.peers.last?.paused, true)
+        XCTAssertEqual(status.peers.last?.services, [])
         XCTAssertEqual(status.peers.map(\.peer.shared), [false, true])
+        // Source-compatibility check: omitting `services` defaults to [].
+        let compat = PeerStatus(peer: peer, online: true, path: nil, rttMs: nil)
+        XCTAssertEqual(compat.services, [])
         XCTAssertEqual(status.stats.udpSendDropped, 2)
         XCTAssertEqual(status.code, "network")
         XCTAssertThrowsError(try Status(json: "{"))

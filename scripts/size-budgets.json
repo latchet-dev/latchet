@@ -90,13 +90,16 @@
   },
   "release_artifacts": {
     "cli_binary_bytes": {
-      "x86_64-unknown-linux-gnu": 10050000,
-      "aarch64-unknown-linux-gnu": 7150000,
-      "riscv64gc-unknown-linux-gnu": 6650000,
-      "x86_64-unknown-linux-musl": 9120000,
-      "aarch64-unknown-linux-musl": 6920000,
-      "x86_64-pc-windows-msvc": 7850000,
-      "aarch64-pc-windows-msvc": 7870000
+      "x86_64-unknown-linux-gnu": 10180000,
+      "aarch64-unknown-linux-gnu": 7220000,
+      "riscv64gc-unknown-linux-gnu": 6720000,
+      "x86_64-unknown-linux-musl": 9210000,
+      "aarch64-unknown-linux-musl": 6990000,
+      "x86_64-pc-windows-msvc": 7950000,
+      "aarch64-pc-windows-msvc": 7980000
+    },
+    "mcu_gateway_binary_bytes": {
+      "x86_64-unknown-linux-gnu": 5980000
     },
     "installer_archive_bytes": {
       "latchet-linux-amd64.tar.gz": 4440000,
@@ -115,7 +118,7 @@
     "network_sizes": {
       "10": {
         "rust": { "max_idle_increment_kb": 7500 },
-        "cli": { "max_idle_increment_kb": 12100 },
+        "cli": { "max_idle_increment_kb": 12400 },
         "python": { "max_idle_increment_kb": 13800 },
         "node": { "max_idle_increment_kb": 19800 },
         "go": { "max_idle_increment_kb": 9100 },
@@ -125,7 +128,7 @@
       },
       "200": {
         "rust": { "max_idle_increment_kb": 8800 },
-        "cli": { "max_idle_increment_kb": 12800 },
+        "cli": { "max_idle_increment_kb": 13000 },
         "python": { "max_idle_increment_kb": 15000 },
         "node": { "max_idle_increment_kb": 20500 },
         "go": { "max_idle_increment_kb": 10200 },

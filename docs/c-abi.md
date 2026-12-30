@@ -119,7 +119,8 @@ from a fresh call.
 
 The `packet-extension` build is for a system extension with little memory. It
 takes a network map of up to 1 MiB, which is about 2,000 devices with three
-addresses and three published ports each. A node whose map is larger fails with
+addresses and three published ports each. Several networks share that room
+equally. A node whose map is larger fails with
 `netmap_too_large`; other networks on the interface go on.
 
 Each peer name keeps its address across restarts when the node has a state

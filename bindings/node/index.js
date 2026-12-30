@@ -914,6 +914,25 @@ class Node {
     return this.#native.status()
   }
 
+  /**
+   * Round trips a small encrypted message to another member.
+   *
+   * Opens the session to the peer if there is none, checking the path, the
+   * peer identity, and that the peer answers without requiring a published
+   * port. target may be a member name, a suffixed name, or a NodeId.
+   */
+  async ping(target) {
+    this.#assertOpen('ping a peer')
+    if (typeof target !== 'string' || target.trim().length === 0) {
+      throw new LatchetError(
+        'invalid_argument',
+        'target must not be empty.',
+        'Pass a member name, a suffixed name or a node id.',
+      )
+    }
+    await settle(this.#native.ping(target))
+  }
+
   /** UDP drop counters since the node started. */
   stats() {
     return this.#native.stats()

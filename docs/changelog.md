@@ -2,12 +2,16 @@
 
 What changed for users, newest release first. [What is stable](stability.md) says what an upgrade may change.
 
-## Unreleased
+## 0.2.8 (2026-12-31)
+
+Nodes, servers and relays of 0.2.7 and 0.2.8 work together, so you can upgrade
+them in any order. `latchet update` installs 0.2.8; with Homebrew or WinGet, use
+the package manager. Read [Before you upgrade](#before-you-upgrade) first.
 
 ### New
 
 - SDK: `whois` also takes the local address a service accepted the connection on
-  (`whois_on` in Rust). With both addresses the answer is for exactly this
+  (`whois_on` in Rust, `WhoisOn` in Go). With both addresses the answer is for exactly this
   connection. The Python `PeerMiddleware` does this by itself; if you pass it
   an object of your own, give its `whois` a second argument `local`.
 - Machines that cannot run Latchet, such as printers, can use one service of the
@@ -15,8 +19,8 @@ What changed for users, newest release first. [What is stable](stability.md) say
   `latchet forward add 10.0.1.10:5432 db:5432`. See
   [Forwards for other machines](reference/cli.md#forwards-for-other-machines-on-the-local-network).
 - `latchet-mcu-gateway`, built from source, gives microcontrollers on your local
-  network their own nodes, names and access rules. See
-  [the MCU gateway](operator/mcu-gateway.md). After the first key with
+  network their own nodes, names and access rules. It needs a self-hosted
+  server. See [the MCU gateway](operator/mcu-gateway.md). After the first key with
   `--delegable-persistent`, the server cannot go back to 0.2.7, except from a
   backup made before. To check an approval log export that records one of these
   nodes, use `latchet audit verify` from this version.
@@ -45,10 +49,11 @@ What changed for users, newest release first. [What is stable](stability.md) say
   Go).
 - SDKs: Python and Node.js can now serve as a subnet router and toggle the
   router role while running (`set_router` / `setRouter`).
+- Go SDK without cgo: a node can join a network that uses network lock.
 - SDKs: a node can revoke a join key it made for a child node. This needs a
   server of the same version.
-- Kotlin and the C ABI can ping another node, and Rust and Kotlin list the ports
-  each peer published.
+- All SDKs and the C ABI can ping another node and list the ports each peer
+  published.
 - Packet mode: IPv6 between nodes, a choice of exit node, and several networks on
   one interface.
 - `latchet exit-node list` shows the exit nodes you may use, and
@@ -61,6 +66,8 @@ What changed for users, newest release first. [What is stable](stability.md) say
 - `latchet up` starts the installed service again after `latchet down`.
 - `latchet update` on an installation made by Homebrew or WinGet shows the command
   of that package manager.
+- `latchet update --dry-run` says which release would be installed and changes
+  nothing.
 
 ### Changed
 
@@ -78,13 +85,19 @@ What changed for users, newest release first. [What is stable](stability.md) say
   keeps at most 4,096 connections with nodes of one network, fewer on a machine
   with less than 2 GB of memory, and updates of a very large network are taken in
   with pauses.
+- Revoking a join key that may make keys for child nodes also ends the unused keys
+  made with it. Children that already joined stay.
 - A node whose server has another key than before keeps trying and says so in
   `latchet status`.
+- `latchet-relay` ignores `--hellos-per-sec` and `--hellos-burst`. They never had
+  an effect.
 
 ### Fixed
 
 - `whois()` in the SDKs names the right node when several published services
   have many connections at the same time.
+- `whois()` also finds the node when your service listens on IPv6 and IPv4 with one
+  socket, as Node.js does by default.
 - A program that stops a node and goes on running no longer keeps the node's UDP
   socket and memory.
 - A self-hosted server whose disk fails in the middle of a save no longer answers
@@ -99,6 +112,9 @@ What changed for users, newest release first. [What is stable](stability.md) say
   closed or the router node has just left.
 - When a name or a route is served by several nodes and the signed membership of
   one of them has expired, a connection now goes to one of the others.
+- When the way to a node is lost, a program's connection through the TUN device or
+  the packet interface is reset. Before, it ended like a finished one, so half a
+  download could look complete.
 - `latchet peers | head -1` and similar pipes no longer end with a panic message.
 - The review of a policy change also lists a new route that no node matches yet, and
   marks it as widening.
