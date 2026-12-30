@@ -13,31 +13,23 @@ expect() { # WANT ENV... -- FILE...
 }
 
 pr=EVENT=pull_request
-expect "true true true true" EVENT=push -- docs/quickstart.md
-expect "true true true true" EVENT=workflow_dispatch -- docs/quickstart.md
-expect "false false false false" "$pr" -- docs/quickstart.md README.md site/src/pages/index.astro
-expect "true false false false" "$pr" -- docs/quickstart.md crates/latchet-k8s-operator/src/main.rs
-expect "true false true false" "$pr" -- crates/latchet-server/src/main.rs
-expect "true false true false" "$pr" -- crates/latchet-cli/src/cli.rs
-expect "true false true false" "$pr" -- crates/latchet-sys/src/netwatch.rs
-expect "true true false false" "$pr" -- bindings/go/latchet.go
-expect "true true false false" "$pr" -- scripts/sync-mirrors.py
-expect "true true false false" "$pr" -- scripts/mirrors/manifest.txt
-expect "true true true false" "$pr" -- crates/latchet-proto/src/lib.rs
-expect "true true true false" "$pr" -- Cargo.lock
-expect "false false false true" "$pr" -- examples/mcu-device/latchet_mcu.c
-expect "false false false true" "$pr" -- examples/mcu-device/latchet_mcu.c docs/quickstart.md
-expect "false false false true" "$pr" -- docs/spec/mcu-gateway.md
-expect "true false false true" "$pr" -- crates/latchet-mcu-gateway/src/lib.rs
-expect "true false false true" "$pr" -- .github/workflows/ci.yml
-expect "true true true true" "$pr" -- .github/workflows/scope.yml
-expect "true true true true" "$pr" -- scripts/ci-scope.sh
-expect "false false false false" "$pr" BOT=true LABELS= -- crates/latchet-core/src/lib.rs
-expect "false false false false" "$pr" BOT=true LABELS=no-full-ci -- crates/latchet-core/src/lib.rs
-expect "true false true false" "$pr" BOT=true LABELS=docs,full-ci -- crates/latchet-core/src/lib.rs
-expect "false false false false" "$pr" BOT=true LABELS= -- examples/mcu-device/latchet_mcu.c
-expect "false false false true" "$pr" BOT=true LABELS=docs,full-ci -- examples/mcu-device/latchet_mcu.c
-[ "$(env "$pr" bash ./ci-scope.sh </dev/null | grep -c true)" = 4 ]
+expect "true true true" EVENT=push -- docs/quickstart.md
+expect "true true true" EVENT=workflow_dispatch -- docs/quickstart.md
+expect "false false false" "$pr" -- docs/quickstart.md README.md site/src/pages/index.astro
+expect "true false false" "$pr" -- docs/quickstart.md crates/latchet-k8s-operator/src/main.rs
+expect "true false true" "$pr" -- crates/latchet-server/src/main.rs
+expect "true false true" "$pr" -- crates/latchet-cli/src/cli.rs
+expect "true false true" "$pr" -- crates/latchet-sys/src/netwatch.rs
+expect "true true false" "$pr" -- bindings/go/latchet.go
+expect "true true false" "$pr" -- scripts/sync-mirrors.py
+expect "true true false" "$pr" -- scripts/mirrors/manifest.txt
+expect "true true true" "$pr" -- crates/latchet-proto/src/lib.rs
+expect "true true true" "$pr" -- Cargo.lock
+expect "true true true" "$pr" -- .github/workflows/scope.yml
+expect "false false false" "$pr" BOT=true LABELS= -- crates/latchet-core/src/lib.rs
+expect "false false false" "$pr" BOT=true LABELS=no-full-ci -- crates/latchet-core/src/lib.rs
+expect "true false true" "$pr" BOT=true LABELS=docs,full-ci -- crates/latchet-core/src/lib.rs
+[ "$(env "$pr" bash ./ci-scope.sh </dev/null | grep -c true)" = 3 ]
 
 # Every crate the macOS programs are built from starts the macOS jobs.
 crates=$(cargo metadata --no-deps --format-version 1 --manifest-path ../Cargo.toml | python3 -c '

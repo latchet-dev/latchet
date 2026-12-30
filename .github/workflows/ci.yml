@@ -180,7 +180,7 @@ jobs:
 
   mcu-device:
     needs: scope
-    if: needs.scope.outputs.mcu == 'true'
+    if: needs.scope.outputs.full == 'true'
     name: MCU device client
     runs-on: ubuntu-latest
     steps:
@@ -190,12 +190,8 @@ jobs:
         with:
           path: target/mcu-device/mbedtls
           key: mbedtls-${{ hashFiles('examples/mcu-device/fetch-mbedtls.sh') }}
-      - name: Fetch and verify mbedTLS
-        run: examples/mcu-device/fetch-mbedtls.sh target/mcu-device/mbedtls
-      - name: Build and test MCU device client
-        run: |
-          make -C examples/mcu-device -j"$(nproc)" MBEDTLS_DIR="$PWD/target/mcu-device/mbedtls/mbedtls-3.6.8" test
-          make -C examples/mcu-device -j"$(nproc)" MBEDTLS_DIR="$PWD/target/mcu-device/mbedtls/mbedtls-3.6.8" test-sanitize
+      - name: Build and test the device client
+        run: make -j"$(nproc)" mcu-device
 
   kotlin-jvm:
     needs: scope

@@ -81,15 +81,14 @@ site:
 site-browser:
 	bash scripts/test-site-browser.sh
 
-# MCU device C client unit, E2E and sanitizer tests. Not part of `make check`
-# because it downloads mbedTLS unless MBEDTLS_DIR is set; CI runs it in the
-# mcu-device job.
+# Tests of the C client for microcontrollers, with and without sanitizers. Not part
+# of `make check`: it downloads mbedTLS unless MBEDTLS_DIR is set.
 .PHONY: mcu-device
 mcu-device:
 	@if [ -n "$(MBEDTLS_DIR)" ]; then \
 		mbedtls_dir="$(abspath $(MBEDTLS_DIR))"; \
 	else \
-		examples/mcu-device/fetch-mbedtls.sh target/mcu-device/mbedtls; \
+		examples/mcu-device/fetch-mbedtls.sh target/mcu-device/mbedtls || exit 1; \
 		mbedtls_dir="$(CURDIR)/target/mcu-device/mbedtls/mbedtls-3.6.8"; \
 	fi; \
 	$(MAKE) -C examples/mcu-device MBEDTLS_DIR="$$mbedtls_dir" test && \

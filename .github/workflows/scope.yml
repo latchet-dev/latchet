@@ -10,8 +10,6 @@ on:
         value: ${{ jobs.scope.outputs.go }}
       mac:
         value: ${{ jobs.scope.outputs.mac }}
-      mcu:
-        value: ${{ jobs.scope.outputs.mcu }}
 
 permissions:
   contents: read
@@ -23,7 +21,6 @@ jobs:
       full: ${{ steps.scope.outputs.full }}
       go: ${{ steps.scope.outputs.go }}
       mac: ${{ steps.scope.outputs.mac }}
-      mcu: ${{ steps.scope.outputs.mcu }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
