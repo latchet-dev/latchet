@@ -553,7 +553,8 @@ pub struct ServerState {
     #[serde(skip, default)]
     pub selector_generation: u64,
     /// Aggregated connection events, sorted by their key.
-    pub events: Vec<EventSummary>,
+    #[serde(with = "arc_vec")]
+    pub events: Arc<Vec<EventSummary>>,
     /// The network lock state, present only for a network initialised with a
     /// network key.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -567,6 +568,25 @@ pub struct ServerState {
     /// Monotonic sequence for access request IDs.
     #[serde(default = "access_requests::default_next_access_request_id")]
     pub next_access_request_id: u64,
+}
+
+mod arc_vec {
+    use std::sync::Arc;
+
+    use serde::{Deserialize, Deserializer, Serialize, Serializer};
+
+    pub(super) fn serialize<T: Serialize, S: Serializer>(
+        value: &Arc<Vec<T>>,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        value.as_slice().serialize(serializer)
+    }
+
+    pub(super) fn deserialize<'de, T: Deserialize<'de>, D: Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<Arc<Vec<T>>, D::Error> {
+        Vec::<T>::deserialize(deserializer).map(Arc::new)
+    }
 }
 
 fn empty_policy() -> PolicyDocument {
@@ -2313,7 +2333,7 @@ impl Server {
             child_leaves: Vec::new(),
             policy_generation: 0,
             selector_generation: 0,
-            events: Vec::new(),
+            events: Arc::new(Vec::new()),
             lock: lock_state,
             names: Vec::new(),
             access_requests: Vec::new(),
@@ -3782,15 +3802,24 @@ impl Server {
     /// instead of one per node.
     pub fn reap(&self) -> Result<usize, ErrorObject> {
         let now = unix_now();
-        let commit = self.lock_commit_gate();
+        let has_work = {
+            let guard = self.lock();
+            has_reapable_work(&guard, now)
+        };
         let mut added = false;
-        let changes = self.commit_durable_if(&commit, true, false, |state| {
-            let waiting = state.child_leaves.len();
-            let changes = self.reap_locked(state, now)?;
-            added = state.child_leaves.len() > waiting;
-            Ok((changes, changes > 0))
-        })?;
-        drop(commit);
+        let changes = if has_work {
+            let commit = self.lock_commit_gate();
+            let changes = self.commit_durable_if(&commit, true, false, |state| {
+                let waiting = state.child_leaves.len();
+                let changes = self.reap_locked(state, now)?;
+                added = state.child_leaves.len() > waiting;
+                Ok((changes, changes > 0))
+            })?;
+            drop(commit);
+            changes
+        } else {
+            0
+        };
         if added || unix_millis() >= self.child_log_retry_ms.load(Ordering::Relaxed) {
             let _ = self.log_child_leaves();
         }
@@ -3848,13 +3877,7 @@ impl Server {
         // index walk would skip the node that moved into the freed slot.
         let mut gone = Vec::new();
         for node in &state.nodes {
-            let expired = node.expires_at.is_some_and(|expires_at| now >= expires_at);
-            let ephemeral_gone = node.ephemeral
-                && !node.paused
-                && node
-                    .offline_since
-                    .is_some_and(|since| now >= since.saturating_add(EPHEMERAL_GRACE_SECS));
-            if expired || ephemeral_gone {
+            if node_is_reapable(node, now) {
                 gone.push(node.id);
             }
         }
@@ -4588,7 +4611,7 @@ impl Server {
                 {
                     continue;
                 }
-                event_index.note(&mut state.events, source, event, now);
+                event_index.note(Arc::make_mut(&mut state.events), source, event, now);
             }
             Ok(())
         })
@@ -4597,7 +4620,7 @@ impl Server {
     /// The aggregated events, newest last seen time first.
     pub fn event_summaries(&self) -> Vec<EventSummary> {
         let guard = self.lock();
-        let mut events = guard.events.clone();
+        let mut events = guard.events.to_vec();
         events.sort_by(|left, right| right.last_ts.cmp(&left.last_ts));
         events
     }
@@ -7496,6 +7519,37 @@ fn check_delegation(
         ));
     }
     Ok(parent.expires_at)
+}
+
+fn node_is_reapable(node: &NodeRecord, now: u64) -> bool {
+    let expired = node.expires_at.is_some_and(|expires_at| now >= expires_at);
+    let ephemeral_gone = node.ephemeral
+        && !node.paused
+        && node
+            .offline_since
+            .is_some_and(|since| now >= since.saturating_add(EPHEMERAL_GRACE_SECS));
+    expired || ephemeral_gone
+}
+
+/// Checks whether a reaper pass has any expired nodes, excess inactive child
+/// join keys, or expired tombstones to remove, without cloning state.
+fn has_reapable_work(state: &ServerState, now: u64) -> bool {
+    if state.nodes.iter().any(|node| node_is_reapable(node, now)) {
+        return true;
+    }
+    let mut inactive_child_keys = 0;
+    for record in &state.join_keys {
+        if record.parent.is_some() && record.check(now).is_err() {
+            inactive_child_keys += 1;
+            if inactive_child_keys > MAX_EXPIRED_CHILD_KEYS {
+                return true;
+            }
+        }
+    }
+    state
+        .tombstones
+        .iter()
+        .any(|tombstone| now.saturating_sub(tombstone.at) >= TOMBSTONE_RETENTION_SECS)
 }
 
 /// Removes expired, revoked, or exhausted child join keys past
@@ -14945,6 +14999,402 @@ mod tests {
 
         let events = verified_child_events(&server, &directory);
         assert_eq!(events.len(), 3);
+        let _ = fs::remove_dir_all(&directory);
+    }
+
+    #[test]
+    fn idle_reap_does_not_clone_state_or_acquire_commit_gate() {
+        let (directory, report) = initialized("idle-reap-no-clone");
+        let secret = secret_from_token(&report.token);
+        let server = Server::open(&directory).expect("open");
+        let now = unix_now();
+        register_node(&server, 1, "steady", secret.as_str());
+        {
+            let mut guard = server.lock();
+            // A paused offline ephemeral node past EPHEMERAL_GRACE_SECS must
+            // not be reaped.
+            guard.nodes.push(NodeRecord {
+                id: NodeId::from_bytes(key(2)),
+                name: NodeName::parse("paused-ephemeral").expect("name"),
+                tags: Vec::new(),
+                ephemeral: true,
+                registered_at: now.saturating_sub(EPHEMERAL_GRACE_SECS + 100),
+                expires_at: None,
+                endpoints: Vec::new(),
+                home_relay: None,
+                services: Vec::new(),
+                last_seen: now.saturating_sub(EPHEMERAL_GRACE_SECS + 100),
+                online: false,
+                paused: true,
+                offline_since: Some(now.saturating_sub(EPHEMERAL_GRACE_SECS + 10)),
+                hostname: "paused".to_owned(),
+                os: "linux".to_owned(),
+                arch: "x86_64".to_owned(),
+                version: "0.2.7".to_owned(),
+                join_key_id: Some(1),
+                delegation: None,
+                parent: None,
+                offers: Offers::default(),
+                peer_relay_excluded: false,
+            });
+            // A recent tombstone within TOMBSTONE_RETENTION_SECS must not be
+            // reaped.
+            guard.tombstones.push(Tombstone {
+                id: NodeId::from_bytes(key(3)),
+                reason: TombstoneReason::Removed,
+                at: now,
+                ephemeral_owner: None,
+            });
+        }
+
+        let clones_before = server.candidate_clones.load(Ordering::Relaxed);
+        // Holding commit_gate proves an idle reap() never acquires it.
+        let _commit = server.lock_commit_gate();
+        assert_eq!(server.reap().expect("idle reap"), 0);
+        drop(_commit);
+        assert_eq!(
+            server.candidate_clones.load(Ordering::Relaxed),
+            clones_before,
+            "idle reap must not clone ServerState",
+        );
+
+        let _ = fs::remove_dir_all(&directory);
+    }
+
+    #[test]
+    fn reap_commits_only_when_reapable_work_exists() {
+        let (directory, report) = initialized("reap-predicates");
+        let secret = secret_from_token(&report.token);
+        let server = Server::open(&directory).expect("open");
+        let now = unix_now();
+        register_node(&server, 1, "parent", secret.as_str());
+
+        // 1. Expired node triggers commit and persists removal.
+        {
+            let mut guard = server.lock();
+            guard.nodes.push(NodeRecord {
+                id: NodeId::from_bytes(key(2)),
+                name: NodeName::parse("expired-node").expect("name"),
+                tags: Vec::new(),
+                ephemeral: false,
+                registered_at: now.saturating_sub(100),
+                expires_at: Some(now.saturating_sub(1)),
+                endpoints: Vec::new(),
+                home_relay: None,
+                services: Vec::new(),
+                last_seen: now,
+                online: true,
+                paused: false,
+                offline_since: None,
+                hostname: "expired".to_owned(),
+                os: "linux".to_owned(),
+                arch: "x86_64".to_owned(),
+                version: "0.2.7".to_owned(),
+                join_key_id: Some(1),
+                delegation: None,
+                parent: None,
+                offers: Offers::default(),
+                peer_relay_excluded: false,
+            });
+        }
+        let clones_before = server.candidate_clones.load(Ordering::Relaxed);
+        assert_eq!(server.reap().expect("reap expired node"), 1);
+        assert_eq!(
+            server.candidate_clones.load(Ordering::Relaxed),
+            clones_before + 1,
+        );
+        assert!(Server::open(&directory)
+            .expect("reopen")
+            .lock()
+            .nodes
+            .iter()
+            .all(|node| node.id != NodeId::from_bytes(key(2))),);
+
+        // 2. Offline unpaused ephemeral node past EPHEMERAL_GRACE_SECS triggers commit.
+        {
+            let mut guard = server.lock();
+            guard.nodes.push(NodeRecord {
+                id: NodeId::from_bytes(key(3)),
+                name: NodeName::parse("offline-ephemeral").expect("name"),
+                tags: Vec::new(),
+                ephemeral: true,
+                registered_at: now.saturating_sub(EPHEMERAL_GRACE_SECS + 10),
+                expires_at: None,
+                endpoints: Vec::new(),
+                home_relay: None,
+                services: Vec::new(),
+                last_seen: now.saturating_sub(EPHEMERAL_GRACE_SECS + 10),
+                online: false,
+                paused: false,
+                offline_since: Some(now.saturating_sub(EPHEMERAL_GRACE_SECS)),
+                hostname: "ephemeral".to_owned(),
+                os: "linux".to_owned(),
+                arch: "x86_64".to_owned(),
+                version: "0.2.7".to_owned(),
+                join_key_id: Some(1),
+                delegation: None,
+                parent: None,
+                offers: Offers::default(),
+                peer_relay_excluded: false,
+            });
+        }
+        let clones_before = server.candidate_clones.load(Ordering::Relaxed);
+        assert_eq!(server.reap().expect("reap ephemeral node"), 1);
+        assert_eq!(
+            server.candidate_clones.load(Ordering::Relaxed),
+            clones_before + 1,
+        );
+
+        // 3. Inactive child join keys: exactly MAX_EXPIRED_CHILD_KEYS is idle;
+        // MAX_EXPIRED_CHILD_KEYS + 1 triggers commit and prunes the oldest.
+        let parent_id = NodeId::from_bytes(key(1));
+        {
+            let mut guard = server.lock();
+            for _ in 0..MAX_EXPIRED_CHILD_KEYS {
+                let id = guard.next_join_key_id;
+                guard.next_join_key_id += 1;
+                guard.join_keys.push(JoinKeyRecord {
+                    id,
+                    secret_sha256: format!("{id:064x}"),
+                    tags: Vec::new(),
+                    ephemeral: false,
+                    reusable: false,
+                    created_at: now.saturating_sub(100),
+                    expires_at: Some(now.saturating_sub(1)),
+                    ttl_secs: None,
+                    max_uses: Some(1),
+                    uses: 0,
+                    revoked: false,
+                    delegable: None,
+                    parent: Some(parent_id),
+                    node_expiry_at: None,
+                    persistent_child: false,
+                    lock_grant: None,
+                    replace_name: None,
+                });
+            }
+        }
+        let clones_before = server.candidate_clones.load(Ordering::Relaxed);
+        assert_eq!(server.reap().expect("reap at child key limit"), 0);
+        assert_eq!(
+            server.candidate_clones.load(Ordering::Relaxed),
+            clones_before,
+            "MAX_EXPIRED_CHILD_KEYS inactive child keys must not clone state",
+        );
+        {
+            let mut guard = server.lock();
+            let id = guard.next_join_key_id;
+            guard.next_join_key_id += 1;
+            guard.join_keys.push(JoinKeyRecord {
+                id,
+                secret_sha256: format!("{id:064x}"),
+                tags: Vec::new(),
+                ephemeral: false,
+                reusable: false,
+                created_at: now.saturating_sub(100),
+                expires_at: Some(now.saturating_sub(1)),
+                ttl_secs: None,
+                max_uses: Some(1),
+                uses: 0,
+                revoked: false,
+                delegable: None,
+                parent: Some(parent_id),
+                node_expiry_at: None,
+                persistent_child: false,
+                lock_grant: None,
+                replace_name: None,
+            });
+        }
+        let clones_before = server.candidate_clones.load(Ordering::Relaxed);
+        assert_eq!(server.reap().expect("reap excess child key"), 1);
+        assert_eq!(
+            server.candidate_clones.load(Ordering::Relaxed),
+            clones_before + 1,
+        );
+
+        // 4. Expired tombstone triggers commit and persists removal.
+        {
+            let mut guard = server.lock();
+            guard.tombstones.push(Tombstone {
+                id: NodeId::from_bytes(key(4)),
+                reason: TombstoneReason::Removed,
+                at: now.saturating_sub(TOMBSTONE_RETENTION_SECS),
+                ephemeral_owner: None,
+            });
+        }
+        let clones_before = server.candidate_clones.load(Ordering::Relaxed);
+        assert_eq!(server.reap().expect("reap expired tombstone"), 1);
+        assert_eq!(
+            server.candidate_clones.load(Ordering::Relaxed),
+            clones_before + 1,
+        );
+        assert!(Server::open(&directory)
+            .expect("reopen")
+            .lock()
+            .tombstones
+            .iter()
+            .all(|tombstone| tombstone.id != NodeId::from_bytes(key(4))),);
+
+        let _ = fs::remove_dir_all(&directory);
+    }
+
+    #[test]
+    fn idle_reap_still_runs_post_reap_maintenance() {
+        let (directory, report) = initialized("idle-reap-maintenance");
+        let secret = secret_from_token(&report.token);
+        let server = Server::open(&directory).expect("open");
+        register_node(&server, 1, "host", secret.as_str());
+
+        // Arm all three post-reap maintenance paths without any expired work.
+        let version_before = {
+            let mut guard = server.lock();
+            guard.child_leaves.push(b"pending-leaf".to_vec());
+            guard.netmap_version
+        };
+        server.child_log_retry_ms.store(0, Ordering::Relaxed);
+        server.compile_due_ms.store(1, Ordering::Relaxed);
+        {
+            let mut hub = server.peer_relay.lock().expect("peer_relay");
+            hub.rebuild_due = true;
+            hub.rebuild_after = None;
+        }
+
+        let clones_before = server.candidate_clones.load(Ordering::Relaxed);
+        let _commit = server.lock_commit_gate();
+        assert_eq!(server.reap().expect("idle reap with maintenance"), 0);
+        drop(_commit);
+
+        assert_eq!(
+            server.candidate_clones.load(Ordering::Relaxed),
+            clones_before,
+            "idle reap maintenance must not clone ServerState",
+        );
+        let guard = server.lock();
+        assert!(
+            guard.child_leaves.is_empty(),
+            "log_child_leaves must still drain queued leaves on idle reap",
+        );
+        assert!(
+            guard.netmap_version > version_before,
+            "retry_lagging_builds must still bump netmap_version on idle reap",
+        );
+        drop(guard);
+        assert_eq!(server.compile_due_ms.load(Ordering::Relaxed), 0);
+        assert!(
+            !server.peer_relay.lock().expect("peer_relay").rebuild_due,
+            "retry_peer_relays must still clear rebuild_due on idle reap",
+        );
+
+        let _ = fs::remove_dir_all(&directory);
+    }
+
+    #[test]
+    fn durable_commit_shares_events_arc_and_preserves_concurrent_reports() {
+        let (directory, report) = initialized("shared-events-arc");
+        let secret = secret_from_token(&report.token);
+        let server = Server::open(&directory).expect("open");
+        register_node(&server, 1, "alpha", secret.as_str());
+        register_node(&server, 2, "beta", secret.as_str());
+        let now = unix_now();
+
+        let first_event = latchet_proto::control::ConnectionEvent {
+            peer: NodeId::from_bytes(key(2)),
+            dir: EventDirection::Outbound,
+            proto: latchet_proto::policy::Proto::Tcp,
+            port: 443,
+            result: EventResult::Allowed,
+            ts: now,
+        };
+        server
+            .report_events(
+                key(1),
+                ReportEventsParams {
+                    events: vec![first_event],
+                },
+            )
+            .expect("report first event");
+
+        // Without a concurrent event write, a durable commit must share the
+        // existing Arc<Vec<EventSummary>> without deep-cloning it, and still
+        // serialize the events array into server.json.
+        let before_ptr = Arc::as_ptr(&server.lock().events);
+        server
+            .create_join_key(JoinKeyRequest {
+                tags: vec![Tag::parse("commit-one").expect("tag")],
+                ephemeral: false,
+                reusable: false,
+                ttl_secs: None,
+                max_uses: Some(1),
+                delegable: None,
+            })
+            .expect("durable commit one");
+        assert_eq!(
+            Arc::as_ptr(&server.lock().events),
+            before_ptr,
+            "durable commit without concurrent report_events must not deep-clone events",
+        );
+
+        // Verify wire format in server.json and persistence across reopen.
+        let raw = fs::read(directory.join(SERVER_STATE_FILE)).expect("read server.json");
+        let json: serde_json::Value = serde_json::from_slice(&raw).expect("valid json");
+        assert_eq!(json["schema_version"], STATE_SCHEMA_VERSION);
+        assert_eq!(json["events"].as_array().map(Vec::len), Some(1));
+        let reopened = Server::open(&directory).expect("reopen after commit one");
+        assert_eq!(reopened.event_summaries().len(), 1);
+        assert_eq!(reopened.event_summaries()[0].port, 443);
+
+        // With a concurrent report_events during write_state, Arc::make_mut
+        // copies on write so the concurrent report survives merge_runtime_state.
+        let hook_server = Arc::clone(&server);
+        let ran = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let ran_hook = Arc::clone(&ran);
+        *server.on_write_state.lock().expect("hook lock") = Some(Arc::new(move || {
+            if !ran_hook.swap(true, Ordering::AcqRel) {
+                hook_server
+                    .report_events(
+                        key(1),
+                        ReportEventsParams {
+                            events: vec![latchet_proto::control::ConnectionEvent {
+                                peer: NodeId::from_bytes(key(2)),
+                                dir: EventDirection::Outbound,
+                                proto: latchet_proto::policy::Proto::Tcp,
+                                port: 8443,
+                                result: EventResult::Allowed,
+                                ts: now,
+                            }],
+                        },
+                    )
+                    .expect("concurrent report_events");
+            }
+        }));
+
+        server
+            .create_join_key(JoinKeyRequest {
+                tags: vec![Tag::parse("commit-two").expect("tag")],
+                ephemeral: false,
+                reusable: false,
+                ttl_secs: None,
+                max_uses: Some(1),
+                delegable: None,
+            })
+            .expect("durable commit two");
+        *server.on_write_state.lock().expect("hook lock") = None;
+        assert!(ran.load(Ordering::Acquire));
+        assert_ne!(
+            Arc::as_ptr(&server.lock().events),
+            before_ptr,
+            "concurrent report_events during durable commit must copy on write",
+        );
+
+        let summaries = server.event_summaries();
+        assert_eq!(summaries.len(), 2);
+        assert!(summaries.iter().any(|event| event.port == 443));
+        assert!(summaries.iter().any(|event| event.port == 8443));
+
+        server.flush_dirty().expect("flush concurrent event");
+        let reopened_after = Server::open(&directory).expect("reopen after flush");
+        assert_eq!(reopened_after.event_summaries().len(), 2);
+
         let _ = fs::remove_dir_all(&directory);
     }
 }

@@ -488,10 +488,21 @@ impl Node {
     /// Find out which peer is behind a local address of an exposed connection.
     ///
     /// `address` is the source address the local service saw, either as an
-    /// (ip, port) tuple or as "IP:PORT".
-    pub fn whois(&self, address: &Bound<'_, PyAny>) -> PyResult<PeerInfo> {
+    /// (ip, port) tuple or as "IP:PORT". `local`, in the same form, is the
+    /// address the service accepted the connection on; with both addresses the
+    /// answer is for exactly this connection.
+    #[pyo3(signature = (address, local=None))]
+    pub fn whois(
+        &self,
+        address: &Bound<'_, PyAny>,
+        local: Option<&Bound<'_, PyAny>>,
+    ) -> PyResult<PeerInfo> {
         let address = parse_address(address)?;
-        let peer = self.inner.whois(address).map_err(from_error)?;
+        let peer = match local {
+            Some(local) => self.inner.whois_on(address, parse_address(local)?),
+            None => self.inner.whois(address),
+        }
+        .map_err(from_error)?;
         Ok(PeerInfo::from_peer(&peer))
     }
 

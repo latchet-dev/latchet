@@ -105,6 +105,8 @@ url = await node.proxy()          # HTTP CONNECT URL with a random token
 socks = await node.socks5_proxy() # SOCKS5 URL, for plain http:// targets
 
 peer = node.whois(("127.0.0.1", 53122))  # who arrived on an exposed connection
+# with both addresses the answer is for exactly this connection
+peer = node.whois(("127.0.0.1", 53122), ("127.0.0.1", 8000))
 node.peers(); node.status(); node.events()
 # The event stream is bounded. An iterator that falls behind loses the oldest
 # events and gets {"kind": "lagged", "missed": n}: read node.status() then.
