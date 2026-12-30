@@ -64,71 +64,49 @@ impl<P: Reset> Drop for PeerStream<P> {
     }
 }
 
-/// Notes that the device ended its sending side properly.
-struct Ended<'a, D> {
-    device: D,
-    ended: &'a mut bool,
-}
-
-impl<D: AsyncRead + Unpin> AsyncRead for Ended<'_, D> {
+impl<P: Reset + AsyncRead + Unpin> AsyncRead for PeerStream<P> {
     fn poll_read(
         mut self: Pin<&mut Self>,
         context: &mut Context<'_>,
         buffer: &mut ReadBuf<'_>,
     ) -> Poll<io::Result<()>> {
-        let before = buffer.filled().len();
-        let room = buffer.remaining() > 0;
-        let result = Pin::new(&mut self.device).poll_read(context, buffer);
-        if room && matches!(result, Poll::Ready(Ok(()))) && buffer.filled().len() == before {
-            *self.ended = true;
-        }
-        result
+        Pin::new(&mut self.stream).poll_read(context, buffer)
     }
 }
 
-impl<D: AsyncWrite + Unpin> AsyncWrite for Ended<'_, D> {
+impl<P: Reset + AsyncWrite + Unpin> AsyncWrite for PeerStream<P> {
     fn poll_write(
         mut self: Pin<&mut Self>,
         context: &mut Context<'_>,
         buffer: &[u8],
     ) -> Poll<io::Result<usize>> {
-        Pin::new(&mut self.device).poll_write(context, buffer)
+        Pin::new(&mut self.stream).poll_write(context, buffer)
     }
 
     fn poll_flush(mut self: Pin<&mut Self>, context: &mut Context<'_>) -> Poll<io::Result<()>> {
-        Pin::new(&mut self.device).poll_flush(context)
+        Pin::new(&mut self.stream).poll_flush(context)
     }
 
+    /// The only place a stream counts as complete: the copy shuts it down
+    /// after the device ended its sending side and every byte was written.
     fn poll_shutdown(mut self: Pin<&mut Self>, context: &mut Context<'_>) -> Poll<io::Result<()>> {
-        Pin::new(&mut self.device).poll_shutdown(context)
+        let result = Pin::new(&mut self.stream).poll_shutdown(context);
+        if matches!(result, Poll::Ready(Ok(()))) {
+            self.complete = true;
+        }
+        result
     }
 }
 
 /// Carries bytes both ways until both directions end or one fails. A socket
 /// whose sending side the device closed is no longer read, so its failure, a
 /// keepalive probe included, is asked for.
-pub(crate) async fn relay<D, P>(device: D, mut peer: PeerStream<P>, socket: &socket2::Socket)
+pub(crate) async fn relay<D, P>(mut device: D, mut peer: PeerStream<P>, socket: &socket2::Socket)
 where
     D: AsyncRead + AsyncWrite + Unpin,
     P: Reset + AsyncRead + AsyncWrite + Unpin,
 {
-    // Held by a guard, so that a cancelled relay sees it too.
-    struct Outcome<P: Reset> {
-        peer: PeerStream<P>,
-        ended: bool,
-    }
-    impl<P: Reset> Drop for Outcome<P> {
-        fn drop(&mut self) {
-            self.peer.complete |= self.ended;
-        }
-    }
-    peer.complete = false;
-    let mut outcome = Outcome { peer, ended: false };
-    let mut device = Ended {
-        device,
-        ended: &mut outcome.ended,
-    };
-    let copy = tokio::io::copy_bidirectional(&mut device, &mut outcome.peer.stream);
+    let copy = tokio::io::copy_bidirectional(&mut device, &mut peer);
     tokio::pin!(copy);
     loop {
         tokio::select! {
@@ -254,6 +232,21 @@ mod tests {
             far.read_to_end(&mut got).await.unwrap();
             assert_eq!(got, b"hello");
         }
+    }
+
+    #[tokio::test]
+    async fn a_relay_stopped_before_everything_was_written_resets_the_peer() {
+        // The peer takes 64 of the bytes and never reads.
+        let (stream, _far, reset) = peer();
+        let device = Device {
+            data: &[7; 1000],
+            cut_off: false,
+        };
+        let task = tokio::spawn(async move { relay(device, stream, &socket()).await });
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        task.abort();
+        let _ = task.await;
+        assert!(reset.load(Ordering::SeqCst));
     }
 
     #[tokio::test]
