@@ -888,8 +888,16 @@ async fn a_child_node_that_stops_is_shown_and_built_again() {
 
     wait_for(&fixture, "ready device", |d| d.state == "ready").await;
     wait_for(&fixture, "assigned name", |d| d.name == "sensor-2").await;
-    let records = Store::open(&fixture.dir).unwrap().recover().unwrap();
-    assert_eq!(records.devices[0].name, "sensor-2");
+    // The name is shown before it is written.
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let saved = || {
+        let records = Store::open(&fixture.dir).unwrap().recover().unwrap();
+        records.devices[0].name.clone()
+    };
+    while saved() != "sensor-2" {
+        assert!(Instant::now() < deadline, "saved as {}", saved());
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
 
     control.refuse(Some(ErrorCode::VersionUnsupported));
     control.drop_connections();
