@@ -103,6 +103,8 @@ func TestUnknownHandleIsReported(t *testing.T) {
 	if _, err := node.Whois("127.0.0.1:1234"); err == nil {
 		t.Fatal("whois with an unknown handle succeeded")
 	}
+	// Programs replace the node by an interface of their own in tests.
+	var _ interface{ Whois(string) (Peer, error) } = node
 	if _, _, err := node.ProxyURLs(); err == nil {
 		t.Fatal("proxy with an unknown handle succeeded")
 	}

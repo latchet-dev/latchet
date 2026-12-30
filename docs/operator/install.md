@@ -38,6 +38,11 @@ on macOS). Check it with `sudo`:
 sudo latchet status
 ```
 
+A new hosted network has no access rule, so machines you connect cannot reach
+each other yet. For your own computer, select **Can reach every node** when you
+confirm it in the browser. For anything else, add a rule on the network's
+**Access** page; see the [policy guide](../reference/policy-guide.md).
+
 Because the installer manages the background service, you do not run
 `latchet up` afterwards. When `--state-dir` is omitted, `latchet up` refuses to
 start a second daemon alongside an existing system or `--user` install, while

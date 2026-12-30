@@ -460,7 +460,7 @@ func TestExposeAndWhois(t *testing.T) {
 		t.Fatalf("local listener: %v", err)
 	}
 	defer local.Close()
-	peers := make(chan string, 1)
+	peers := make(chan [2]string, 1)
 	go func() {
 		// The node probes a published service from itself to keep its map
 		// entry honest; that probe connects from a loopback address and must
@@ -482,7 +482,7 @@ func TestExposeAndWhois(t *testing.T) {
 					return
 				}
 				select {
-				case peers <- conn.RemoteAddr().String():
+				case peers <- [2]string{conn.RemoteAddr().String(), conn.LocalAddr().String()}:
 				default:
 				}
 				_, _ = conn.Write(first[:1])
@@ -504,15 +504,21 @@ func TestExposeAndWhois(t *testing.T) {
 	// Ask whois while the connection is still open: the node forgets the local
 	// address when the exposed connection ends, which is the documented
 	// lifetime of the answer.
-	var address string
+	var ends [2]string
 	select {
-	case address = <-peers:
+	case ends = <-peers:
 	case <-time.After(time.Minute):
 		t.Fatal("the local service never saw the forwarded connection")
 	}
-	peer := whoisWithRetry(t, server, address)
+	peer := whoisWithRetry(t, server, ends[0])
 	if name := labName(t, client); peer.Name != name {
 		t.Fatalf("expected %q, got %+v", name, peer)
+	}
+	if on, err := server.WhoisOn(ends[0], ends[1]); err != nil || on.Name != peer.Name {
+		t.Fatalf("whois with both addresses: %+v, %v", on, err)
+	}
+	if on, err := server.WhoisOn(ends[0], "127.0.0.1:1"); err == nil {
+		t.Fatalf("whois for another connection answered %+v", on)
 	}
 	clientStatus, err := client.Status()
 	if err != nil {

@@ -1,15 +1,17 @@
-<!-- source-sha256: 3eb0927e5483a0d2b840eca8900ca37d8b0748ad22558b05e96cd68426672bc5 -->
+<!-- source-sha256: 25b1cf4bb26c6cc99d81554d6de48ae0e4883fc1d422f3c5f3f0dfe20a21192b -->
 # 更新记录
 
 每个版本对使用者有什么变化，新版本在前。升级可能改变哪些接口，见[哪些接口是稳定的](stability.md)。
 
 ## 0.2.8（2026-12-31）
 
+0.2.7 和 0.2.8 的节点、服务端和中继可以互相配合，升级顺序不限。用 `latchet update` 升级；用 Homebrew 或 WinGet 装的，用包管理器升级。升级前先看[升级前要知道](#升级前要知道)。
+
 ### 新增
 
-- SDK：`whois` 还可以传入服务接受这条连接时使用的本地地址（Rust 里是 `whois_on`）。两个地址都传时，回答只针对这一条连接。Python 的 `PeerMiddleware` 会自动这样做；如果传给它的是自己写的对象，请给它的 `whois` 加上第二个参数 `local`。
+- SDK：`whois` 还可以传入服务接受这条连接时使用的本地地址（Rust 里是 `whois_on`，Go 里是 `WhoisOn`）。两个地址都传时，回答只针对这一条连接。Python 的 `PeerMiddleware` 会自动这样做；如果传给它的是自己写的对象，请给它的 `whois` 加上第二个参数 `local`。
 - 装不了 Latchet 的机器（比如打印机）可以通过同一局域网里的节点使用网络里的某一个服务：`latchet forward add 10.0.1.10:5432 db:5432`。见 [Forwards for other machines](reference/cli.md#forwards-for-other-machines-on-the-local-network)。
-- `latchet-mcu-gateway`（需从源码构建）让局域网里的单片机各自成为一个节点，有自己的名字和访问规则。见 [MCU gateway](operator/mcu-gateway.md)。创建第一个带 `--delegable-persistent` 的密钥之后，服务端不能再退回 0.2.7，除非用在那之前做的备份恢复。核对记录了这类节点的审批日志导出，要用这个版本的 `latchet audit verify`。
+- `latchet-mcu-gateway`（需从源码构建）让局域网里的单片机各自成为一个节点，有自己的名字和访问规则。需要自己部署的服务端。见 [MCU gateway](operator/mcu-gateway.md)。创建第一个带 `--delegable-persistent` 的密钥之后，服务端不能再退回 0.2.7，除非用在那之前做的备份恢复。核对记录了这类节点的审批日志导出，要用这个版本的 `latchet audit verify`。
 - `latchet status`、`peers`、`doctor` 等命令在终端里用颜色区分内容。设置 `NO_COLOR=1` 可以关掉。
 - `latchet policy draft-check --offline` 支持在没有运行守护进程时本地校验策略草案，可选 `--nodes <file>` 提供节点样例以运行自测。
 - 一台设备可以同时加入多个网络：再运行一次 `latchet login` 就会加入另一个。见 [Several networks](reference/cli.md#several-networks)。

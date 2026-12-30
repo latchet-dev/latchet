@@ -205,6 +205,8 @@ def test_asgi_middleware_puts_the_peer_in_state():
         (("127.0.0.1", 8000), ("127.0.0.1", 8000)),
         (["::1", 8000], ("::1", 8000)),
         (("testserver", 80), None),
+        (("0.0.0.0", 8000), None),
+        (("::", 8000), None),
         (("/run/app.sock", None), None),
         (None, None),
     ],

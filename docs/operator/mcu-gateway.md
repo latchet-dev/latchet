@@ -11,7 +11,8 @@ The gateway holds the keys of every device's node and sees their traffic. Run
 it on a host you control. See the
 [threat model](../threat-model.md#64-a-compromised-mcu-gateway).
 
-A locked network does not support a gateway.
+You need your own [server](server.md); hosted networks do not support a gateway
+yet. Neither does a locked network.
 
 ## Build
 

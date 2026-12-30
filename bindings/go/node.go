@@ -695,18 +695,16 @@ func (n *Node) RevokeChildKey(keyID string) error {
 	return nil
 }
 
-// Whois finds the member behind a local address of an exposed connection. The
-// optional local is the address the service accepted the connection on; with
-// both addresses the answer is for exactly this connection.
-func (n *Node) Whois(address string, local ...string) (Peer, error) {
+// WhoisOn is Whois for exactly one connection: local is the address the
+// service accepted the connection on.
+func (n *Node) WhoisOn(address, local string) (Peer, error) {
+	return n.Whois(address + " " + local)
+}
+
+// Whois finds the member behind a local address of an exposed connection.
+func (n *Node) Whois(address string) (Peer, error) {
 	if err := n.checkOpen(); err != nil {
 		return Peer{}, err
-	}
-	if len(local) > 1 {
-		return Peer{}, invalidArgument("More than one local address was given.", "Pass the one address the service accepted the connection on.")
-	}
-	if len(local) == 1 {
-		address += " " + local[0]
 	}
 	text, failure := ffiWhois(n.handle, address)
 	if failure != nil {

@@ -4,10 +4,14 @@ What changed for users, newest release first. [What is stable](stability.md) say
 
 ## 0.2.8 (2026-12-31)
 
+Nodes, servers and relays of 0.2.7 and 0.2.8 work together, so you can upgrade
+them in any order. `latchet update` installs 0.2.8; with Homebrew or WinGet, use
+the package manager. Read [Before you upgrade](#before-you-upgrade) first.
+
 ### New
 
 - SDK: `whois` also takes the local address a service accepted the connection on
-  (`whois_on` in Rust). With both addresses the answer is for exactly this
+  (`whois_on` in Rust, `WhoisOn` in Go). With both addresses the answer is for exactly this
   connection. The Python `PeerMiddleware` does this by itself; if you pass it
   an object of your own, give its `whois` a second argument `local`.
 - Machines that cannot run Latchet, such as printers, can use one service of the
@@ -15,8 +19,8 @@ What changed for users, newest release first. [What is stable](stability.md) say
   `latchet forward add 10.0.1.10:5432 db:5432`. See
   [Forwards for other machines](reference/cli.md#forwards-for-other-machines-on-the-local-network).
 - `latchet-mcu-gateway`, built from source, gives microcontrollers on your local
-  network their own nodes, names and access rules. See
-  [the MCU gateway](operator/mcu-gateway.md). After the first key with
+  network their own nodes, names and access rules. It needs a self-hosted
+  server. See [the MCU gateway](operator/mcu-gateway.md). After the first key with
   `--delegable-persistent`, the server cannot go back to 0.2.7, except from a
   backup made before. To check an approval log export that records one of these
   nodes, use `latchet audit verify` from this version.

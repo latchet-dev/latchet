@@ -169,7 +169,7 @@ name, err := node.Name()
 err = node.Ping(ctx, "db")              // session round trip, needs no published port
 peer, err := node.Whois(localAddress)   // caller behind an exposed connection
 // with both addresses the answer is for exactly this connection
-peer, err = node.Whois(conn.RemoteAddr().String(), conn.LocalAddr().String())
+peer, err = node.WhoisOn(conn.RemoteAddr().String(), conn.LocalAddr().String())
 version := latchet.Version()
 commit := latchet.Commit()
 

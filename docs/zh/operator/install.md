@@ -1,4 +1,4 @@
-<!-- source-sha256: f050dd23d36fe2d9c449aa566da6c6374e94863a3a6efa7bb8577549d6ac2065 -->
+<!-- source-sha256: d7bb07b400b95aa77d2cb30357022c8859cde91f503ecf4153a16070a4e7c38c -->
 # 安装 Latchet 节点
 
 把 Linux、macOS 或 Windows 机器接入你的网络。CI、容器和没人守着的机器，用[加入密钥](#用加入密钥无人值守安装)代替浏览器确认。
@@ -30,6 +30,8 @@ curl -fsSL https://get.latchet.dev | sh
 ```sh
 sudo latchet status
 ```
+
+托管的新网络没有任何访问规则，接入的机器之间还不能互相访问。如果是你自己的电脑，在浏览器里确认时勾选**可以访问所有节点**。其他情况到网络的**访问**页添加规则，见[策略编写指南](../reference/policy-guide.md)。
 
 安装脚本已经托管了后台服务，装完后不需要再运行 `latchet up`。检测到已有系统安装或 `--user` 安装时，不带 `--state-dir` 运行 `latchet up` 会直接拒绝启动第二个守护进程，而 `latchet status`、`latchet login` 等客户端命令会自动使用对应服务的状态目录（`/var/lib/latchet` 或 `~/.latchet`）；确实需要额外起一个前台守护进程时，请显式传入 `--state-dir <dir>`。
 
