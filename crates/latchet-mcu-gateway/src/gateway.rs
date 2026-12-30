@@ -1056,8 +1056,19 @@ impl Gateway {
     )> {
         sys::keepalive(&stream).ok()?;
         let socket = sys::watch_socket(&stream).ok()?;
-        let accepted = tokio::time::timeout(HANDSHAKE_TIMEOUT, self.acceptor.accept(stream)).await;
-        let Ok(Ok(mut tls)) = accepted else {
+        let accepted = tokio::time::timeout(HANDSHAKE_TIMEOUT, async {
+            match self.acceptor.accept(stream).into_fallible().await {
+                Ok(tls) => Some(tls),
+                // Closed like any refused session, so the alert arrives.
+                Err((_, mut stream)) => {
+                    let _ = stream.shutdown().await;
+                    drain(&mut stream).await;
+                    None
+                }
+            }
+        })
+        .await;
+        let Ok(Some(mut tls)) = accepted else {
             debug!(address = %address, code = "handshake_failed", "a handshake failed");
             return None;
         };

@@ -359,6 +359,9 @@ async fn tls_1_2_is_refused() {
     record.extend((hello.len() as u16).to_be_bytes());
     record.extend(hello);
 
+    // More than the gateway reads before it refuses: closing with these unread
+    // would reset the connection.
+    record.resize(record.len() + 32 * 1024, 0);
     let mut tcp = TcpStream::connect(fixture.address).await.unwrap();
     tcp.write_all(&record).await.unwrap();
     let mut reply = Vec::new();
