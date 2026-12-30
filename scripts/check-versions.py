@@ -109,6 +109,7 @@ PUBLISH_LISTS = (
     "scripts/publish-crates.sh",
     "scripts/crates-dry-run.sh",
     ".github/workflows/release-packages.yml",
+    "scripts/verify-release.sh",
 )
 
 
@@ -116,7 +117,9 @@ def publish_order_problems():
     problems = []
     for path in PUBLISH_LISTS:
         text = (ROOT / path).read_text(encoding="utf-8")
-        lists = re.findall(r'(?:CRATES="|for crate in )(latchet-proto [a-z -]+)', text)
+        lists = re.findall(
+            r'(?:CRATES="|for crate in )(latchet-proto [a-z -]+)', text.replace("\\\n", " ")
+        )
         if not lists:
             problems.append(f"{path}: the list of crates to publish was not found")
         for crates in (found.split() for found in lists):
