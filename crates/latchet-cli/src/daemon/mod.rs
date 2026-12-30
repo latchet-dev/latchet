@@ -5272,8 +5272,8 @@ mod tests {
             .await;
         });
 
-        // When idle, waiting multiple poll intervals causes zero ticks, zero address
-        // reads, and zero restore attempts.
+        // While idle, sleeping past several poll intervals does not trigger any
+        // address reads or restore attempts.
         tokio::time::sleep(poll_interval * 3).await;
         assert_eq!(addr_calls.load(Ordering::SeqCst), 0);
         assert_eq!(restore_calls.load(Ordering::SeqCst), 0);
