@@ -1621,6 +1621,8 @@ What changed for users, newest release first. [What is stable](stability.md) say
 - `latchet up` starts the installed service again after `latchet down`.
 - `latchet update` on an installation made by Homebrew or WinGet shows the command
   of that package manager.
+- `latchet update --dry-run` says which release would be installed and changes
+  nothing.
 
 ### Changed
 
@@ -1640,6 +1642,8 @@ What changed for users, newest release first. [What is stable](stability.md) say
   with pauses.
 - A node whose server has another key than before keeps trying and says so in
   `latchet status`.
+- `latchet-relay` has no `--hellos-per-sec` and `--hellos-burst` any more. They had
+  no effect; remove them from your start command, or the relay does not start.
 
 ### Fixed
 

@@ -123,7 +123,7 @@ latchet peers --json --state-dir /tmp/state-api
 latchet services --json --state-dir /tmp/state-api
 latchet down --state-dir /tmp/state-api
 latchet logout --state-dir /tmp/state-api           # leave the network, then stop
-latchet update                                      # move this machine to the latest release
+latchet update [--dry-run]                          # move to the latest release (or preview)
 latchet uninstall                                   # remove service and binary, keep state
 latchet uninstall --purge --yes --json              # also log out and delete state/config
 ```
@@ -981,26 +981,26 @@ Both commands are strictly read-only and advisory: they evaluate only what this 
 ```sh
 latchet update                                      # to the latest release
 latchet update --version 0.2.7                      # to a given release
+latchet update --dry-run [--json]                   # preview without updating
 ```
 
-It checks the signature of the release against the release keys in the program,
-then runs the installer of that release, which restarts the node. If the
-signature does not verify, nothing changes. The node keeps its identity, settings and published ports. When the latest
-release is already installed, nothing changes and the node keeps running. A
-system install needs root, so `sudo` may ask for your password; in a script, run
-the command as root.
+It checks the release signature against the built-in keys, then runs that
+release's installer, which restarts the node. If the signature fails or the
+latest release is already installed, nothing changes. The node keeps its
+identity, settings and published ports. A system install needs root, so `sudo`
+may prompt; in a script, run as root.
 
-Connections through the node end when it restarts. On Linux and macOS the update
-goes on even if your SSH session is one of them; connect again after a few
-seconds.
+`--dry-run` only says which release would be installed. It fails like the update
+where this machine cannot update; it does not check the release itself.
 
-When the control plane knows a newer release, `latchet status` names it and
-prints the command (`update_available` in `--json`, absent when there is none).
+Connections end on restart. On Linux and macOS the update continues even over
+SSH; reconnect after a few seconds.
 
-Releases before 0.2.7 cannot be installed this way; use the installer for them.
+When a newer release exists, `latchet status` prints the update command
+(`update_available` in `--json`, omitted otherwise).
 
-Only an installation made by the installer can update itself. Anything else,
-such as a container, answers `unsupported`; pull the new image there.
+Releases before 0.2.7 need the installer directly. Only installer-made installs
+can self-update; others (such as containers) return `unsupported`.
 
 Output of `latchet update --json`:
 
@@ -1010,7 +1010,9 @@ Output of `latchet update --json`:
 
 `updated` is `false` when the latest release already runs, or when the installer
 failed; the command then exits with a non-zero status. What the installer prints
-goes to standard error.
+goes to standard error. With `--dry-run --json`, `updated` is `false` and the
+object adds `"dry_run": true`, `"would_update"`, and `"scope"` (`"system"` or
+`"user"`).
 
 ## Uninstall
 
