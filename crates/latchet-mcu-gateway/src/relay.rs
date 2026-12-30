@@ -4,15 +4,17 @@
 //! that ends without it has been cut off, and the peer is told so by a reset,
 //! never by an ordinary end of stream.
 
+use std::future::Future;
 use std::io;
 use std::ops::{Deref, DerefMut};
 use std::pin::Pin;
 use std::task::{Context, Poll};
+use std::time::Duration;
 
 use latchet_core::session;
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 
-use crate::limits::SOCKET_CHECK_INTERVAL;
+use crate::limits::{SOCKET_CHECK_INTERVAL, USER_TIMEOUT};
 
 /// A stream that can be ended with an error.
 pub(crate) trait Reset {
@@ -64,10 +66,31 @@ impl<P: Reset> Drop for PeerStream<P> {
     }
 }
 
-/// Notes that the device ended its sending side properly.
+/// Notes that the device ended its sending side properly and bounds stalled
+/// outbound writes so hosts without `TCP_USER_TIMEOUT` still evict dead peers.
 struct Ended<'a, D> {
     device: D,
     ended: &'a mut bool,
+    write_timeout: Duration,
+    write_deadline: Option<Pin<Box<tokio::time::Sleep>>>,
+}
+
+impl<D> Ended<'_, D> {
+    fn poll_write_deadline(&mut self, context: &mut Context<'_>) -> Poll<io::Result<()>> {
+        let deadline = self
+            .write_deadline
+            .get_or_insert_with(|| Box::pin(tokio::time::sleep(self.write_timeout)));
+        match deadline.as_mut().poll(context) {
+            Poll::Ready(()) => {
+                self.write_deadline = None;
+                Poll::Ready(Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "device write timed out",
+                )))
+            }
+            Poll::Pending => Poll::Pending,
+        }
+    }
 }
 
 impl<D: AsyncRead + Unpin> AsyncRead for Ended<'_, D> {
@@ -92,23 +115,56 @@ impl<D: AsyncWrite + Unpin> AsyncWrite for Ended<'_, D> {
         context: &mut Context<'_>,
         buffer: &[u8],
     ) -> Poll<io::Result<usize>> {
-        Pin::new(&mut self.device).poll_write(context, buffer)
+        match Pin::new(&mut self.device).poll_write(context, buffer) {
+            Poll::Ready(result) => {
+                self.write_deadline = None;
+                Poll::Ready(result)
+            }
+            Poll::Pending => match self.poll_write_deadline(context) {
+                Poll::Ready(Err(error)) => Poll::Ready(Err(error)),
+                Poll::Ready(Ok(())) | Poll::Pending => Poll::Pending,
+            },
+        }
     }
 
     fn poll_flush(mut self: Pin<&mut Self>, context: &mut Context<'_>) -> Poll<io::Result<()>> {
-        Pin::new(&mut self.device).poll_flush(context)
+        match Pin::new(&mut self.device).poll_flush(context) {
+            Poll::Ready(result) => {
+                self.write_deadline = None;
+                Poll::Ready(result)
+            }
+            Poll::Pending => self.poll_write_deadline(context),
+        }
     }
 
     fn poll_shutdown(mut self: Pin<&mut Self>, context: &mut Context<'_>) -> Poll<io::Result<()>> {
-        Pin::new(&mut self.device).poll_shutdown(context)
+        match Pin::new(&mut self.device).poll_shutdown(context) {
+            Poll::Ready(result) => {
+                self.write_deadline = None;
+                Poll::Ready(result)
+            }
+            Poll::Pending => self.poll_write_deadline(context),
+        }
     }
 }
 
 /// Carries bytes both ways until both directions end or one fails. A socket
 /// whose sending side the device closed is no longer read, so its failure, a
 /// keepalive probe included, is asked for.
-pub(crate) async fn relay<D, P>(device: D, mut peer: PeerStream<P>, socket: &socket2::Socket)
+pub(crate) async fn relay<D, P>(device: D, peer: PeerStream<P>, socket: &socket2::Socket)
 where
+    D: AsyncRead + AsyncWrite + Unpin,
+    P: Reset + AsyncRead + AsyncWrite + Unpin,
+{
+    relay_with_timeout(device, peer, socket, USER_TIMEOUT).await;
+}
+
+async fn relay_with_timeout<D, P>(
+    device: D,
+    mut peer: PeerStream<P>,
+    socket: &socket2::Socket,
+    write_timeout: Duration,
+) where
     D: AsyncRead + AsyncWrite + Unpin,
     P: Reset + AsyncRead + AsyncWrite + Unpin,
 {
@@ -127,6 +183,8 @@ where
     let mut device = Ended {
         device,
         ended: &mut outcome.ended,
+        write_timeout,
+        write_deadline: None,
     };
     let copy = tokio::io::copy_bidirectional(&mut device, &mut outcome.peer.stream);
     tokio::pin!(copy);
@@ -266,6 +324,88 @@ mod tests {
         let (device, _other) = tokio::io::duplex(64);
         let task = tokio::spawn(async move { relay(device, stream, &socket()).await });
         tokio::task::yield_now().await;
+        task.abort();
+        let _ = task.await;
+        assert!(reset.load(Ordering::SeqCst));
+    }
+
+    struct StalledDevice {
+        stall_write: bool,
+        stall_flush: bool,
+    }
+
+    impl AsyncRead for StalledDevice {
+        fn poll_read(
+            self: Pin<&mut Self>,
+            _: &mut Context<'_>,
+            _: &mut ReadBuf<'_>,
+        ) -> Poll<io::Result<()>> {
+            Poll::Pending
+        }
+    }
+
+    impl AsyncWrite for StalledDevice {
+        fn poll_write(
+            self: Pin<&mut Self>,
+            _: &mut Context<'_>,
+            buffer: &[u8],
+        ) -> Poll<io::Result<usize>> {
+            if self.stall_write {
+                Poll::Pending
+            } else {
+                Poll::Ready(Ok(buffer.len()))
+            }
+        }
+
+        fn poll_flush(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+            if self.stall_flush {
+                Poll::Pending
+            } else {
+                Poll::Ready(Ok(()))
+            }
+        }
+
+        fn poll_shutdown(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    #[tokio::test]
+    async fn stalled_outbound_write_and_flush_time_out_and_reset_peer() {
+        for (stall_write, stall_flush) in [(true, false), (false, true)] {
+            let (stream, mut far, reset) = peer();
+            far.write_all(b"payload").await.unwrap();
+            let device = StalledDevice {
+                stall_write,
+                stall_flush,
+            };
+            let started = std::time::Instant::now();
+            tokio::time::timeout(
+                Duration::from_secs(2),
+                relay_with_timeout(device, stream, &socket(), Duration::from_millis(60)),
+            )
+            .await
+            .expect("relay should time out on stalled write/flush");
+            assert!(started.elapsed() >= Duration::from_millis(50));
+            assert!(
+                reset.load(Ordering::SeqCst),
+                "peer should be reset on stalled write={stall_write} flush={stall_flush}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn idle_relay_does_not_trip_write_timeout() {
+        let (stream, _far, reset) = peer();
+        let device = StalledDevice {
+            stall_write: true,
+            stall_flush: true,
+        };
+        let task = tokio::spawn(async move {
+            relay_with_timeout(device, stream, &socket(), Duration::from_millis(50)).await;
+        });
+        tokio::time::sleep(Duration::from_millis(120)).await;
+        assert!(!task.is_finished(), "idle relay must not time out");
         task.abort();
         let _ = task.await;
         assert!(reset.load(Ordering::SeqCst));

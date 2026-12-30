@@ -9,10 +9,11 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
 use latchet::{ConnectionState, ErrorCode, Node, NodeEvent};
+use latchet_core::lan::Sources;
 use latchet_core::node::Target;
 use latchet_core::session;
 use latchet_proto::identity::NodeName;
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{oneshot, watch, Semaphore};
 use tokio::task::{JoinHandle, JoinSet};
@@ -207,11 +208,79 @@ impl Admission for Shared {
     }
 }
 
+/// Reference-counted canonical IP addresses of approved devices, published as
+/// an immutable snapshot so the accept loop never locks `Shared` or any device
+/// record.
+struct ApprovedAddresses {
+    counts: Mutex<HashMap<IpAddr, usize>>,
+    snapshot: watch::Sender<Arc<HashSet<IpAddr>>>,
+}
+
+impl ApprovedAddresses {
+    fn new(initial: impl IntoIterator<Item = IpAddr>) -> Self {
+        let mut counts = HashMap::new();
+        for address in initial {
+            *counts.entry(address.to_canonical()).or_insert(0) += 1;
+        }
+        let set: HashSet<IpAddr> = counts.keys().copied().collect();
+        Self {
+            counts: Mutex::new(counts),
+            snapshot: watch::Sender::new(Arc::new(set)),
+        }
+    }
+
+    fn snapshot(&self) -> Arc<HashSet<IpAddr>> {
+        self.snapshot.borrow().clone()
+    }
+
+    fn replace(&self, previous: Option<IpAddr>, current: IpAddr) {
+        let previous = previous.map(|ip| ip.to_canonical());
+        let current = current.to_canonical();
+        if previous == Some(current) {
+            return;
+        }
+        let mut counts = lock(&self.counts);
+        let mut changed = false;
+        if let Some(old) = previous {
+            if let Some(count) = counts.get_mut(&old) {
+                *count -= 1;
+                if *count == 0 {
+                    counts.remove(&old);
+                    changed = true;
+                }
+            }
+        }
+        let count = counts.entry(current).or_insert(0);
+        *count += 1;
+        if *count == 1 {
+            changed = true;
+        }
+        if changed {
+            let set: HashSet<IpAddr> = counts.keys().copied().collect();
+            self.snapshot.send_replace(Arc::new(set));
+        }
+    }
+
+    fn remove(&self, address: IpAddr) {
+        let address = address.to_canonical();
+        let mut counts = lock(&self.counts);
+        if let Some(count) = counts.get_mut(&address) {
+            *count -= 1;
+            if *count == 0 {
+                counts.remove(&address);
+                let set: HashSet<IpAddr> = counts.keys().copied().collect();
+                self.snapshot.send_replace(Arc::new(set));
+            }
+        }
+    }
+}
+
 /// One gateway over one state directory.
 pub struct Gateway {
     state_dir: PathBuf,
     store: Store,
     shared: Arc<Shared>,
+    approved_addresses: ApprovedAddresses,
     spki: Vec<u8>,
     acceptor: TlsAcceptor,
     handshakes: Handshakes,
@@ -236,18 +305,26 @@ impl Gateway {
             warn!(device = %id, code = "state_corrupt", "a device record could not be read");
         }
         let mut registry = Registry::default();
-        for record in found.devices {
+        let mut initial_addresses = Vec::new();
+        for mut record in found.devices {
             let spki = hex::decode(&record.key).map_err(io::Error::other)?;
+            if let Some(address) = record.address {
+                let canonical = address.to_canonical();
+                record.address = Some(canonical);
+                initial_addresses.push(canonical);
+            }
             registry
                 .devices
                 .insert(spki.clone(), Device::new(spki, record));
         }
         let shared = Arc::new(Shared(Mutex::new(registry)));
+        let approved_addresses = ApprovedAddresses::new(initial_addresses);
         let config = server_config(&identity, shared.clone()).map_err(io::Error::other)?;
         Ok(Arc::new(Self {
             state_dir: state_dir.to_owned(),
             store,
             shared,
+            approved_addresses,
             spki: identity.spki,
             acceptor: TlsAcceptor::from(Arc::new(config)),
             handshakes: Handshakes::default(),
@@ -490,8 +567,15 @@ impl Gateway {
     /// writes its record itself. A device that keeps moving does not make the
     /// gateway write each time.
     fn keep_address(&self, device: &Device, address: IpAddr) {
+        let address = address.to_canonical();
         self.update_record(device, |record| {
-            record.address = Some(address);
+            // Do not update the approved-IP cache after `take` has cancelled
+            // this device.
+            if *device.kept.cancel.borrow() {
+                return false;
+            }
+            let previous = record.address.replace(address);
+            self.approved_addresses.replace(previous, address);
             let mut written = lock(&device.address_written);
             let due = written
                 .1
@@ -507,10 +591,16 @@ impl Gateway {
     /// Unpins a device so that no new session of it can start, and ends the
     /// ones it has. Only one caller gets the device.
     fn take(&self, spki: &[u8]) -> Option<Arc<Device>> {
-        let mut registry = self.registry();
-        let device = registry.devices.remove(spki)?;
-        registry.removing.insert(device.id.clone());
-        device.kept.cancel.send_replace(true);
+        let device = {
+            let mut registry = self.registry();
+            let device = registry.devices.remove(spki)?;
+            registry.removing.insert(device.id.clone());
+            device.kept.cancel.send_replace(true);
+            device
+        };
+        if let Some(address) = lock(&device.record).address.take() {
+            self.approved_addresses.remove(address);
+        }
         Some(device)
     }
 
@@ -944,7 +1034,7 @@ impl Gateway {
     // ------------------------------------------------------------ device link
 
     /// Serves devices on `listener` until the task is dropped.
-    pub async fn serve_devices(self: Arc<Self>, listener: TcpListener) {
+    pub async fn serve_devices(self: Arc<Self>, listener: TcpListener, sources: Arc<Sources>) {
         loop {
             let (stream, address) = match listener.accept().await {
                 Ok(accepted) => accepted,
@@ -954,19 +1044,15 @@ impl Gateway {
                     continue;
                 }
             };
+            if !sources.allows(address.ip()) {
+                drop(stream);
+                continue;
+            }
             let slot = self
                 .handshakes
-                .enter(address.ip(), || self.approved_addresses());
+                .enter(address.ip(), || self.approved_addresses.snapshot());
             tokio::spawn(self.clone().session(stream, address, slot));
         }
-    }
-
-    fn approved_addresses(&self) -> HashSet<IpAddr> {
-        let registry = self.registry();
-        let devices = registry.devices.values();
-        devices
-            .filter_map(|device| lock(&device.record).address)
-            .collect()
     }
 
     async fn session(
@@ -1024,7 +1110,12 @@ impl Gateway {
             // A key nobody approved gets one claim, and counts as a handshake
             // until it has sent it.
             if let Some(Request::Claim) = read_request(&mut tls).await {
-                self.claim(&mut tls, &spki, address.ip()).await;
+                if !self
+                    .claim_with_timeout(&mut tls, &spki, address.ip(), REQUEST_TIMEOUT)
+                    .await
+                {
+                    return None;
+                }
             }
             close(tls).await;
             return None;
@@ -1039,7 +1130,13 @@ impl Gateway {
         Some((device, session, tls, socket))
     }
 
-    async fn claim(&self, tls: &mut TlsStream<TcpStream>, spki: &[u8], address: IpAddr) {
+    async fn claim_with_timeout(
+        &self,
+        tls: &mut (impl AsyncWrite + Unpin),
+        spki: &[u8],
+        address: IpAddr,
+        timeout: Duration,
+    ) -> bool {
         let answer = {
             let mut registry = self.registry();
             match registry.devices.get(spki) {
@@ -1053,28 +1150,42 @@ impl Gateway {
             }
         };
         let Some(answer) = answer else {
-            return;
+            return true;
         };
         debug!(fingerprint = %code::fingerprint(spki), address = %address, answer, "claim");
-        let _ = tls.write_all(&[answer]).await;
+        write_control(tls, &[answer], timeout).await
     }
 
     async fn serve(
         &self,
         device: &Arc<Device>,
-        mut tls: TlsStream<TcpStream>,
+        tls: TlsStream<TcpStream>,
         socket: socket2::Socket,
         address: SocketAddr,
     ) {
+        self.serve_with_timeout(device, tls, socket, address, REQUEST_TIMEOUT)
+            .await;
+    }
+
+    async fn serve_with_timeout<S: DeviceStream>(
+        &self,
+        device: &Arc<Device>,
+        mut tls: S,
+        socket: socket2::Socket,
+        address: SocketAddr,
+        write_timeout: Duration,
+    ) {
         let Some(request) = read_request(&mut tls).await else {
-            return close(tls).await;
+            return tls.close_cleanly().await;
         };
         match request {
             Request::Claim => {
                 if let Some(answer) = device.claim_answer() {
-                    let _ = tls.write_all(&[answer]).await;
+                    if !write_control(&mut tls, &[answer], write_timeout).await {
+                        return;
+                    }
                 }
-                close(tls).await;
+                tls.close_cleanly().await;
             }
             Request::Dial { port, target } => {
                 let node = lock(&device.kept.node).clone();
@@ -1100,20 +1211,23 @@ impl Gateway {
                 match dialled {
                     Ok(stream) => {
                         let stream = PeerStream::new(stream);
-                        if tls.write_all(&[STATUS_OK]).await.is_ok() {
+                        if write_control(&mut tls, &[STATUS_OK], write_timeout).await {
                             relay(tls, stream, &socket).await;
                         }
                     }
                     Err(status) => {
-                        let _ = tls.write_all(&[status]).await;
-                        close(tls).await;
+                        if write_control(&mut tls, &[status], write_timeout).await {
+                            tls.close_cleanly().await;
+                        }
                     }
                 }
             }
             Request::Accept { port } => {
                 if !lock(&device.record).ports.contains(&port) {
-                    let _ = tls.write_all(&[STATUS_NOT_PUBLISHED]).await;
-                    return close(tls).await;
+                    if write_control(&mut tls, &[STATUS_NOT_PUBLISHED], write_timeout).await {
+                        tls.close_cleanly().await;
+                    }
+                    return;
                 }
                 let waiting = device.wait_on(port);
                 let mut unexpected = [0u8; 1];
@@ -1124,17 +1238,17 @@ impl Gateway {
                     _ = tls.read(&mut unexpected) => None,
                 };
                 let Some((stream, peer)) = inbound else {
-                    return close(tls).await;
+                    return tls.close_cleanly().await;
                 };
                 let Some(length) = u8::try_from(peer.len())
                     .ok()
                     .filter(|_| is_name(peer.as_bytes()))
                 else {
-                    return close(tls).await;
+                    return tls.close_cleanly().await;
                 };
                 let mut header = vec![STATUS_OK, length];
                 header.extend_from_slice(peer.as_bytes());
-                if tls.write_all(&header).await.is_ok() && tls.flush().await.is_ok() {
+                if write_control(&mut tls, &header, write_timeout).await {
                     relay(tls, stream, &socket).await;
                 }
             }
@@ -1162,6 +1276,29 @@ fn dial_status(code: ErrorCode) -> u8 {
         ErrorCode::Unsupported => STATUS_UNSUPPORTED,
         _ => STATUS_UNREACHABLE,
     }
+}
+
+trait DeviceStream: AsyncRead + AsyncWrite + Unpin {
+    async fn close_cleanly(self);
+}
+
+impl DeviceStream for TlsStream<TcpStream> {
+    async fn close_cleanly(self) {
+        close(self).await;
+    }
+}
+
+async fn write_control(
+    stream: &mut (impl AsyncWrite + Unpin),
+    bytes: &[u8],
+    timeout: Duration,
+) -> bool {
+    tokio::time::timeout(timeout, async {
+        stream.write_all(bytes).await?;
+        stream.flush().await
+    })
+    .await
+    .is_ok_and(|result| result.is_ok())
 }
 
 async fn read_request(stream: &mut (impl AsyncRead + Unpin)) -> Option<Request> {
@@ -1288,5 +1425,248 @@ mod tests {
             .admit(&code, "new", &["device".to_owned()], ports)
             .is_ok());
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn approved_address_cache_tracks_open_moves_shared_nat_and_take() {
+        let dir = std::env::temp_dir().join(format!("mcu-cache-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let shared_nat: IpAddr = "192.0.2.10".parse().unwrap();
+        let moved_ip: IpAddr = "192.0.2.20".parse().unwrap();
+        let mapped_nat: IpAddr = "::ffff:192.0.2.10".parse().unwrap();
+        {
+            let store = Store::open(&dir).unwrap();
+            for (name, key, address) in [
+                ("sensor-a", b"dev-a".to_vec(), Some(mapped_nat)),
+                ("sensor-b", b"dev-b".to_vec(), Some(shared_nat)),
+            ] {
+                let id = device_id(&key);
+                let record = Record {
+                    key: hex::encode(&key),
+                    name: name.to_owned(),
+                    tags: vec!["device".to_owned()],
+                    ports: Vec::new(),
+                    status: Status::Active,
+                    key_id: None,
+                    address,
+                };
+                store.save(&id, &record).unwrap();
+                sys::create_private_dir(&store.node_dir(&id)).unwrap();
+                std::fs::write(
+                    store.node_dir(&id).join(latchet_proto::naming::STATE_FILE),
+                    "{}",
+                )
+                .unwrap();
+            }
+        }
+        let gateway = Gateway::open(&dir).unwrap();
+        assert!(gateway.approved_addresses.snapshot().contains(&shared_nat));
+
+        // Taking one device behind the shared NAT IP keeps the IP approved for the other.
+        assert!(gateway.take(b"dev-a").is_some());
+        assert!(gateway.approved_addresses.snapshot().contains(&shared_nat));
+
+        // Moving the remaining device updates the snapshot from old to new IP.
+        let dev_b = gateway
+            .registry()
+            .devices
+            .get(&b"dev-b"[..])
+            .unwrap()
+            .clone();
+        gateway.keep_address(&dev_b, moved_ip);
+        let snap = gateway.approved_addresses.snapshot();
+        assert!(!snap.contains(&shared_nat));
+        assert!(snap.contains(&moved_ip));
+
+        // Saturated Handshakes::enter must never lock `Shared(Mutex<Registry>)` or `device.record`.
+        let _registry_guard = gateway.registry();
+        let _record_guard = lock(&dev_b.record);
+        let mut held: Vec<_> = (0..MAX_HANDSHAKES)
+            .map(|index| {
+                let addr = if index == 0 {
+                    moved_ip
+                } else {
+                    IpAddr::from([192, 0, 2, 100 + index as u8])
+                };
+                gateway
+                    .handshakes
+                    .enter(addr, || gateway.approved_addresses.snapshot())
+            })
+            .collect();
+        let _incoming = gateway
+            .handshakes
+            .enter(IpAddr::from([198, 51, 100, 1]), || {
+                gateway.approved_addresses.snapshot()
+            });
+        assert!(
+            matches!(
+                held[0].ended.try_recv(),
+                Err(oneshot::error::TryRecvError::Empty)
+            ),
+            "approved device handshake should be protected during saturation"
+        );
+        drop(_record_guard);
+        drop(_registry_guard);
+
+        // Taking the last device removes its IP from the snapshot.
+        assert!(gateway.take(b"dev-b").is_some());
+        assert!(!gateway.approved_addresses.snapshot().contains(&moved_ip));
+        // A late `keep_address` after `take` must not re-add the cancelled device's IP.
+        gateway.keep_address(&dev_b, shared_nat);
+        assert!(!gateway.approved_addresses.snapshot().contains(&shared_nat));
+
+        drop(gateway);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    struct PendingWriter;
+
+    impl AsyncWrite for PendingWriter {
+        fn poll_write(
+            self: std::pin::Pin<&mut Self>,
+            _: &mut std::task::Context<'_>,
+            _: &[u8],
+        ) -> std::task::Poll<io::Result<usize>> {
+            std::task::Poll::Pending
+        }
+
+        fn poll_flush(
+            self: std::pin::Pin<&mut Self>,
+            _: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<io::Result<()>> {
+            std::task::Poll::Pending
+        }
+
+        fn poll_shutdown(
+            self: std::pin::Pin<&mut Self>,
+            _: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<io::Result<()>> {
+            std::task::Poll::Pending
+        }
+    }
+
+    struct StalledStream<'a>(&'a [u8]);
+
+    impl AsyncRead for StalledStream<'_> {
+        fn poll_read(
+            mut self: std::pin::Pin<&mut Self>,
+            _: &mut std::task::Context<'_>,
+            buf: &mut tokio::io::ReadBuf<'_>,
+        ) -> std::task::Poll<io::Result<()>> {
+            let take = self.0.len().min(buf.remaining());
+            buf.put_slice(&self.0[..take]);
+            self.0 = &self.0[take..];
+            std::task::Poll::Ready(Ok(()))
+        }
+    }
+
+    impl AsyncWrite for StalledStream<'_> {
+        fn poll_write(
+            self: std::pin::Pin<&mut Self>,
+            _: &mut std::task::Context<'_>,
+            _: &[u8],
+        ) -> std::task::Poll<io::Result<usize>> {
+            std::task::Poll::Pending
+        }
+
+        fn poll_flush(
+            self: std::pin::Pin<&mut Self>,
+            _: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<io::Result<()>> {
+            std::task::Poll::Pending
+        }
+
+        fn poll_shutdown(
+            self: std::pin::Pin<&mut Self>,
+            _: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<io::Result<()>> {
+            std::task::Poll::Pending
+        }
+    }
+
+    impl DeviceStream for StalledStream<'_> {
+        async fn close_cleanly(self) {}
+    }
+
+    #[tokio::test]
+    async fn stalled_control_writes_in_claim_and_serve_time_out_and_release_slots() {
+        let mut writer = PendingWriter;
+        let started = Instant::now();
+        assert!(!write_control(&mut writer, &[STATUS_OK], Duration::from_millis(50)).await);
+        assert!(started.elapsed() >= Duration::from_millis(40));
+        assert!(started.elapsed() < Duration::from_secs(2));
+
+        let dir = std::env::temp_dir().join(format!("mcu-claim-to-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let gateway = Gateway::open(&dir).unwrap();
+        gateway
+            .registry()
+            .claims
+            .open(Instant::now(), MAX_CLAIM_MODE);
+
+        // Stalled claim write times out and releases its handshake slot.
+        let slot = gateway.handshakes.enter(IpAddr::from([192, 0, 2, 9]), || {
+            gateway.approved_addresses.snapshot()
+        });
+        let started = Instant::now();
+        let ok = gateway
+            .claim_with_timeout(
+                &mut writer,
+                b"stalled-claim",
+                IpAddr::from([192, 0, 2, 9]),
+                Duration::from_millis(50),
+            )
+            .await;
+        drop(slot);
+        assert!(!ok, "stalled claim write should return false on timeout");
+        assert!(started.elapsed() >= Duration::from_millis(40));
+        assert!(started.elapsed() < Duration::from_secs(2));
+
+        // Stalled serve writes (Claim, Dial error, Accept unpublished) time out
+        // and release the device's session slot.
+        let spki = b"stalled-serve".to_vec();
+        let record = Record {
+            key: hex::encode(&spki),
+            name: "sensor".to_owned(),
+            tags: vec!["device".to_owned()],
+            ports: vec![80],
+            status: Status::Active,
+            key_id: None,
+            address: None,
+        };
+        let device = Device::new(spki, record);
+        let addr: SocketAddr = "192.0.2.9:5000".parse().unwrap();
+        for request in [
+            &[1u8, 3][..],
+            &[1, 1, 0, 80, 2, b'd', b'b'][..],
+            &[1, 2, 0, 81][..],
+        ] {
+            let held_a = device.sessions.enter().expect("first slot");
+            let held_b = device.sessions.enter().expect("second slot");
+            assert!(device.sessions.enter().is_none(), "slots exhausted");
+            let socket =
+                socket2::Socket::new(socket2::Domain::IPV4, socket2::Type::STREAM, None).unwrap();
+            let started = Instant::now();
+            gateway
+                .serve_with_timeout(
+                    &device,
+                    StalledStream(request),
+                    socket,
+                    addr,
+                    Duration::from_millis(50),
+                )
+                .await;
+            drop(held_b);
+            assert!(started.elapsed() >= Duration::from_millis(40));
+            assert!(started.elapsed() < Duration::from_secs(2));
+            assert!(
+                device.sessions.enter().is_some(),
+                "session slot should be released after stalled serve write"
+            );
+            drop(held_a);
+        }
+
+        drop(gateway);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

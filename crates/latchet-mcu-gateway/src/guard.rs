@@ -51,7 +51,7 @@ impl Handshakes {
     pub fn enter(
         &self,
         address: IpAddr,
-        approved: impl FnOnce() -> HashSet<IpAddr>,
+        approved: impl FnOnce() -> Arc<HashSet<IpAddr>>,
     ) -> HandshakeSlot {
         let address = address.to_canonical();
         let mut unfinished = self.lock();
@@ -148,13 +148,14 @@ mod tests {
     #[test]
     fn an_address_at_its_cap_replaces_its_own_oldest_handshake() {
         let handshakes = Handshakes::default();
+        let none = || Arc::new(HashSet::new());
         let mut held: Vec<_> = (0..MAX_HANDSHAKES_PER_ADDRESS)
-            .map(|_| handshakes.enter(address(1), HashSet::new))
+            .map(|_| handshakes.enter(address(1), none))
             .collect();
-        let mut other = handshakes.enter(address(2), HashSet::new);
+        let mut other = handshakes.enter(address(2), none);
         // The IPv4-mapped form is the same source.
         let mapped = "::ffff:192.0.2.1".parse().unwrap();
-        held.push(handshakes.enter(mapped, HashSet::new));
+        held.push(handshakes.enter(mapped, none));
         let gone: Vec<_> = held.iter_mut().map(ended).collect();
         assert_eq!(gone, [true, false, false, false, false]);
         assert!(!ended(&mut other));
@@ -167,7 +168,8 @@ mod tests {
 
     #[test]
     fn a_full_gateway_ends_a_random_handshake_of_an_unapproved_address() {
-        let approved = || HashSet::from([address(1)]);
+        let approved_set = Arc::new(HashSet::from([address(1)]));
+        let approved = || Arc::clone(&approved_set);
         let mut picked = HashSet::new();
         for _ in 0..50 {
             let handshakes = Handshakes::default();
@@ -188,7 +190,8 @@ mod tests {
     #[test]
     fn a_gateway_full_of_approved_addresses_still_makes_room() {
         let handshakes = Handshakes::default();
-        let approved = || (0..=255).map(address).collect();
+        let approved_set: Arc<HashSet<IpAddr>> = Arc::new((0..=255).map(address).collect());
+        let approved = || Arc::clone(&approved_set);
         let mut held: Vec<_> = (0..MAX_HANDSHAKES)
             .map(|index| handshakes.enter(address(index as u8), approved))
             .collect();
