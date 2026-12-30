@@ -342,3 +342,42 @@ async fn timeout_flag_propagates_timeout_ms_and_rejects_invalid_values() {
     let stdout = String::from_utf8_lossy(&out.stdout);
     assert!(stdout.contains("pong from db") && stdout.contains("via direct in 7 ms"));
 }
+
+struct NetworkEchoDaemon {
+    expected_network: &'static str,
+}
+
+impl Handler for NetworkEchoDaemon {
+    fn handle(&self, method: Method, params: Value) -> HandlerFuture {
+        assert_eq!(method, Method::Ping);
+        let obj = params.as_object().expect("ping params object");
+        assert_eq!(obj.get("node").and_then(Value::as_str), Some("db"));
+        assert_eq!(
+            obj.get("network").and_then(Value::as_str),
+            Some(self.expected_network),
+            "unexpected params: {obj:?}"
+        );
+        Box::pin(async move { ping_view("db", "direct", 5) })
+    }
+}
+
+#[tokio::test]
+async fn network_flag_propagates_network_param() {
+    let dir = support::TempDir::new("ping-network");
+    let handler = Arc::new(NetworkEchoDaemon {
+        expected_network: "beta-owl",
+    });
+    let (shutdown, task) = start_mock_daemon(dir.path(), handler).await;
+
+    let out = run_cli(dir.path(), &["ping", "db", "--network", "beta-owl"]).await;
+    let _ = shutdown.send(true);
+    let _ = task.await;
+
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(stdout.contains("pong from db") && stdout.contains("via direct in 5 ms"));
+}

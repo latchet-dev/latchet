@@ -608,6 +608,8 @@ pub enum Command {
         /// Maximum time to wait for each ping reply (for example 5s, 500ms, 1m).
         #[arg(long, value_name = "DURATION")]
         timeout: Option<String>,
+        #[command(flatten)]
+        network: NetworkArg,
     },
     /// Pipe stdin and stdout to a peer TCP port through the running daemon.
     ///
@@ -621,6 +623,8 @@ pub enum Command {
         /// Peer TCP port (1-65535).
         #[arg(value_name = "PORT")]
         port: u16,
+        #[command(flatten)]
+        network: NetworkArg,
     },
     /// Ask an administrator for access to a peer port, or check request status.
     ///
@@ -2632,12 +2636,26 @@ async fn run(cli: Cli) -> Result<ExitCode, ErrorObject> {
             count,
             until_direct,
             timeout,
+            network,
         } => {
-            ping(&state_dir, node, count, until_direct, timeout, json).await?;
+            ping(
+                &state_dir,
+                node,
+                count,
+                until_direct,
+                timeout,
+                network.network.as_deref(),
+                json,
+            )
+            .await?;
             Ok(ExitCode::SUCCESS)
         }
-        Command::Nc { host, port } => {
-            nc(&state_dir, host, port).await?;
+        Command::Nc {
+            host,
+            port,
+            network,
+        } => {
+            nc(&state_dir, host, port, network.network.as_deref()).await?;
             Ok(ExitCode::SUCCESS)
         }
         Command::Request {
@@ -3759,7 +3777,12 @@ async fn refuse_unnamed_logout(state_dir: &Path) -> Result<(), ErrorObject> {
 
 // --- nc ---------------------------------------------------------------------
 
-async fn nc(state_dir: &Path, host: String, port: u16) -> Result<(), ErrorObject> {
+async fn nc(
+    state_dir: &Path,
+    host: String,
+    port: u16,
+    network: Option<&str>,
+) -> Result<(), ErrorObject> {
     if port == 0 {
         return Err(
             ErrorObject::new(ErrorCode::InvalidArgument, "Port 0 is not a valid port.")
@@ -3774,7 +3797,7 @@ async fn nc(state_dir: &Path, host: String, port: u16) -> Result<(), ErrorObject
         );
     }
 
-    let (_result, stream) = protocol::dial_stream(state_dir, host, port).await?;
+    let (_result, stream) = protocol::dial_stream(state_dir, host, port, network).await?;
     let (mut ipc_read, mut ipc_write) = stream.into_split();
 
     // Read stdin on a dedicated OS thread (outside Tokio's blocking pool) so
@@ -3975,13 +3998,14 @@ fn parse_ping_timeout(raw: &str) -> Result<Duration, ErrorObject> {
     Ok(Duration::from_millis(ms))
 }
 
-fn build_ping_params(node: &str, timeout: Option<Duration>) -> Value {
-    match timeout {
+fn build_ping_params(node: &str, timeout: Option<Duration>, network: Option<&str>) -> Value {
+    let params = match timeout {
         // Omit timeout_ms when --timeout is not set so older daemons with
         // deny_unknown_fields continue to accept default pings.
         Some(duration) => json!({ "node": node, "timeout_ms": duration.as_millis() as u64 }),
         None => json!({ "node": node }),
-    }
+    };
+    for_network(params, network)
 }
 
 async fn send_ping_once(
@@ -4088,6 +4112,7 @@ async fn ping(
     count: Option<u32>,
     until_direct: bool,
     timeout: Option<String>,
+    network: Option<&str>,
     json: bool,
 ) -> Result<(), ErrorObject> {
     let count = resolve_ping_count(count, until_direct)?;
@@ -4095,7 +4120,7 @@ async fn ping(
         Some(raw) => Some(parse_ping_timeout(raw)?),
         None => None,
     };
-    let params = build_ping_params(&node, timeout);
+    let params = build_ping_params(&node, timeout, network);
     if count == 1 {
         let view = send_ping_once(state_dir, params, timeout).await?;
         print_ping(json, &view);
@@ -8393,17 +8418,15 @@ mod tests {
             "expose list --network beta-owl",
             "forward add 5432 db:5432 --network beta-owl",
             "set exit-node on --network beta-owl",
+            "ping db --network beta-owl",
+            "nc db 5432 --network beta-owl",
             "logout --network beta-owl",
             "logout --all",
         ] {
             let args = std::iter::once("latchet").chain(line.split(' '));
             assert!(Cli::try_parse_from(args).is_ok(), "{line}");
         }
-        for line in [
-            "logout --network beta-owl --all",
-            "ping db --network beta-owl",
-            "down --network beta-owl",
-        ] {
+        for line in ["logout --network beta-owl --all", "down --network beta-owl"] {
             let args = std::iter::once("latchet").chain(line.split(' '));
             assert!(Cli::try_parse_from(args).is_err(), "{line}");
         }
@@ -10070,11 +10093,13 @@ mod tests {
                 count,
                 until_direct,
                 timeout,
+                network,
             } => {
                 assert_eq!(node, "db");
                 assert_eq!(count, None);
                 assert!(!until_direct);
                 assert_eq!(timeout, None);
+                assert_eq!(network.network, None);
                 assert_eq!(resolve_ping_count(count, until_direct).unwrap(), 1);
             }
             other => panic!("unexpected command: {other:?}"),
@@ -10088,11 +10113,13 @@ mod tests {
                 count,
                 until_direct,
                 timeout,
+                network,
             } => {
                 assert_eq!(node, "db");
                 assert_eq!(count, Some(3));
                 assert!(!until_direct);
                 assert_eq!(timeout, None);
+                assert_eq!(network.network, None);
                 assert_eq!(resolve_ping_count(count, until_direct).unwrap(), 3);
             }
             other => panic!("unexpected command: {other:?}"),
@@ -10106,11 +10133,13 @@ mod tests {
                 count,
                 until_direct,
                 timeout,
+                network,
             } => {
                 assert_eq!(node, "db");
                 assert_eq!(count, Some(5));
                 assert!(!until_direct);
                 assert_eq!(timeout, None);
+                assert_eq!(network.network, None);
                 assert_eq!(resolve_ping_count(count, until_direct).unwrap(), 5);
             }
             other => panic!("unexpected command: {other:?}"),
@@ -10124,11 +10153,13 @@ mod tests {
                 count,
                 until_direct,
                 timeout,
+                network,
             } => {
                 assert_eq!(node, "db");
                 assert_eq!(count, None);
                 assert!(until_direct);
                 assert_eq!(timeout, None);
+                assert_eq!(network.network, None);
                 assert_eq!(resolve_ping_count(count, until_direct).unwrap(), 10);
             }
             other => panic!("unexpected command: {other:?}"),
@@ -10151,11 +10182,13 @@ mod tests {
                 count,
                 until_direct,
                 timeout,
+                network,
             } => {
                 assert_eq!(node, "db");
                 assert_eq!(count, Some(4));
                 assert!(until_direct);
                 assert_eq!(timeout.as_deref(), Some("5s"));
+                assert_eq!(network.network, None);
                 assert_eq!(resolve_ping_count(count, until_direct).unwrap(), 4);
             }
             other => panic!("unexpected command: {other:?}"),
@@ -10203,10 +10236,70 @@ mod tests {
 
     #[test]
     fn ping_params_omits_timeout_ms_when_unset() {
-        assert_eq!(build_ping_params("db", None), json!({ "node": "db" }));
+        assert_eq!(build_ping_params("db", None, None), json!({ "node": "db" }));
         assert_eq!(
-            build_ping_params("db", Some(Duration::from_millis(2500))),
+            build_ping_params("db", Some(Duration::from_millis(2500)), None),
             json!({ "node": "db", "timeout_ms": 2500 })
+        );
+        assert_eq!(
+            build_ping_params("db", None, Some("beta-owl")),
+            json!({ "node": "db", "network": "beta-owl" })
+        );
+        assert_eq!(
+            build_ping_params("db", Some(Duration::from_millis(2500)), Some("beta-owl")),
+            json!({ "node": "db", "timeout_ms": 2500, "network": "beta-owl" })
+        );
+    }
+
+    #[test]
+    fn ping_and_nc_parse_optional_network_flag_and_dial_params() {
+        let ping_cli = Cli::try_parse_from(["latchet", "ping", "db", "--network", "beta-owl"])
+            .expect("ping --network");
+        match ping_cli.command {
+            Command::Ping { node, network, .. } => {
+                assert_eq!(node, "db");
+                assert_eq!(network.network.as_deref(), Some("beta-owl"));
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+
+        let nc_default = Cli::try_parse_from(["latchet", "nc", "db", "5432"]).expect("default nc");
+        match nc_default.command {
+            Command::Nc {
+                host,
+                port,
+                network,
+            } => {
+                assert_eq!(host, "db");
+                assert_eq!(port, 5432);
+                assert_eq!(network.network, None);
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+
+        let nc_network =
+            Cli::try_parse_from(["latchet", "nc", "db", "5432", "--network", "beta-owl"])
+                .expect("nc --network");
+        match nc_network.command {
+            Command::Nc {
+                host,
+                port,
+                network,
+            } => {
+                assert_eq!(host, "db");
+                assert_eq!(port, 5432);
+                assert_eq!(network.network.as_deref(), Some("beta-owl"));
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+
+        assert_eq!(
+            protocol::build_dial_params("db", 5432, None),
+            json!({ "node": "db", "port": 5432 })
+        );
+        assert_eq!(
+            protocol::build_dial_params("db", 5432, Some("beta-owl")),
+            json!({ "node": "db", "port": 5432, "network": "beta-owl" })
         );
     }
 
