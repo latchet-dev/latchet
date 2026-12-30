@@ -1726,7 +1726,7 @@ or unknown members (nesting depth <= 32). `rules`, `tests`, and `endpoints` are
 required; `routes` is optional (section 7). Violations fail with
 `invalid_policy`.
 
-A static JSON Schema for editors lives at [`policy.schema.json`](spec/policy.schema.json).
+A static [PolicyDocument JSON Schema](spec/policy.schema.json) is published for editors.
 Because unknown members (including `$schema`) are rejected on the wire, bind the
 schema in editor settings (for example `.vscode/settings.json` `json.schemas`)
 rather than adding a `$schema` key to the policy file:

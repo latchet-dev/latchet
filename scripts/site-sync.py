@@ -13,8 +13,8 @@ is never changed. This script writes, below site/ (all of it ignored by git):
   src/generated/site.json  the sidebar (built from the page table in
                            docs/llms.txt), UI strings, the site URL
   .generated/raw/          the files the site serves byte for byte: every page's
-                           Markdown source, llms.txt, llms-full-*.txt and the
-                           cloud assets
+                           Markdown source, llms.txt, llms-full-*.txt, JSON
+                           schemas and the cloud assets
   .generated/manifest.json every page and its URL, for the post-build checks
 
 --cloud DIR mounts another content directory under /cloud/ (and its zh/
@@ -492,6 +492,13 @@ def sync(docs_dir=DOCS, site_dir=SITE, cloud=None, staging=False):
         path = os.path.join(docs_dir, name)
         if os.path.isfile(path) and name.endswith(".txt"):
             extra[name] = read_text(path)
+    for base, dirs, names in os.walk(docs_dir):
+        dirs[:] = sorted(d for d in dirs if d not in ("zh", "_unpublished"))
+        for name in sorted(names):
+            if name.endswith(".schema.json"):
+                path = os.path.join(base, name)
+                relative = os.path.relpath(path, docs_dir).replace(os.sep, "/")
+                extra[relative] = read_text(path)
     if "llms.txt" not in extra:
         raise SiteError("docs/llms.txt is missing; run scripts/gen-docs.py")
     raw_llms = extra["llms.txt"]

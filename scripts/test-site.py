@@ -192,6 +192,17 @@ class SyncTests(unittest.TestCase):
             self.assertEqual(source.read(), out.read())
         self.assertFalse(os.path.exists(os.path.join(self.site, ".generated", "raw", "zh", "llms.txt")))
 
+    def test_policy_schema_is_published_and_linked_from_site_root(self):
+        with (
+            open(os.path.join(sync.DOCS, "spec", "policy.schema.json"), "rb") as source,
+            open(os.path.join(self.site, ".generated", "raw", "spec", "policy.schema.json"), "rb") as out,
+        ):
+            self.assertEqual(source.read(), out.read())
+        self.assertFalse(os.path.exists(os.path.join(self.site, ".generated", "raw", "zh", "spec", "policy.schema.json")))
+        for rel in (os.path.join("spec", "policy.md"), os.path.join("zh", "spec", "policy.md")):
+            with open(os.path.join(self.content, rel), encoding="utf-8") as handle:
+                self.assertIn("(/spec/policy.schema.json)", handle.read(), rel)
+
     def test_sidebar_has_four_reference_groups_and_localized_labels(self):
         by_label = {g["label"]: g for g in self.config["sidebar"]}
         reference = by_label["Reference"]
@@ -453,6 +464,11 @@ class BuiltSiteTests(unittest.TestCase):
         problems, widest, _pages = postbuild.check(DIST, manifest)
         self.assertEqual(problems, [])
         self.assertLessEqual(widest[1], postbuild.JS_BUDGET_BYTES)
+        with (
+            open(os.path.join(sync.DOCS, "spec", "policy.schema.json"), "rb") as source,
+            open(os.path.join(DIST, "spec", "policy.schema.json"), "rb") as out,
+        ):
+            self.assertEqual(source.read(), out.read())
 
     def test_404_page_omits_markdown_actions_and_locale_redirect_and_has_recovery_links(self):
         page = self.page("404.html")
