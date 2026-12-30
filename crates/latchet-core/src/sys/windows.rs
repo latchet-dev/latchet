@@ -598,19 +598,21 @@ pub(crate) fn set_socket_mark<S: std::os::windows::io::AsSocket>(
 #[cfg(feature = "daemon")]
 pub(crate) const BINDS_TO_INTERFACE: bool = true;
 
-/// Keeps what a socket sends on one interface, whatever the routing table says;
-/// index zero undoes it.
+/// Keeps what a socket sends on per-family interfaces, whatever the routing
+/// table says; index zero undoes binding for that family.
 ///
 /// Windows uses `IP_UNICAST_IF` (interface index in network byte order) for
 /// IPv4 and `IPV6_UNICAST_IF` (interface index in host byte order) for IPv6.
-/// Dual-stack IPv6 sockets (`IPV6_V6ONLY == 0`) get both so IPv4-mapped sends
-/// also follow the bound interface. The socket family is read via
+/// Dual-stack IPv6 sockets (`IPV6_V6ONLY == 0`) set `IPV6_UNICAST_IF` to
+/// `index_v6` and `IP_UNICAST_IF` to `index_v4` so IPv4-mapped sends follow
+/// the IPv4 underlay interface. The socket family is read via
 /// `SO_PROTOCOL_INFOW` rather than `getsockname`, because `getsockname` fails
 /// on unbound `TcpSocket`s on Windows.
 #[cfg(feature = "daemon")]
 pub(crate) fn bind_to_interface<S: std::os::windows::io::AsSocket>(
     socket: &S,
-    index: u32,
+    index_v4: u32,
+    index_v6: u32,
 ) -> io::Result<()> {
     use std::os::windows::io::AsRawSocket;
     use windows_sys::Win32::Networking::WinSock::{
@@ -656,9 +658,9 @@ pub(crate) fn bind_to_interface<S: std::os::windows::io::AsSocket>(
     // SAFETY: `getsockopt` succeeded and initialized `WSAPROTOCOL_INFOW`.
     let family = unsafe { info.assume_init() }.iAddressFamily;
     if family == i32::from(AF_INET) {
-        set_u32(raw, IPPROTO_IP, IP_UNICAST_IF, index.to_be())
+        set_u32(raw, IPPROTO_IP, IP_UNICAST_IF, index_v4.to_be())
     } else if family == i32::from(AF_INET6) {
-        set_u32(raw, IPPROTO_IPV6, IPV6_UNICAST_IF, index)?;
+        set_u32(raw, IPPROTO_IPV6, IPV6_UNICAST_IF, index_v6)?;
         let mut v6only: u32 = 1;
         let mut opt_len = size_of::<u32>() as i32;
         // SAFETY: `raw` is a live IPv6 socket and `v6only` is a writable DWORD.
@@ -672,7 +674,7 @@ pub(crate) fn bind_to_interface<S: std::os::windows::io::AsSocket>(
             )
         };
         if got == 0 && v6only == 0 {
-            set_u32(raw, IPPROTO_IP, IP_UNICAST_IF, index.to_be())?;
+            set_u32(raw, IPPROTO_IP, IP_UNICAST_IF, index_v4.to_be())?;
         }
         Ok(())
     } else {
@@ -1489,19 +1491,20 @@ mod tests {
 
         let v4 = std::net::UdpSocket::bind("0.0.0.0:0").expect("bind v4");
         let raw_v4 = v4.as_raw_socket() as SOCKET;
-        bind_to_interface(&v4, index).expect("bind v4 to interface");
+        bind_to_interface(&v4, index, 0).expect("bind v4 to interface");
         assert_eq!(read_u32(raw_v4, IPPROTO_IP, IP_UNICAST_IF), index);
-        bind_to_interface(&v4, 0).expect("unbind v4");
+        bind_to_interface(&v4, 0, index).expect("unbind v4 while v6 is set");
         assert_eq!(read_u32(raw_v4, IPPROTO_IP, IP_UNICAST_IF), 0);
 
         let v6 = std::net::UdpSocket::bind("[::]:0").expect("bind v6");
         let raw_v6 = v6.as_raw_socket() as SOCKET;
-        bind_to_interface(&v6, index).expect("bind v6 to interface");
+        bind_to_interface(&v6, 0, index).expect("bind v6 to interface");
         assert_eq!(read_u32(raw_v6, IPPROTO_IPV6, IPV6_UNICAST_IF), index);
-        bind_to_interface(&v6, 0).expect("unbind v6");
+        bind_to_interface(&v6, index, 0).expect("unbind v6 while v4 is set");
         assert_eq!(read_u32(raw_v6, IPPROTO_IPV6, IPV6_UNICAST_IF), 0);
 
-        // Dual-stack IPv6 UDP socket must set both IPV6_UNICAST_IF and IP_UNICAST_IF.
+        // Dual-stack IPv6 UDP socket must set IPV6_UNICAST_IF to index_v6 and
+        // IP_UNICAST_IF to index_v4 independently.
         let dual = socket2::Socket::new(
             socket2::Domain::IPV6,
             socket2::Type::DGRAM,
@@ -1510,22 +1513,38 @@ mod tests {
         .expect("dual socket");
         dual.set_only_v6(false).expect("dual stack");
         let raw_dual = dual.as_raw_socket() as SOCKET;
-        bind_to_interface(&dual, index).expect("bind dual");
+        bind_to_interface(&dual, index, index).expect("bind dual");
         assert_eq!(read_u32(raw_dual, IPPROTO_IPV6, IPV6_UNICAST_IF), index);
         assert_eq!(read_u32(raw_dual, IPPROTO_IP, IP_UNICAST_IF), index);
-        bind_to_interface(&dual, 0).expect("unbind dual");
+        bind_to_interface(&dual, index, 0).expect("bind dual v4 only");
+        assert_eq!(read_u32(raw_dual, IPPROTO_IPV6, IPV6_UNICAST_IF), 0);
+        assert_eq!(read_u32(raw_dual, IPPROTO_IP, IP_UNICAST_IF), index);
+        bind_to_interface(&dual, 0, index).expect("bind dual v6 only");
+        assert_eq!(read_u32(raw_dual, IPPROTO_IPV6, IPV6_UNICAST_IF), index);
+        assert_eq!(read_u32(raw_dual, IPPROTO_IP, IP_UNICAST_IF), 0);
+        if let Some(other) = if_addrs::get_if_addrs()
+            .expect("interfaces")
+            .into_iter()
+            .filter_map(|interface| interface.index)
+            .find(|candidate| *candidate != 0 && *candidate != index)
+        {
+            bind_to_interface(&dual, index, other).expect("bind dual distinct indices");
+            assert_eq!(read_u32(raw_dual, IPPROTO_IP, IP_UNICAST_IF), index);
+            assert_eq!(read_u32(raw_dual, IPPROTO_IPV6, IPV6_UNICAST_IF), other);
+        }
+        bind_to_interface(&dual, 0, 0).expect("unbind dual");
         assert_eq!(read_u32(raw_dual, IPPROTO_IPV6, IPV6_UNICAST_IF), 0);
         assert_eq!(read_u32(raw_dual, IPPROTO_IP, IP_UNICAST_IF), 0);
 
         // Unbound TCP sockets (as created by egress::connect_one) must bind cleanly.
         let tcp_v4 = tokio::net::TcpSocket::new_v4().expect("tcp v4");
-        bind_to_interface(&tcp_v4, index).expect("bind unbound tcp v4");
+        bind_to_interface(&tcp_v4, index, 0).expect("bind unbound tcp v4");
         assert_eq!(
             read_u32(tcp_v4.as_raw_socket() as SOCKET, IPPROTO_IP, IP_UNICAST_IF),
             index
         );
         let tcp_v6 = tokio::net::TcpSocket::new_v6().expect("tcp v6");
-        bind_to_interface(&tcp_v6, index).expect("bind unbound tcp v6");
+        bind_to_interface(&tcp_v6, 0, index).expect("bind unbound tcp v6");
         assert_eq!(
             read_u32(
                 tcp_v6.as_raw_socket() as SOCKET,

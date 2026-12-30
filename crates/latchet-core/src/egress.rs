@@ -106,13 +106,18 @@ pub fn mark_socket<S: Markable>(_socket: &S) -> io::Result<()> {
     Ok(())
 }
 
-/// The interface the sockets of the transport are bound to, zero for
+/// The IPv4 interface the sockets of the transport are bound to, zero for
 /// none. Process wide for the same reason as [MARK].
 #[cfg(feature = "daemon")]
 static INTERFACE: AtomicU32 = AtomicU32::new(0);
 
-/// The path sockets open now. The lock is held while [INTERFACE] changes, so a
-/// socket opened meanwhile is bound by one of the two.
+/// The IPv6 interface the sockets of the transport are bound to, zero for
+/// none. Process wide for the same reason as [MARK].
+#[cfg(feature = "daemon")]
+static INTERFACE6: AtomicU32 = AtomicU32::new(0);
+
+/// The path sockets open now. The lock is held while [INTERFACE] and
+/// [INTERFACE6] change, so a socket opened meanwhile is bound by one of the two.
 #[cfg(feature = "daemon")]
 static PATH_SOCKETS: Mutex<Vec<Weak<UdpSocket>>> = Mutex::new(Vec::new());
 
@@ -126,48 +131,72 @@ static PATH_SOCKETS: Mutex<Vec<Weak<UdpSocket>>> = Mutex::new(Vec::new());
 /// (published services, routes, the proxy) are not bound.
 #[cfg(feature = "daemon")]
 pub fn set_transport_interface(name: Option<&str>) -> io::Result<()> {
-    let index = match name {
-        None => 0,
-        Some(name) => {
-            let all = if_addrs::get_if_addrs()?;
-            all.iter()
-                .find(|interface| interface.name == name)
-                .and_then(|interface| interface.index)
-                .or_else(|| {
-                    let parsed: u32 = name.parse().ok()?;
-                    (parsed != 0 && all.iter().any(|interface| interface.index == Some(parsed)))
-                        .then_some(parsed)
-                })
-                .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "no such interface"))?
-        }
+    set_transport_interfaces(name, name)
+}
+
+/// Like [set_transport_interface], binding IPv4 and IPv6 transport sockets to
+/// separate interfaces (`None` unbinds that address family).
+#[cfg(feature = "daemon")]
+pub fn set_transport_interfaces(v4: Option<&str>, v6: Option<&str>) -> io::Result<()> {
+    fn resolve(name: Option<&str>, all: &[if_addrs::Interface]) -> io::Result<u32> {
+        let Some(name) = name else {
+            return Ok(0);
+        };
+        all.iter()
+            .find(|interface| interface.name == name)
+            .and_then(|interface| interface.index)
+            .or_else(|| {
+                let parsed: u32 = name.parse().ok()?;
+                (parsed != 0 && all.iter().any(|interface| interface.index == Some(parsed)))
+                    .then_some(parsed)
+            })
+            .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "no such interface"))
+    }
+
+    let (index_v4, index_v6) = if v4.is_some() || v6.is_some() {
+        let all = if_addrs::get_if_addrs()?;
+        (resolve(v4, &all)?, resolve(v6, &all)?)
+    } else {
+        (0, 0)
     };
     let mut sockets = PATH_SOCKETS
         .lock()
         .unwrap_or_else(|error| error.into_inner());
-    let before = INTERFACE.load(Ordering::SeqCst);
-    if index == before {
+    let before_v4 = INTERFACE.load(Ordering::SeqCst);
+    let before_v6 = INTERFACE6.load(Ordering::SeqCst);
+    if index_v4 == before_v4 && index_v6 == before_v6 {
         return Ok(());
     }
-    let probe = std::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, 0))?;
-    crate::sys::bind_to_interface(&probe, index)?;
+    if index_v4 != 0 {
+        let probe = std::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, 0))?;
+        crate::sys::bind_to_interface(&probe, index_v4, 0)?;
+    }
+    if index_v6 != 0 {
+        let probe = std::net::UdpSocket::bind((Ipv6Addr::LOCALHOST, 0))?;
+        crate::sys::bind_to_interface(&probe, 0, index_v6)?;
+    }
     sockets.retain(|socket| socket.strong_count() > 0);
     let open: Vec<Arc<UdpSocket>> = sockets.iter().filter_map(Weak::upgrade).collect();
     for socket in &open {
-        if let Err(error) = crate::sys::bind_to_interface(&**socket, index) {
+        if let Err(error) = crate::sys::bind_to_interface(&**socket, index_v4, index_v6) {
             for socket in &open {
-                let _ = crate::sys::bind_to_interface(&**socket, before);
+                let _ = crate::sys::bind_to_interface(&**socket, before_v4, before_v6);
             }
             return Err(error);
         }
     }
-    INTERFACE.store(index, Ordering::SeqCst);
+    INTERFACE.store(index_v4, Ordering::SeqCst);
+    INTERFACE6.store(index_v6, Ordering::SeqCst);
     Ok(())
 }
 
 /// The name of the interface set with [set_transport_interface].
 #[cfg(feature = "daemon")]
 pub fn transport_interface() -> Option<String> {
-    let index = INTERFACE.load(Ordering::SeqCst);
+    let index = match INTERFACE.load(Ordering::SeqCst) {
+        0 => INTERFACE6.load(Ordering::SeqCst),
+        index => index,
+    };
     let mut all = if_addrs::get_if_addrs().ok()?.into_iter();
     all.find(|interface| index != 0 && interface.index == Some(index))
         .map(|interface| interface.name)
@@ -191,10 +220,12 @@ pub(crate) fn keep_path_socket(socket: &Arc<UdpSocket>) -> io::Result<()> {
 
 #[cfg(feature = "daemon")]
 fn bind_transport<S: Markable>(socket: &S) -> io::Result<()> {
-    match INTERFACE.load(Ordering::SeqCst) {
-        0 => Ok(()),
-        index => crate::sys::bind_to_interface(socket, index),
+    let index_v4 = INTERFACE.load(Ordering::SeqCst);
+    let index_v6 = INTERFACE6.load(Ordering::SeqCst);
+    if index_v4 == 0 && index_v6 == 0 {
+        return Ok(());
     }
+    crate::sys::bind_to_interface(socket, index_v4, index_v6)
 }
 
 /// Binds the socket of a relay or control connection to the interface that leads there
@@ -219,7 +250,9 @@ fn bind_to_way(socket: &TcpSocket, relay: SocketAddr) -> io::Result<()> {
         .into_iter()
         .find(|interface| interface.ip() == source)
         .and_then(|interface| interface.index);
-    index.map_or(Ok(()), |index| crate::sys::bind_to_interface(socket, index))
+    index.map_or(Ok(()), |index| {
+        crate::sys::bind_to_interface(socket, index, index)
+    })
 }
 
 /// [route_source] as the paths and relays send: on their interface, when one

@@ -447,7 +447,7 @@ impl ExitNode {
                 device,
                 mark,
                 record,
-                |_| Ok(()),
+                |_, _| Ok(()),
                 runner,
             ),
             end_connections: Box::new(|| {}),
@@ -759,11 +759,14 @@ struct Split {
     record: PathBuf,
     next_hop: Option<NextHop>,
     /// macOS: interface name of the default route; Windows: numeric interface
-    /// index (`Idx`) of the default route, which the transport is bound to.
+    /// index (`Idx`) of the IPv4 default route, which IPv4 transport sockets
+    /// are bound to.
     interface: String,
     /// macOS: next hop of the original IPv6 default route, when one exists.
     next_hop6: Option<NextHop6>,
-    /// macOS: interface name of the original IPv6 default route.
+    /// macOS: interface name of the original IPv6 default route; Windows:
+    /// numeric interface index (`Idx`) of the IPv6 default route, which IPv6
+    /// transport sockets are bound to.
     interface6: String,
     /// macOS: interface name the daemon's transport is currently bound to.
     bound_interface: String,
@@ -778,15 +781,17 @@ struct BsdChange {
 
 /// What changed in Windows' routing table while exit routing is installed.
 struct NetshChange {
-    /// New physical default interface index, when the default route moved.
+    /// New physical IPv4 default interface index, when the IPv4 default route moved.
     interface: Option<u32>,
+    /// New physical IPv6 default interface index, when the IPv6 default route moved.
+    interface6: Option<u32>,
     /// IPv4 half routes missing from the TUN device (e.g. removed externally).
     missing_halves: Vec<&'static str>,
     /// IPv6 half routes missing from the TUN device (e.g. removed externally).
     missing_halves6: Vec<&'static str>,
 }
 
-type Bind = fn(Option<&str>) -> std::io::Result<()>;
+type Bind = fn(Option<&str>, Option<&str>) -> std::io::Result<()>;
 
 /// The exit node routing of one TUN device, installed while an exit route is
 /// offered.
@@ -823,7 +828,7 @@ impl ExitRules {
             device,
             mark,
             PathBuf::from(BYPASS_RECORD),
-            latchet_core::egress::set_transport_interface,
+            latchet_core::egress::set_transport_interfaces,
             runner,
         )
         .with_ipv6(ipv6)
@@ -994,57 +999,83 @@ impl ExitRules {
     }
 
     /// Windows: returns what changed while exit routing is active: a new
-    /// physical default interface (ranked by route metric + interface metric),
-    /// or IPv4/IPv6 half routes removed externally.
+    /// physical IPv4 or IPv6 default interface (ranked by route metric +
+    /// interface metric), or IPv4/IPv6 half routes removed externally.
     fn netsh_changed(&self, runner: &dyn CommandRunner) -> Option<NetshChange> {
         if self.tool != RouteTool::Netsh || !self.installed {
             return None;
         }
-        let routes = netsh_routes(runner)?;
-        let metrics = netsh_interface_metrics(runner);
-        let own_idx = self.own_netsh_interface(&routes);
-        let interface = self
-            .original_netsh_interface(&routes, &metrics, own_idx)
-            .filter(|idx| idx.to_string() != self.split.interface);
-        let missing_halves: Vec<&'static str> = HALVES
-            .into_iter()
-            .filter(|half| {
-                !self.has_own_netsh_half(half, &routes, own_idx)
-                    && self.netsh_half_conflict(half, &routes, own_idx).is_none()
-            })
-            .collect();
-        let missing_halves6: Vec<&'static str> = if self.ipv6_installed {
-            netsh_routes6(runner)
-                .map(|routes6| {
-                    let own_idx6 = own_idx.or_else(|| self.own_netsh_interface6(&routes6));
-                    HALVES6
-                        .into_iter()
-                        .filter(|half| {
-                            !self.has_own_netsh_half6(half, &routes6, own_idx6)
-                                && self
-                                    .netsh_half6_conflict(half, &routes6, own_idx6)
-                                    .is_none()
-                        })
-                        .collect()
+        let routes = netsh_routes(runner);
+        let routes6 = netsh_routes6(runner);
+        if routes.is_none() && routes6.is_none() {
+            return None;
+        }
+        let (own_idx, interface, missing_halves) = if let Some(ref routes) = routes {
+            let metrics = netsh_interface_metrics(runner);
+            let own_idx = self.own_netsh_interface(routes);
+            let interface = self
+                .original_netsh_interface(routes, &metrics, own_idx)
+                .filter(|idx| idx.to_string() != self.split.interface);
+            let missing_halves: Vec<&'static str> = HALVES
+                .into_iter()
+                .filter(|half| {
+                    !self.has_own_netsh_half(half, routes, own_idx)
+                        && self.netsh_half_conflict(half, routes, own_idx).is_none()
                 })
-                .unwrap_or_default()
+                .collect();
+            (own_idx, interface, missing_halves)
         } else {
-            Vec::new()
+            (None, None, Vec::new())
         };
-        (interface.is_some() || !missing_halves.is_empty() || !missing_halves6.is_empty())
-            .then_some(NetshChange {
-                interface,
-                missing_halves,
-                missing_halves6,
-            })
+        let (interface6, missing_halves6) = if let Some(ref routes6) = routes6 {
+            let metrics6 = netsh_interface_metrics6(runner);
+            let own_idx6 = own_idx.or_else(|| self.own_netsh_interface6(routes6));
+            let interface6 = self
+                .original_netsh_interface6(routes6, &metrics6, own_idx6)
+                .filter(|idx| idx.to_string() != self.split.interface6);
+            let missing_halves6 = if self.ipv6_installed {
+                HALVES6
+                    .into_iter()
+                    .filter(|half| {
+                        !self.has_own_netsh_half6(half, routes6, own_idx6)
+                            && self.netsh_half6_conflict(half, routes6, own_idx6).is_none()
+                    })
+                    .collect()
+            } else {
+                Vec::new()
+            };
+            (interface6, missing_halves6)
+        } else {
+            (None, Vec::new())
+        };
+        (interface.is_some()
+            || interface6.is_some()
+            || !missing_halves.is_empty()
+            || !missing_halves6.is_empty())
+        .then_some(NetshChange {
+            interface,
+            interface6,
+            missing_halves,
+            missing_halves6,
+        })
     }
 
-    /// Windows: updates the bound physical interface and repairs any missing
+    /// Windows: updates the bound physical interfaces and repairs any missing
     /// IPv4 or IPv6 half route without removing the active `/1` routes.
     fn follow_netsh(&mut self, change: NetshChange, runner: &dyn CommandRunner) {
+        let mut rebind = false;
         if let Some(interface) = change.interface {
             self.split.interface = interface.to_string();
-            if let Err(error) = (self.bind)(Some(&self.split.interface)) {
+            rebind = true;
+        }
+        if let Some(interface6) = change.interface6 {
+            self.split.interface6 = interface6.to_string();
+            rebind = true;
+        }
+        if rebind {
+            let v4 = (!self.split.interface.is_empty()).then_some(self.split.interface.as_str());
+            let v6 = (!self.split.interface6.is_empty()).then_some(self.split.interface6.as_str());
+            if let Err(error) = (self.bind)(v4, v6) {
                 warn!(%error, "the daemon's own traffic could not follow the default route; trying again");
             }
         }
@@ -1157,7 +1188,10 @@ impl ExitRules {
         };
         if let Some(interface) = rebind {
             self.split.bound_interface = interface;
-            if let Err(error) = (self.bind)(Some(&self.split.bound_interface)) {
+            if let Err(error) = (self.bind)(
+                Some(&self.split.bound_interface),
+                Some(&self.split.bound_interface),
+            ) {
                 warn!(%error, "the daemon's own traffic could not follow the default route; trying again");
             }
         }
@@ -1183,7 +1217,10 @@ impl ExitRules {
             if !self.split.bound_interface.is_empty() {
                 // An adapter that was unplugged comes back as another interface of
                 // the same name, or a previous bind attempt may now succeed.
-                let _ = (self.bind)(Some(&self.split.bound_interface));
+                let _ = (self.bind)(
+                    Some(&self.split.bound_interface),
+                    Some(&self.split.bound_interface),
+                );
             }
             if self.ipv6_enabled
                 && (!self.ipv6_installed || self.has_halves6(runner) == Some(false))
@@ -1199,10 +1236,15 @@ impl ExitRules {
             }
             return;
         }
-        if self.tool == RouteTool::Netsh && self.installed && !self.split.interface.is_empty() {
+        if self.tool == RouteTool::Netsh
+            && self.installed
+            && (!self.split.interface.is_empty() || !self.split.interface6.is_empty())
+        {
             // An adapter that was unplugged comes back as another interface of
             // the same name, or a previous bind attempt may now succeed.
-            let _ = (self.bind)(Some(&self.split.interface));
+            let v4 = (!self.split.interface.is_empty()).then_some(self.split.interface.as_str());
+            let v6 = (!self.split.interface6.is_empty()).then_some(self.split.interface6.as_str());
+            let _ = (self.bind)(v4, v6);
             return;
         }
         if self.tool != RouteTool::Ip || !self.installed {
@@ -1460,7 +1502,7 @@ impl ExitRules {
                 return;
             }
         }
-        if let Err(error) = (self.bind)(Some(&interface)) {
+        if let Err(error) = (self.bind)(Some(&interface), Some(&interface)) {
             self.fail(format!(
                 "the daemon's own traffic could not be kept on {interface}: {error}"
             ));
@@ -1712,7 +1754,7 @@ impl ExitRules {
         self.split.bound_interface.clear();
         // Last, or the transport would enter the device that still has the
         // half routes.
-        if let Err(error) = (self.bind)(None) {
+        if let Err(error) = (self.bind)(None, None) {
             warn!(%error, "the daemon's own traffic stays on the interface it was bound to");
         }
         let _ = std::fs::remove_file(&self.split.record);
@@ -1772,37 +1814,66 @@ impl ExitRules {
     }
 
     fn install_netsh(&mut self, runner: &dyn CommandRunner) {
-        let Some(routes) = netsh_routes(runner) else {
+        let routes = netsh_routes(runner);
+        let routes6 = netsh_routes6(runner);
+        if routes.is_none() && routes6.is_none() {
             self.fail(String::from(
                 "this machine's routing table could not be read",
             ));
             return;
-        };
-        let metrics = netsh_interface_metrics(runner);
-        let own_idx = self.own_netsh_interface(&routes);
-        let Some(interface) = self.original_netsh_interface(&routes, &metrics, own_idx) else {
-            self.fail(String::from(
-                "this machine has no default route to keep the daemon's own traffic on",
-            ));
+        }
+        let own_idx = routes
+            .as_deref()
+            .and_then(|routes| self.own_netsh_interface(routes));
+        let interface_v4 = routes.as_deref().and_then(|routes| {
+            let metrics = netsh_interface_metrics(runner);
+            self.original_netsh_interface(routes, &metrics, own_idx)
+        });
+        let own_idx6 = own_idx.or_else(|| {
+            routes6
+                .as_deref()
+                .and_then(|routes6| self.own_netsh_interface6(routes6))
+        });
+        let interface_v6 = routes6.as_deref().and_then(|routes6| {
+            let metrics6 = netsh_interface_metrics6(runner);
+            self.original_netsh_interface6(routes6, &metrics6, own_idx6)
+        });
+        if interface_v4.is_none() && interface_v6.is_none() {
+            let message = if routes6.is_none() {
+                "this machine's IPv6 routing table could not be read"
+            } else {
+                "this machine has no default route to keep the daemon's own traffic on"
+            };
+            self.fail(String::from(message));
             return;
-        };
+        }
         // Another program's half would be replaced, or conflict with ours.
-        for half in HALVES {
-            if let Some(other) = self.netsh_half_conflict(half, &routes, own_idx) {
-                self.fail(format!(
-                    "{other} already carries {half}, which another VPN or proxy app routed there. Turn off that app's TUN mode or full tunnel"
-                ));
-                return;
+        if let Some(ref routes) = routes {
+            for half in HALVES {
+                if let Some(other) = self.netsh_half_conflict(half, routes, own_idx) {
+                    self.fail(format!(
+                        "{other} already carries {half}, which another VPN or proxy app routed there. Turn off that app's TUN mode or full tunnel"
+                    ));
+                    return;
+                }
             }
         }
-        let interface = interface.to_string();
-        if let Err(error) = (self.bind)(Some(&interface)) {
+        let has_v4 = interface_v4.is_some();
+        let v4 = interface_v4.map(|idx| idx.to_string());
+        let v6 = interface_v6.map(|idx| idx.to_string());
+        if let Err(error) = (self.bind)(v4.as_deref(), v6.as_deref()) {
+            let label = match (v4.as_deref(), v6.as_deref()) {
+                (Some(v4), Some(v6)) if v4 != v6 => format!("{v4} / {v6}"),
+                (Some(iface), _) | (_, Some(iface)) => iface.to_owned(),
+                (None, None) => String::new(),
+            };
             self.fail(format!(
-                "the daemon's own traffic could not be kept on interface {interface}: {error}"
+                "the daemon's own traffic could not be kept on interface {label}: {error}"
             ));
             return;
         }
-        self.split.interface = interface;
+        self.split.interface = v4.unwrap_or_default();
+        self.split.interface6 = v6.unwrap_or_default();
         let netsh = crate::sys::tun::netsh();
         for half in HALVES {
             if run(
@@ -1819,7 +1890,18 @@ impl ExitRules {
             latchet_core::routes::own_routes_changed();
         }
         if self.ipv6_enabled {
-            self.install_netsh_ipv6(runner);
+            if let Err(problem) = self.install_netsh_ipv6(runner, own_idx) {
+                if has_v4 {
+                    warn!(
+                        %problem,
+                        "IPv6 exit routing could not be installed; keeping IPv4 exit active"
+                    );
+                } else {
+                    self.fail(problem);
+                    self.remove_netsh(runner);
+                    return;
+                }
+            }
         } else {
             self.ipv6_installed = false;
         }
@@ -1832,7 +1914,26 @@ impl ExitRules {
         );
     }
 
-    fn install_netsh_ipv6(&mut self, runner: &dyn CommandRunner) {
+    fn install_netsh_ipv6(
+        &mut self,
+        runner: &dyn CommandRunner,
+        own_idx: Option<u32>,
+    ) -> Result<(), String> {
+        let Some(routes6) = netsh_routes6(runner) else {
+            self.ipv6_installed = false;
+            return Err(String::from(
+                "this machine's IPv6 routing table could not be read",
+            ));
+        };
+        let own_idx6 = own_idx.or_else(|| self.own_netsh_interface6(&routes6));
+        for half in HALVES6 {
+            if let Some(other) = self.netsh_half6_conflict(half, &routes6, own_idx6) {
+                self.ipv6_installed = false;
+                return Err(format!(
+                    "{other} already carries {half}, which another VPN or proxy app routed there. Turn off that app's TUN mode or full tunnel"
+                ));
+            }
+        }
         let netsh = crate::sys::tun::netsh();
         for (index, half) in HALVES6.iter().enumerate() {
             if let Err(error) = run(
@@ -1848,14 +1949,14 @@ impl ExitRules {
                     );
                 }
                 self.ipv6_installed = false;
-                warn!(
-                    %error,
-                    "IPv6 exit routing could not be installed; keeping IPv4 exit active"
-                );
-                return;
+                return Err(format!(
+                    "the route for {half} could not be installed: {error}"
+                ));
             }
+            latchet_core::routes::own_routes_changed();
         }
         self.ipv6_installed = true;
+        Ok(())
     }
 
     fn remove_netsh_ipv6(&mut self, runner: &dyn CommandRunner) {
@@ -1884,10 +1985,11 @@ impl ExitRules {
         }
         // Last, or the transport would enter the device that still has the
         // half routes.
-        if let Err(error) = (self.bind)(None) {
+        if let Err(error) = (self.bind)(None, None) {
             warn!(%error, "the daemon's own traffic stays on the interface it was bound to");
         }
         self.split.interface.clear();
+        self.split.interface6.clear();
     }
 
     fn own_netsh_interface(&self, routes: &[NetshRoute]) -> Option<u32> {
@@ -1904,8 +2006,9 @@ impl ExitRules {
             .map(|route| route.interface)
     }
 
-    /// The interface index (`Idx`) of Windows' active default route, excluding
-    /// this TUN device. Windows ranks routes by `route metric + interface metric`.
+    /// The interface index (`Idx`) of Windows' active IPv4 default route,
+    /// excluding this TUN device. Windows ranks routes by
+    /// `route metric + interface metric`.
     fn original_netsh_interface(
         &self,
         routes: &[NetshRoute],
@@ -1916,6 +2019,30 @@ impl ExitRules {
             .iter()
             .filter(|route| {
                 route.cidr.prefix() == 0
+                    && Some(route.interface) != own_idx
+                    && route.interface_name.as_deref() != Some(self.device.as_str())
+            })
+            .min_by_key(|route| {
+                route
+                    .metric
+                    .saturating_add(metrics.get(&route.interface).copied().unwrap_or(0))
+            })
+            .map(|route| route.interface)
+    }
+
+    /// The interface index (`Idx`) of Windows' active IPv6 default route,
+    /// excluding this TUN device. Windows ranks routes by
+    /// `route metric + interface metric`.
+    fn original_netsh_interface6(
+        &self,
+        routes: &[NetshRoute6],
+        metrics: &HashMap<u32, u32>,
+        own_idx: Option<u32>,
+    ) -> Option<u32> {
+        routes
+            .iter()
+            .filter(|route| {
+                route.prefix == "::/0"
                     && Some(route.interface) != own_idx
                     && route.interface_name.as_deref() != Some(self.device.as_str())
             })
@@ -2123,6 +2250,18 @@ fn netsh_interface_metrics(runner: &dyn CommandRunner) -> HashMap<u32, u32> {
         .run(
             &crate::sys::tun::netsh(),
             &strings(&["interface", "ipv4", "show", "interfaces"]),
+        )
+        .ok()
+        .filter(|output| output.success)
+        .map(|output| parse_netsh_interface_metrics(&output.stdout))
+        .unwrap_or_default()
+}
+
+fn netsh_interface_metrics6(runner: &dyn CommandRunner) -> HashMap<u32, u32> {
+    runner
+        .run(
+            &crate::sys::tun::netsh(),
+            &strings(&["interface", "ipv6", "show", "interfaces"]),
         )
         .ok()
         .filter(|output| output.success)
@@ -2392,6 +2531,8 @@ mod tests {
         netsh_routes6: Mutex<String>,
         /// Windows `netsh interface ipv4 show interfaces` table.
         netsh_interfaces: Mutex<String>,
+        /// Windows `netsh interface ipv6 show interfaces` table.
+        netsh_interfaces6: Mutex<String>,
         /// The halves for one interface alone, and that interface.
         scoped: Mutex<BTreeMap<String, String>>,
         /// The IPv6 halves for one interface alone, and that interface.
@@ -2506,7 +2647,11 @@ mod tests {
             {
                 let failed = self.fail_on.is_some_and(|needle| line.contains(needle));
                 let table = if args[1] == "ipv6" {
-                    &self.netsh_routes6
+                    if args[3] == "route" {
+                        &self.netsh_routes6
+                    } else {
+                        &self.netsh_interfaces6
+                    }
                 } else if args[3] == "route" {
                     &self.netsh_routes
                 } else {
@@ -2587,7 +2732,8 @@ mod tests {
         static BOUND: std::cell::RefCell<Vec<Option<String>>> = const { std::cell::RefCell::new(Vec::new()) };
     }
 
-    fn bind(interface: Option<&str>) -> std::io::Result<()> {
+    fn bind(v4: Option<&str>, v6: Option<&str>) -> std::io::Result<()> {
+        let interface = v4.or(v6);
         BOUND.with_borrow_mut(|bound| bound.push(interface.map(str::to_owned)));
         Ok(())
     }
@@ -3944,11 +4090,11 @@ mod tests {
     #[test]
     fn macos_rebinds_to_ipv6_interface_when_moving_to_ipv6_only_network() {
         static BOUND: Mutex<Vec<Option<String>>> = Mutex::new(Vec::new());
-        fn record_bind(interface: Option<&str>) -> std::io::Result<()> {
+        fn record_bind(v4: Option<&str>, v6: Option<&str>) -> std::io::Result<()> {
             BOUND
                 .lock()
                 .expect("lock")
-                .push(interface.map(str::to_owned));
+                .push(v4.or(v6).map(str::to_owned));
             Ok(())
         }
         BOUND.lock().expect("lock").clear();
@@ -4106,7 +4252,9 @@ mod tests {
             lookups: vec![("default", DEFAULT_ROUTE)],
             ..Recorder::default()
         };
-        let refuse = |_: Option<&str>| Err(std::io::Error::from(std::io::ErrorKind::NotFound));
+        let refuse = |_: Option<&str>, _: Option<&str>| {
+            Err(std::io::Error::from(std::io::ErrorKind::NotFound))
+        };
         let mut rules = ExitRules::with_tool(
             RouteTool::Bsd,
             "utun5",
@@ -4504,12 +4652,12 @@ Idx     Met         MTU          State                Name
 
     #[test]
     fn windows_splits_the_default_route_and_binds_transport_to_physical_interface() {
-        static BOUND: Mutex<Vec<Option<String>>> = Mutex::new(Vec::new());
-        fn record_bind(interface: Option<&str>) -> std::io::Result<()> {
+        static BOUND: Mutex<Vec<(Option<String>, Option<String>)>> = Mutex::new(Vec::new());
+        fn record_bind(v4: Option<&str>, v6: Option<&str>) -> std::io::Result<()> {
             BOUND
                 .lock()
                 .expect("lock")
-                .push(interface.map(str::to_owned));
+                .push((v4.map(str::to_owned), v6.map(str::to_owned)));
             Ok(())
         }
         BOUND.lock().expect("lock").clear();
@@ -4534,7 +4682,7 @@ Idx     Met         MTU          State                Name
         assert!(rules.ipv6_installed);
         assert_eq!(
             std::mem::take(&mut *BOUND.lock().expect("lock")),
-            [Some(String::from("12"))]
+            [(Some(String::from("12")), None)]
         );
         let calls = take(&recorder);
         assert_eq!(
@@ -4562,17 +4710,20 @@ Idx     Met         MTU          State                Name
                 netsh_cmd("interface ipv4 delete route prefix=128.0.0.0/1 interface=latchet0 store=active"),
             ]
         );
-        assert_eq!(std::mem::take(&mut *BOUND.lock().expect("lock")), [None]);
+        assert_eq!(
+            std::mem::take(&mut *BOUND.lock().expect("lock")),
+            [(None, None)]
+        );
     }
 
     #[test]
     fn windows_picks_default_route_by_route_plus_interface_metric() {
-        static BOUND: Mutex<Vec<Option<String>>> = Mutex::new(Vec::new());
-        fn record_bind(interface: Option<&str>) -> std::io::Result<()> {
+        static BOUND: Mutex<Vec<(Option<String>, Option<String>)>> = Mutex::new(Vec::new());
+        fn record_bind(v4: Option<&str>, v6: Option<&str>) -> std::io::Result<()> {
             BOUND
                 .lock()
                 .expect("lock")
-                .push(interface.map(str::to_owned));
+                .push((v4.map(str::to_owned), v6.map(str::to_owned)));
             Ok(())
         }
         BOUND.lock().expect("lock").clear();
@@ -4610,18 +4761,18 @@ Idx     Met         MTU          State                Name
         assert!(rules.installed());
         assert_eq!(
             std::mem::take(&mut *BOUND.lock().expect("lock")),
-            [Some(String::from("15"))]
+            [(Some(String::from("15")), None)]
         );
     }
 
     #[test]
     fn windows_follows_network_change_without_removing_half_routes() {
-        static BOUND: Mutex<Vec<Option<String>>> = Mutex::new(Vec::new());
-        fn record_bind(interface: Option<&str>) -> std::io::Result<()> {
+        static BOUND: Mutex<Vec<(Option<String>, Option<String>)>> = Mutex::new(Vec::new());
+        fn record_bind(v4: Option<&str>, v6: Option<&str>) -> std::io::Result<()> {
             BOUND
                 .lock()
                 .expect("lock")
-                .push(interface.map(str::to_owned));
+                .push((v4.map(str::to_owned), v6.map(str::to_owned)));
             Ok(())
         }
         BOUND.lock().expect("lock").clear();
@@ -4648,7 +4799,7 @@ Idx     Met         MTU          State                Name
         assert!(exit.rules.installed());
         assert_eq!(
             std::mem::take(&mut *BOUND.lock().expect("lock")),
-            [Some(String::from("12"))]
+            [(Some(String::from("12")), None)]
         );
 
         let mut active_table = String::from(WIN_ROUTES_ETHERNET);
@@ -4692,7 +4843,7 @@ No       Manual    5    128.0.0.0/1                19  latchet0
         );
         assert_eq!(
             std::mem::take(&mut *BOUND.lock().expect("lock")),
-            [Some(String::from("15"))]
+            [(Some(String::from("15")), None)]
         );
 
         // If another program removes one IPv4 half route, only that half is restored.
@@ -4748,7 +4899,7 @@ No       Manual    5    ::/1                       19  latchet0
 
     #[test]
     fn windows_does_not_use_the_exit_node_when_the_transport_cannot_be_bound() {
-        fn refuse(_: Option<&str>) -> std::io::Result<()> {
+        fn refuse(_: Option<&str>, _: Option<&str>) -> std::io::Result<()> {
             Err(std::io::Error::new(
                 std::io::ErrorKind::PermissionDenied,
                 "cannot bind",
@@ -4787,7 +4938,7 @@ No       Manual    5    ::/1                       19  latchet0
             "latchet0",
             0,
             record_path("win-conflict"),
-            |_| Ok(()),
+            |_, _| Ok(()),
             &recorder,
         );
         rules.set(true, &recorder);
@@ -4822,7 +4973,7 @@ No       System    256  100.127.0.0/16             19  latchet0
             "latchet0",
             0,
             record_path("win-nodefault"),
-            |_| Ok(()),
+            |_, _| Ok(()),
             &recorder,
         );
         rules.set(true, &recorder);
@@ -4833,12 +4984,12 @@ No       System    256  100.127.0.0/16             19  latchet0
 
     #[test]
     fn windows_a_failed_half_leaves_nothing_behind() {
-        static BOUND: Mutex<Vec<Option<String>>> = Mutex::new(Vec::new());
-        fn record_bind(interface: Option<&str>) -> std::io::Result<()> {
+        static BOUND: Mutex<Vec<(Option<String>, Option<String>)>> = Mutex::new(Vec::new());
+        fn record_bind(v4: Option<&str>, v6: Option<&str>) -> std::io::Result<()> {
             BOUND
                 .lock()
                 .expect("lock")
-                .push(interface.map(str::to_owned));
+                .push((v4.map(str::to_owned), v6.map(str::to_owned)));
             Ok(())
         }
         BOUND.lock().expect("lock").clear();
@@ -4869,7 +5020,7 @@ No       System    256  100.127.0.0/16             19  latchet0
         );
         assert_eq!(
             std::mem::take(&mut *BOUND.lock().expect("lock")),
-            [Some(String::from("12")), None]
+            [(Some(String::from("12")), None), (None, None)]
         );
         assert!(rules.problem.expect("reason").contains("128.0.0.0/1"));
     }
@@ -4886,7 +5037,7 @@ No       System    256  100.127.0.0/16             19  latchet0
             "latchet0",
             0,
             record_path("win-no-v6"),
-            |_| Ok(()),
+            |_, _| Ok(()),
             &recorder,
         )
         .with_ipv6(false);
@@ -4908,7 +5059,7 @@ No       System    256  100.127.0.0/16             19  latchet0
             "latchet0",
             0,
             record_path("win-fail-v6"),
-            |_| Ok(()),
+            |_, _| Ok(()),
             &fail_v6,
         )
         .with_ipv6(true);
@@ -4920,5 +5071,253 @@ No       System    256  100.127.0.0/16             19  latchet0
         assert!(calls.contains(&netsh_cmd(
             "interface ipv6 delete route prefix=::/1 interface=latchet0 store=active"
         )));
+    }
+
+    #[test]
+    fn windows_skips_ipv6_halves_when_another_vpn_holds_one_on_dual_stack() {
+        let routes6 = "\
+Publish  Type      Met  Prefix                    Idx  Gateway/Interface Name
+-------  --------  ---  ------------------------  ---  ------------------------
+No       Manual    1    ::/0                       15  fe80::1
+No       Manual    5    8000::/1                   22  OtherVPN
+";
+        let recorder = Recorder {
+            netsh_routes: Mutex::new(String::from(WIN_ROUTES_ETHERNET)),
+            netsh_interfaces: Mutex::new(String::from(WIN_INTERFACES_ETHERNET)),
+            netsh_routes6: Mutex::new(String::from(routes6)),
+            netsh_interfaces6: Mutex::new(String::from(WIN_INTERFACES_ETHERNET)),
+            ..Recorder::default()
+        };
+        let mut rules = ExitRules::with_tool(
+            RouteTool::Netsh,
+            "latchet0",
+            0,
+            record_path("win-v6-conflict"),
+            |_, _| Ok(()),
+            &recorder,
+        );
+        rules.set(true, &recorder);
+        assert!(rules.installed());
+        assert!(!rules.ipv6_installed);
+        assert_eq!(rules.problem, None);
+        let calls = take(&recorder);
+        assert_eq!(
+            calls,
+            [
+                netsh_cmd(&format!("interface ipv4 add route prefix=0.0.0.0/1 interface=latchet0 metric={ROUTE_METRIC} store=active")),
+                netsh_cmd(&format!("interface ipv4 add route prefix=128.0.0.0/1 interface=latchet0 metric={ROUTE_METRIC} store=active")),
+            ]
+        );
+    }
+
+    #[test]
+    fn windows_ipv6_only_activates_and_aborts_on_ipv6_conflict() {
+        static BOUND: Mutex<Vec<(Option<String>, Option<String>)>> = Mutex::new(Vec::new());
+        fn record_bind(v4: Option<&str>, v6: Option<&str>) -> std::io::Result<()> {
+            BOUND
+                .lock()
+                .expect("lock")
+                .push((v4.map(str::to_owned), v6.map(str::to_owned)));
+            Ok(())
+        }
+        BOUND.lock().expect("lock").clear();
+
+        let no_v4_default = "\
+Publish  Type      Met  Prefix                    Idx  Gateway/Interface Name
+-------  --------  ---  ------------------------  ---  ------------------------
+No       System    256  100.127.0.0/16             19  latchet0
+";
+        let v6_default = "\
+Publish  Type      Met  Prefix                    Idx  Gateway/Interface Name
+-------  --------  ---  ------------------------  ---  ------------------------
+No       Manual    10   ::/0                       12  fe80::1
+No       Manual    5    ::/0                       15  fe80::2
+";
+        let v6_interfaces = "\
+Idx     Met         MTU          State                Name
+---  ----------  ----------  ------------  ---------------------------
+ 12          50        1500  connected     Wi-Fi
+ 15           5        1500  connected     Ethernet
+ 19           5        1280  connected     latchet0
+";
+        let recorder = Recorder {
+            netsh_routes: Mutex::new(String::from(no_v4_default)),
+            netsh_interfaces: Mutex::new(String::from(WIN_INTERFACES_ETHERNET)),
+            netsh_routes6: Mutex::new(String::from(v6_default)),
+            netsh_interfaces6: Mutex::new(String::from(v6_interfaces)),
+            ..Recorder::default()
+        };
+        let mut rules = ExitRules::with_tool(
+            RouteTool::Netsh,
+            "latchet0",
+            0,
+            record_path("win-v6-only"),
+            record_bind,
+            &recorder,
+        );
+        rules.set(true, &recorder);
+        assert!(rules.installed());
+        assert!(rules.ipv6_installed);
+        assert_eq!(rules.problem, None);
+        assert_eq!(
+            std::mem::take(&mut *BOUND.lock().expect("lock")),
+            [(None, Some(String::from("15")))]
+        );
+        assert_eq!(
+            take(&recorder),
+            [
+                netsh_cmd(&format!("interface ipv4 add route prefix=0.0.0.0/1 interface=latchet0 metric={ROUTE_METRIC} store=active")),
+                netsh_cmd(&format!("interface ipv4 add route prefix=128.0.0.0/1 interface=latchet0 metric={ROUTE_METRIC} store=active")),
+                netsh_cmd(&format!("interface ipv6 add route prefix=::/1 interface=latchet0 metric={ROUTE_METRIC} store=active")),
+                netsh_cmd(&format!("interface ipv6 add route prefix=8000::/1 interface=latchet0 metric={ROUTE_METRIC} store=active")),
+            ]
+        );
+
+        // On an IPv6-only host where another VPN holds ::/1, activation aborts,
+        // unbinds transport sockets, and records the conflict in self.problem.
+        let mut v6_conflict = String::from(v6_default);
+        v6_conflict.push_str("No       Manual    5    ::/1                       22  OtherVPN\n");
+        let conflict_recorder = Recorder {
+            netsh_routes: Mutex::new(String::from(no_v4_default)),
+            netsh_interfaces: Mutex::new(String::from(WIN_INTERFACES_ETHERNET)),
+            netsh_routes6: Mutex::new(v6_conflict),
+            netsh_interfaces6: Mutex::new(String::from(v6_interfaces)),
+            ..Recorder::default()
+        };
+        let mut conflict_rules = ExitRules::with_tool(
+            RouteTool::Netsh,
+            "latchet0",
+            0,
+            record_path("win-v6-only-conflict"),
+            record_bind,
+            &conflict_recorder,
+        );
+        conflict_rules.set(true, &conflict_recorder);
+        assert!(!conflict_rules.installed());
+        assert!(!conflict_rules.ipv6_installed);
+        let problem = conflict_rules.problem.clone().expect("conflict problem");
+        assert!(problem.contains("OtherVPN"), "{problem}");
+        assert!(problem.contains("::/1"), "{problem}");
+        assert_eq!(
+            std::mem::take(&mut *BOUND.lock().expect("lock")),
+            [(None, Some(String::from("15"))), (None, None)]
+        );
+        let calls = take(&conflict_recorder);
+        assert!(!calls.iter().any(|call| call.contains("ipv6 add")));
+        assert!(calls.contains(&netsh_cmd(
+            "interface ipv4 delete route prefix=0.0.0.0/1 interface=latchet0 store=active"
+        )));
+        assert!(calls.contains(&netsh_cmd(
+            "interface ipv4 delete route prefix=128.0.0.0/1 interface=latchet0 store=active"
+        )));
+    }
+
+    #[test]
+    fn windows_dual_stack_binds_separate_underlays_and_roams_independently() {
+        static BOUND: Mutex<Vec<(Option<String>, Option<String>)>> = Mutex::new(Vec::new());
+        fn record_bind(v4: Option<&str>, v6: Option<&str>) -> std::io::Result<()> {
+            BOUND
+                .lock()
+                .expect("lock")
+                .push((v4.map(str::to_owned), v6.map(str::to_owned)));
+            Ok(())
+        }
+        BOUND.lock().expect("lock").clear();
+
+        // IPv4 prefers interface 12 (0 + 25 < 25 + 35), while IPv6 prefers
+        // interface 15 (10 + 5 = 15 < 0 + 50).
+        let routes6 = "\
+Publish  Type      Met  Prefix                    Idx  Gateway/Interface Name
+-------  --------  ---  ------------------------  ---  ------------------------
+No       Manual    0    ::/0                       12  fe80::1
+No       Manual    10   ::/0                       15  fe80::2
+";
+        let interfaces6 = "\
+Idx     Met         MTU          State                Name
+---  ----------  ----------  ------------  ---------------------------
+ 12          50        1500  connected     Ethernet
+ 15           5        1500  connected     Wi-Fi
+ 19           5        1280  connected     latchet0
+";
+        let recorder = Recorder {
+            netsh_routes: Mutex::new(String::from(WIN_ROUTES_ETHERNET)),
+            netsh_interfaces: Mutex::new(String::from(WIN_INTERFACES_ETHERNET)),
+            netsh_routes6: Mutex::new(String::from(routes6)),
+            netsh_interfaces6: Mutex::new(String::from(interfaces6)),
+            ..Recorder::default()
+        };
+        let mut exit = ExitNode {
+            switch: Arc::new(ExitSwitch::new(ExitMode::Auto)),
+            rules: ExitRules::with_tool(
+                RouteTool::Netsh,
+                "latchet0",
+                0,
+                record_path("win-dual-split"),
+                record_bind,
+                &recorder,
+            ),
+            end_connections: Box::new(|| {}),
+        };
+        let view = View::of(&exit_map());
+        exit.apply(&view, |_| true, &recorder);
+        assert!(exit.rules.installed());
+        assert!(exit.rules.ipv6_installed);
+        assert_eq!(
+            std::mem::take(&mut *BOUND.lock().expect("lock")),
+            [(Some(String::from("12")), Some(String::from("15")))]
+        );
+
+        let mut active_v4 = String::from(WIN_ROUTES_ETHERNET);
+        active_v4.push_str(
+            "No       Manual    5    0.0.0.0/1                  19  latchet0\n\
+             No       Manual    5    128.0.0.0/1                19  latchet0\n",
+        );
+        *recorder.netsh_routes.lock().expect("lock") = active_v4;
+        *recorder.netsh_routes6.lock().expect("lock") = String::from(
+            "\
+Publish  Type      Met  Prefix                    Idx  Gateway/Interface Name
+-------  --------  ---  ------------------------  ---  ------------------------
+No       Manual    0    ::/0                       12  fe80::1
+No       Manual    10   ::/0                       15  fe80::2
+No       Manual    5    ::/1                       19  latchet0
+No       Manual    5    8000::/1                   19  latchet0
+",
+        );
+        take(&recorder);
+
+        // IPv6 roams to interface 20 while IPv4 stays on interface 12.
+        *recorder.netsh_routes6.lock().expect("lock") = String::from(
+            "\
+Publish  Type      Met  Prefix                    Idx  Gateway/Interface Name
+-------  --------  ---  ------------------------  ---  ------------------------
+No       Manual    0    ::/0                       20  fe80::3
+No       Manual    5    ::/1                       19  latchet0
+No       Manual    5    8000::/1                   19  latchet0
+",
+        );
+        exit.check(&view, |_| true, &recorder);
+        assert!(take(&recorder).is_empty());
+        assert_eq!(
+            std::mem::take(&mut *BOUND.lock().expect("lock")),
+            [(Some(String::from("12")), Some(String::from("20")))]
+        );
+
+        // IPv4 roams to interface 15 while IPv6 stays on interface 20.
+        *recorder.netsh_routes.lock().expect("lock") = String::from(
+            "\
+Publish  Type      Met  Prefix                    Idx  Gateway/Interface Name
+-------  --------  ---  ------------------------  ---  ------------------------
+No       Manual    0    0.0.0.0/0                  15  198.51.100.1
+No       System    256  100.127.0.0/16             19  latchet0
+No       Manual    5    0.0.0.0/1                  19  latchet0
+No       Manual    5    128.0.0.0/1                19  latchet0
+",
+        );
+        exit.check(&view, |_| true, &recorder);
+        assert!(take(&recorder).is_empty());
+        assert_eq!(
+            std::mem::take(&mut *BOUND.lock().expect("lock")),
+            [(Some(String::from("15")), Some(String::from("20")))]
+        );
     }
 }

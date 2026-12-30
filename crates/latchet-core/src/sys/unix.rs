@@ -58,23 +58,30 @@ pub(crate) fn set_socket_mark<S: std::os::fd::AsFd>(_socket: &S, _mark: u32) -> 
 #[cfg(feature = "daemon")]
 pub(crate) const BINDS_TO_INTERFACE: bool = cfg!(target_os = "macos");
 
-/// Keeps what a socket sends on one interface, whatever the routing table says;
-/// index zero undoes it.
+/// Keeps what a socket sends on per-family interfaces, whatever the routing
+/// table says; index zero undoes binding for that family.
 #[cfg(all(target_os = "macos", feature = "daemon"))]
-pub(crate) fn bind_to_interface<S: std::os::fd::AsFd>(socket: &S, index: u32) -> io::Result<()> {
+pub(crate) fn bind_to_interface<S: std::os::fd::AsFd>(
+    socket: &S,
+    index_v4: u32,
+    index_v6: u32,
+) -> io::Result<()> {
     let socket = socket2::SockRef::from(socket);
-    let index = std::num::NonZeroU32::new(index);
     if socket.local_addr()?.is_ipv6() {
-        socket.bind_device_by_index_v6(index)
+        socket.bind_device_by_index_v6(std::num::NonZeroU32::new(index_v6))
     } else {
-        socket.bind_device_by_index_v4(index)
+        socket.bind_device_by_index_v4(std::num::NonZeroU32::new(index_v4))
     }
 }
 
 /// The other systems keep the transport out of the tunnel by a socket mark or
 /// have no exit routing.
 #[cfg(all(not(target_os = "macos"), feature = "daemon"))]
-pub(crate) fn bind_to_interface<S: std::os::fd::AsFd>(_socket: &S, _index: u32) -> io::Result<()> {
+pub(crate) fn bind_to_interface<S: std::os::fd::AsFd>(
+    _socket: &S,
+    _index_v4: u32,
+    _index_v6: u32,
+) -> io::Result<()> {
     Err(io::Error::from(io::ErrorKind::Unsupported))
 }
 
@@ -583,9 +590,9 @@ mod icmp_tests {
                 .expect("index")
                 .map_or(0, u32::from)
             };
-            bind_to_interface(&socket, index).expect("bound");
+            bind_to_interface(&socket, index, index).expect("bound");
             assert_eq!(read(), index);
-            bind_to_interface(&socket, 0).expect("unbound");
+            bind_to_interface(&socket, 0, 0).expect("unbound");
             assert_eq!(read(), 0);
         }
     }
