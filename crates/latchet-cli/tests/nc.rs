@@ -599,3 +599,98 @@ async fn nc_finishes_upload_after_peer_closes_write_half_early() {
     let _ = daemon_task.await;
     let _ = backend_task.await;
 }
+
+struct NetworkCaptureNcDaemon {
+    backend_addr: std::net::SocketAddr,
+    captured: Arc<std::sync::Mutex<Vec<Value>>>,
+}
+
+impl Handler for NetworkCaptureNcDaemon {
+    fn handle(&self, method: Method, _params: Value) -> HandlerFuture {
+        Box::pin(async move {
+            Err(ErrorObject::new(
+                ErrorCode::Unsupported,
+                format!("unexpected method {method:?}"),
+            ))
+        })
+    }
+
+    fn handle_stream(&self, method: Method, params: Value) -> StreamHandlerFuture {
+        assert_eq!(method, Method::Dial);
+        self.captured.lock().expect("lock").push(params.clone());
+        let port = params["port"].as_u64().unwrap_or(0) as u16;
+        let backend_addr = self.backend_addr;
+        Box::pin(async move {
+            let stream = TcpStream::connect(backend_addr).await.map_err(|error| {
+                ErrorObject::new(
+                    ErrorCode::ServiceUnavailable,
+                    format!("backend connect failed: {error}"),
+                )
+            })?;
+            let boxed: BoxedStream = Box::new(stream);
+            Ok((
+                json!({
+                    "connected": true,
+                    "peer": "nd_bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+                    "port": port,
+                }),
+                boxed,
+            ))
+        })
+    }
+}
+
+#[tokio::test]
+async fn nc_network_flag_forwards_network_and_omits_when_unset() {
+    let backend = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let backend_addr = backend.local_addr().expect("addr");
+    let backend_task = tokio::spawn(async move {
+        for _ in 0..2 {
+            let (mut sock, _) = backend.accept().await.expect("accept");
+            let _ = sock.shutdown().await;
+        }
+    });
+
+    let dir = support::TempDir::new("nc-network");
+    let captured = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let handler = Arc::new(NetworkCaptureNcDaemon {
+        backend_addr,
+        captured: captured.clone(),
+    });
+    let (shutdown, daemon_task) = start_mock_daemon(dir.path(), handler).await;
+
+    for args in [
+        vec!["nc", "db", "5432"],
+        vec!["nc", "db", "5432", "--network", "beta-owl"],
+    ] {
+        let state_dir = dir.path().to_path_buf();
+        let out = tokio::task::spawn_blocking(move || {
+            bin()
+                .arg("--state-dir")
+                .arg(&state_dir)
+                .args(&args)
+                .stdin(Stdio::null())
+                .output()
+                .expect("run latchet nc")
+        })
+        .await
+        .expect("join cli");
+        assert!(
+            out.status.success(),
+            "latchet nc failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    let _ = shutdown.send(true);
+    let _ = daemon_task.await;
+    let _ = backend_task.await;
+
+    let params = captured.lock().expect("lock");
+    assert_eq!(params.len(), 2);
+    assert_eq!(params[0], json!({ "node": "db", "port": 5432 }));
+    assert_eq!(
+        params[1],
+        json!({ "node": "db", "port": 5432, "network": "beta-owl" })
+    );
+}

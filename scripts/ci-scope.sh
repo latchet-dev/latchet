@@ -4,7 +4,7 @@
 # Prints full=, go=, mac= and mcu= with true or false:
 #   full  Windows, the other bindings, sizes and the Docker image
 #   go    every job of the Go SDK, also on macOS and with its prebuilt libraries
-#   mac   macOS jobs of the CLI and the daemon
+#   mac   macOS jobs of the CLI, the daemon and the server they are tested with
 #   mcu   the MCU device C client unit, E2E and sanitizer tests
 # Pushes to main and manual runs get everything. In a pull request, macOS
 # machines are scarce, so they are used only for what can differ there. The
@@ -25,10 +25,15 @@ else
         esac
         full=true
         case "$file" in
-            bindings/go/* | crates/latchet-ffi/* | crates/latchet-proto/* | .github/workflows/go-sdk.yml) go=true ;;
+            bindings/go/* | crates/latchet-ffi/* | crates/latchet-proto/* | third_party/* \
+                | Cargo.toml | Cargo.lock | rust-toolchain.toml | scripts/gen-ffi-header.sh | scripts/sync-mirrors.* \
+                | scripts/mirrors/* | scripts/go-module-proxy.py | scripts/go-install-check.sh \
+                | .github/workflows/go-sdk.yml) go=true ;;
         esac
         case "$file" in
-            crates/latchet-cli/* | crates/latchet-core/* | crates/latchet-proto/* | crates/latchet-tun/* | crates/latchet/* \
+            crates/latchet-cli/* | crates/latchet-core/* | crates/latchet-proto/* | crates/latchet-sys/* | crates/latchet-tun/* | crates/latchet/* \
+                | crates/latchet-audit/* | crates/latchet-control/* | crates/latchet-policy/* | crates/latchet-relay/* \
+                | crates/latchet-relay-core/* | crates/latchet-server/* | lab/helpers/open_connections.py \
                 | third_party/* | Cargo.toml | Cargo.lock | rust-toolchain.toml | .github/workflows/platform-integration.yml) mac=true ;;
         esac
         case "$file" in

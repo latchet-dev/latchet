@@ -150,7 +150,7 @@ Python 3.11 or newer, `shellcheck` and `gitleaks`;
 | `make licenses` | the license split |
 | `make site-browser` | build `target/site/` if missing, serve it locally and run `site/tests/browser-checks.mjs` (`PLAYWRIGHT_CORE`, `AXE_CORE`, `BROWSER_CHANNEL` and `SITE_BROWSER_PORT` override the browser tools and port) |
 | `make mcu-device` | fetch mbedTLS 3.6.8 into `target/mcu-device/mbedtls` (unless `MBEDTLS_DIR` is set) and run the MCU device C client unit, E2E and sanitizer (`ASan`/`UBSan`) tests |
-| `make script-self-tests` | run offline self-tests for `scripts/publish-r2.sh`, `scripts/xwin.sh` and `lab/lib/summarize.py` |
+| `make script-self-tests` | run offline self-tests for `scripts/publish-r2.sh`, `scripts/gen-pkg-manifests.py`, `scripts/xwin.sh`, `scripts/ci-scope.sh` and `lab/lib/summarize.py` |
 | `sh scripts/test-verify-release.sh` | run offline unit tests for `scripts/go-module-version.sh` and `scripts/verify-release.sh` |
 | `python3 scripts/test-api-examples.py` | verify hosted API examples keep `LATCHET_API_TOKEN` out of CLI arguments |
 | `python3 scripts/test-install-examples.py` | validate Compose YAML in install guides with `docker compose` and Node.js source installs with `npm` |

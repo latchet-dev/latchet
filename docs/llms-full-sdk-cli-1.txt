@@ -1397,7 +1397,9 @@ first network's fields at the top level and includes every network under
 host and accepts `--network` to filter by one network before `--count` is
 applied. `policy explain` and `policy draft-check` accept `--network` and print
 `network: <suffix>` on a multi-network host; without `--network`, `policy
-explain` infers the network from a qualified `src` or `dst` name. Adding or
+explain` infers the network from a qualified `src` or `dst` name. `ping` and
+`nc` take the network from a full name; a short one is looked up in the network
+that was joined first unless `--network` names another. Adding or
 removing with `expose` and `forward`, submitting with `request`, and `set
 exit-node` use the network that was joined first unless `--network` or a full
 target name picks another. The same goes for ports, forwards and

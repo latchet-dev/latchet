@@ -1702,6 +1702,47 @@ fn a_route_needs_a_registered_router_and_never_loops() {
 }
 
 #[test]
+fn a_route_that_matches_no_node_yet_is_reviewed_as_a_new_route() {
+    let router_only = vec![node(12, "connector1", &["connector"])];
+    let exit = |src: &str, targets: &[&str]| {
+        route_document(vec![route_spec(
+            "exit",
+            "connector1",
+            targets,
+            &["tcp:443"],
+            &[src],
+        )])
+    };
+    let none = route_document(vec![]);
+    for src in ["*", "tag:not-yet"] {
+        let added = diff(&none, &exit(src, &["0.0.0.0/0"]), &router_only, NOW).unwrap();
+        assert_eq!(added.routes_added.len(), 1, "{src}");
+        assert!(added.routes_added[0].sources.is_empty());
+        assert!(added.widening, "{src}");
+        assert!(
+            added.to_text().contains("src no node yet"),
+            "{}",
+            added.to_text()
+        );
+    }
+
+    // Changes of a route without a source are compared like those of any other.
+    let one = exit("*", &["10.20.0.5"]);
+    let two = exit("*", &["10.20.0.5", "10.20.0.6"]);
+    assert!(diff(&one, &two, &router_only, NOW).unwrap().widening);
+    let narrowed = diff(&two, &one, &router_only, NOW).unwrap();
+    assert_eq!(narrowed.routes_changed.len(), 1);
+    assert!(!narrowed.widening);
+    let removed = diff(&one, &none, &router_only, NOW).unwrap();
+    assert_eq!(removed.routes_removed.len(), 1);
+    assert!(!removed.widening);
+
+    // It still gives nobody the route.
+    let compiled = compile(&one, &router_only, NOW).unwrap();
+    assert!(compiled.routes().is_empty());
+}
+
+#[test]
 fn a_new_or_widened_route_is_widening_and_a_narrowed_one_is_not() {
     let nodes = route_nodes();
     let before = route_document(vec![]);
