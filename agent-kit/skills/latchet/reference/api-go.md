@@ -166,6 +166,8 @@ status, err := node.Status()   // state, node id, name, ip6, peers, map version
 peers, err := node.Peers()
 name, err := node.Name()
 peer, err := node.Whois(localAddress)   // caller behind an exposed connection
+// with both addresses the answer is for exactly this connection
+peer, err = node.Whois(conn.RemoteAddr().String(), conn.LocalAddr().String())
 version := latchet.Version()
 commit := latchet.Commit()
 

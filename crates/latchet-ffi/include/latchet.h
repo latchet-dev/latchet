@@ -577,9 +577,11 @@ int32_t latchet_udp_recv(latchet_udp_socket socket, uint8_t * buffer, size_t cap
 /*
  * Finds out which member is behind a local address of an exposed connection.
  *
- * addr is the peer address the local service saw, written as IP:PORT. The
- * answer is only available while the connection is open. Returns the same peer
- * object as latchet_accept.
+ * addr is the peer address the local service saw, written as IP:PORT. It
+ * may be followed by one space and the local address the service accepted the
+ * connection on; with both addresses the answer is for exactly this
+ * connection. The answer is only available while the connection is open.
+ * Returns the same peer object as latchet_accept.
  *
  * Safety:
  *

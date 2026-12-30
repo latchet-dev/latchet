@@ -523,7 +523,8 @@ func ffiServiceFree(service uint64) {
 	C.latchet_service_free(C.latchet_service(service))
 }
 
-// ffiWhois maps a local address of an exposed connection to its peer.
+// ffiWhois maps a local address of an exposed connection to its peer. The
+// address may be followed by a space and the address it was accepted on.
 func ffiWhois(node uint64, address string) (string, *Error) {
 	text, free := cText(address)
 	defer free()

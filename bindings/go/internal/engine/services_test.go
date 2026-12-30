@@ -4,8 +4,11 @@ import (
 	"context"
 	"io"
 	"net"
+	"net/netip"
 	"testing"
 	"time"
+
+	"latchet.dev/latchet/internal/wire"
 )
 
 // halfClosed is a peer that finished sending and then went away.
@@ -135,4 +138,23 @@ func TestALocalAddressInUseIsNotGivenToASecondConnection(t *testing.T) {
 	}
 	sources.release(conn)
 	other.Close()
+}
+
+func TestWhoisMatchesBothEndsWhenBothAreGiven(t *testing.T) {
+	n := &Node{whois: map[string]forwarded{}}
+	n.remember("127.0.0.1:50000", "127.0.0.1:8000", &wire.Peer{})
+	source := netip.MustParseAddrPort("127.0.0.1:50000")
+	for _, local := range []netip.AddrPort{
+		{},
+		netip.MustParseAddrPort("127.0.0.1:8000"),
+		netip.MustParseAddrPort("[::ffff:127.0.0.1]:8000"),
+	} {
+		if _, err := n.Whois(source, local); err != nil {
+			t.Fatalf("local %v: %v", local, err)
+		}
+	}
+	_, err := n.Whois(source, netip.MustParseAddrPort("127.0.0.1:8001"))
+	if err == nil || err.Code != wire.CodeNotFound {
+		t.Fatalf("another local address: %v", err)
+	}
 }

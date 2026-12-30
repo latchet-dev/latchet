@@ -114,7 +114,7 @@ type Node struct {
 	sending    int
 	overlapped bool
 	replicas   replicas
-	whois      map[string]*wire.Peer
+	whois      map[string]forwarded
 
 	stopping sync.Once
 	stopped  chan struct{}
@@ -269,7 +269,7 @@ func newNode(config Config, dir *statedir.Dir, token *wire.JoinToken, proxy *egr
 		changed:   make(chan struct{}),
 		state:     State{Name: Connecting},
 		published: map[service]bool{},
-		whois:     map[string]*wire.Peer{},
+		whois:     map[string]forwarded{},
 		stopped:   make(chan struct{}),
 	}
 	n.known = saved != nil

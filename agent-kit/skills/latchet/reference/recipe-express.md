@@ -30,7 +30,8 @@ app.get('/', (req, res) => {
 // The peer behind a request that came through the exposed port, or null.
 function caller(req) {
   try {
-    return node.whois(req.socket.remoteAddress, req.socket.remotePort).name
+    const { remoteAddress, remotePort, localAddress, localPort } = req.socket
+    return node.whois(remoteAddress, remotePort, localAddress, localPort).name
   } catch {
     return null
   }
@@ -53,7 +54,8 @@ for (const signal of ['SIGINT', 'SIGTERM']) {
 }
 ```
 
-`caller()` asks `node.whois()` with the address and port the request came from.
+`caller()` asks `node.whois()` with the address and port the request came from
+and the ones it arrived on; with both the answer is for exactly this connection.
 It knows only connections that arrived through the exposed port and are still
 open; for any other request it throws, and `caller()` returns `null`.
 

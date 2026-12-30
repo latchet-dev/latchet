@@ -333,7 +333,7 @@ func (n *Node) serveExposed(listener *Listener) {
 				n.forget(source)
 				release()
 			})
-			n.remember(source, in.Peer)
+			n.remember(source, addressKey(backend.RemoteAddr()), in.Peer)
 			n.splice(in.Stream, backend)
 		}) {
 			in.Stream.Close()
@@ -369,13 +369,23 @@ func (n *Node) probe(ctx context.Context, s service, address string) {
 
 func addressKey(addr net.Addr) string {
 	if tcp, ok := addr.(*net.TCPAddr); ok {
-		address := tcp.AddrPort()
-		return netip.AddrPortFrom(address.Addr().Unmap(), address.Port()).String()
+		return canonical(tcp.AddrPort())
 	}
 	return addr.String()
 }
 
-func (n *Node) remember(source string, peer *wire.Peer) {
+func canonical(address netip.AddrPort) string {
+	return netip.AddrPortFrom(address.Addr().Unmap(), address.Port()).String()
+}
+
+// forwarded is the peer behind one local connection and the address that
+// connection was made to.
+type forwarded struct {
+	peer *wire.Peer
+	to   string
+}
+
+func (n *Node) remember(source, to string, peer *wire.Peer) {
 	n.mu.Lock()
 	defer n.mu.Unlock()
 	if len(n.whois) >= maxWhois {
@@ -384,7 +394,7 @@ func (n *Node) remember(source string, peer *wire.Peer) {
 			break
 		}
 	}
-	n.whois[source] = peer
+	n.whois[source] = forwarded{peer, to}
 }
 
 func (n *Node) forget(source string) {
@@ -394,11 +404,13 @@ func (n *Node) forget(source string) {
 }
 
 // Whois tells which member is behind a connection an exposed service accepted.
-func (n *Node) Whois(source netip.AddrPort) (*wire.Peer, *wire.Error) {
+// A valid local, the address the service accepted it on, has to match as well.
+func (n *Node) Whois(source, local netip.AddrPort) (*wire.Peer, *wire.Error) {
 	n.mu.Lock()
-	peer := n.whois[netip.AddrPortFrom(source.Addr().Unmap(), source.Port()).String()]
+	entry := n.whois[canonical(source)]
 	n.mu.Unlock()
-	if peer == nil {
+	peer := entry.peer
+	if peer == nil || local.IsValid() && canonical(local) != entry.to {
 		return nil, wire.Errorf(wire.CodeNotFound, "No network peer is using the local address %s.", source).
 			WithHint("Pass the local peer address accepted by your service; whois only tracks connections forwarded through an exposed TCP service.")
 	}

@@ -28,8 +28,8 @@ class NodeHolder:
 
     node = None
 
-    def whois(self, address):
-        return self.node.whois(address)
+    def whois(self, address, local=None):
+        return self.node.whois(address, local)
 
 
 holder = NodeHolder()

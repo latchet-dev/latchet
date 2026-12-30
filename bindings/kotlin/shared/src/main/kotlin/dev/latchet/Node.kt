@@ -309,10 +309,14 @@ class Node internal constructor(
         return result
     }
 
-    /** Finds the member behind a local address (`IP:PORT`) of an exposed connection. */
-    suspend fun whois(address: String): Peer {
+    /**
+     * Finds the member behind a local address (`IP:PORT`) of an exposed connection.
+     * [local] is the address the service accepted the connection on; with both
+     * addresses the answer is for exactly this connection.
+     */
+    suspend fun whois(address: String, local: String? = null): Peer {
         open()
-        val bytes = address.toByteArray()
+        val bytes = (if (local == null) address else "$address $local").toByteArray()
         return Peer.parse(blockingCall { Native.whois(handle, bytes) })
     }
 
