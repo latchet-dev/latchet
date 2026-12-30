@@ -374,6 +374,11 @@ impl ExitSwitch {
     pub fn outcome(&self) -> ExitOutcome {
         self.outcome.borrow().clone()
     }
+
+    #[cfg(test)]
+    pub(crate) fn set_outcome_for_test(&self, outcome: ExitOutcome) {
+        self.outcome.send_replace(outcome);
+    }
 }
 
 /// Wakes a bridge when the switch moved or the exit routing is due for a look.
