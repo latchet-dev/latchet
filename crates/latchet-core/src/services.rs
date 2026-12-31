@@ -164,6 +164,21 @@ pub struct ExposeOptions {
     /// connection: the header is not application data and a service that treats
     /// it as such fails. It is never on by default.
     pub proxy_protocol: bool,
+    /// Contact the service only for a peer that dials it.
+    ///
+    /// By default its reachability is probed with a connection every
+    /// [`SERVICE_PROBE_INTERVAL`]. A printer or a controller that serves one or
+    /// two connections at a time cannot spare one for that. Peers then learn
+    /// that it is unreachable from the dial, not from the network map.
+    #[cfg(feature = "daemon")]
+    pub on_demand: bool,
+    /// End the open connections as well when the handle closes or is dropped.
+    ///
+    /// By default they go on until either side closes them. When the target may
+    /// become another machine, or one that must not be reached any more, they
+    /// have to end with the publication.
+    #[cfg(feature = "daemon")]
+    pub cut_on_close: bool,
 }
 
 /// The local service helpers of one node.
@@ -248,8 +263,8 @@ impl Services {
 
     /// Publishes a listener with explicit options.
     ///
-    /// Same contract as [Services::expose_tcp]; the options only change what the
-    /// helper writes to the local service before the forwarded bytes.
+    /// Same contract as [Services::expose_tcp], apart from what [`ExposeOptions`]
+    /// says.
     pub fn expose_tcp_options(
         self: &Arc<Self>,
         listener: session::TcpListener,
@@ -269,21 +284,27 @@ impl Services {
         ));
         // A service that is unreachable when it is published is reported at
         // once; afterwards one probe every interval keeps the map current.
-        let probe = tokio::spawn(probe_loop(
-            self.host.clone(),
-            Proto::Tcp,
-            port,
-            local.clone(),
-            SERVICE_PROBE_INTERVAL,
-            shutdown_rx,
-        ));
+        #[cfg(feature = "daemon")]
+        let probed = !options.on_demand;
+        #[cfg(not(feature = "daemon"))]
+        let probed = true;
+        let probe = probed.then(|| {
+            tokio::spawn(probe_loop(
+                self.host.clone(),
+                Proto::Tcp,
+                port,
+                local.clone(),
+                SERVICE_PROBE_INTERVAL,
+                shutdown_rx,
+            ))
+        });
         ExposeHandle {
             port,
             local,
             options,
             shutdown,
             task,
-            probe: Some(probe),
+            probe,
             services: self.clone(),
         }
     }
@@ -677,9 +698,9 @@ fn bad_target(what: &str) -> ErrorObject {
 /// A TCP port published to the network and forwarded to a local service.
 ///
 /// Dropping the handle closes the listener, unpublishes the port and leaves the
-/// local service alone. Connections that are already open end when the peer or
-/// the local service closes them; the session layer enforces the withdrawn
-/// publication, so they stop rather than stay reachable.
+/// local service alone. Connections that are already open go on until the peer
+/// or the local service closes them, unless [`ExposeOptions::cut_on_close`] is
+/// set.
 pub struct ExposeHandle {
     port: u16,
     local: LocalTarget,
@@ -708,6 +729,14 @@ impl ExposeHandle {
 
     /// Stops the listener and unpublishes the port.
     pub fn close(self) {}
+
+    /// Like [`close`](Self::close), and returns when the listener is gone, so
+    /// that the port can be published again at once.
+    #[cfg(feature = "daemon")]
+    pub async fn closed(mut self) {
+        self.shutdown.send_replace(true);
+        let _ = (&mut self.task).await;
+    }
 }
 
 impl fmt::Debug for ExposeHandle {
@@ -1046,10 +1075,22 @@ async fn expose_loop(
                     Err(_) => return,
                 };
                 let services = services.clone();
+                #[cfg(feature = "daemon")]
+                let shutdown = shutdown.clone();
 
                 tokio::spawn(async move {
                     let _permit = permit;
-                    forward_to_local(services, stream, peer, port, backend, options).await;
+                    forward_to_local(
+                        services,
+                        stream,
+                        peer,
+                        port,
+                        backend,
+                        options,
+                        #[cfg(feature = "daemon")]
+                        shutdown,
+                    )
+                    .await;
                 });
             }
         }
@@ -1063,6 +1104,7 @@ async fn forward_to_local(
     port: u16,
     mut local_stream: tokio::net::TcpStream,
     options: ExposeOptions,
+    #[cfg(feature = "daemon")] mut shutdown: watch::Receiver<bool>,
 ) {
     // The local service sees this address as its peer; it is the key whois uses.
     let (source, target) = match local_stream
@@ -1095,7 +1137,28 @@ async fn forward_to_local(
             return;
         }
     }
+    #[cfg(not(feature = "daemon"))]
     let _ = tokio::io::copy_bidirectional(&mut stream, &mut local_stream).await;
+    #[cfg(feature = "daemon")]
+    {
+        let closed = async {
+            if options.cut_on_close {
+                let _ = shutdown.wait_for(|closed| *closed).await;
+            } else {
+                std::future::pending::<()>().await;
+            }
+        };
+        tokio::select! {
+            // First, so that nothing more is copied once the port is closed.
+            biased;
+            // Not a clean end: neither side may take what it has for the whole.
+            () = closed => {
+                stream.reset();
+                let _ = socket2::SockRef::from(&local_stream).set_linger(Some(Duration::ZERO));
+            }
+            _ = tokio::io::copy_bidirectional(&mut stream, &mut local_stream) => {}
+        }
+    }
     services.forget(source);
 }
 

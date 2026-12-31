@@ -16,7 +16,7 @@ use latchet_gateway::gateway::{link_identity, Gateway};
 use latchet_gateway::limits::{MAX_HANDSHAKES, MAX_HANDSHAKES_PER_ADDRESS, MAX_RECORD_PLAINTEXT};
 use latchet_gateway::listen;
 use latchet_gateway::local::{self, Answer, ApprovedDevice, Command, Devices};
-use latchet_gateway::store::{device_id, Record, Status, Store};
+use latchet_gateway::store::{device_id, lan_key, Record, Status, Store};
 use latchet_gateway::sys;
 use latchet_gateway::tls::{server_config, Admission, ALPN};
 use latchet_proto::errors::ErrorCode;
@@ -126,6 +126,7 @@ fn approve_on_disk(dir: &Path, spki: &[u8], name: &str, ports: &[u16]) {
         status: Status::Active,
         key_id: None,
         address: None,
+        lan: None,
     };
     store.save(&id, &record).unwrap();
     sys::create_private_dir(&store.node_dir(&id)).unwrap();
@@ -926,6 +927,101 @@ async fn a_child_node_that_stops_is_shown_and_built_again() {
         forget(&fixture, "sensor-2").await,
         "latchet-server admin node remove sensor-2"
     );
+}
+
+#[tokio::test]
+async fn a_machine_that_cannot_be_reached_from_here_is_not_added_or_served() {
+    let control = FakeControl::start().await;
+    let dir = temporary("lan");
+    sys::create_private_dir(&dir).unwrap();
+    control.member(&dir.join("parent"), "gateway");
+    // Added while the host was in another network.
+    let away: IpAddr = "192.0.2.7".parse().unwrap();
+    let store = Store::open(&dir).unwrap();
+    let id = device_id(&lan_key("printer"));
+    let record = Record {
+        key: hex::encode(lan_key("printer")),
+        name: "printer".to_owned(),
+        tags: vec!["device".to_owned()],
+        ports: vec![9100],
+        status: Status::Active,
+        key_id: None,
+        address: None,
+        lan: Some(away),
+    };
+    store.save(&id, &record).unwrap();
+    control.member(&store.node_dir(&id), "printer");
+    let (running, fixture) = serve(dir, Vec::new()).await;
+    running.start_parent(None).await.unwrap();
+    running.start_children();
+    wait_for(&fixture, "refused machine", |d| {
+        d.state == "failed"
+            && d.error.as_deref() == Some("address_not_local")
+            && d.address == Some(away)
+            && d.fingerprint.is_none()
+            && d.code.is_none()
+    })
+    .await;
+
+    let add = |address: &str, name: &str, ports: &[u16]| Command::Add {
+        address: address.parse().unwrap(),
+        name: name.to_owned(),
+        tags: vec!["device".to_owned()],
+        ports: ports.to_vec(),
+    };
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let answer = loop {
+        let answer = local::call(&fixture.dir, &add("192.0.2.8", "nvr", &[80])).await;
+        match answer {
+            Err(failure) if failure.code == "gateway_not_ready" => {}
+            answer => break answer,
+        }
+        assert!(Instant::now() < deadline);
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    };
+    assert_eq!(answer.unwrap_err().code, "address_not_local");
+    for (command, code) in [
+        (add("127.0.0.1", "nvr", &[80]), "address_not_allowed"),
+        (add("169.254.169.254", "nvr", &[80]), "address_not_allowed"),
+        (add("192.0.2.8", "nvr", &[]), "invalid_argument"),
+        (add("192.0.2.8", "nvr", &[80, 80]), "invalid_argument"),
+        (add("192.0.2.8", "Not a name", &[80]), "invalid_argument"),
+    ] {
+        let failure = local::call(&fixture.dir, &command).await.unwrap_err();
+        assert_eq!(failure.code, code, "{command:?}");
+        assert!(!failure.hint.is_empty());
+    }
+    let change = |name: &str, address: &str| Command::Change {
+        name: name.to_owned(),
+        address: Some(address.parse().unwrap()),
+        ports: Vec::new(),
+    };
+    for (command, code) in [
+        (change("nvr", "192.0.2.8"), "address_not_local"),
+        (change("printer", "127.0.0.1"), "address_not_allowed"),
+    ] {
+        let failure = local::call(&fixture.dir, &command).await.unwrap_err();
+        assert_eq!(failure.code, code, "{command:?}");
+    }
+    let ports = |name: &str| Command::Change {
+        name: name.to_owned(),
+        address: None,
+        ports: vec![631],
+    };
+    let unknown = local::call(&fixture.dir, &ports("nvr")).await;
+    assert_eq!(unknown.unwrap_err().code, "not_found");
+    local::call(&fixture.dir, &ports("printer")).await.unwrap();
+    let kept = Store::open(&fixture.dir).unwrap().recover().unwrap();
+    assert_eq!(kept.devices[0].ports, [631]);
+    assert_eq!(kept.devices[0].lan, Some(away));
+    assert_eq!(fixture.devices().await.approved.len(), 1);
+
+    running.without_device_link();
+    let claims = local::call(&fixture.dir, &Command::ClaimOpen { seconds: 60 }).await;
+    assert_eq!(claims.unwrap_err().code, "not_listening");
+    forget(&fixture, "printer").await;
+    assert!(fixture.devices().await.approved.is_empty());
+    running.shutdown().await;
 }
 
 #[tokio::test]

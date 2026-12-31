@@ -148,7 +148,11 @@ connects only to a server with the key it knows.
 |---|---|---|
 | `delegation_denied` | The gateway's join key does not allow lasting sub-nodes, or was revoked | Create a key as in step 2, remove the gateway's node, and start the gateway with the new key and an empty state directory. |
 | `delegation_limit` | The gateway has as many devices as **Maximum sub-nodes** allows | Remove a device you no longer use. |
-| `name_taken` | An access rule already names a node like this | Choose another name, or take the name out of the rule first. |
+| `name_taken` | Another device of this gateway has the name | Choose another name. |
+
+If another node has the name, or an access rule still names it, the device gets a
+number after it, such as `sensor-1-2`, and `approve` says so. Rules for `sensor-1`
+do not apply to it.
 
 ## Remove a device
 

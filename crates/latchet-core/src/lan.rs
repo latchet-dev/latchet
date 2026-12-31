@@ -60,6 +60,20 @@ impl IpNet {
         self.prefix == if self.is_ipv4() { 32 } else { 128 }
     }
 
+    /// True for the first and the last address of a range of IPv4 addresses,
+    /// which name the subnet and everyone in it, not one machine.
+    pub fn is_edge(&self, address: IpAddr) -> bool {
+        let (IpAddr::V4(network), IpAddr::V4(address)) = (self.network, address) else {
+            return false;
+        };
+        // A subnet of two addresses or one has no such addresses.
+        let Some(last) = u32::MAX.checked_shr(u32::from(self.prefix)) else {
+            return false;
+        };
+        let (network, address) = (u32::from(network), u32::from(address));
+        self.prefix < 31 && (address == network || address == network | last)
+    }
+
     /// True when the address is in the range.
     pub fn contains(&self, address: IpAddr) -> bool {
         let address = address.to_canonical();
@@ -130,6 +144,24 @@ impl Interfaces {
     /// True when an interface has `address`.
     pub fn has(&self, address: IpAddr) -> bool {
         self.0.iter().any(|interface| interface.ip() == address)
+    }
+
+    /// The smallest subnet of an interface that holds `address`, a tunnel of a
+    /// node left out.
+    pub fn subnet_holding(&self, address: IpAddr) -> Option<IpNet> {
+        self.0
+            .iter()
+            .filter_map(|interface| {
+                let own = interface.ip();
+                let prefix = match &interface.addr {
+                    if_addrs::IfAddr::V4(v4) => v4.prefixlen,
+                    if_addrs::IfAddr::V6(v6) => v6.prefixlen,
+                };
+                let subnet = IpNet::new(own, prefix);
+                (!crate::path::is_tun_adapter(own, prefix) && subnet.contains(address))
+                    .then_some(subnet)
+            })
+            .max_by_key(|subnet| subnet.prefix)
     }
 
     /// The subnets of the interfaces that have `address`.
@@ -302,6 +334,16 @@ mod tests {
         for bad in ["10.0.0.1", "10.0.0.1/24", "10.0.0.0/33", "::/129", "x/8"] {
             assert!(bad.parse::<IpNet>().is_err(), "{bad}");
         }
+    }
+
+    #[test]
+    fn the_ends_of_a_subnet_are_told_from_machines() {
+        let subnet = net("10.0.1.0/24");
+        assert!(subnet.is_edge(ip("10.0.1.0")) && subnet.is_edge(ip("10.0.1.255")));
+        assert!(!subnet.is_edge(ip("10.0.1.1")) && !subnet.is_edge(ip("10.0.1.254")));
+        assert!(!net("10.0.1.2/31").is_edge(ip("10.0.1.2")));
+        assert!(!net("10.0.1.2/32").is_edge(ip("10.0.1.2")));
+        assert!(!net("fd00::/64").is_edge(ip("fd00::")));
     }
 
     #[test]

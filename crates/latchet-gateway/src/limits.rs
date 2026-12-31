@@ -32,6 +32,8 @@ pub const MAX_CERTIFICATE_LEN: usize = 1024;
 pub const MAX_RECORD_PLAINTEXT: usize = 4096;
 /// Ports one device publishes.
 pub const MAX_PUBLISHED_PORTS: usize = 4;
+/// Connections one machine without a key gets at a time.
+pub const MACHINE_CONNECTIONS: usize = 64;
 /// Maximum number of `--from` source ranges allowed on `--listen`.
 pub const MAX_FROM: usize = 16;
 /// Idle time before the first TCP keepalive probe.
@@ -69,9 +71,10 @@ pub const ADDRESS_WRITE_INTERVAL: Duration = Duration::from_secs(600);
 /// Largest device record file.
 pub const MAX_RECORD_FILE: usize = 4096;
 /// Open files the gateway needs when it serves as many devices as it can:
-/// about 16 for each device's node and sessions, two for each unfinished
-/// handshake, and its own.
-pub const OPEN_FILES_NEEDED: u64 = (MAX_DEVICES * 16 + MAX_HANDSHAKES * 2 + 64) as u64;
+/// about 16 for each device's node and sessions, the connections to a machine
+/// without a key, two for each unfinished handshake, and its own.
+pub const OPEN_FILES_NEEDED: u64 =
+    (MAX_DEVICES * (16 + MACHINE_CONNECTIONS) + MAX_HANDSHAKES * 2 + 64) as u64;
 
 // The gateway answers a dial well before the device stops waiting.
 const _: () = assert!(DIAL_TIMEOUT.as_secs() * 2 <= MIN_DEVICE_DIAL_WAIT.as_secs());

@@ -1,4 +1,4 @@
-<!-- source-sha256: f696500a010d80558b0940626a27d4b4fb591e14562bffd3d80bb7531dfa5335 -->
+<!-- source-sha256: 71649cc9c9676fd55110af3219e1d0daa4d6d20336449c0f78084da80a621e2b -->
 # 更新记录
 
 每个版本对使用者有什么变化，新版本在前。升级可能改变哪些接口，见[哪些接口是稳定的](stability.md)。
@@ -7,6 +7,7 @@
 
 ### 新增
 
+- 装不了 Latchet 的[打印机、摄像头等机器](operator/lan-devices.md)可以通过局域网里的 `latchet-gateway` 各自成为一个节点，有自己的名字和访问规则。
 - [MCU 网关](operator/mcu-gateway.md)可以用在 <https://app.latchet.dev> 上的网络。加入密钥可以允许离线后仍保留的子节点。
 - `latchet exit-node list` 会列出这台机器加入的每个网络。
 

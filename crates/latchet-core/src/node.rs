@@ -2825,9 +2825,8 @@ impl Node {
 
     /// Same as [Node::expose_tcp], with explicit options.
     ///
-    /// The options change what the helper writes to the local service before the
-    /// forwarded bytes; see [ExposeOptions]. Everything else, including
-    /// publication and whois, is identical to [Node::expose_tcp].
+    /// Apart from what [ExposeOptions] says, everything, including publication
+    /// and whois, is identical to [Node::expose_tcp].
     #[cfg(feature = "daemon")]
     pub async fn expose_tcp_with_options(
         &self,
