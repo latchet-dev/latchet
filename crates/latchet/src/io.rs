@@ -70,7 +70,7 @@ impl TcpStream {
     #[doc(hidden)]
     #[must_use]
     pub fn reset_unless_finished(mut self) -> Self {
-        self.inner = self.inner.reset_unless_finished();
+        self.inner.set_reset_unless_finished();
         self
     }
 

@@ -5458,8 +5458,14 @@ impl TcpStream {
     /// copy early, the peer must not take what it has for the whole.
     #[must_use]
     pub fn reset_unless_finished(mut self) -> Self {
-        self.reset_unless_finished = true;
+        self.set_reset_unless_finished();
         self
+    }
+
+    /// [Self::reset_unless_finished] for a stream inside a type that cannot be
+    /// taken apart.
+    pub fn set_reset_unless_finished(&mut self) {
+        self.reset_unless_finished = true;
     }
 
     /// The peer behind this stream.
