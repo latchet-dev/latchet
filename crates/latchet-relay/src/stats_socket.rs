@@ -20,7 +20,7 @@ use std::time::Duration;
 
 use latchet_proto::relay_stats::RelayStatsSnapshot;
 use tokio::io::AsyncWriteExt;
-use tokio::net::UnixListener;
+use tokio::net::{UnixListener, UnixSocket};
 use tokio::sync::watch;
 use tracing::{debug, info, warn};
 
@@ -61,17 +61,19 @@ pub(crate) fn bind_stats_socket(path: &Path) -> Result<UnixListener, RelayError>
             source,
         })?;
     }
-    let listener = UnixListener::bind(path).map_err(|source| RelayError::StatsSocket {
+    let failed = |source| RelayError::StatsSocket {
         path: path.to_path_buf(),
         source,
-    })?;
-    if let Err(source) = fs::set_permissions(path, fs::Permissions::from_mode(0o600)) {
-        let _ = fs::remove_file(path);
-        return Err(RelayError::StatsSocket {
-            path: path.to_path_buf(),
-            source,
-        });
-    }
+    };
+    let socket = UnixSocket::new_stream().map_err(failed)?;
+    socket.bind(path).map_err(failed)?;
+    // The mode comes before listen: until then the kernel refuses every connection.
+    let listener = fs::set_permissions(path, fs::Permissions::from_mode(0o600))
+        .and_then(|()| socket.listen(1024))
+        .map_err(|source| {
+            let _ = fs::remove_file(path);
+            failed(source)
+        })?;
     info!(path = %path.display(), "relay statistics socket ready");
     Ok(listener)
 }

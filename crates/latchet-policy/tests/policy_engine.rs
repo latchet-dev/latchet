@@ -2620,3 +2620,68 @@ fn identical_port_lists_across_many_rules_deduplicate_in_bound_check() {
         256
     );
 }
+
+#[test]
+fn a_document_may_keep_the_names_of_removed_nodes_but_not_add_unknown_ones() {
+    let all = vec![
+        node(1, "a", &[]),
+        node(2, "b", &[]),
+        node(3, "edge", &[GATEWAY_TAG]),
+        node(4, "router", &[]),
+    ];
+    let current = PolicyDocument {
+        rules: vec![
+            rule(&["node:a"], &["node:b"], &["tcp:80"]),
+            rule(&["node:router"], &["node:a"], &["tcp:81"]),
+        ],
+        tests: vec![PolicyTest {
+            src: selector("node:a"),
+            dst: selector("node:b"),
+            port: port("tcp:22"),
+            expect: Expect::Deny,
+        }],
+        endpoints: vec![ingress("web", "edge", 8443, "b", 80, &["0.0.0.0/0"], None)],
+        routes: vec![route_spec(
+            "db",
+            "router",
+            &["10.20.0.5"],
+            &["tcp:5432"],
+            &["node:a", "node:b"],
+        )],
+    };
+    validate_apply(&current, &all, &PolicyLimits::default(), NOW).unwrap();
+
+    let left = &all[..1];
+    let refused = |policy: &PolicyDocument, limits: &PolicyLimits| {
+        let error = validate_apply(policy, left, limits, NOW).unwrap_err();
+        error.message().to_owned()
+    };
+    assert!(refused(&current, &PolicyLimits::default()).contains("not registered"));
+    let mut limits = PolicyLimits::default();
+    limits.keep_removed(&current, left);
+    // Unchanged, and with any one of the entries taken out.
+    let mut changed = vec![current.clone(); 6];
+    changed[1].rules.remove(0);
+    changed[2].rules.remove(1);
+    changed[3].tests.clear();
+    changed[4].endpoints.clear();
+    changed[5].routes.clear();
+    for policy in &changed {
+        validate_apply(policy, left, &limits, NOW).unwrap();
+        run_tests(policy, left).unwrap();
+        assert_eq!(compile(policy, left, NOW).unwrap().group_count(), 0);
+    }
+
+    let mut typo = current.clone();
+    typo.rules
+        .push(rule(&["node:a"], &["node:bb"], &["tcp:80"]));
+    assert!(refused(&typo, &limits).contains("node:bb"));
+    // One name that is gone does not let another through in the same entry.
+    let mut typo = current.clone();
+    typo.endpoints[0].gateway = selector("node:edgy");
+    assert!(refused(&typo, &limits).contains("edgy"));
+    // What an entry says is checked although its nodes are gone.
+    let mut open = current;
+    open.endpoints[0].expires_at = Some(UtcTimestamp::from_unix(NOW - 1));
+    assert!(refused(&open, &limits).contains("expired"));
+}

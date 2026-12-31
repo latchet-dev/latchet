@@ -3,7 +3,7 @@
 //! The socket file is the access control: every local user can connect to a
 //! loopback TCP port, while only the user that owns this file can connect to the
 //! Unix socket. It is created with the process umask, so the mode is set before
-//! the listener accepts anything.
+//! the socket listens: until then the kernel refuses every connection.
 
 use std::fs;
 use std::io;
@@ -52,8 +52,10 @@ pub async fn forward_unix(
 /// Creates the socket file with mode 0600.
 fn bind_socket(path: &Path) -> Result<tokio::net::UnixListener, ErrorObject> {
     check_path(path)?;
-    let listener =
-        tokio::net::UnixListener::bind(path).map_err(|error| bind_error(path, &error))?;
+    let socket = tokio::net::UnixSocket::new_stream().map_err(|error| bind_error(path, &error))?;
+    socket
+        .bind(path)
+        .map_err(|error| bind_error(path, &error))?;
     if let Err(error) = fs::set_permissions(path, fs::Permissions::from_mode(0o600)) {
         // Nothing is listening yet, so the file is ours to remove.
         let _ = fs::remove_file(path);
@@ -65,7 +67,10 @@ fn bind_socket(path: &Path) -> Result<tokio::net::UnixListener, ErrorObject> {
             ),
         ));
     }
-    Ok(listener)
+    socket.listen(1024).map_err(|error| {
+        let _ = fs::remove_file(path);
+        bind_error(path, &error)
+    })
 }
 
 fn check_path(path: &Path) -> Result<(), ErrorObject> {

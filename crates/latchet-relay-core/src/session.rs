@@ -114,11 +114,6 @@ impl<O> Session<O> {
         self.net
     }
 
-    /// Authenticated network identity by reference.
-    pub fn net_ref(&self) -> &NetworkId {
-        &self.net
-    }
-
     /// Outbound transport metadata.
     pub fn outbound(&self) -> &O {
         &self.out

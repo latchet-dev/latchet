@@ -108,6 +108,7 @@ is off. Peers then get an error when they connect.
 | `address_not_allowed` | The address is loopback, link-local, multicast, or the first or last of its subnet | Use the machine's own address on the local network. |
 | `already_added`, `already_approved` | The address or the name was added before | Run `devices` to see it. To give it another address or other ports, use `change`. |
 | `gateway_not_ready` | The gateway is still connecting | Try again in a few seconds. If it stays, look at the gateway's output. |
+| `name_taken` | Another node has the name, or an access rule still names a machine you removed | Choose another name, or remove the rule under **Access**. |
 | `delegation_denied` | The gateway's join key does not allow lasting sub-nodes, or was revoked | Create a key as in step 2, remove the gateway's node, and start the gateway with the new key and an empty state directory. |
 | `delegation_limit` | The gateway has as many nodes as **Maximum sub-nodes** allows | Remove one you no longer use. |
 
@@ -126,9 +127,8 @@ gateway then stops serving it. Removing the gateway node removes all of its
 machines.
 
 A new machine does not inherit the rules of a removed one. While an access rule
-still names `printer-1`, a machine added with that name becomes `printer-1-2`.
-To use the old name, take it out of the rules first. If you already have
-`printer-1-2`, remove it in the panel as well, then add the machine again.
+still names `printer-1`, adding a machine with that name fails with `name_taken`.
+Under **Access**, remove the rules that name it, then add the machine again.
 
 UDP and broadcasts are not carried, so a computer does not find the printer by
 itself. Add the printer there by its name and port. The machine cannot open connections to
@@ -139,3 +139,7 @@ your nodes through its own node. For that, use a
 
 On your own [server](server.md), create the join key with the command in
 [the microcontroller guide](mcu-gateway.md#self-hosted).
+
+A machine whose name is still in an access rule is added as `printer-1-2` there
+instead of failing. To use the old name, take it out of the rules, remove
+`printer-1-2`, and add the machine again.

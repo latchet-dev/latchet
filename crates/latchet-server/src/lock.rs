@@ -32,9 +32,6 @@ use latchet_proto::lock::{
 
 use crate::keys::KeyError;
 
-/// File the public half of the network key is stored in, inside the data dir.
-pub const NETWORK_KEY_FILE: &str = "network-key.pub";
-
 /// Creates the key pair of a locked network and writes both halves.
 ///
 /// The private half goes to the operator's file only; the caller then builds

@@ -599,7 +599,6 @@ pub fn exit_node_view(
     if let (true, Some(reason)) = (outcome.installed, &outcome.problem) {
         return view("not_working", Some(reason.clone()));
     }
-    let blocked_traffic = |covers_ipv6: bool| blocked_traffic_message(ipv6_leak, covers_ipv6);
     let not_installed_reason = || -> String {
         match &outcome.problem {
             Some(problem) => {
@@ -610,11 +609,21 @@ pub fn exit_node_view(
             ),
         }
     };
-    if mode.is_pinned() {
+
+    enum Target<'a> {
+        Pinned {
+            router: &'a RouterView,
+            blocked: String,
+        },
+        Auto(&'a RouteView),
+    }
+
+    let target = if mode.is_pinned() {
         if !outcome.installed {
             return view("not_working", Some(not_installed_reason()));
         }
-        let blocked = blocked_traffic(crate::sys::tun_bridge::exit_covers_ipv6());
+        let blocked =
+            blocked_traffic_message(ipv6_leak, crate::sys::tun_bridge::exit_covers_ipv6());
         let label = selected_name.as_deref().unwrap_or("the pinned router");
         let Some(router) = pinned_router else {
             return view(
@@ -624,69 +633,22 @@ pub fn exit_node_view(
                 )),
             );
         };
-        let (others, all) = taken;
-        if !others.is_empty() {
+        Target::Pinned { router, blocked }
+    } else {
+        let Some(route) = auto_route else {
             return view(
-                if *all { "not_working" } else { "partial" },
-                Some(format!(
-                    "another VPN or proxy app sends {} through {}. Turn off that app's TUN mode or full tunnel",
-                    if *all {
-                        "this machine's traffic"
-                    } else {
-                        "the rest"
-                    },
-                    others.join(" and ")
-                )),
-            );
-        }
-        if router.state == "router_off" {
-            return view(
-                "not_working",
-                Some(format!(
-                    "{} does not forward traffic, so {blocked}. Run latchet set router on there, or run latchet set exit-node off",
-                    router.name
-                )),
-            );
-        }
-        if router.state == "down" {
-            return view(
-                "not_working",
-                Some(format!(
-                    "{} is not reachable, so {blocked}. Start it, switch with latchet set exit-node auto, or run latchet set exit-node off",
-                    router.name
-                )),
-            );
-        }
-        if fake_ip {
-            return view(
-                "partial",
+                "no_route",
                 Some(String::from(
-                    "a proxy on this network answers name lookups with fake-ip addresses, which only it can reach, so sites opened by name do not load. Set this machine's DNS server to a public one, such as 1.1.1.1",
+                    "no approved exit route reaches this node. An administrator adds a route to 0.0.0.0/0 for it",
                 )),
             );
+        };
+        if !outcome.installed {
+            return view("not_working", Some(not_installed_reason()));
         }
-        if let Some(iface) = ipv6_leak {
-            return view(
-                "partial",
-                Some(format!(
-                    "public IPv6 traffic still leaves through {iface} outside the exit node"
-                )),
-            );
-        }
-        return view("active", None);
-    }
-
-    let Some(route) = auto_route else {
-        return view(
-            "no_route",
-            Some(String::from(
-                "no approved exit route reaches this node. An administrator adds a route to 0.0.0.0/0 for it",
-            )),
-        );
+        Target::Auto(route)
     };
-    if !outcome.installed {
-        return view("not_working", Some(not_installed_reason()));
-    }
+
     let (others, all) = taken;
     if !others.is_empty() {
         return view(
@@ -702,17 +664,46 @@ pub fn exit_node_view(
             )),
         );
     }
-    if !in_use(&route) {
-        let reason = if route.router_enabled {
-            format!("{} is not reachable, so public addresses are not either. Start it, or run latchet set exit-node off", route.via)
-        } else {
-            format!(
-                "{0} does not forward traffic. Run latchet set router on there",
-                route.via
-            )
-        };
-        return view("not_working", Some(reason));
+
+    match target {
+        Target::Pinned { router, blocked } => {
+            if router.state == "router_off" {
+                return view(
+                    "not_working",
+                    Some(format!(
+                        "{} does not forward traffic, so {blocked}. Run latchet set router on there, or run latchet set exit-node off",
+                        router.name
+                    )),
+                );
+            }
+            if router.state == "down" {
+                return view(
+                    "not_working",
+                    Some(format!(
+                        "{} is not reachable, so {blocked}. Start it, switch with latchet set exit-node auto, or run latchet set exit-node off",
+                        router.name
+                    )),
+                );
+            }
+        }
+        Target::Auto(route) => {
+            if !in_use(&route) {
+                let reason = if route.router_enabled {
+                    format!(
+                        "{} is not reachable, so public addresses are not either. Start it, or run latchet set exit-node off",
+                        route.via
+                    )
+                } else {
+                    format!(
+                        "{0} does not forward traffic. Run latchet set router on there",
+                        route.via
+                    )
+                };
+                return view("not_working", Some(reason));
+            }
+        }
     }
+
     if fake_ip {
         return view(
             "partial",
@@ -2142,6 +2133,96 @@ mod tests {
         let line = failed_install.status_line().expect("mark failed line");
         assert!(
             line.contains("goes out directly") && line.contains("CAP_NET_ADMIN"),
+            "{line}"
+        );
+
+        // Pinned mode reports partial and full traffic-hijack conflicts from another VPN/proxy.
+        let taken = |all| (vec![String::from("utun7")], all);
+        let taken_partial = exit_node_view(
+            &pinned_a,
+            Some("eu-gw"),
+            &tun,
+            &installed,
+            &taken(false),
+            false,
+            None,
+            &route_with("standby"),
+        );
+        assert_eq!(taken_partial.state, "partial");
+        let line = taken_partial.status_line().expect("taken partial line");
+        assert!(
+            line.contains("utun7") && line.contains("the rest"),
+            "{line}"
+        );
+
+        let taken_all = exit_node_view(
+            &pinned_a,
+            Some("eu-gw"),
+            &tun,
+            &installed,
+            &taken(true),
+            false,
+            None,
+            &route_with("standby"),
+        );
+        assert_eq!(taken_all.state, "not_working");
+        let line = taken_all.status_line().expect("taken all line");
+        assert!(
+            line.contains("utun7") && line.contains("this machine's traffic"),
+            "{line}"
+        );
+
+        // Pinned mode reports fake-ip DNS conflicts as partial.
+        let fake_ip_view = exit_node_view(
+            &pinned_a,
+            Some("eu-gw"),
+            &tun,
+            &installed,
+            &free,
+            true,
+            None,
+            &route_with("standby"),
+        );
+        assert_eq!(fake_ip_view.state, "partial");
+        let line = fake_ip_view.status_line().expect("fake_ip line");
+        assert!(line.contains("DNS server"), "{line}");
+
+        // Traffic-hijack conflicts take precedence over a down pinned router.
+        let taken_over_down_partial = exit_node_view(
+            &pinned_a,
+            Some("eu-gw"),
+            &tun,
+            &installed,
+            &taken(false),
+            false,
+            None,
+            &route_with("down"),
+        );
+        assert_eq!(taken_over_down_partial.state, "partial");
+        let line = taken_over_down_partial
+            .status_line()
+            .expect("taken over down partial line");
+        assert!(
+            line.contains("utun7") && !line.contains("not reachable"),
+            "{line}"
+        );
+
+        let taken_over_down_all = exit_node_view(
+            &pinned_a,
+            Some("eu-gw"),
+            &tun,
+            &installed,
+            &taken(true),
+            false,
+            None,
+            &route_with("down"),
+        );
+        assert_eq!(taken_over_down_all.state, "not_working");
+        let line = taken_over_down_all
+            .status_line()
+            .expect("taken over down all line");
+        assert!(
+            line.contains("utun7") && !line.contains("not reachable"),
             "{line}"
         );
     }

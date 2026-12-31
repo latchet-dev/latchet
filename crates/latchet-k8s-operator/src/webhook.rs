@@ -14,13 +14,15 @@ use latchet_proto::{discovery::JoinCredential, identity::NodeName, limits::MAX_J
 use rustls::{pki_types::PrivatePkcs8KeyDer, ServerConfig};
 use serde_json::{json, Value};
 use std::{
-    sync::Arc,
+    collections::HashMap,
+    net::IpAddr,
+    sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::TcpListener,
-    sync::{mpsc, oneshot, Semaphore},
+    sync::{mpsc, oneshot, OwnedSemaphorePermit, Semaphore},
     time::{sleep, timeout},
 };
 use tokio_rustls::TlsAcceptor;
@@ -30,6 +32,60 @@ type AdmissionCheck = (String, oneshot::Sender<bool>);
 const LIMIT: usize = 256 * 1024;
 const HEADER: usize = 8192;
 const INJECT: &str = "/metadata/annotations/latchet.dev~1inject";
+const MAX_CONNECTIONS: usize = 64;
+// Any Pod can reach the port: one address must leave room for the API server.
+const MAX_PER_ADDRESS: usize = 32;
+const HEADER_TIMEOUT: Duration = Duration::from_secs(1);
+
+#[derive(Clone)]
+struct Connections {
+    free: Arc<Semaphore>,
+    open: Arc<Mutex<HashMap<IpAddr, usize>>>,
+}
+
+struct Slot {
+    open: Arc<Mutex<HashMap<IpAddr, usize>>>,
+    address: IpAddr,
+    _permit: OwnedSemaphorePermit,
+}
+
+impl Connections {
+    fn new() -> Self {
+        Self {
+            free: Arc::new(Semaphore::new(MAX_CONNECTIONS)),
+            open: Arc::default(),
+        }
+    }
+
+    fn take(&self, address: IpAddr) -> Option<Slot> {
+        let permit = self.free.clone().try_acquire_owned().ok()?;
+        let mut open = self.open.lock().ok()?;
+        let count = open.entry(address).or_default();
+        if *count == MAX_PER_ADDRESS {
+            return None;
+        }
+        *count += 1;
+        Some(Slot {
+            open: self.open.clone(),
+            address,
+            _permit: permit,
+        })
+    }
+}
+
+impl Drop for Slot {
+    fn drop(&mut self) {
+        let Ok(mut open) = self.open.lock() else {
+            return;
+        };
+        if let Some(count) = open.get_mut(&self.address) {
+            *count -= 1;
+            if *count == 0 {
+                open.remove(&self.address);
+            }
+        }
+    }
+}
 
 pub fn start(api: Arc<K8sClient>, cfg: OperatorConfig, ns: String) -> Result<(), String> {
     let service =
@@ -49,9 +105,9 @@ pub fn start(api: Arc<K8sClient>, cfg: OperatorConfig, ns: String) -> Result<(),
             tracing::error!("Cannot listen for Pod admission. Check port 8443.");
             return;
         };
-        let slots = Arc::new(Semaphore::new(4));
+        let connections = Connections::new();
         let cfg = Arc::new((cfg, ns));
-        let (checks, pending) = mpsc::channel(4);
+        let (checks, pending) = mpsc::channel(MAX_CONNECTIONS);
         tokio::spawn(check_namespace(api.clone(), cfg.1.clone(), pending));
         let (tx, mut rx) = tokio::sync::watch::channel(None::<TlsAcceptor>);
         tokio::spawn(async move {
@@ -78,20 +134,20 @@ pub fn start(api: Arc<K8sClient>, cfg: OperatorConfig, ns: String) -> Result<(),
             }
         });
         loop {
-            let Ok((stream, _)) = listener.accept().await else {
+            let Ok((stream, peer)) = listener.accept().await else {
                 sleep(Duration::from_secs(1)).await;
                 continue;
             };
             let Some(tls) = rx.borrow_and_update().clone() else {
                 continue;
             };
-            let Ok(permit) = slots.clone().try_acquire_owned() else {
+            let Some(slot) = connections.take(peer.ip()) else {
                 continue;
             };
             let cfg = cfg.clone();
             let checks = checks.clone();
             tokio::spawn(async move {
-                let _permit = permit;
+                let _slot = slot;
                 let request = serve(tls, stream, &cfg.0, &cfg.1, checks);
                 let _ = timeout(Duration::from_secs(2), request).await;
             });
@@ -107,22 +163,26 @@ async fn serve(
     ns: &str,
     checks: mpsc::Sender<AdmissionCheck>,
 ) -> Option<()> {
-    let mut conn = tls.accept(stream).await.ok()?;
-    let mut raw = Vec::new();
-    let mut buf = [0; 4096];
-    let (offset, size) = loop {
-        let n = conn.read(&mut buf).await.ok()?;
-        if n == 0 {
-            return None;
-        }
-        raw.extend_from_slice(&buf[..n]);
-        if raw.windows(4).any(|v| v == b"\r\n\r\n") {
-            break framing(&raw)?;
-        }
-        if raw.len() >= HEADER {
-            return None;
+    let head = async {
+        let mut conn = tls.accept(stream).await.ok()?;
+        let mut raw = Vec::new();
+        let mut buf = [0; 4096];
+        loop {
+            let n = conn.read(&mut buf).await.ok()?;
+            if n == 0 {
+                return None;
+            }
+            raw.extend_from_slice(&buf[..n]);
+            if raw.windows(4).any(|v| v == b"\r\n\r\n") {
+                let (offset, size) = framing(&raw)?;
+                return Some((conn, raw, offset, size));
+            }
+            if raw.len() >= HEADER {
+                return None;
+            }
         }
     };
+    let (mut conn, mut raw, offset, size) = timeout(HEADER_TIMEOUT, head).await.ok()??;
     let have = raw.len();
     if have > offset + size {
         return None;
@@ -160,7 +220,7 @@ async fn check_namespace(
     loop {
         sleep(Duration::from_millis(500)).await;
         let mut batch = Vec::new();
-        while batch.len() < 4 {
+        while batch.len() < MAX_CONNECTIONS {
             let Ok(check) = pending.try_recv() else {
                 break;
             };
@@ -172,8 +232,14 @@ async fn check_namespace(
             continue;
         }
         let ready = namespace_blocker(&api, &ns).await.is_none();
+        // The Pods of one workload share an account: ask about it once.
+        let mut known = HashMap::new();
         for (account, tx) in batch {
-            let permitted = ready && account_permits_secret(&api, &ns, &account).await;
+            let permitted = match known.get(&account) {
+                Some(permitted) => *permitted,
+                None => ready && account_permits_secret(&api, &ns, &account).await,
+            };
+            known.insert(account, permitted);
             let _ = tx.send(permitted);
         }
     }
@@ -595,6 +661,25 @@ async fn observe(api: Arc<K8sClient>, cfg: OperatorConfig, ns: String) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn one_address_cannot_take_every_connection() {
+        let connections = Connections::new();
+        let (pod, api_server) = ([10, 0, 0, 7].into(), [10, 0, 0, 1].into());
+        let mut held: Vec<_> = (0..MAX_PER_ADDRESS)
+            .map(|_| connections.take(pod).expect("a free slot"))
+            .collect();
+        assert!(connections.take(pod).is_none());
+        held.extend((MAX_PER_ADDRESS..MAX_CONNECTIONS).map(|_| {
+            connections
+                .take(api_server)
+                .expect("room for the API server")
+        }));
+        assert!(connections.take([10, 0, 0, 9].into()).is_none());
+        drop(held);
+        assert!(connections.open.lock().unwrap().is_empty());
+        assert!(connections.take(pod).is_some());
+    }
 
     #[test]
     fn accepts_api_server_timeout_but_not_ambiguous_body_lengths() {
