@@ -5,6 +5,7 @@
 //! propagated as a half-close on the other, which is what makes the descriptor
 //! behave like an ordinary socket.
 
+use latchet_core::cut;
 use tokio::io::{AsyncRead, AsyncWrite};
 
 use crate::sys::RustEnd;
@@ -17,23 +18,21 @@ const MEMORY_FIRST_BRIDGE_BUFFER: usize = 4096;
 /// The first side is the network stream, the second the library's end of the
 /// caller's socket pair. When one direction ends the other side's write half is
 /// shut down, so the caller sees end of file and its peer sees a FIN.
-pub(crate) async fn run<S>(mut stream: S, mut local: RustEnd) -> std::io::Result<(u64, u64)>
+///
+/// The copy stops at the first error, so what the caller wrote goes first: it
+/// still leaves when the caller closed the descriptor before reading everything.
+pub(crate) async fn run<S>(mut stream: S, mut local: RustEnd) -> std::io::Result<()>
 where
     S: AsyncRead + AsyncWrite + Unpin + Send,
 {
-    if latchet_core::sys::MEMORY_FIRST {
+    let buffer = if latchet_core::sys::MEMORY_FIRST {
         // Halves per-stream resident buffers when many bridged sockets sit idle
         // while keeping mobile single-stream throughput well above target.
-        tokio::io::copy_bidirectional_with_sizes(
-            &mut stream,
-            &mut local,
-            MEMORY_FIRST_BRIDGE_BUFFER,
-            MEMORY_FIRST_BRIDGE_BUFFER,
-        )
-        .await
+        MEMORY_FIRST_BRIDGE_BUFFER
     } else {
-        tokio::io::copy_bidirectional(&mut stream, &mut local).await
-    }
+        cut::COPY_BUFFER
+    };
+    cut::copy(&mut local, &mut stream, buffer).await.map(drop)
 }
 
 #[cfg(all(test, unix))]

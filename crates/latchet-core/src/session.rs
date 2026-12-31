@@ -66,6 +66,8 @@ use tokio::task::JoinHandle;
 use tokio::time::Instant;
 use tracing::debug;
 
+#[cfg(feature = "router")]
+use crate::cut::{carry, LocalStream};
 use crate::foreign::ForeignPeers;
 use crate::node::UdpDropReason;
 #[cfg(feature = "router")]
@@ -4932,9 +4934,9 @@ impl Inner {
         if !answer_status(&mut send, StreamStatus::Success).await {
             return;
         }
-        let mut app = TcpStream::new(shared, send, recv, self.spawner());
-        let mut stream = stream;
-        let _ = tokio::io::copy_bidirectional(&mut app, &mut stream).await;
+        let app = TcpStream::new(shared, send, recv, self.spawner());
+        let mut app = app.reset_unless_finished();
+        let _ = carry(&mut LocalStream::new(stream), &mut app).await;
     }
 
     /// Serves one routed unprivileged ICMP echo request on a router node.
@@ -5436,6 +5438,7 @@ pub struct TcpStream {
     shared: Arc<StreamShared>,
     class: StreamClass,
     spawn: Spawn,
+    reset_unless_finished: bool,
 }
 
 impl TcpStream {
@@ -5445,7 +5448,18 @@ impl TcpStream {
             shared,
             class: StreamClass::new(Instant::now()),
             spawn,
+            reset_unless_finished: false,
         }
+    }
+
+    /// Makes a drop reset the stream unless its write side was closed before.
+    ///
+    /// For a stream that is copied from another connection: whatever ends the
+    /// copy early, the peer must not take what it has for the whole.
+    #[must_use]
+    pub fn reset_unless_finished(mut self) -> Self {
+        self.reset_unless_finished = true;
+        self
     }
 
     /// The peer behind this stream.
@@ -5503,6 +5517,9 @@ impl TcpStream {
 
 impl Drop for TcpStream {
     fn drop(&mut self) {
+        if self.reset_unless_finished && !self.shared.write_closed() {
+            self.reset();
+        }
         // A dropped handle closes the write direction like an explicit half
         // close so graceful shutdown waits for the tail to be acknowledged.
         self.shared.finish_send(&self.spawn);

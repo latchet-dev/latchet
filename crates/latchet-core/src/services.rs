@@ -34,6 +34,7 @@ use tokio::sync::{watch, Semaphore};
 use tokio::task::JoinHandle;
 use tracing::debug;
 
+use crate::cut::{carry, LocalStream};
 use crate::node::{Target, UdpDropReason};
 use crate::own_ports::OwnPort;
 use crate::session::{self, PeerInfo, SessionLayer};
@@ -1099,13 +1100,14 @@ async fn expose_loop(
 
 async fn forward_to_local(
     services: Arc<Services>,
-    mut stream: session::TcpStream,
+    stream: session::TcpStream,
     peer: PeerInfo,
     port: u16,
-    mut local_stream: tokio::net::TcpStream,
+    local_stream: tokio::net::TcpStream,
     options: ExposeOptions,
     #[cfg(feature = "daemon")] mut shutdown: watch::Receiver<bool>,
 ) {
+    let mut stream = stream.reset_unless_finished();
     // The local service sees this address as its peer; it is the key whois uses.
     let (source, target) = match local_stream
         .local_addr()
@@ -1117,6 +1119,7 @@ async fn forward_to_local(
             return;
         }
     };
+    let mut local_stream = LocalStream::new(local_stream);
     // The header goes out before any forwarded byte, and only after the local
     // connection exists: a service that is not listening never sees one. A
     // service that does not parse the header reads it as application data,
@@ -1138,7 +1141,7 @@ async fn forward_to_local(
         }
     }
     #[cfg(not(feature = "daemon"))]
-    let _ = tokio::io::copy_bidirectional(&mut stream, &mut local_stream).await;
+    let _ = carry(&mut local_stream, &mut stream).await;
     #[cfg(feature = "daemon")]
     {
         let closed = async {
@@ -1151,12 +1154,8 @@ async fn forward_to_local(
         tokio::select! {
             // First, so that nothing more is copied once the port is closed.
             biased;
-            // Not a clean end: neither side may take what it has for the whole.
-            () = closed => {
-                stream.reset();
-                let _ = socket2::SockRef::from(&local_stream).set_linger(Some(Duration::ZERO));
-            }
-            _ = tokio::io::copy_bidirectional(&mut stream, &mut local_stream) => {}
+            () = closed => {}
+            _ = carry(&mut local_stream, &mut stream) => {}
         }
     }
     services.forget(source);
@@ -1281,13 +1280,14 @@ async fn forward_loop(
                 tokio::spawn(async move {
                     let _permit = permit;
                     let carry = async move {
-                        let mut local = local;
-                        let Some(mut remote) = target.dial(host.as_ref(), port).await else {
+                        let mut local = LocalStream::new(local);
+                        let Some(remote) = target.dial(host.as_ref(), port).await else {
                             return;
                         };
-                        let _ = tokio::io::copy_bidirectional(&mut local, &mut remote).await;
+                        let mut remote = remote.reset_unless_finished();
+                        let _ = carry(&mut remote, &mut local).await;
                     };
-                    // Both ends close once the source loses the right.
+                    // Both ends are cut off once the source loses the right.
                     #[cfg(feature = "daemon")]
                     if let Some(place) = place {
                         tokio::select! {
@@ -1407,10 +1407,11 @@ async fn serve_proxy_client(
             return;
         }
     };
+    let mut client = LocalStream::new(client);
     if !tunnel.leftover.is_empty() && tunnel.remote.write_all(&tunnel.leftover).await.is_err() {
         return;
     }
-    let _ = tokio::io::copy_bidirectional(&mut client, &mut tunnel.remote).await;
+    let _ = carry(&mut tunnel.remote, &mut client).await;
 }
 
 /// Reads the first byte, decides which proxy protocol the client speaks and
@@ -1837,7 +1838,9 @@ async fn open_remote(
         },
     };
     Ok(Box::new(
-        connect_target(services, &target.host, target.port).await?,
+        connect_target(services, &target.host, target.port)
+            .await?
+            .reset_unless_finished(),
     ))
 }
 
@@ -1848,7 +1851,9 @@ async fn open_remote(
     _access: &ProxyAccess,
     target: &ProxyTarget,
 ) -> Result<session::TcpStream, ErrorObject> {
-    connect_target(services, &target.host, target.port).await
+    connect_target(services, &target.host, target.port)
+        .await
+        .map(session::TcpStream::reset_unless_finished)
 }
 
 /// Connects to a public destination with the system resolver.
@@ -1894,7 +1899,7 @@ async fn connect_direct(
             .with_hint("Check that the address is reachable from this machine.")
         })?;
     let _ = stream.set_nodelay(true);
-    Ok(Box::new(stream))
+    Ok(Box::new(LocalStream::new(stream)))
 }
 
 /// Picks routers for a hostname proxy target when an exit router is pinned.

@@ -545,7 +545,7 @@ impl PeerNetwork for NodePeerNetwork {
                 DialRoute::Address(address) => node.dial_tcp_to_ip(address, port).await,
             }
             .map_err(io_failure)?;
-            Ok(Box::new(stream) as Box<dyn PeerStream>)
+            Ok(Box::new(stream.reset_unless_finished()) as Box<dyn PeerStream>)
         })
     }
 
@@ -645,7 +645,7 @@ impl PeerNetwork for NodePeerNetwork {
                 .dial_tcp_target(&target, port)
                 .await
                 .map_err(io_failure)?;
-            Ok(Box::new(stream) as Box<dyn PeerStream>)
+            Ok(Box::new(stream.reset_unless_finished()) as Box<dyn PeerStream>)
         }))
     }
 
@@ -674,7 +674,7 @@ impl PeerNetwork for NodePeerNetwork {
                 .dial_tcp_via(latchet_core::node::Target::Key(router), &host, port)
                 .await
                 .map_err(io_failure)?;
-            Ok(Box::new(stream) as Box<dyn PeerStream>)
+            Ok(Box::new(stream.reset_unless_finished()) as Box<dyn PeerStream>)
         })
     }
 
