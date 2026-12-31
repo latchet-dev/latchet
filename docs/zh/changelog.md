@@ -1,9 +1,13 @@
-<!-- source-sha256: 5a0f05a89c2ea4c0a728a9f93e501d90de813ee7ee2bbc8b402fb640c3c4d3bc -->
+<!-- source-sha256: 9fb90334c997efe99339b4858adae15d0ced0d4b73a29f66262bb8bf240f2aac -->
 # 更新记录
 
 每个版本对使用者有什么变化，新版本在前。升级可能改变哪些接口，见[哪些接口是稳定的](stability.md)。
 
 ## 未发布
+
+### 新增
+
+- `latchet-mcu-gateway` 在没有给 `--state-dir` 时，从 `LATCHET_MCU_STATE_DIR` 读取状态目录。
 
 ### 变化
 
