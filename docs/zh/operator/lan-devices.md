@@ -1,4 +1,4 @@
-<!-- source-sha256: b8fcbaa48197015124f574085cd563fc1d6e289959d4e092b127376a9b4389d9 -->
+<!-- source-sha256: 34a491aaa273d43e0a6ce0bf5f4dc2acd7a9026c7fb3150db635119c47217975 -->
 # 把打印机、摄像头等设备接入网络
 
 有些机器装不了 Latchet：打印机、录像机、工业控制器。`latchet-gateway` 运行在同一子网的一台 Linux 主机上，给每台机器一个自己的节点，有自己的名字、标签和访问规则。其他节点在任何地方都可以用 `printer-1:9100` 打印，打印机上什么都不用改。
@@ -7,16 +7,20 @@
 
 要接入整个子网，或者任意端口，用[路由节点](../reference/recipe-router.md)。自己写固件的单片机，见[把单片机接入网络](mcu-gateway.md)。
 
-## 1. 构建网关
+## 1. 安装网关
 
-目前没有安装包，需要从源码构建：
+在 x64 或 ARM64 的 Linux 主机上下载网关并解压。第三条命令必须输出 `OK`。要连签名一起校验，见[校验发布包](../verify.md)。
 
 ```sh
-git clone https://github.com/latchet-dev/latchet
-cd latchet
-cargo build --release -p latchet-gateway
-sudo install target/release/latchet-gateway /usr/local/bin/
+arch=$(uname -m | sed 's/x86_64/amd64/; s/aarch64/arm64/')
+curl -fsSLO "https://get.latchet.dev/latchet-gateway-linux-$arch.tar.gz"
+curl -fsSL https://get.latchet.dev/SHA256SUMS | grep "gateway-linux-$arch" | sha256sum -c
+sudo tar -xzf "latchet-gateway-linux-$arch.tar.gz" -C /usr/local/bin
 ```
+
+以后升级时，再运行一遍这些命令，然后重启网关。
+
+其他架构从[源码仓库](https://github.com/latchet-dev/latchet)构建：`cargo build --release -p latchet-gateway`。
 
 ## 2. 创建网关的加入密钥
 

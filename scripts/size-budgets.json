@@ -111,6 +111,8 @@
       "latchet-darwin-arm64.tar.gz": 4090000,
       "latchet-windows-amd64.zip": 4370000,
       "latchet-windows-arm64.zip": 4110000,
+      "latchet-gateway-linux-amd64.tar.gz": 2850000,
+      "latchet-gateway-linux-arm64.tar.gz": 2700000,
       "latchet-skill.tar.gz": 116000
     }
   },

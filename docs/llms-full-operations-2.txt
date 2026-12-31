@@ -14,6 +14,8 @@ What changed for users, newest release first. [What is stable](stability.md) say
 - [Printers, cameras and other machines](operator/lan-devices.md) that cannot run
   Latchet can have a node of their own, with its own name and access rules,
   through `latchet-gateway` on their local network.
+- `latchet-gateway` is a download for Linux on x64 and ARM64. It no longer has to
+  be built from source.
 - The [MCU gateway](operator/mcu-gateway.md) works on networks at
   <https://app.latchet.dev>. A join key can allow sub-nodes that stay in the
   network while they are offline.
@@ -1737,16 +1739,24 @@ For a whole subnet, or for any port, run a
 microcontrollers with your own firmware, see
 [microcontrollers](operator/mcu-gateway.md).
 
-## 1. Build the gateway
+## 1. Install the gateway
 
-There is no release package yet. Build it from the source repository:
+On an x64 or ARM64 Linux host, download the gateway and unpack it. The third
+command must print `OK`. To check the signature as well, see
+[Verify a release package](verify.md).
 
 ```sh
-git clone https://github.com/latchet-dev/latchet
-cd latchet
-cargo build --release -p latchet-gateway
-sudo install target/release/latchet-gateway /usr/local/bin/
+arch=$(uname -m | sed 's/x86_64/amd64/; s/aarch64/arm64/')
+curl -fsSLO "https://get.latchet.dev/latchet-gateway-linux-$arch.tar.gz"
+curl -fsSL https://get.latchet.dev/SHA256SUMS | grep "gateway-linux-$arch" | sha256sum -c
+sudo tar -xzf "latchet-gateway-linux-$arch.tar.gz" -C /usr/local/bin
 ```
+
+To upgrade later, run the same commands and restart the gateway.
+
+On other architectures, build it from the
+[source repository](https://github.com/latchet-dev/latchet) with
+`cargo build --release -p latchet-gateway`.
 
 ## 2. Create the gateway's join key
 
@@ -1884,16 +1894,24 @@ The gateway holds the keys of every device's node and sees their traffic. Run
 it on a host you control. See the
 [threat model](threat-model.md#64-a-compromised-mcu-gateway).
 
-## 1. Build the gateway
+## 1. Install the gateway
 
-There is no release package yet. Build it from the source repository:
+On an x64 or ARM64 Linux host, download the gateway and unpack it. The third
+command must print `OK`. To check the signature as well, see
+[Verify a release package](verify.md).
 
 ```sh
-git clone https://github.com/latchet-dev/latchet
-cd latchet
-cargo build --release -p latchet-gateway
-sudo install target/release/latchet-gateway /usr/local/bin/
+arch=$(uname -m | sed 's/x86_64/amd64/; s/aarch64/arm64/')
+curl -fsSLO "https://get.latchet.dev/latchet-gateway-linux-$arch.tar.gz"
+curl -fsSL https://get.latchet.dev/SHA256SUMS | grep "gateway-linux-$arch" | sha256sum -c
+sudo tar -xzf "latchet-gateway-linux-$arch.tar.gz" -C /usr/local/bin
 ```
+
+To upgrade later, run the same commands and restart the gateway.
+
+On other architectures, build it from the
+[source repository](https://github.com/latchet-dev/latchet) with
+`cargo build --release -p latchet-gateway`.
 
 ## 2. Create the gateway's join key
 
