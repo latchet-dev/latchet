@@ -1,12 +1,14 @@
 //! `latchet-mcu-gateway`: runs the gateway and the commands of the person who
 //! approves devices.
 
+use std::fmt::Write as _;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use clap::{Parser, Subcommand};
 use latchet_core::lan::Sources;
+use latchet_proto::errors::ErrorCode;
 use serde_json::json;
 
 use latchet_mcu_gateway::code::fingerprint;
@@ -23,8 +25,8 @@ use latchet_mcu_gateway::sys;
     about = "Gives microcontrollers on your local network their own nodes"
 )]
 struct Cli {
-    /// Directory with the gateway's keys and devices.
-    #[arg(long, global = true)]
+    /// Directory with the gateway's keys and devices (required).
+    #[arg(long, global = true, env = "LATCHET_MCU_STATE_DIR", value_name = "DIR")]
     state_dir: Option<PathBuf>,
     /// Print JSON.
     #[arg(long, global = true)]
@@ -116,6 +118,93 @@ fn report(failure: &Failure, json: bool) -> ExitCode {
     ExitCode::FAILURE
 }
 
+fn format_ports(ports: &[u16]) -> String {
+    if ports.is_empty() {
+        "none".to_owned()
+    } else {
+        ports
+            .iter()
+            .map(|port| format!("tcp:{port}"))
+            .collect::<Vec<_>>()
+            .join(",")
+    }
+}
+
+fn format_devices(devices: &local::Devices) -> String {
+    let mut out = String::new();
+    if devices.claim_mode.open {
+        let _ = writeln!(
+            out,
+            "Claim mode is open for {} seconds.",
+            devices.claim_mode.seconds_left
+        );
+    } else {
+        let _ = writeln!(out, "Claim mode is closed.");
+    }
+    if let Some(code) = &devices.gateway_error {
+        match ErrorCode::parse(code) {
+            Some(error) => {
+                let _ = writeln!(
+                    out,
+                    "The gateway's own node is not running ({code}): {}",
+                    error.default_message()
+                );
+                let _ = writeln!(out, "  {}", error.hint());
+            }
+            None => {
+                let _ = writeln!(out, "The gateway's own node is not running ({code}).");
+            }
+        }
+    }
+    let _ = writeln!(out, "Approved:");
+    if devices.approved.is_empty() {
+        let _ = writeln!(out, "  No approved devices yet.");
+    } else {
+        for device in &devices.approved {
+            let _ = writeln!(
+                out,
+                "  {}  fingerprint {}  code {}  tags {}  ports {}  {}{}",
+                device.name,
+                device.fingerprint,
+                device.code,
+                device.tags.join(","),
+                format_ports(&device.publish),
+                device.state,
+                device
+                    .error
+                    .as_ref()
+                    .map_or(String::new(), |code| format!(" ({code})"))
+            );
+            if let Some(error) = device.error.as_deref().and_then(ErrorCode::parse) {
+                let _ = writeln!(out, "    {} {}", error.default_message(), error.hint());
+            }
+        }
+    }
+    let _ = writeln!(out, "Waiting:");
+    if devices.pending.is_empty() {
+        if devices.claim_mode.open {
+            let _ = writeln!(
+                out,
+                "  No devices waiting. Power on a device so it can ask to be enrolled."
+            );
+        } else {
+            let _ = writeln!(
+                out,
+                "  No devices waiting. Run `latchet-mcu-gateway claim open` to accept new devices."
+            );
+        }
+    } else {
+        for device in &devices.pending {
+            let _ = writeln!(
+                out,
+                "  code {}  fingerprint {}  from {}",
+                device.code, device.fingerprint, device.address
+            );
+        }
+    }
+    out
+}
+
 fn print(answer: &Answer, json: bool) {
     if json {
         println!("{}", json!(answer));
@@ -126,42 +215,7 @@ fn print(answer: &Answer, json: bool) {
             println!("Claim mode is open for {} seconds.", mode.seconds_left);
         }
         Answer::ClaimMode(_) => println!("Claim mode is closed."),
-        Answer::Devices(devices) => {
-            if devices.claim_mode.open {
-                println!(
-                    "Claim mode is open for {} seconds.",
-                    devices.claim_mode.seconds_left
-                );
-            } else {
-                println!("Claim mode is closed.");
-            }
-            if let Some(code) = &devices.gateway_error {
-                println!("The gateway's own node is not running ({code}).");
-            }
-            println!("Approved:");
-            for device in &devices.approved {
-                println!(
-                    "  {}  fingerprint {}  code {}  tags {}  ports {:?}  {}{}",
-                    device.name,
-                    device.fingerprint,
-                    device.code,
-                    device.tags.join(","),
-                    device.publish,
-                    device.state,
-                    device
-                        .error
-                        .as_ref()
-                        .map_or(String::new(), |code| format!(" ({code})"))
-                );
-            }
-            println!("Waiting:");
-            for device in &devices.pending {
-                println!(
-                    "  code {}  fingerprint {}  from {}",
-                    device.code, device.fingerprint, device.address
-                );
-            }
-        }
+        Answer::Devices(devices) => print!("{}", format_devices(devices)),
         Answer::Approved(device) => println!(
             "Approved {} (fingerprint {}).",
             device.name, device.fingerprint
@@ -250,7 +304,7 @@ async fn main() -> ExitCode {
             &Failure::new(
                 "invalid_argument",
                 "No state directory was given.",
-                "Pass --state-dir DIR.",
+                "Pass --state-dir DIR or set LATCHET_MCU_STATE_DIR.",
             ),
             json,
         );
@@ -328,7 +382,56 @@ async fn main() -> ExitCode {
 
 #[cfg(test)]
 mod tests {
+    use std::ffi::OsString;
+    use std::sync::Mutex;
+
+    use latchet_mcu_gateway::local::{ApprovedDevice, ClaimMode, Devices};
+
     use super::*;
+
+    static ENV_LOCK: Mutex<()> = Mutex::new(());
+
+    struct EnvGuard {
+        key: &'static str,
+        previous: Option<OsString>,
+    }
+
+    impl EnvGuard {
+        fn set(key: &'static str, value: Option<&str>) -> Self {
+            let previous = std::env::var_os(key);
+            match value {
+                Some(v) => std::env::set_var(key, v),
+                None => std::env::remove_var(key),
+            }
+            Self { key, previous }
+        }
+    }
+
+    impl Drop for EnvGuard {
+        fn drop(&mut self) {
+            match &self.previous {
+                Some(v) => std::env::set_var(self.key, v),
+                None => std::env::remove_var(self.key),
+            }
+        }
+    }
+
+    fn sample_device(
+        name: &str,
+        publish: Vec<u16>,
+        state: &str,
+        error: Option<&str>,
+    ) -> ApprovedDevice {
+        ApprovedDevice {
+            name: name.to_owned(),
+            fingerprint: "aa:bb:cc".to_owned(),
+            code: "ABCD-EFGH-JKLM-NPQR".to_owned(),
+            tags: vec!["device".to_owned()],
+            publish,
+            state: state.to_owned(),
+            error: error.map(str::to_owned),
+        }
+    }
 
     #[test]
     fn run_parses_repeatable_from_flags() {
@@ -345,6 +448,7 @@ mod tests {
             "10.0.2.5/32",
         ])
         .unwrap();
+        assert_eq!(cli.state_dir, Some(PathBuf::from("/tmp/mcu")));
         match cli.command {
             Action::Run { listen, from, .. } => {
                 assert_eq!(listen, "10.0.1.10:7443".parse::<SocketAddr>().unwrap());
@@ -352,5 +456,184 @@ mod tests {
             }
             _ => panic!("expected Run"),
         }
+    }
+
+    #[test]
+    fn state_dir_reads_env_and_flag_positions() {
+        let _lock = ENV_LOCK.lock().unwrap();
+
+        {
+            let _env = EnvGuard::set("LATCHET_MCU_STATE_DIR", None);
+            let missing = Cli::try_parse_from(["latchet-mcu-gateway", "devices"]).unwrap();
+            assert_eq!(missing.state_dir, None);
+
+            let after = Cli::try_parse_from([
+                "latchet-mcu-gateway",
+                "devices",
+                "--state-dir",
+                "/var/lib/latchet-mcu",
+            ])
+            .unwrap();
+            assert_eq!(after.state_dir, Some(PathBuf::from("/var/lib/latchet-mcu")));
+
+            let nested = Cli::try_parse_from([
+                "latchet-mcu-gateway",
+                "claim",
+                "open",
+                "--for",
+                "5m",
+                "--state-dir",
+                "/var/lib/latchet-mcu",
+            ])
+            .unwrap();
+            assert_eq!(
+                nested.state_dir,
+                Some(PathBuf::from("/var/lib/latchet-mcu"))
+            );
+        }
+
+        {
+            let _env = EnvGuard::set("LATCHET_MCU_STATE_DIR", Some("/var/lib/env-mcu"));
+            let from_env = Cli::try_parse_from(["latchet-mcu-gateway", "devices"]).unwrap();
+            assert_eq!(from_env.state_dir, Some(PathBuf::from("/var/lib/env-mcu")));
+
+            let flag_wins = Cli::try_parse_from([
+                "latchet-mcu-gateway",
+                "devices",
+                "--state-dir",
+                "/var/lib/flag-mcu",
+            ])
+            .unwrap();
+            assert_eq!(
+                flag_wins.state_dir,
+                Some(PathBuf::from("/var/lib/flag-mcu"))
+            );
+        }
+    }
+
+    #[test]
+    fn format_devices_formats_ports_and_none() {
+        let devices = Devices {
+            claim_mode: ClaimMode {
+                open: false,
+                seconds_left: 0,
+            },
+            gateway_error: None,
+            approved: vec![
+                sample_device("sensor-1", vec![80, 443], "ready", None),
+                sample_device("sensor-2", vec![], "ready", None),
+            ],
+            pending: vec![],
+        };
+        let text = format_devices(&devices);
+        assert!(text.contains("ports tcp:80,tcp:443  ready"), "{text}");
+        assert!(text.contains("ports none  ready"), "{text}");
+        assert!(!text.contains("[80, 443]"), "{text}");
+        assert!(!text.contains("[]"), "{text}");
+    }
+
+    #[test]
+    fn format_devices_empty_states_follow_claim_mode() {
+        let closed = Devices {
+            claim_mode: ClaimMode {
+                open: false,
+                seconds_left: 0,
+            },
+            gateway_error: None,
+            approved: vec![],
+            pending: vec![],
+        };
+        let closed_text = format_devices(&closed);
+        assert!(
+            closed_text.contains("Approved:\n  No approved devices yet.\n"),
+            "{closed_text}"
+        );
+        assert!(
+            closed_text
+                .contains("Waiting:\n  No devices waiting. Run `latchet-mcu-gateway claim open`"),
+            "{closed_text}"
+        );
+
+        let open = Devices {
+            claim_mode: ClaimMode {
+                open: true,
+                seconds_left: 120,
+            },
+            gateway_error: None,
+            approved: vec![],
+            pending: vec![],
+        };
+        let open_text = format_devices(&open);
+        assert!(
+            open_text.contains("Claim mode is open for 120 seconds.\n"),
+            "{open_text}"
+        );
+        assert!(
+            open_text.contains("Approved:\n  No approved devices yet.\n"),
+            "{open_text}"
+        );
+        assert!(
+            open_text.contains("Waiting:\n  No devices waiting. Power on a device"),
+            "{open_text}"
+        );
+    }
+
+    #[test]
+    fn format_devices_resolves_known_and_unknown_error_codes() {
+        let known = Devices {
+            claim_mode: ClaimMode {
+                open: false,
+                seconds_left: 0,
+            },
+            gateway_error: Some("control_unavailable".to_owned()),
+            approved: vec![sample_device(
+                "sensor-1",
+                vec![80],
+                "failed",
+                Some("node_removed"),
+            )],
+            pending: vec![],
+        };
+        let known_text = format_devices(&known);
+        assert!(
+            known_text.contains(&format!(
+                "The gateway's own node is not running (control_unavailable): {}\n  {}\n",
+                ErrorCode::ControlUnavailable.default_message(),
+                ErrorCode::ControlUnavailable.hint()
+            )),
+            "{known_text}"
+        );
+        assert!(
+            known_text.contains(&format!(
+                "failed (node_removed)\n    {} {}\n",
+                ErrorCode::NodeRemoved.default_message(),
+                ErrorCode::NodeRemoved.hint()
+            )),
+            "{known_text}"
+        );
+
+        let unknown = Devices {
+            claim_mode: ClaimMode {
+                open: false,
+                seconds_left: 0,
+            },
+            gateway_error: Some("future_gateway_err".to_owned()),
+            approved: vec![sample_device(
+                "sensor-2",
+                vec![],
+                "failed",
+                Some("future_device_err"),
+            )],
+            pending: vec![],
+        };
+        let unknown_text = format_devices(&unknown);
+        assert!(
+            unknown_text.contains("The gateway's own node is not running (future_gateway_err).\n"),
+            "{unknown_text}"
+        );
+        assert!(
+            unknown_text.contains("failed (future_device_err)\nWaiting:"),
+            "{unknown_text}"
+        );
     }
 }

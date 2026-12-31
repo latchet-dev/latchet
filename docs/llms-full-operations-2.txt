@@ -1402,7 +1402,9 @@ further. A new device gets as far as asking, and only while claim mode is open.
 Like every Latchet node, the gateway's node and each device's node also use a UDP
 port for their connections to peers.
 
-Run the commands below on the same host, as the same user.
+Run the commands below on the same host, as the same user. You can export
+`LATCHET_MCU_STATE_DIR=/var/lib/latchet-mcu` once instead of passing
+`--state-dir` on every command.
 
 ## Flash the gateway key
 
