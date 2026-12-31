@@ -2,6 +2,7 @@
 
 use std::fs::{self, File};
 use std::io::{self, Read};
+use std::net::IpAddr;
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 
@@ -108,6 +109,37 @@ pub fn keepalive(stream: &tokio::net::TcpStream) -> io::Result<()> {
     socket.set_tcp_keepalive(&settings)
 }
 
+/// The hardware address of a machine that this host has just talked to.
+#[cfg(target_os = "linux")]
+pub fn hardware_address(address: IpAddr) -> io::Result<String> {
+    hardware_address_in(&fs::read_to_string("/proc/self/net/arp")?, address)
+}
+
+#[cfg(not(target_os = "linux"))]
+pub fn hardware_address(_: IpAddr) -> io::Result<String> {
+    Err(io::ErrorKind::Unsupported.into())
+}
+
+/// Reads the address from the kernel's table: IP address, type, flags, hardware
+/// address, mask and device. Two interfaces that disagree say nothing.
+#[cfg(any(target_os = "linux", test))]
+fn hardware_address_in(table: &str, address: IpAddr) -> io::Result<String> {
+    /// The kernel knows the hardware address.
+    const COMPLETE: u32 = 0x2;
+    let mut found = table.lines().skip(1).filter_map(|line| {
+        let mut fields = line.split_ascii_whitespace();
+        let ip: IpAddr = fields.next()?.parse().ok()?;
+        let flags = fields.nth(1)?.strip_prefix("0x")?;
+        let flags = u32::from_str_radix(flags, 16).ok()?;
+        let hardware = fields.next()?;
+        (ip == address && flags & COMPLETE != 0).then_some(hardware)
+    });
+    match found.next() {
+        Some(first) if found.all(|other| other == first) => Ok(first.to_ascii_lowercase()),
+        _ => Err(io::ErrorKind::NotFound.into()),
+    }
+}
+
 /// A second handle on a socket, to ask for its error while TLS owns it.
 pub fn watch_socket(stream: &tokio::net::TcpStream) -> io::Result<socket2::Socket> {
     SockRef::from(stream).try_clone()
@@ -141,6 +173,23 @@ mod tests {
         assert_eq!(socket.tcp_keepalive_retries().unwrap(), KEEPALIVE_PROBES);
         #[cfg(any(target_os = "linux", target_os = "android"))]
         assert_eq!(socket.tcp_user_timeout().unwrap(), Some(USER_TIMEOUT));
+    }
+
+    #[test]
+    fn the_hardware_address_is_read_from_a_complete_entry() {
+        let table = "IP address       HW type     Flags       HW address            Mask     Device
+10.0.1.23        0x1         0x2         02:42:AC:11:00:02     *        eth0
+10.0.1.2         0x1         0x6         02:42:ac:11:00:09     *        eth0
+10.0.1.24        0x1         0x0         00:00:00:00:00:00     *        eth0
+10.0.1.25        0x1         0x2         02:42:ac:11:00:03     *        eth0
+10.0.1.25        0x1         0x2         02:42:ac:11:00:04     *        eth1
+";
+        let read = |address: &str| hardware_address_in(table, address.parse().unwrap()).ok();
+        assert_eq!(read("10.0.1.23").as_deref(), Some("02:42:ac:11:00:02"));
+        assert_eq!(read("10.0.1.2").as_deref(), Some("02:42:ac:11:00:09"));
+        for unknown in ["10.0.1.24", "10.0.1.25", "10.0.1.26"] {
+            assert_eq!(read(unknown), None, "{unknown}");
+        }
     }
 
     #[test]

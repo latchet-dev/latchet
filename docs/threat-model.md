@@ -361,8 +361,11 @@ things follow besides the above:
 
 - **Its address is its identity.** Whoever answers at the address on the local
   network, by taking it over or by redirecting its traffic, receives what
-  peers send to that machine's node and can answer for it. Nobody gains access to
-  other nodes that way: the machine's node opens no connections of its own.
+  peers send to that machine's node and can answer for it. If the machine has a
+  forward, whoever connects from its address gets the access of its node to the
+  targets of its forwards. The gateway remembers the hardware address of the
+  first machine that used one and refuses another. That stops a machine that is
+  given the address later, not someone who copies both.
 - **The last part of the way is not encrypted by Latchet.** Traffic between the
   gateway and the machine is as exposed as other traffic on that network.
 

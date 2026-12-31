@@ -127,6 +127,8 @@ fn approve_on_disk(dir: &Path, spki: &[u8], name: &str, ports: &[u16]) {
         key_id: None,
         address: None,
         lan: None,
+        forwards: Vec::new(),
+        hardware: None,
     };
     store.save(&id, &record).unwrap();
     sys::create_private_dir(&store.node_dir(&id)).unwrap();
@@ -948,6 +950,8 @@ async fn a_machine_that_cannot_be_reached_from_here_is_not_added_or_served() {
         key_id: None,
         address: None,
         lan: Some(away),
+        forwards: Vec::new(),
+        hardware: None,
     };
     store.save(&id, &record).unwrap();
     control.member(&store.node_dir(&id), "printer");
@@ -968,6 +972,7 @@ async fn a_machine_that_cannot_be_reached_from_here_is_not_added_or_served() {
         name: name.to_owned(),
         tags: vec!["device".to_owned()],
         ports: ports.to_vec(),
+        forwards: Vec::new(),
     };
     let deadline = Instant::now() + Duration::from_secs(30);
     let answer = loop {
@@ -995,6 +1000,7 @@ async fn a_machine_that_cannot_be_reached_from_here_is_not_added_or_served() {
         name: name.to_owned(),
         address: Some(address.parse().unwrap()),
         ports: Vec::new(),
+        forwards: None,
     };
     for (command, code) in [
         (change("nvr", "192.0.2.8"), "address_not_local"),
@@ -1007,6 +1013,7 @@ async fn a_machine_that_cannot_be_reached_from_here_is_not_added_or_served() {
         name: name.to_owned(),
         address: None,
         ports: vec![631],
+        forwards: None,
     };
     let unknown = local::call(&fixture.dir, &ports("nvr")).await;
     assert_eq!(unknown.unwrap_err().code, "not_found");

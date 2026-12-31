@@ -11,6 +11,7 @@ pub mod lan;
 pub mod limits;
 pub mod listen;
 pub mod local;
+pub mod outbound;
 pub mod request;
 pub mod store;
 pub mod sys;

@@ -15,6 +15,7 @@ use crate::gateway::Gateway;
 use crate::limits::{
     LOCAL_REQUEST_TIMEOUT, MAX_LOCAL_ANSWER, MAX_LOCAL_CONNECTIONS, MAX_LOCAL_REQUEST,
 };
+use crate::outbound::Forward;
 use crate::sys;
 
 /// The socket's file name in the state directory.
@@ -44,6 +45,8 @@ pub enum Command {
         name: String,
         tags: Vec<String>,
         ports: Vec<u16>,
+        #[serde(default)]
+        forwards: Vec<Forward>,
     },
     /// Replaces what is given; the rest stays.
     Change {
@@ -51,6 +54,9 @@ pub enum Command {
         address: Option<IpAddr>,
         #[serde(default)]
         ports: Vec<u16>,
+        /// An empty list takes them all away.
+        #[serde(default)]
+        forwards: Option<Vec<Forward>>,
     },
     Forget {
         name: String,
@@ -76,6 +82,15 @@ pub struct ApprovedDevice {
     pub address: Option<IpAddr>,
     pub tags: Vec<String>,
     pub publish: Vec<u16>,
+    /// The address of this host that the machine connects to for a forward.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub forward_address: Option<IpAddr>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub forwards: Vec<Forward>,
+    /// Why a port for a forward is not open, or the last connection through one
+    /// failed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub forward_error: Option<String>,
     /// `joining`, `starting`, `ready` or `failed`.
     pub state: String,
     /// The error code of a device that is not served because of it.
@@ -195,12 +210,18 @@ async fn run(gateway: &Arc<Gateway>, command: Command) -> Result<Answer, Failure
             name,
             tags,
             ports,
-        } => gateway.add(address, &name, &tags, &ports).await,
+            forwards,
+        } => gateway.add(address, &name, &tags, &ports, &forwards).await,
         Command::Change {
             name,
             address,
             ports,
-        } => gateway.change(&name, address, &ports).await,
+            forwards,
+        } => {
+            gateway
+                .change(&name, address, &ports, forwards.as_deref())
+                .await
+        }
         Command::Forget { name } => gateway.forget(&name).await,
     }
 }

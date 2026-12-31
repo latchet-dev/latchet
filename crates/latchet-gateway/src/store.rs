@@ -14,6 +14,7 @@ use ring::digest::{digest, SHA256};
 use serde::{Deserialize, Serialize};
 
 use crate::limits::MAX_RECORD_FILE;
+use crate::outbound::Forward;
 use crate::sys;
 
 const RECORD_FILE: &str = "device.json";
@@ -49,6 +50,12 @@ pub struct Record {
     /// The local machine behind the node, which has no key of its own.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub lan: Option<IpAddr>,
+    /// Where that machine may connect to through this host.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub forwards: Vec<Forward>,
+    /// Its hardware address, known from its first use of a forward.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hardware: Option<String>,
 }
 
 /// What stands for the key of a machine that has none. It is no
@@ -241,6 +248,8 @@ mod tests {
             key_id: Some(format!("k-{name}")),
             address: None,
             lan: None,
+            forwards: Vec::new(),
+            hardware: None,
         }
     }
 

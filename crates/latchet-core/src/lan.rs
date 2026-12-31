@@ -164,6 +164,22 @@ impl Interfaces {
             .max_by_key(|subnet| subnet.prefix)
     }
 
+    /// The address this machine has in the subnet that holds `address`.
+    pub fn address_facing(&self, address: IpAddr) -> Option<IpAddr> {
+        let subnet = self.subnet_holding(address)?;
+        self.0
+            .iter()
+            .filter(|interface| {
+                let prefix = match &interface.addr {
+                    if_addrs::IfAddr::V4(v4) => v4.prefixlen,
+                    if_addrs::IfAddr::V6(v6) => v6.prefixlen,
+                };
+                IpNet::new(interface.ip(), prefix) == subnet
+            })
+            .map(if_addrs::Interface::ip)
+            .next()
+    }
+
     /// The subnets of the interfaces that have `address`.
     ///
     /// `tun_device` and `own_ip6` name this node's own tunnel; the tunnel of

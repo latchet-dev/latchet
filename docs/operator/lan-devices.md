@@ -89,25 +89,50 @@ people or nodes that print, **Can reach** to `printer-1` and **On ports** to
 `9100`. If your network has a rule that lets every node reach every other one,
 the new machine is covered by it as well.
 
+## 6. Let the machine reach a node
+
+Skip this for a printer. A video recorder or a controller may have to send data
+to one of your nodes. `--forward` opens a port on the gateway host for it, at most
+4 for each machine:
+
+```sh
+latchet-gateway add recorder-1 10.0.1.40 --tag device --forward tcp:5432=db:5432
+```
+
+The gateway prints the address to enter on the recorder, such as
+`10.0.1.10:5432`. Then allow access, with **Who** set to `recorder-1`, **Can
+reach** to `db` and **On ports** to `5432`. The node `db` sees `recorder-1`, not the
+gateway. The gateway refuses every other machine that connects to the port.
+
+A machine that has ports of its own takes `--publish` and `--forward` together.
+For one you added before, use `change`.
+
 ## What identifies the machine
 
 The machine has no key, so its address is all the gateway knows about it:
 
 - Whoever takes over that address on the local network receives what is sent to
   `printer-1`.
+- The gateway remembers the network card of the first machine that uses a
+  forward, and refuses another one that is given the same address later. Someone
+  who copies the address of the card too gets the access of `recorder-1`. Allow it
+  only the ports it needs.
 - Between the gateway and the machine, traffic is as it is on your local network
   now. Latchet encrypts it from the gateway to the other node.
 - The gateway holds the keys of these nodes and sees their traffic. Run it on a
   host you control.
 
-The gateway connects to a machine only when a peer does. It checks every 10
+The gateway connects to a machine only when a peer does, and listens only for
+machines that have a forward. It checks every 10
 seconds that the address is still in its own network. When it is not, the gateway
 stops serving the machine and ends its open connections.
 
 ## When something is wrong
 
 `devices` shows `ready` for a machine that is served, also when the machine
-is off. Peers then get an error when they connect.
+is off. Peers then get an error when they connect. Under a machine with forwards
+it also shows why the last connection failed, such as `policy_denied` or
+`not_found` when no access rule allows it.
 
 | Code | Cause | Fix |
 |---|---|---|
@@ -115,6 +140,9 @@ is off. Peers then get an error when they connect.
 | `address_is_this_host` | The address belongs to the gateway host | To publish a service of this host, run Latchet on it. |
 | `address_not_allowed` | The address is loopback, link-local, multicast, or the first or last of its subnet | Use the machine's own address on the local network. |
 | `already_added`, `already_approved` | The address or the name was added before | Run `devices` to see it. To give it another address or other ports, use `change`. |
+| `machine_changed` | Another machine has the address and tried to use its forward | If you replaced the machine, run `latchet-gateway change recorder-1 --address 10.0.1.40`. If not, find out which one has the address. |
+| `port_in_use` | Another program on the gateway host uses the port of a forward | Give the forward another port. |
+| `listen_failed` | The gateway may not open the port of a forward | Choose a port above 1023, or run the gateway as root. |
 | `gateway_not_ready` | The gateway is still connecting | Try again in a few seconds. If it stays, look at the gateway's output. |
 | `name_taken` | Another node has the name, or an access rule still names a machine you removed | Choose another name, or remove the rule under **Access**. |
 | `delegation_denied` | The gateway's join key does not allow lasting sub-nodes, or was revoked | Create a key as in step 2, remove the gateway's node, and start the gateway with the new key and an empty state directory. |
@@ -122,9 +150,10 @@ is off. Peers then get an error when they connect.
 
 ## Change or remove a machine
 
-To give a machine another address or other ports, use `change`. Its node and the
-access rules that name it stay. `--publish` replaces all ports. Open connections to
-the old address or to a port you took out end.
+To give a machine another address, other ports or other forwards, use `change`.
+Its node and the access rules that name it stay. `--publish` replaces all ports,
+`--forward` all forwards, and `--no-forward` takes the forwards away. Open
+connections that this no longer covers end.
 
 ```sh
 latchet-gateway change printer-1 --address 10.0.1.24
@@ -139,9 +168,8 @@ still names `printer-1`, adding a machine with that name fails with `name_taken`
 Under **Access**, remove the rules that name it, then add the machine again.
 
 UDP and broadcasts are not carried, so a computer does not find the printer by
-itself. Add the printer there by its name and port. The machine cannot open connections to
-your nodes through its own node. For that, use a
-[forward for other machines](../reference/cli.md#forwards-for-other-machines-on-the-local-network).
+itself. Add the printer there by its name and port. A machine that connects to a
+forward needs an IPv4 address.
 
 ## Self-hosted
 
