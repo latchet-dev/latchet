@@ -912,10 +912,11 @@ pub(crate) fn dispatch_multihop_or_link(
             if expired {
                 links.sync_with_table(active.as_deref());
             }
-            (active, links.health_snapshot())
+            (active, Some(links.health_snapshot()))
         } else {
-            (None, LinkHealthSnapshot::default())
+            (None, None)
         };
+        let empty_links = LinkHealthSnapshot::default();
         let key = SourceAddr::new(transport, source);
         let action = {
             let mut state = inner.lock();
@@ -925,7 +926,7 @@ pub(crate) fn dispatch_multihop_or_link(
                 inner.wire_id,
                 inner.expiry_ms,
                 active_table.as_deref(),
-                &links_snap,
+                links_snap.as_deref().unwrap_or(&empty_links),
                 &inner.multihop,
                 &mut state,
                 key,
