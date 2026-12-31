@@ -104,6 +104,7 @@ use std::sync::{Arc, Condvar, Mutex, OnceLock, Weak};
 use std::time::{Duration, Instant};
 
 use latchet::{Error, ErrorCode, Node};
+use latchet_core::cut::ResetOnDrop;
 use latchet_core::node::{Node as CoreNode, Target as CoreTarget};
 use latchet_core::pace::Pace;
 use latchet_core::session::TcpStream as CoreTcpStream;
@@ -2614,25 +2615,19 @@ async fn dial_udp(
 
 async fn bridge_tcp(
     mut flow: TcpFlow,
-    mut stream: CoreTcpStream,
+    stream: CoreTcpStream,
     is_exit: bool,
     mut exit_watch: watch::Receiver<Option<ProtoNodeId>>,
 ) {
-    use tokio::io::AsyncWriteExt;
+    let mut stream = ResetOnDrop::new(stream);
     if is_exit {
         tokio::select! {
             biased;
-            _ = exit_watch.changed() => {
-                stream.reset();
-                flow.abort();
-            }
-            _ = flow.bridge(&mut stream) => {
-                let _ = stream.shutdown().await;
-            }
+            _ = exit_watch.changed() => flow.abort(),
+            _ = flow.bridge(&mut stream) => {}
         }
     } else {
         let _ = flow.bridge(&mut stream).await;
-        let _ = stream.shutdown().await;
     }
 }
 

@@ -854,21 +854,18 @@ async fn a_connection_that_broke_off_does_not_look_finished() {
                 (client, service)
             };
             breaks.write_all(b"half").await.unwrap();
-            if !service_breaks {
-                // What a reset overtakes is lost, as it is without a network
-                // in between.
-                stays.read_exact(&mut [0u8; 4]).await.unwrap();
-            }
             if !orderly {
+                if std::env::consts::OS == "windows" {
+                    // There a reset takes what was not read yet with it.
+                    tokio::time::sleep(Duration::from_millis(200)).await;
+                }
                 breaks.set_zero_linger().unwrap();
             }
             drop(breaks);
             let mut got = Vec::new();
             let end = timeout(STEP, stays.read_to_end(&mut got)).await.unwrap();
             let case = (through_proxy, service_breaks, orderly);
-            if service_breaks {
-                assert_eq!(got, b"half", "{case:?}");
-            }
+            assert_eq!(got, b"half", "{case:?}");
             assert_eq!(end.is_ok(), orderly, "{case:?}: {end:?}");
         }
     }

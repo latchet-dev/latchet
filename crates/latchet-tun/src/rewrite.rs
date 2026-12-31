@@ -54,6 +54,7 @@ use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::sync::mpsc;
 use tracing::debug;
 
+use latchet_core::cut::{carry, Reset, ResetOnDrop};
 use latchet_proto::identity::NodeId;
 use latchet_proto::policy::Proto;
 
@@ -1243,7 +1244,7 @@ impl RewriteTerminator {
                     other => break other,
                 }
             };
-            let Ok((mut kernel, _)) = accepted else {
+            let Ok((kernel, _)) = accepted else {
                 send_control(
                     &message_tx,
                     &dropped_messages,
@@ -1255,19 +1256,21 @@ impl RewriteTerminator {
                 .await;
                 return;
             };
-            // Either the copy finishes or the engine aborts the flow; in both
-            // cases the accepted socket is dropped at the end of the task, which
-            // closes the kernel side: with a FIN when the copy finished, and
-            // with a reset when the node is gone or the flow was aborted.
+            // Either the copy ends or the engine aborts the flow; in both cases
+            // the accepted socket is dropped at the end of the task, which
+            // closes the kernel side: with a FIN when the application was sent
+            // everything, and with a reset when it was not, when the node is
+            // gone or when the flow was aborted.
+            let mut kernel = ResetOnDrop::new(kernel);
             let lost = tokio::select! {
-                copied = tokio::io::copy_bidirectional(&mut kernel, &mut stream) => {
+                copied = carry(&mut stream, &mut kernel) => {
                     copied.is_err_and(|error| crate::is_lost(&error))
                 }
                 _ = abort_rx.recv() => true,
             };
             if lost {
                 // The drop then resets the connection.
-                let _ = kernel.set_zero_linger();
+                kernel.reset();
             }
             send_control(
                 &message_tx,

@@ -15,6 +15,7 @@ use tokio::sync::watch;
 use tokio::task::JoinHandle;
 use tracing::warn;
 
+use latchet_core::cut::ResetOnDrop;
 use latchet_core::node::Node;
 use latchet_proto::errors::{ErrorCode, ErrorObject};
 use latchet_proto::identity::NodeId;
@@ -545,7 +546,7 @@ impl PeerNetwork for NodePeerNetwork {
                 DialRoute::Address(address) => node.dial_tcp_to_ip(address, port).await,
             }
             .map_err(io_failure)?;
-            Ok(Box::new(stream) as Box<dyn PeerStream>)
+            Ok(Box::new(ResetOnDrop::new(stream)) as Box<dyn PeerStream>)
         })
     }
 
@@ -645,7 +646,7 @@ impl PeerNetwork for NodePeerNetwork {
                 .dial_tcp_target(&target, port)
                 .await
                 .map_err(io_failure)?;
-            Ok(Box::new(stream) as Box<dyn PeerStream>)
+            Ok(Box::new(ResetOnDrop::new(stream)) as Box<dyn PeerStream>)
         }))
     }
 
@@ -674,7 +675,7 @@ impl PeerNetwork for NodePeerNetwork {
                 .dial_tcp_via(latchet_core::node::Target::Key(router), &host, port)
                 .await
                 .map_err(io_failure)?;
-            Ok(Box::new(stream) as Box<dyn PeerStream>)
+            Ok(Box::new(ResetOnDrop::new(stream)) as Box<dyn PeerStream>)
         })
     }
 

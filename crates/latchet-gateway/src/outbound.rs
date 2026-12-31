@@ -13,6 +13,7 @@ use std::str::FromStr;
 use std::sync::Arc;
 use std::time::Duration;
 
+use latchet_core::cut::ResetOnDrop;
 use latchet_core::lan::Interfaces;
 use latchet_core::node::Target;
 use serde::{Deserialize, Serialize};
@@ -24,7 +25,7 @@ use crate::gateway::{lock, Device, Gateway, LAN_CHECK, PUBLISH_RETRY};
 use crate::lan;
 use crate::limits::{DIAL_TIMEOUT, MAX_FORWARDS};
 use crate::local::Failure;
-use crate::relay::{relay, PeerStream};
+use crate::relay::relay;
 use crate::request::is_name;
 use crate::store::Status;
 use crate::sys;
@@ -380,7 +381,7 @@ impl Gateway {
         let code = match tokio::time::timeout(DIAL_TIMEOUT, dial).await {
             Ok(Ok(peer)) => {
                 device.set_forward_fault(None);
-                return relay(stream, PeerStream::new(peer), socket).await;
+                return relay(stream, ResetOnDrop::new(peer), socket).await;
             }
             Ok(Err(error)) => error.code.as_str(),
             Err(_) => "peer_unreachable",

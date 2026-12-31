@@ -22,6 +22,7 @@ use tokio::task::JoinHandle;
 use tokio::time::Instant;
 use tracing::{debug, info, warn};
 
+use latchet_core::cut::ResetOnDrop;
 use latchet_core::node::Node;
 use latchet_proto::errors::{ErrorCode, ErrorObject};
 use latchet_proto::names::network_prefix;
@@ -1045,7 +1046,7 @@ impl RewriteHost for NodeRewriteHost {
                 }
             }
             .map_err(io_failure)?;
-            Ok(Box::new(stream) as Box<dyn PeerStream>)
+            Ok(Box::new(ResetOnDrop::new(stream)) as Box<dyn PeerStream>)
         })
     }
 

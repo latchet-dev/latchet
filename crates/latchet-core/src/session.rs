@@ -66,6 +66,8 @@ use tokio::task::JoinHandle;
 use tokio::time::Instant;
 use tracing::debug;
 
+#[cfg(feature = "router")]
+use crate::cut::{carry, ResetOnDrop};
 use crate::foreign::ForeignPeers;
 use crate::node::UdpDropReason;
 #[cfg(feature = "router")]
@@ -4932,9 +4934,8 @@ impl Inner {
         if !answer_status(&mut send, StreamStatus::Success).await {
             return;
         }
-        let mut app = TcpStream::new(shared, send, recv, self.spawner());
-        let mut stream = stream;
-        let _ = tokio::io::copy_bidirectional(&mut app, &mut stream).await;
+        let app = TcpStream::new(shared, send, recv, self.spawner());
+        let _ = carry(&mut ResetOnDrop::new(stream), &mut ResetOnDrop::new(app)).await;
     }
 
     /// Serves one routed unprivileged ICMP echo request on a router node.

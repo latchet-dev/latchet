@@ -14,6 +14,7 @@
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use smoltcp::iface::{Config as IfaceConfig, Interface, SocketHandle, SocketSet, SocketStorage};
@@ -95,9 +96,19 @@ struct Connection {
     app_write_closed: bool,
     close_sent: bool,
     abort: mpsc::Receiver<()>,
+    /// Tells the flow that the application broke off, see [TcpFlow].
+    cut: Arc<AtomicBool>,
     /// Its route goes, see [Stack::reset].
     reset: bool,
     last_active_ms: u64,
+}
+
+impl Drop for Connection {
+    fn drop(&mut self) {
+        if self.to_app.is_some() {
+            self.cut.store(true, Ordering::Release);
+        }
+    }
 }
 
 /// The name answerer of one stack and the replies it queued.
@@ -917,8 +928,13 @@ impl Stack {
             }
 
             let scratch = &mut *self.stream_scratch;
+            let mut finished = false;
             while connection.rx_pending.len() < self.config.flow_channel_len {
                 match socket.recv_slice(scratch) {
+                    Err(tcp::RecvError::Finished) => {
+                        finished = true;
+                        break;
+                    }
                     Ok(0) | Err(_) => break,
                     Ok(n) => {
                         connection.rx_pending.push_back(scratch[..n].to_vec());
@@ -940,7 +956,12 @@ impl Stack {
                 }
             }
 
-            if connection.to_app.is_some() && !socket.may_recv() && connection.rx_pending.is_empty()
+            // Only an orderly end takes the sender away here. A socket that is
+            // closed without one leaves it to the drop, which marks the cut.
+            if connection.to_app.is_some()
+                && !socket.may_recv()
+                && connection.rx_pending.is_empty()
+                && (finished || socket.state() != tcp::State::Closed)
             {
                 connection.to_app = None;
             }
@@ -1026,6 +1047,7 @@ impl Stack {
             let (to_app_tx, to_app_rx) = mpsc::channel(self.config.flow_channel_len);
             let (from_app_tx, from_app_rx) = mpsc::channel(self.config.flow_channel_len);
             let (abort_tx, abort_rx) = mpsc::channel(1);
+            let cut = Arc::new(AtomicBool::new(false));
             tokio::spawn(bridge(
                 stack_side,
                 to_app_rx,
@@ -1044,6 +1066,7 @@ impl Stack {
                     app_write_closed: false,
                     close_sent: false,
                     abort: abort_rx,
+                    cut: cut.clone(),
                     reset: false,
                     last_active_ms: 0,
                 },
@@ -1055,6 +1078,7 @@ impl Stack {
                 remote_addr,
                 app,
                 abort_tx,
+                cut,
                 pending.handle,
                 Arc::clone(&self.wake),
             ));
@@ -2828,7 +2852,11 @@ mod tests {
     async fn an_application_that_broke_off_does_not_look_finished() {
         use smoltcp::wire::TcpControl::{Fin, Rst};
         use tokio::io::AsyncReadExt;
-        for (port, control) in [(42_100, Fin), (42_101, Rst)] {
+        for (port, controls) in [
+            (42_100, &[Fin][..]),
+            (42_101, &[Rst]),
+            (42_102, &[Fin, Rst]),
+        ] {
             let mut stack =
                 Stack::new(Config::new(Ipv4Addr::new(100, 64, 0, 0), 10)).expect("stack");
             let (mut flow, local, remote, seq, ack) = establish_tcp(&mut stack, port, 0);
@@ -2838,15 +2866,20 @@ mod tests {
                 1,
             );
             stack.poll(1, &mut |_| {});
-            stack.ingest(
-                &tcp_segment(local, remote, control, seq + 4, Some(ack), &[]),
-                2,
-            );
+            let mut next = seq + 4;
+            for control in controls {
+                stack.ingest(
+                    &tcp_segment(local, remote, *control, next, Some(ack), &[]),
+                    2,
+                );
+                next += 1;
+            }
             stack.poll(2, &mut |_| {});
             let mut got = Vec::new();
             let end = flow.read_to_end(&mut got).await;
             assert_eq!(got, b"half");
-            assert_eq!(end.is_ok(), control == Fin, "{control:?}: {end:?}");
+            let orderly = controls[0] == Fin;
+            assert_eq!(end.is_ok(), orderly, "{controls:?}: {end:?}");
         }
     }
 

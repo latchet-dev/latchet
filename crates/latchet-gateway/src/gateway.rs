@@ -10,6 +10,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
 use latchet::{ConnectionState, ErrorCode, Node, NodeEvent};
+use latchet_core::cut::ResetOnDrop;
 use latchet_core::lan::{Interfaces, Sources};
 use latchet_core::node::Target;
 use latchet_core::services::{ExposeHandle, ExposeOptions};
@@ -31,7 +32,7 @@ use crate::lan;
 use crate::limits::*;
 use crate::local::{Answer, ApprovedDevice, ClaimMode, Devices, Failure, PendingDevice};
 use crate::outbound::{check_forwards, Forward};
-use crate::relay::{relay, PeerStream};
+use crate::relay::relay;
 use crate::request::{is_name, parse, Parsed, Request};
 use crate::store::{device_id, lan_key, Record, Status, Store};
 use crate::sys;
@@ -85,7 +86,7 @@ pub fn link_identity(state_dir: &Path, create: bool) -> io::Result<Option<LinkId
 }
 
 /// A stream from a peer and its name, for the accept session that takes it.
-type Inbound = (PeerStream<session::TcpStream>, String);
+type Inbound = (ResetOnDrop<session::TcpStream>, String);
 
 /// Hands a stream to the newest session that still waits for it. An older one
 /// may be left from before a restart of the device, which nothing has noticed
@@ -621,7 +622,7 @@ impl Gateway {
                         accepting.spawn(async move {
                             while let Ok((stream, peer)) = listener.accept().await {
                                 let name = peer.name.as_str().to_owned();
-                                device.deliver(port, (PeerStream::new(stream), name));
+                                device.deliver(port, (ResetOnDrop::new(stream), name));
                             }
                         });
                     }
@@ -1449,7 +1450,7 @@ impl Gateway {
                 };
                 match dialled {
                     Ok(stream) => {
-                        let stream = PeerStream::new(stream);
+                        let stream = ResetOnDrop::new(stream);
                         if tls.write_all(&[STATUS_OK]).await.is_ok() {
                             relay(tls, stream, &socket).await;
                         }

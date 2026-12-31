@@ -4,99 +4,10 @@
 //! that ends without it has been cut off, and the peer is told so by a reset,
 //! never by an ordinary end of stream.
 
-use std::io;
-use std::ops::{Deref, DerefMut};
-use std::pin::Pin;
-use std::task::{Context, Poll};
-
-use latchet_core::session;
-use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
+use latchet_core::cut::{carry, Reset, ResetOnDrop};
+use tokio::io::{AsyncRead, AsyncWrite};
 
 use crate::limits::SOCKET_CHECK_INTERVAL;
-
-/// A stream that can be ended with an error.
-pub(crate) trait Reset {
-    fn reset(&self);
-}
-
-impl Reset for session::TcpStream {
-    fn reset(&self) {
-        session::TcpStream::reset(self);
-    }
-}
-
-/// A child node's stream. Dropping it resets it unless the bytes toward the
-/// peer were complete, so no exit path, a cancelled task included, can pass a
-/// cut-off stream on as a finished one.
-pub(crate) struct PeerStream<P: Reset> {
-    stream: P,
-    complete: bool,
-}
-
-impl<P: Reset> PeerStream<P> {
-    pub fn new(stream: P) -> Self {
-        Self {
-            stream,
-            complete: false,
-        }
-    }
-}
-
-impl<P: Reset> Deref for PeerStream<P> {
-    type Target = P;
-
-    fn deref(&self) -> &P {
-        &self.stream
-    }
-}
-
-impl<P: Reset> DerefMut for PeerStream<P> {
-    fn deref_mut(&mut self) -> &mut P {
-        &mut self.stream
-    }
-}
-
-impl<P: Reset> Drop for PeerStream<P> {
-    fn drop(&mut self) {
-        if !self.complete {
-            self.stream.reset();
-        }
-    }
-}
-
-impl<P: Reset + AsyncRead + Unpin> AsyncRead for PeerStream<P> {
-    fn poll_read(
-        mut self: Pin<&mut Self>,
-        context: &mut Context<'_>,
-        buffer: &mut ReadBuf<'_>,
-    ) -> Poll<io::Result<()>> {
-        Pin::new(&mut self.stream).poll_read(context, buffer)
-    }
-}
-
-impl<P: Reset + AsyncWrite + Unpin> AsyncWrite for PeerStream<P> {
-    fn poll_write(
-        mut self: Pin<&mut Self>,
-        context: &mut Context<'_>,
-        buffer: &[u8],
-    ) -> Poll<io::Result<usize>> {
-        Pin::new(&mut self.stream).poll_write(context, buffer)
-    }
-
-    fn poll_flush(mut self: Pin<&mut Self>, context: &mut Context<'_>) -> Poll<io::Result<()>> {
-        Pin::new(&mut self.stream).poll_flush(context)
-    }
-
-    /// The only place a stream counts as complete: the copy shuts it down
-    /// after the device ended its sending side and every byte was written.
-    fn poll_shutdown(mut self: Pin<&mut Self>, context: &mut Context<'_>) -> Poll<io::Result<()>> {
-        let result = Pin::new(&mut self.stream).poll_shutdown(context);
-        if matches!(result, Poll::Ready(Ok(()))) {
-            self.complete = true;
-        }
-        result
-    }
-}
 
 /// Carries bytes both ways until both directions end or one fails. A socket
 /// whose sending side the device closed is no longer read, so its failure, a
@@ -104,14 +15,14 @@ impl<P: Reset + AsyncWrite + Unpin> AsyncWrite for PeerStream<P> {
 /// in order.
 pub(crate) async fn relay<D, P>(
     mut device: D,
-    mut peer: PeerStream<P>,
+    mut peer: ResetOnDrop<P>,
     socket: &socket2::Socket,
 ) -> bool
 where
     D: AsyncRead + AsyncWrite + Unpin,
     P: Reset + AsyncRead + AsyncWrite + Unpin,
 {
-    let copy = tokio::io::copy_bidirectional(&mut device, &mut peer);
+    let copy = carry(&mut device, &mut peer);
     tokio::pin!(copy);
     loop {
         tokio::select! {
@@ -127,10 +38,13 @@ where
 
 #[cfg(test)]
 mod tests {
+    use std::io;
+    use std::pin::Pin;
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::Arc;
+    use std::task::{Context, Poll};
 
-    use tokio::io::{AsyncReadExt, AsyncWriteExt, DuplexStream};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt, DuplexStream, ReadBuf};
 
     use super::*;
 
@@ -216,10 +130,10 @@ mod tests {
         socket2::Socket::new(socket2::Domain::IPV4, socket2::Type::STREAM, None).unwrap()
     }
 
-    fn peer() -> (PeerStream<Peer>, DuplexStream, Arc<AtomicBool>) {
+    fn peer() -> (ResetOnDrop<Peer>, DuplexStream, Arc<AtomicBool>) {
         let (near, far) = tokio::io::duplex(64);
         let reset = Arc::new(AtomicBool::new(false));
-        (PeerStream::new(Peer(near, reset.clone())), far, reset)
+        (ResetOnDrop::new(Peer(near, reset.clone())), far, reset)
     }
 
     #[tokio::test]

@@ -50,7 +50,7 @@ def serve(port):
             reset(connection)
         elif what == "client":
             connection.sendall(b"go")
-            ends["client"] = read_all(connection)[1]
+            ends["client"] = "%d-%s" % read_all(connection)
             connection.close()
 
     listener = socket.create_server(("127.0.0.1", port))
@@ -71,18 +71,17 @@ def check(host, port):
         return "ok" if got == wanted else f"got-{got}"
 
     print("service-ends=" + result(read_all(ask("end")), (len(DATA), "end")))
-    # A reset may overtake the tail of what was sent before it, as it does on
-    # any network. The end must be an error all the same.
+    # A reset may overtake the tail of a long transfer, as it does on any
+    # network. The end must be an error all the same.
     print("service-breaks=" + result(read_all(ask("break"))[1], "error"))
-    for how, wanted in ((socket.socket.close, "end"), (reset, "error")):
+    for how, wanted in ((socket.socket.close, "4-end"), (reset, "4-error")):
         connection = ask("client")
         connection.recv(2)
         connection.sendall(b"half")
-        time.sleep(0.5)
         how(connection)
         time.sleep(2)
         got = ask("result").recv(16).decode()
-        name = "client-ends" if wanted == "end" else "client-breaks"
+        name = "client-ends" if how is not reset else "client-breaks"
         print(f"{name}={result(got, wanted)}")
 
 
