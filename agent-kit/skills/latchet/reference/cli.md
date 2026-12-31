@@ -163,8 +163,8 @@ latchet logout --all                                # leave every network and st
 ```
 
 `--network` takes the network's suffix, or its ID when two networks have the
-same suffix. `status`, `peers`, `services`, `routes`, `admin stats`, and
-`request --list` show one section per network without it (`--json` keeps the
+same suffix. `status`, `peers`, `services`, `routes`, `exit-node list`,
+`admin stats`, and `request --list` show one section per network without it (`--json` keeps the
 first network's fields at the top level and includes every network under
 `networks`). `events` prefixes each line with `[<suffix>]` on a multi-network
 host and accepts `--network` to filter by one network before `--count` is
