@@ -17,6 +17,12 @@ What changed for users, newest release first. [What is stable](stability.md) say
 - Node.js: the addon for Windows x64 is now the package `latchet-windows-x64`,
   installed only there, so `latchet` is a smaller download everywhere.
 
+### Fixed
+
+- Access rules that name a removed node no longer keep other rules from being
+  changed. Before, such names had to go all at once. A rule for a node that was
+  never there is still refused.
+
 ## 0.2.8 (2026-12-31)
 
 Nodes, servers and relays of 0.2.7 and 0.2.8 work together, so you can upgrade

@@ -1,4 +1,4 @@
-<!-- source-sha256: bcd4accea58ba2da097522ee2f9810f96a9f1fbbe5a29bc286608dd2e509493d -->
+<!-- source-sha256: b8ee9264af2ad466fa7f0b86cafe662e01d9ce98200fea4ec01b9e47ceed9384 -->
 # 更新记录
 
 每个版本对使用者有什么变化，新版本在前。升级可能改变哪些接口，见[哪些接口是稳定的](stability.md)。
@@ -13,6 +13,10 @@
 
 - `latchet update --dry-run` 现在会校验发布签名，在真正升级会失败的地方同样报错，并说明升级是否需要 root（Windows 上是管理员权限），`--json` 里是 `needs_elevation`。
 - Node.js：Windows x64 的插件拆成单独的包 `latchet-windows-x64`，只在 Windows x64 上安装，`latchet` 在各个平台的下载都变小了。
+
+### 修复
+
+- 访问规则里还写着已移除的节点时，其他规则可以正常修改了。以前必须把这些名字一次全部去掉。规则写了从来没有过的节点，仍然会被拒绝。
 
 ## 0.2.8（2026-12-31）
 
