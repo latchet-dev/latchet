@@ -1,6 +1,518 @@
 # Latchet: Operations, policy and security (part 3 of 4)
 
 
+<!-- source: https://docs.latchet.dev/operator/relay.md -->
+
+# Operating a relay
+
+For self-hosted deployments. Networks on <https://app.latchet.dev> use managed
+relays automatically.
+
+## Running a relay behind cloud NAT
+
+When a cloud provider maps a public IPv4 address to a private address on the VM,
+bind to the private address and advertise the public address or a hostname with
+an IPv4 DNS record pointing to it. Allow inbound TCP 7300 for the control
+server and UDP and TCP 7301 for the relay in the cloud firewall (see
+[Firewall ports and NAT traversal](reference/firewall-ports.md)).
+
+For an embedded relay:
+
+```sh
+latchet-server --data /var/lib/latchet init \
+  --listen 10.0.0.10:7300 --advertise relay.example.net \
+  --relay 10.0.0.10:7301 --relay-advertise relay.example.net:7301
+latchet-server --data /var/lib/latchet run
+```
+
+For an existing embedded relay, set `--relay-advertise` to the public relay
+address in the server's service definition and restart the server.
+
+For a standalone relay, start it with the control server's public key (flags
+`--server-key` and `--advertise` can also be set via `LATCHET_SERVER_KEY` and
+`LATCHET_RELAY_ADVERTISE`):
+
+```sh
+latchet-relay run --server-key '<server-public-key>' \
+  --listen 10.0.0.10:7301 --advertise relay.example.net:7301
+```
+
+On a host with several addresses, `--listen` must name the one that nodes
+connect to. With `0.0.0.0` the system may answer from another address; nodes
+drop those replies and fall back to the slower TCP path. The Compose file reads
+this address from `LATCHET_RELAY_LISTEN`.
+
+In Docker, run `latchet-relay` with `network_mode: host` (not bridge port
+mapping) and mount a persistent named volume at `/data` for `relay.key`. The
+official image runs as user `latchet` (uid `10001`) with `/data` pre-owned by
+`10001:10001`; if you bind-mount a host directory instead of a named volume,
+`chown 10001:10001` that directory first.
+
+Register the key and addresses from the `relay-key`, `relay-udp`, and
+`relay-tcp` startup lines on the control server:
+
+```sh
+latchet-server --data /var/lib/latchet admin relay add cloud '<relay-public-key>' \
+  --udp relay.example.net:7301 --tcp relay.example.net:7301
+```
+
+## Replacing or moving a relay
+
+Do not copy `relay.key` from an old machine to a new one. Keep each relay host
+bound to a key generated locally and rotate through the control server:
+
+1. Start the new relay on the destination host so it creates a fresh key and
+   prints its `relay-key` and advertised endpoints.
+2. Register the new relay on the control server under a distinct ID:
+
+   ```sh
+   latchet-server --data /var/lib/latchet admin relay add cloud-2 '<new-relay-key>' \
+     --udp relay2.example.net:7301 --tcp relay2.example.net:7301
+   ```
+
+3. Wait for connected nodes to learn about the new relay and move their
+   traffic onto it.
+4. Decommission the old relay and remove its entry from the control server:
+
+   ```sh
+   latchet-server --data /var/lib/latchet admin relay remove cloud
+   ```
+
+Use `--replace` when updating addresses on an existing relay host whose key did
+not change.
+
+## Trusted server keys and pools
+
+* Pass up to four `--server-key <64-hex>` flags on a standalone relay (for
+  example during control-server key rotation).
+* An embedded relay follows the control server's key rotation automatically.
+* Pass `--pool <pool>` (1 to 32 characters from `a-z`, `0-9`, `-`) to restrict a
+  standalone relay to tickets issued for that pool.
+
+## Peer relays (daemon-hosted)
+
+Online `latchet` daemons automatically help relay end-to-end encrypted traffic
+between peers in the same network when direct UDP fails or a peer-relay path
+has lower latency and loss than a platform relay. Peer relays reuse the daemon's
+existing UDP socket and grant no application access. The daemon gives its own
+traffic priority. Up to 64 sessions share spare bandwidth without a fixed cap.
+The daemon drops relayed packets under congestion. Embedded SDK nodes are client-only and never host peer relays.
+
+To stop hosting peer relays, choose the option that matches your daemon:
+
+* On a running daemon, run `latchet set relay off`. It takes effect immediately.
+* To start a foreground daemon with hosting off, run `latchet up --relay=off`.
+* If the start command, environment or config file sets `relay`, turn it off
+  there and restart the daemon.
+
+Or exclude a node or disable peer relays for the network on a self-hosted
+control server:
+
+```sh
+latchet-server --data /var/lib/latchet admin node peer-relay <node> off
+latchet-server --data /var/lib/latchet admin relay peer-relay off
+```
+
+See [Peer relay specification](spec/peer-relay.md) for the full protocol,
+selection rules, and security model.
+
+## Local statistics socket
+
+Pass `--stats-socket PATH` to expose a local read-only Unix domain socket
+(mode `0600`). Connecting to the socket returns one compact JSON line containing
+aggregate counters per `network` (22-char network ID), neighbor `links`
+(`rtt_p50_us`, `rtt_p95_us`, `jitter_us`, probe and byte counts), `demand`, and
+optional `multihop` counters — never node IDs, addresses, tickets, or payload
+bytes:
+
+```json
+{
+  "version": 1,
+  "relay": "0404040404040404040404040404040404040404040404040404040404040404",
+  "timestamp_unix": 1760000000,
+  "networks": [
+    {
+      "network": "EREREREREREREREREREREQ",
+      "rx_bytes": 2400,
+      "tx_bytes": 2400,
+      "rx_packets": 2,
+      "tx_packets": 2
+    }
+  ],
+  "links": [
+    {
+      "peer": "0505050505050505050505050505050505050505050505050505050505050505",
+      "rtt_p50_us": 12000,
+      "rtt_p95_us": 15000,
+      "jitter_us": 500,
+      "probes_sent": 60,
+      "probes_lost": 1,
+      "bytes": 65536,
+      "packets": 64
+    }
+  ],
+  "demand": [
+    {
+      "peer": "0505050505050505050505050505050505050505050505050505050505050505",
+      "service_class": "interactive",
+      "bytes": 4096
+    }
+  ]
+}
+```
+
+
+<!-- source: https://docs.latchet.dev/operator/local-proxy.md -->
+
+# Use private DNS names from a browser, curl and git
+
+The node can run a small proxy on this machine, so browsers open private
+services by their own names, with the service's own certificate. There is no
+virtual network card and no change to the system's DNS.
+
+```sh
+latchet set local-proxy on
+```
+
+Private DNS names go through Latchet and everything else connects directly, so
+you can leave it on for all your traffic.
+
+On a node that is not root and not ephemeral, turning it on also points the
+system's automatic proxy setting (PAC) at
+`http://127.0.0.1:7378/latchet/proxy.pac`. If you already have a system proxy
+or PAC, Latchet leaves it unchanged and tells you how to add Latchet to it.
+Turning `local-proxy` off, stopping the node or uninstalling restores your
+previous setting. While the daemon is stopped, browsers connect directly.
+
+For proxy apps such as Clash or Surge, you or your agent can add the
+rule list instead (see the [agent guide](reference/browser-access.md)).
+
+## Start the proxy
+
+On a running node, turn it on with `latchet set local-proxy on`. The setting is saved
+and kept at the next start. Setting it restarts the node, which takes a few seconds
+and keeps its identity. To start with it instead, use the flag, the
+environment variable or the config file; a start option wins over `latchet set`. The
+default address is `127.0.0.1:7378`.
+
+```sh
+latchet set local-proxy on                   # 127.0.0.1:7378 (shorthand: latchet local-proxy on)
+latchet set local-proxy 127.0.0.1:9000       # another port
+latchet set local-proxy off                  # stop it (shorthand: latchet local-proxy off)
+latchet up --local-proxy                     # 127.0.0.1:7378
+latchet up --local-proxy=127.0.0.1:9000      # another port
+LATCHET_LOCAL_PROXY=on latchet up            # the same, from the environment
+```
+
+In a config file (see [declarative config](operator/node-networking.md)) write
+`local-proxy` or `local-proxy 127.0.0.1:9000`, or `"local_proxy": true` in JSON.
+The file's address is read when the daemon starts; a later change to it applies at
+the next start.
+
+Only a loopback address is accepted, because the proxy asks for no password.
+
+**Every program on this machine can use it.** Any local program can reach whatever
+this node can reach, the same as with TUN mode. Use it on a machine you trust, and
+give the node a policy that allows only what this machine needs.
+
+## Command line programs (optional)
+
+Browsers read the system's automatic proxy setting, whereas command line
+programs such as `curl`, `git`, `npm` and `pip` read proxy environment
+variables. Latchet does not edit your shell profile. To point the current
+terminal at the local proxy, run `latchet local-proxy --env`, which uses the
+address the proxy really listens on.
+
+```sh
+eval "$(latchet local-proxy --env)"
+```
+
+To keep it in your shell's startup file (`~/.zshrc`, `~/.bashrc`) without printing an error when Latchet is stopped, use:
+
+```sh
+eval "$(latchet local-proxy --env 2>/dev/null || true)"
+```
+
+It sets `HTTP_PROXY`, `HTTPS_PROXY`, `ALL_PROXY` (SOCKS5, with the name looked up
+by the proxy), `NO_PROXY=localhost,127.0.0.1` and the same names in lower case,
+because some programs read only one spelling. `latchet local-proxy --env --json`
+gives the values for a script.
+
+On Windows, `--env` prints PowerShell lines:
+
+```powershell
+latchet local-proxy --env | Invoke-Expression
+```
+
+In a PowerShell profile, silence the error when the daemon is stopped:
+
+```powershell
+if ($lines = latchet local-proxy --env 2>$null) { $lines | Invoke-Expression }
+```
+
+Check it with a private DNS name and a public address:
+
+```sh
+curl https://wiki.example.com/
+curl https://example.org/
+git clone https://git.example.org/team/project.git
+```
+
+## Browsers and the system
+
+When `local-proxy` starts in user mode (a non-root, non-ephemeral node, such as
+`--user` / `-User` or running `latchet up` as your own account), Latchet
+automatically sets the automatic proxy URL to
+`http://127.0.0.1:7378/latchet/proxy.pac` (or the custom port you chose) if no
+other system proxy, PAC, or WPAD setting is active:
+
+- **Windows and Linux (GNOME or KDE)**: sets only the current user's automatic
+  proxy setting, without needing administrator rights.
+- **macOS**: uses `networksetup` on enabled network services (works without
+  `sudo` for standard macOS administrator accounts; on a restricted account,
+  Latchet keeps the proxy running and prints manual setup instructions). Because
+  macOS stores network service proxy settings machine-wide, the setting applies
+  to **all local users** on that Mac while active.
+
+Latchet records the previous setting in `<state-dir>/system-proxy.json` before
+changing anything and restores it when `local-proxy` turns off, the daemon
+stops, or you uninstall. If automatic restoration fails, the backup is preserved
+and Latchet prints a one-line recovery command; while the daemon is stopped,
+browsers fall back to direct connections. If another system proxy, PAC, or WPAD
+is already set, Latchet leaves it alone and prints a one-line note.
+
+System services (Linux `systemd`, macOS `launchd`, Windows `SYSTEM` task),
+`root`/`sudo` runs, and `--ephemeral` nodes **never** modify system proxy
+settings; they print a one-line instruction with the PAC URL so you can set it
+manually if needed.
+
+On a headless Linux machine, an unsupported desktop, or a browser that keeps
+its own proxy settings (such as Firefox), you can still configure the PAC URL
+or manual proxy yourself. The simplest manual setting is HTTP and HTTPS proxy
+`127.0.0.1`, port `7378`. Public sites then pass through the proxy and are
+connected from this machine, with this machine's DNS.
+
+To point the automatic proxy setting at the script manually (only private DNS
+names go to the proxy; everything else goes direct):
+
+macOS (use the name `networksetup -listallnetworkservices` prints):
+
+```sh
+networksetup -setautoproxyurl "Wi-Fi" http://127.0.0.1:7378/latchet/proxy.pac
+```
+
+To turn it off: `networksetup -setautoproxystate "Wi-Fi" off`.
+
+Linux with GNOME:
+
+```sh
+gsettings set org.gnome.system.proxy mode 'auto'
+gsettings set org.gnome.system.proxy autoconfig-url 'http://127.0.0.1:7378/latchet/proxy.pac'
+```
+
+To turn it off: `gsettings set org.gnome.system.proxy mode 'none'`.
+
+Windows (PowerShell):
+
+```powershell
+Set-ItemProperty -Path 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Internet Settings' -Name AutoConfigURL -Value 'http://127.0.0.1:7378/latchet/proxy.pac'
+```
+
+To turn it off: `Remove-ItemProperty -Path 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Internet Settings' -Name AutoConfigURL`.
+
+Firefox keeps its own setting: Settings, Network Settings, "Automatic proxy
+configuration URL", then the same address. In SwitchyOmega (or a similar
+extension) add a profile of type "PAC Profile" with that address and select it, or
+use it in the auto switch rules for the private DNS names.
+
+## What goes where
+
+Private destinations go through Latchet:
+
+- the nodes you can see, by short name (`db`) or full domain name (`db.<network suffix>`);
+- every other name under the network's suffix (the network refuses names that are no node);
+- custom names the network gives you (`wiki.example.com`);
+- host names and networks of the routes you may use.
+
+Everything else is connected directly from this machine, by its own DNS and its own
+network, as if there were no proxy. A private DNS name is never looked up in the
+public DNS. If your company requires a proxy for public traffic, send only the
+private DNS names to Latchet (the script above, or the rules of a proxy app below),
+because the Latchet proxy connects public destinations directly and skips the
+company proxy.
+
+The proxy speaks HTTP (`CONNECT` and plain requests) and SOCKS5 on the same port.
+For HTTPS it only copies bytes, so the program talks TLS to the service directly
+and sees the service's certificate under the name it typed. Each connection has
+the same limits whether it is private or public, and the port accepts connections
+from this machine only.
+
+## What the port serves
+
+Run `latchet local-proxy` for the addresses, or `latchet local-proxy --json` for
+a script. The rule files always reflect the current network, so a new node or a new
+name shows up at the next fetch.
+
+| Path | For |
+|---|---|
+| `/latchet/proxy.pac` | Browsers and the system: private DNS names to the proxy, the rest direct |
+| `/latchet/rules/clash.yaml` | Clash and Mihomo `rule-providers` (`behavior: classical`) |
+| `/latchet/rules/sing-box.json` | sing-box `rule_set` (source format) |
+| `/latchet/rules/surge.list` | Surge and Shadowrocket rule lists |
+| `/latchet/rules/domains.txt` | One name per line, for any other tool |
+| `/latchet/providers/clash.yaml` | Clash and Mihomo `proxy-providers`: one proxy named Latchet |
+| `/latchet/providers/surge.list` | Surge `policy-path`: one proxy named Latchet |
+| `/latchet/dns/clash.yaml` | The names only, for Clash and Mihomo DNS rules |
+| `/latchet/dns/sing-box.json` | The names only, for sing-box DNS rules |
+| `/latchet/dns/surge.conf` | `[Host]` lines for Surge |
+
+The rule files answer only when the `Host` header names the listener
+(`127.0.0.1:7378` or `localhost:7378`), so a web page cannot read them through a
+name that points at your machine.
+
+The same address answers DNS over UDP for those names. With TUN mode and `--dns`
+the answer is the local address TUN mode gave that name. Without TUN it is
+`100.127.255.254`, an address nothing routes to: a program that connects to it by
+address reaches nothing, and the private network is reached through the proxy, by
+name.
+
+## Reference: a proxy app with rules
+
+If you already run Clash, Mihomo, sing-box or Surge, do not point the system proxy
+at Latchet: the app owns it. Give the app three things instead: the Latchet proxy,
+the list of private DNS names, and a DNS rule so those names are not sent to the public
+DNS. The app fetches the lists itself and refreshes them.
+
+### Clash and Mihomo
+
+Add to the profile (in Clash Verge, put it in the profile's Merge file):
+
+```yaml
+proxy-providers:
+  latchet:
+    type: http
+    url: http://127.0.0.1:7378/latchet/providers/clash.yaml
+    path: ./latchet-proxy.yaml
+    interval: 3600
+rule-providers:
+  latchet:
+    type: http
+    behavior: classical
+    format: yaml
+    url: http://127.0.0.1:7378/latchet/rules/clash.yaml
+    path: ./latchet-rules.yaml
+    interval: 300
+  latchet-names:
+    type: http
+    behavior: classical
+    format: yaml
+    url: http://127.0.0.1:7378/latchet/dns/clash.yaml
+    path: ./latchet-names.yaml
+    interval: 300
+proxy-groups:
+  - name: Latchet
+    type: select
+    use:
+      - latchet
+rules:
+  - PROCESS-NAME,latchet,DIRECT
+  - RULE-SET,latchet,Latchet
+  # ... your other rules below
+dns:
+  fake-ip-filter:
+    - "rule-set:latchet-names"
+  nameserver-policy:
+    "rule-set:latchet-names": "udp://127.0.0.1:7378"
+```
+
+The two `rules` lines must come before the rules that catch everything. Keep the
+other keys of your `dns` section as they are. `fake-ip-filter` stops fake
+addresses for private DNS names, and `nameserver-policy` asks Latchet, not the public
+DNS, for them.
+
+### sing-box
+
+Add these members to the config. Merge `dns`, `outbounds` and `route` with the ones
+you have.
+
+```json
+{
+  "dns": {
+    "servers": [
+      {"type": "udp", "tag": "latchet-dns", "server": "127.0.0.1", "server_port": 7378}
+    ],
+    "rules": [
+      {"rule_set": "latchet-names", "action": "route", "server": "latchet-dns"}
+    ]
+  },
+  "outbounds": [
+    {"type": "http", "tag": "latchet", "server": "127.0.0.1", "server_port": 7378}
+  ],
+  "route": {
+    "rule_set": [
+      {"type": "remote", "tag": "latchet", "format": "source", "url": "http://127.0.0.1:7378/latchet/rules/sing-box.json", "download_detour": "direct"},
+      {"type": "remote", "tag": "latchet-names", "format": "source", "url": "http://127.0.0.1:7378/latchet/dns/sing-box.json", "download_detour": "direct"}
+    ],
+    "rules": [
+      {"process_name": ["latchet"], "outbound": "direct"},
+      {"rule_set": "latchet", "outbound": "latchet"}
+    ]
+  }
+}
+```
+
+sing-box has no way to import an outbound from a URL, so the `http` outbound is
+written out. The two route rules go before any rule that catches everything.
+
+### Surge and Shadowrocket
+
+```ini
+[Proxy Group]
+Latchet = select, policy-path=http://127.0.0.1:7378/latchet/providers/surge.list, update-interval=3600
+
+[Rule]
+PROCESS-NAME,latchet,DIRECT
+RULE-SET,http://127.0.0.1:7378/latchet/rules/surge.list,Latchet
+```
+
+For DNS, copy the lines of `http://127.0.0.1:7378/latchet/dns/surge.conf` into the
+`[Host]` section.
+
+### When the app runs its own TUN mode
+
+A proxy app in TUN mode captures all traffic, including the UDP that Latchet uses to
+reach other nodes. Direct paths then fail and only the relay is left. The first
+rule in each snippet above (`PROCESS-NAME,latchet,DIRECT`, or `process_name` in
+sing-box) sends the Latchet process around the app. On Windows the process is
+`latchet.exe`. `latchet doctor` tells you when another program's tunnel carries the
+default route.
+
+If you also run Latchet's own TUN mode, keep the address block Latchet uses out of
+the app's TUN routes. `latchet status` shows it as `tun.local_block` (for
+example `100.127.0.0/16`). The rule sets above list names and routed networks, not
+node addresses, so they do not cover it.
+
+## See what this machine does
+
+```sh
+latchet local-proxy --json
+```
+
+It prints the proxy and file addresses and what the machine already has:
+whether the system proxy is set and to what, whether another program's tunnel
+carries the default route, and which proxy apps have a configuration here.
+`latchet doctor` adds two checks, `local-proxy` and `proxy-app`, with the same
+information and what to do about it.
+
+## Limits
+
+- IPv4 only.
+- Only TCP is proxied. UDP applications need TUN mode or the SDK.
+- The rule files list names and networks, never keys.
+- The lists reach a proxy app only when it fetches them, so a new name can take
+  the app's refresh interval to appear there.
+
+
 <!-- source: https://docs.latchet.dev/reference/cold-standby.md -->
 
 # Running a standby control plane

@@ -67,6 +67,14 @@ pub fn run_with_sudo(_version: &str) -> Option<bool> {
     None
 }
 
+/// What a preview says when a system-wide update needs more rights.
+#[cfg(unix)]
+pub const ELEVATION_NOTE: &str =
+    "Updating the system-wide Latchet needs root (run with sudo or as root).\n";
+#[cfg(windows)]
+pub const ELEVATION_NOTE: &str =
+    "Updating the system-wide Latchet needs administrator rights; Windows will ask for them.\n";
+
 /// The installer to run, and what it installs.
 pub struct Installer<'a> {
     pub base: &'a str,

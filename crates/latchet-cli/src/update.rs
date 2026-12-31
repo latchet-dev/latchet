@@ -177,16 +177,26 @@ pub fn run(version: Option<String>, dry_run: bool, json: bool) -> Result<ExitCod
             .ok_or_else(|| download_error(base, "the download site did not name a release"))
     })?;
     if dry_run {
-        if target.is_some() {
+        if let Some(target) = target.as_deref() {
             // What would stop the update stops the preview.
             check_target(scope)?;
+            verify_published_release(base, target)?;
         }
         let to = target.as_deref().unwrap_or(CURRENT);
         let would_update = target.is_some();
+        // Root on Unix; on Windows the installer asks for administrator rights.
+        let needs_elevation =
+            would_update && scope == InstallScope::System && !install::is_elevated();
         if json {
-            println!("{}", dry_run_json(CURRENT, to, would_update, scope));
+            println!(
+                "{}",
+                dry_run_json(CURRENT, to, would_update, scope, needs_elevation)
+            );
         } else {
-            print!("{}", dry_run_text(CURRENT, to, would_update, scope));
+            print!(
+                "{}",
+                dry_run_text(CURRENT, to, would_update, scope, needs_elevation)
+            );
         }
         return Ok(ExitCode::SUCCESS);
     }
@@ -204,7 +214,7 @@ pub fn run(version: Option<String>, dry_run: bool, json: bool) -> Result<ExitCod
 
     check_target(scope)?;
 
-    if cfg!(unix) && scope == InstallScope::System && !install::is_elevated() {
+    if needs_root_elevation(scope, install::is_elevated()) {
         // As the installer does, ask for the password here. A script gets an
         // answer instead of a prompt, and sudo would drop a given address.
         if !json && given_base.is_none() && io::stdin().is_terminal() {
@@ -276,15 +286,28 @@ fn resolve_target(
     }
 }
 
-fn dry_run_text(from: &str, to: &str, would_update: bool, scope: InstallScope) -> String {
+fn needs_root_elevation(scope: InstallScope, is_elevated: bool) -> bool {
+    cfg!(unix) && scope == InstallScope::System && !is_elevated
+}
+
+fn dry_run_text(
+    from: &str,
+    to: &str,
+    would_update: bool,
+    scope: InstallScope,
+    needs_elevation: bool,
+) -> String {
     let scope = scope.label();
-    if would_update {
-        format!(
-            "Would update Latchet {from} to {to} ({scope} installation). Nothing was changed.\n"
-        )
-    } else {
-        format!("Latchet {from} is up to date ({scope} installation).\n")
+    if !would_update {
+        return format!("Latchet {from} is up to date ({scope} installation).\n");
     }
+    let mut out = format!(
+        "Would update Latchet {from} to {to} ({scope} installation). The node restarts, which ends connections through it. Nothing was changed.\n"
+    );
+    if needs_elevation {
+        out.push_str(sys_update::ELEVATION_NOTE);
+    }
+    out
 }
 
 fn dry_run_json(
@@ -292,7 +315,9 @@ fn dry_run_json(
     to: &str,
     would_update: bool,
     scope: InstallScope,
+    needs_elevation: bool,
 ) -> serde_json::Value {
+    let needs_elevation = would_update && needs_elevation;
     json!({
         "from": from,
         "to": to,
@@ -300,23 +325,23 @@ fn dry_run_json(
         "dry_run": true,
         "would_update": would_update,
         "scope": scope,
+        "needs_elevation": needs_elevation,
     })
 }
 
-/// Starts the installer of release `version` after checking it against the list
-/// that the release keys signed. The installer gets the checksum of that list,
-/// so it installs from the same one on machines that cannot check signatures.
-fn start_verified_installer(
-    base: &str,
+/// Verified checksums for a release's installer and signed `SHA256SUMS` list.
+#[derive(Debug, PartialEq, Eq)]
+struct VerifiedRelease {
+    installer_sha256: String,
+    list_sha256: String,
+}
+
+/// Checks that `version` publishes the platform installer and a valid release
+/// signature over `SHA256SUMS`.
+fn verify_release(
     version: &str,
-    user: bool,
-    quiet: bool,
-) -> Result<Running, ErrorObject> {
-    let release = format!("{base}/{version}");
-    let fetch = |file: &str| {
-        sys_update::fetch(&format!("{release}/{file}"))
-            .map_err(|reason| download_error(base, &reason))
-    };
+    mut fetch: impl FnMut(&str) -> Result<String, ErrorObject>,
+) -> Result<VerifiedRelease, ErrorObject> {
     let list = fetch("SHA256SUMS")?;
     if !list.contains(sys_update::INSTALLER) {
         return Err(ErrorObject::new(
@@ -329,18 +354,43 @@ fn start_verified_installer(
         )));
     }
     let signature = fetch("SHA256SUMS.sig")?;
-    let installer = ReleaseList::verified(&list, &signature, version)
+    let installer_sha256 = ReleaseList::verified(&list, &signature, version)
         .and_then(|release| release.sha256(sys_update::INSTALLER))
+        .map(str::to_owned)
         .ok_or_else(|| {
             untrusted(format!(
                 "The signature of Latchet {version} did not verify, so nothing was changed."
             ))
         })?;
+    Ok(VerifiedRelease {
+        installer_sha256,
+        list_sha256: sha256_hex(list.as_bytes()),
+    })
+}
+
+fn verify_published_release(base: &str, version: &str) -> Result<VerifiedRelease, ErrorObject> {
+    let release = format!("{base}/{version}");
+    verify_release(version, |file| {
+        sys_update::fetch(&format!("{release}/{file}"))
+            .map_err(|reason| download_error(base, &reason))
+    })
+}
+
+/// Starts the installer of release `version` after checking it against the list
+/// that the release keys signed. The installer gets the checksum of that list,
+/// so it installs from the same one on machines that cannot check signatures.
+fn start_verified_installer(
+    base: &str,
+    version: &str,
+    user: bool,
+    quiet: bool,
+) -> Result<Running, ErrorObject> {
+    let verified = verify_published_release(base, version)?;
     sys_update::start_installer(&sys_update::Installer {
         base,
         version,
-        sha256: installer,
-        list_sha256: &sha256_hex(list.as_bytes()),
+        sha256: &verified.installer_sha256,
+        list_sha256: &verified.list_sha256,
         user,
         quiet,
     })
@@ -667,15 +717,22 @@ mod tests {
     #[test]
     fn a_dry_run_says_what_would_happen() {
         assert_eq!(
-            dry_run_text("0.2.7", "0.2.8", true, InstallScope::System),
-            "Would update Latchet 0.2.7 to 0.2.8 (system-wide installation). Nothing was changed.\n"
+            dry_run_text("0.2.7", "0.2.8", true, InstallScope::System, true),
+            format!(
+                "Would update Latchet 0.2.7 to 0.2.8 (system-wide installation). The node restarts, which ends connections through it. Nothing was changed.\n{}",
+                sys_update::ELEVATION_NOTE
+            )
         );
         assert_eq!(
-            dry_run_text("0.2.7", "0.2.7", false, InstallScope::User),
+            dry_run_text("0.2.7", "0.2.8", true, InstallScope::System, false),
+            "Would update Latchet 0.2.7 to 0.2.8 (system-wide installation). The node restarts, which ends connections through it. Nothing was changed.\n"
+        );
+        assert_eq!(
+            dry_run_text("0.2.7", "0.2.7", false, InstallScope::User, true),
             "Latchet 0.2.7 is up to date (per-user installation).\n"
         );
         assert_eq!(
-            dry_run_json("0.2.7", "0.2.8", true, InstallScope::User),
+            dry_run_json("0.2.7", "0.2.8", true, InstallScope::User, false),
             json!({
                 "from": "0.2.7",
                 "to": "0.2.8",
@@ -683,7 +740,78 @@ mod tests {
                 "dry_run": true,
                 "would_update": true,
                 "scope": "user",
+                "needs_elevation": false,
             })
         );
+        assert_eq!(
+            dry_run_json("0.2.7", "0.2.8", true, InstallScope::System, true),
+            json!({
+                "from": "0.2.7",
+                "to": "0.2.8",
+                "updated": false,
+                "dry_run": true,
+                "would_update": true,
+                "scope": "system",
+                "needs_elevation": true,
+            })
+        );
+        assert_eq!(
+            dry_run_json("0.2.7", "0.2.7", false, InstallScope::System, true),
+            json!({
+                "from": "0.2.7",
+                "to": "0.2.7",
+                "updated": false,
+                "dry_run": true,
+                "would_update": false,
+                "scope": "system",
+                "needs_elevation": false,
+            })
+        );
+    }
+
+    #[test]
+    fn needs_root_elevation_depends_on_platform_scope_and_privilege() {
+        assert_eq!(
+            needs_root_elevation(InstallScope::System, false),
+            cfg!(unix)
+        );
+        assert!(!needs_root_elevation(InstallScope::System, true));
+        assert!(!needs_root_elevation(InstallScope::User, false));
+        assert!(!needs_root_elevation(InstallScope::User, true));
+    }
+
+    #[test]
+    fn verify_release_rejects_missing_manifest_older_release_and_bad_signature() {
+        // Missing SHA256SUMS manifest -> IoError
+        let missing = verify_release("9.9.9", |file| {
+            assert_eq!(file, "SHA256SUMS");
+            Err(download_error("https://example.invalid", "404 Not Found"))
+        })
+        .unwrap_err();
+        assert_eq!(missing.code, ErrorCode::IoError);
+
+        // Older release without the platform installer -> Unsupported (and does not fetch .sig)
+        let older = verify_release("0.2.6", |file| match file {
+            "SHA256SUMS" => Ok(format!("{:064}  latchet-0.2.6.cdx.json\n", 0)),
+            other => panic!("unexpected fetch for older release: {other}"),
+        })
+        .unwrap_err();
+        assert_eq!(older.code, ErrorCode::Unsupported);
+        assert!(older.message.contains("0.2.6"));
+
+        // Release with installer but invalid signature -> IoError (untrusted)
+        let bad_sig = verify_release("0.2.8", |file| match file {
+            "SHA256SUMS" => Ok(format!(
+                "{:064}  {}\n{:064}  latchet-0.2.8.cdx.json\n",
+                0,
+                sys_update::INSTALLER,
+                0
+            )),
+            "SHA256SUMS.sig" => Ok("not a valid ssh signature".to_owned()),
+            other => panic!("unexpected fetch: {other}"),
+        })
+        .unwrap_err();
+        assert_eq!(bad_sig.code, ErrorCode::IoError);
+        assert!(bad_sig.message.contains("signature"));
     }
 }
