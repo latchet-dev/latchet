@@ -71,9 +71,10 @@ pub const ADDRESS_WRITE_INTERVAL: Duration = Duration::from_secs(600);
 /// Largest device record file.
 pub const MAX_RECORD_FILE: usize = 4096;
 /// Open files the gateway needs when it serves as many devices as it can:
-/// about 16 for each device's node and sessions, two for each unfinished
-/// handshake, and its own.
-pub const OPEN_FILES_NEEDED: u64 = (MAX_DEVICES * 16 + MAX_HANDSHAKES * 2 + 64) as u64;
+/// about 16 for each device's node and sessions, the connections to a machine
+/// without a key, two for each unfinished handshake, and its own.
+pub const OPEN_FILES_NEEDED: u64 =
+    (MAX_DEVICES * (16 + MACHINE_CONNECTIONS) + MAX_HANDSHAKES * 2 + 64) as u64;
 
 // The gateway answers a dial well before the device stops waiting.
 const _: () = assert!(DIAL_TIMEOUT.as_secs() * 2 <= MIN_DEVICE_DIAL_WAIT.as_secs());

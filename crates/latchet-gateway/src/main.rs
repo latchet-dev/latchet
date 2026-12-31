@@ -287,7 +287,7 @@ fn print(answer: &Answer, json: bool) {
         ),
         Answer::Approved(device) => match (device.address, &device.fingerprint) {
             (Some(address), _) => println!(
-                "Added {} ({address}). No node can reach it until an access rule allows it.",
+                "Added {} ({address}). Nodes your access rules allow can reach it now.",
                 device.name
             ),
             (None, Some(fingerprint)) => {

@@ -364,6 +364,11 @@ impl Gateway {
     /// Says that this run has no listener for devices, so claims are pointless.
     pub fn without_device_link(&self) {
         self.device_link.store(false, Ordering::Relaxed);
+        let registry = self.registry();
+        let mut devices = registry.devices.values();
+        if devices.any(|device| device.lan().is_none()) {
+            warn!("approved microcontrollers cannot connect: start with --listen to serve them");
+        }
     }
 
     fn registry(&self) -> MutexGuard<'_, Registry> {
@@ -869,7 +874,20 @@ impl Gateway {
     /// Writes the record of a device that was just entered, or takes the device
     /// out again.
     async fn write_new(&self, device: &Arc<Device>) -> Result<(), Failure> {
-        if let Err(error) = self.save_record(device).await {
+        // An unfinished attempt can have left a node here. For a machine without
+        // a key only the name is the same, and that node may have other tags.
+        let cleared = match device.lan() {
+            Some(_) => {
+                self.on_disk(device, |store, device| store.remove(&device.id))
+                    .await
+            }
+            None => Ok(()),
+        };
+        let written = match cleared {
+            Ok(()) => self.save_record(device).await,
+            failed => failed,
+        };
+        if let Err(error) = written {
             device.kept.cancel.send_replace(true);
             let mut registry = self.registry();
             if registry
@@ -1449,6 +1467,7 @@ fn busy() -> Failure {
 async fn stand_in(device: &Device, node: &Node) {
     let options = ExposeOptions {
         on_demand: true,
+        cut_on_close: true,
         ..ExposeOptions::default()
     };
     let mut served = None;

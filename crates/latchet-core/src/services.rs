@@ -171,6 +171,12 @@ pub struct ExposeOptions {
     /// two connections at a time cannot spare one for that. Peers then learn
     /// that it is unreachable from the dial, not from the network map.
     pub on_demand: bool,
+    /// End the open connections as well when the handle closes or is dropped.
+    ///
+    /// By default they go on until either side closes them. When the target may
+    /// become another machine, or one that must not be reached any more, they
+    /// have to end with the publication.
+    pub cut_on_close: bool,
 }
 
 /// The local service helpers of one node.
@@ -686,9 +692,9 @@ fn bad_target(what: &str) -> ErrorObject {
 /// A TCP port published to the network and forwarded to a local service.
 ///
 /// Dropping the handle closes the listener, unpublishes the port and leaves the
-/// local service alone. Connections that are already open end when the peer or
-/// the local service closes them; the session layer enforces the withdrawn
-/// publication, so they stop rather than stay reachable.
+/// local service alone. Connections that are already open go on until the peer
+/// or the local service closes them, unless [`ExposeOptions::cut_on_close`] is
+/// set.
 pub struct ExposeHandle {
     port: u16,
     local: LocalTarget,
@@ -1062,10 +1068,11 @@ async fn expose_loop(
                     Err(_) => return,
                 };
                 let services = services.clone();
+                let shutdown = shutdown.clone();
 
                 tokio::spawn(async move {
                     let _permit = permit;
-                    forward_to_local(services, stream, peer, port, backend, options).await;
+                    forward_to_local(services, stream, peer, port, backend, options, shutdown).await;
                 });
             }
         }
@@ -1079,6 +1086,7 @@ async fn forward_to_local(
     port: u16,
     mut local_stream: tokio::net::TcpStream,
     options: ExposeOptions,
+    mut shutdown: watch::Receiver<bool>,
 ) {
     // The local service sees this address as its peer; it is the key whois uses.
     let (source, target) = match local_stream
@@ -1101,7 +1109,7 @@ async fn forward_to_local(
         proxy_v2_header(&peer, destination, port)
     });
     #[cfg(not(feature = "daemon"))]
-    let _ = (&options, port);
+    let _ = port;
     services.remember(source, target, peer);
     #[cfg(feature = "daemon")]
     if let Some(header) = header {
@@ -1111,7 +1119,18 @@ async fn forward_to_local(
             return;
         }
     }
-    let _ = tokio::io::copy_bidirectional(&mut stream, &mut local_stream).await;
+    let closed = async {
+        if options.cut_on_close {
+            let _ = shutdown.wait_for(|closed| *closed).await;
+        } else {
+            std::future::pending::<()>().await;
+        }
+    };
+    tokio::select! {
+        _ = tokio::io::copy_bidirectional(&mut stream, &mut local_stream) => {}
+        // Not a clean end: the peer must not take what it has for the whole.
+        () = closed => stream.reset(),
+    }
     services.forget(source);
 }
 

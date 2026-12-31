@@ -46,13 +46,19 @@ organization.
 The key is needed for the first start only.
 
 ```sh
+sudo install -d -m 700 -o "$USER" /var/lib/latchet-gateway
 export LATCHET_GATEWAY_STATE_DIR=/var/lib/latchet-gateway
 export LATCHET_JOIN='PASTE_KEY_HERE'
 latchet-gateway run
 ```
 
-The gateway opens no port on the local network for this. Run the commands below on
-the same host, as the same user, with the same `LATCHET_GATEWAY_STATE_DIR`.
+The gateway stays in the foreground and opens no port on the local network for
+devices. Run the commands below in a second terminal on the same host, as the same
+user, and set `LATCHET_GATEWAY_STATE_DIR` there too.
+
+Without the gateway, its machines are offline. To start it with the host, see
+[Start the gateway with the host](mcu-gateway.md#7-start-the-gateway-with-the-host),
+and leave out `--listen`.
 
 ## 4. Add a machine
 
@@ -86,9 +92,9 @@ The machine has no key, so its address is all the gateway knows about it:
 - The gateway holds the keys of these nodes and sees their traffic. Run it on a
   host you control.
 
-The gateway connects to a machine only when a peer does. It checks every few
-seconds that the address is still in its own network, and stops serving the
-machine when it is not.
+The gateway connects to a machine only when a peer does. It checks every 10
+seconds that the address is still in its own network. When it is not, the gateway
+stops serving the machine and ends its open connections.
 
 ## When something is wrong
 
@@ -99,14 +105,17 @@ is off. Peers then get an error when they connect.
 |---|---|---|
 | `address_not_local` | The address is in none of this host's subnets | Run the gateway on a host in the machine's subnet. |
 | `address_is_this_host` | The address belongs to the gateway host | To publish a service of this host, run Latchet on it. |
-| `already_added` | The address was added before | Run `devices` to see its name. |
+| `address_not_allowed` | The address is loopback, link-local, multicast, or the first or last of its subnet | Use the machine's own address on the local network. |
+| `already_added`, `already_approved` | The address or the name was added before | Run `devices` to see it. To give it another address or other ports, use `change`. |
+| `gateway_not_ready` | The gateway is still connecting | Try again in a few seconds. If it stays, look at the gateway's output. |
 | `delegation_denied` | The gateway's join key does not allow lasting sub-nodes, or was revoked | Create a key as in step 2, remove the gateway's node, and start the gateway with the new key and an empty state directory. |
 | `delegation_limit` | The gateway has as many nodes as **Maximum sub-nodes** allows | Remove one you no longer use. |
 
 ## Change or remove a machine
 
 To give a machine another address or other ports, use `change`. Its node and the
-access rules that name it stay. `--publish` replaces all ports.
+access rules that name it stay. `--publish` replaces all ports. Open connections to
+the old address or to a port you took out end.
 
 ```sh
 latchet-gateway change printer-1 --address 10.0.1.24
@@ -118,7 +127,8 @@ machines.
 
 A new machine does not inherit the rules of a removed one. While an access rule
 still names `printer-1`, a machine added with that name becomes `printer-1-2`.
-Take the old name out of the rules first.
+To use the old name, take it out of the rules first. If you already have
+`printer-1-2`, remove it in the panel as well, then add the machine again.
 
 UDP and broadcasts are not carried, so a computer does not find the printer by
 itself. Add the printer there by its name and port. The machine cannot open connections to

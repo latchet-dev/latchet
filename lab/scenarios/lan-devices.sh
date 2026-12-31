@@ -13,6 +13,8 @@
 #     refused;
 #   - with another address and other ports the machine keeps its node, and the
 #     rule that names it still applies;
+#   - an open connection ends when its port, or the address behind it, is not
+#     served any more, and only then;
 #   - after kill -9 the gateway serves the machine as the same node;
 #   - the machine is not served while its address belongs to the gateway host;
 #   - when the administrator removes the node, the gateway stops serving it.
@@ -93,11 +95,14 @@ def echo(peer):
     while data := peer.recv(65536):
         peer.sendall(data)
     peer.close()
-server = socket.create_server(('$PRINTER', 9100))
-while True:
-    peer, _ = server.accept()
-    open('/tmp/printer.log', 'a').write('connection\n')
-    threading.Thread(target=echo, args=(peer,), daemon=True).start()"
+def serve(port):
+    server = socket.create_server(('$PRINTER', port))
+    while True:
+        peer, _ = server.accept()
+        open('/tmp/printer.log', 'a').write('connection\n')
+        threading.Thread(target=echo, args=(peer,), daemon=True).start()
+threading.Thread(target=serve, args=(9101,), daemon=True).start()
+serve(9100)"
     sleep 1
 }
 
@@ -136,6 +141,27 @@ probe() { # TARGET PORT FIELD WANTED
         sleep 1
     done
     printf '%s' "$got"
+}
+
+# Opens a connection that stays open, and waits until it carried data.
+hold() { # PORT
+    lab_compose exec -T node_b rm -f "/tmp/hold-$1.out"
+    lab_compose exec -T -d node_b sh -c "LATCHET_JOIN=\$(cat /lab-secrets/probe.token) exec $DIAL --target printer-1 \
+        --port $1 --name hold-$1 --bytes 200000 --timeout 300 --release-file /tmp/never >/tmp/hold-$1.out 2>&1"
+    lab_wait_for_text node_b "/tmp/hold-$1.out" '"received_bytes":65536' 60
+}
+
+# "open", or the error that ended the held connection.
+held() { # PORT
+    lab_compose exec -T node_b cat "/tmp/hold-$1.out" | python3 -c 'import json, sys
+last = json.loads(sys.stdin.read().splitlines()[-1])
+print("open" if last["event"] == "progress" else "ended" if last["event"] == "error" else last["event"])'
+}
+
+ends() { # PORT
+    local deadline=$((SECONDS + 20))
+    while [ "$(held "$1")" = open ] && [ "$SECONDS" -lt "$deadline" ]; do sleep 0.5; done
+    held "$1"
 }
 
 apply_policy() { # RULES
@@ -207,7 +233,7 @@ check no-connection-without-a-dial "$before" "$(connections)"
 stop_printer
 started=$SECONDS
 result="$(probe_dial printer-1 9100)"
-[ "$(printf '%s' "$result" | json_field match)" != true ] && [ $((SECONDS - started)) -lt 15 ] \
+[ "$(printf '%s' "$result" | json_field code)" = peer_unreachable ] && [ $((SECONDS - started)) -lt 15 ] \
     && pass_step printer-off || fail_step printer-off "$result"
 start_printer
 check printer-on true "$(probe printer-1 9100 match true)"
@@ -218,12 +244,22 @@ check metadata-address address_not_allowed "$(refusal 169.254.169.254 other)"
 check known-address already_added "$(refusal "$PRINTER" other)"
 check no-listener not_listening "$(gateway claim open | json_field error.code)"
 
-# The machine gets another address and other ports; its node and the rule stay.
-stop_printer
+# One port less: its connections end, those of the other port stay.
+apply_policy '{"src":["tag:probe"],"dst":["node:printer-1"],"ports":["tcp:9100","tcp:9101","tcp:9200"]}' || fail_step policy-both apply
+check both-ports true "$(probe printer-1 9101 match true)"
+hold 9100 && hold 9101 && pass_step held || fail_step held "$(lab_compose exec -T node_b tail -n 1 /tmp/hold-9101.out | cut -c1-200)"
+changed="$(gateway change printer-1 --publish tcp:9100)"
+check port-dropped "[9100]" "$(printf '%s' "$changed" | json_field changed.publish)"
+check dropped-port-cut ended "$(ends 9101)"
+check dropped-port-gone port_not_published "$(probe printer-1 9101 code port_not_published)"
+check other-port-stays open "$(held 9100)"
+
+# The machine gets another address; its node and the rule stay. The old address
+# still answers, so an open connection to it must not go on.
 lab_compose exec -T node_a2 sh -c "ip addr add $MOVED/24 dev \$(ip -o -4 addr show | awk '/$PRINTER/ {print \$2}')"
 PRINTER=$MOVED
 start_printer
-changed="$(gateway change printer-1 --address "$PRINTER" --publish tcp:9100)"
+changed="$(gateway change printer-1 --address "$PRINTER")"
 check changed "$PRINTER [9100]" "$(printf '%s' "$changed" | json_field changed.address) $(printf '%s' "$changed" | json_field changed.publish)"
 # Published again at once, not after a retry.
 if lab_compose exec -T node_a grep -q 'a port was not published' /tmp/gateway.log; then
@@ -231,6 +267,7 @@ if lab_compose exec -T node_a grep -q 'a port was not published' /tmp/gateway.lo
 else
     pass_step moved-at-once
 fi
+check old-address-cut ended "$(ends 9100)"
 check moved-reached true "$(probe printer-1 9100 match true)"
 check moved-same-node "$node" "$(printer_node)"
 
@@ -241,11 +278,11 @@ check restart-same-node "$node" "$(printer_node)"
 check restart-reached true "$(probe printer-1 9100 match true)"
 
 # The address now belongs to the gateway host itself.
+hold 9100 && pass_step held-again || fail_step held-again "$(lab_compose exec -T node_b tail -n 1 /tmp/hold-9100.out | cut -c1-200)"
 lab_compose exec -T node_a ip addr add "$PRINTER/32" dev lo
 check address-taken-over "failed address_is_this_host" "$(machine "failed address_is_this_host")"
-sleep 12
-result="$(probe_dial printer-1 9100)"
-[ "$(printf '%s' "$result" | json_field match)" != true ] && pass_step address-not-served || fail_step address-not-served "$result"
+check address-cut ended "$(ends 9100)"
+check address-not-served port_not_published "$(probe printer-1 9100 code port_not_published)"
 lab_compose exec -T node_a ip addr del "$PRINTER/32" dev lo
 check address-back "ready " "$(machine "ready ")"
 check address-served-again true "$(probe printer-1 9100 match true)"
@@ -267,9 +304,16 @@ apply_policy '{"src":["tag:probe"],"dst":["tag:other"],"ports":["*"]}' || fail_s
 gateway add printer-1 "$PRINTER" --tag device --publish tcp:9100 >/dev/null
 again="$(printer_node)"
 [ -n "$again" ] && [ "$again" != "$node" ] && pass_step added-again || fail_step added-again "$again"
+lab_compose exec -T node_a sh -c "cp -r $STATE/devices /tmp/devices-before"
 check forgotten printer-1 "$(gateway forget printer-1 | json_field forgotten)"
 check forgotten-not-listed "" "$(machine "")"
 check forgotten-node-stays "$again" "$(printer_node)"
+
+# What an unfinished attempt leaves is not taken for the machine: that node may
+# have other tags.
+lab_compose exec -T node_a sh -c "rm /tmp/devices-before/*/device.json && cp -r /tmp/devices-before/. $STATE/devices/"
+added="$(gateway add printer-1 "$PRINTER" --tag device --publish tcp:9100)"
+check leftover-not-reused printer-1-2 "$(printf '%s' "$added" | json_field name)"
 
 if lab_compose exec -T node_a sh -c "grep -E 'latchet1[._]|BEGIN ' /tmp/gateway.log" >/dev/null 2>&1; then
     fail_step log-clean "a secret is in the log"

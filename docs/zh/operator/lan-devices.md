@@ -1,4 +1,4 @@
-<!-- source-sha256: 9fc51e035a1abbbdc9d6ddbb972422a7896096fff509ff28b9aa3f7fd995fc6f -->
+<!-- source-sha256: 619bd8237d340fbbc24d53b07bafd77ab2a134382e8d7d71cb9b63bf461fca43 -->
 # 把打印机、摄像头等设备接入网络
 
 有些机器装不了 Latchet：打印机、录像机、工业控制器。`latchet-gateway` 运行在同一子网的一台 Linux 主机上，给每台机器一个自己的节点，有自己的名字、标签和访问规则。其他节点在任何地方都可以用 `printer-1:9100` 打印，打印机上什么都不用改。
@@ -37,12 +37,15 @@ sudo install target/release/latchet-gateway /usr/local/bin/
 只有第一次启动需要密钥。
 
 ```sh
+sudo install -d -m 700 -o "$USER" /var/lib/latchet-gateway
 export LATCHET_GATEWAY_STATE_DIR=/var/lib/latchet-gateway
 export LATCHET_JOIN='PASTE_KEY_HERE'
 latchet-gateway run
 ```
 
-网关不会为此在局域网里打开端口。下面的命令都在同一台主机上、用同一个用户和同样的 `LATCHET_GATEWAY_STATE_DIR` 运行。
+网关会一直在前台运行，不会在局域网里为设备打开端口。下面的命令在同一台主机的另一个终端里、用同一个用户运行，那里也要设置 `LATCHET_GATEWAY_STATE_DIR`。
+
+网关不运行时，它的机器都会离线。要开机自动启动，见[开机自动启动](mcu-gateway.md#7-开机自动启动)，去掉其中的 `--listen`。
 
 ## 4. 添加机器
 
@@ -67,7 +70,7 @@ latchet-gateway devices
 - 网关和机器之间的流量和现在在局域网里一样。从网关到其他节点这一段由 Latchet 加密。
 - 网关保存着这些节点的密钥，也看得到它们的流量，所以要放在你自己管理的主机上。
 
-只有别的节点来访问时，网关才连接这台机器。网关每隔几秒检查一次这个地址是否还在自己的网络里，不在就停止代理。
+只有别的节点来访问时，网关才连接这台机器。网关每 10 秒检查一次这个地址是否还在自己的网络里，不在就停止代理，并断开已有的连接。
 
 ## 出问题时
 
@@ -77,13 +80,15 @@ latchet-gateway devices
 |---|---|---|
 | `address_not_local` | 地址不在这台主机的任何子网里 | 在和机器同一子网的主机上运行网关。 |
 | `address_is_this_host` | 这是网关主机自己的地址 | 要发布这台主机上的服务，直接在上面运行 Latchet。 |
-| `already_added` | 这个地址已经添加过 | 运行 `devices` 看它叫什么。 |
+| `address_not_allowed` | 这是本机回环、链路本地或组播地址，或者是子网的第一个或最后一个地址 | 填机器自己在局域网里的地址。 |
+| `already_added`、`already_approved` | 这个地址或名字已经添加过 | 运行 `devices` 查看。要换地址或端口，用 `change`。 |
+| `gateway_not_ready` | 网关还在连接 | 过几秒再试。如果一直这样，看网关的输出。 |
 | `delegation_denied` | 网关的加入密钥不允许添加长期保留的子节点，或者已被撤销 | 按第 2 步新建密钥，移除网关的节点，再用新密钥和空的状态目录启动网关。 |
 | `delegation_limit` | 已经达到**最多子节点数** | 移除不再使用的机器。 |
 
 ## 修改或移除机器
 
-机器换了地址或端口，用 `change`。它的节点和写了它名字的访问规则都不变。`--publish` 会替换原来的全部端口。
+机器换了地址或端口，用 `change`。它的节点和写了它名字的访问规则都不变。`--publish` 会替换原来的全部端口。连到旧地址或被去掉的端口的连接会断开。
 
 ```sh
 latchet-gateway change printer-1 --address 10.0.1.24
@@ -91,7 +96,7 @@ latchet-gateway change printer-1 --address 10.0.1.24
 
 要移除，在面板的**节点**里打开这台机器，选择**移除**，网关随后停止代理。移除网关的节点，会同时移除它添加的所有机器。
 
-新机器不会继承已移除机器的规则。只要还有访问规则写着 `printer-1`，用这个名字添加的机器就会变成 `printer-1-2`。要用回原名，先把旧名字从规则里去掉。
+新机器不会继承已移除机器的规则。只要还有访问规则写着 `printer-1`，用这个名字添加的机器就会变成 `printer-1-2`。要用回原名，先把旧名字从规则里去掉。如果已经有了 `printer-1-2`，在面板里把它也移除，再重新添加。
 
 网关不转发 UDP 和广播，所以电脑不会自动找到打印机，要用名字和端口手动添加。这台机器也不能用自己的节点主动连接你的其他节点；需要时用[给其他机器用的转发](../reference/cli.md#forwards-for-other-machines-on-the-local-network)。
 

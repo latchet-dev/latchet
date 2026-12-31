@@ -22,9 +22,9 @@ use base64::Engine as _;
 #[cfg(feature = "daemon")]
 use latchet_core::local_proxy::{Destination, Endpoint, LocalProxyHost};
 use latchet_core::node::Target;
-#[cfg(feature = "daemon")]
-use latchet_core::services::ExposeOptions;
-use latchet_core::services::{parse_endpoint, parse_target, LocalTarget, ServiceHost, Services};
+use latchet_core::services::{
+    parse_endpoint, parse_target, ExposeOptions, LocalTarget, ServiceHost, Services,
+};
 use latchet_core::session::{PeerInfo, SessionLayer};
 #[cfg(feature = "daemon")]
 use latchet_core::sys::{connect_local_forward, file_mode};
@@ -595,6 +595,51 @@ async fn dropping_an_expose_handle_unpublishes_the_port() {
     assert_eq!(handle.port(), 81);
     drop(handle);
     assert!(!host.is_published(Proto::Tcp, 81));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn closing_an_expose_handle_ends_open_connections_only_when_asked() {
+    let pair = start_pair(
+        NodePlan::new("api").allow_in(vec![tcp(81)]),
+        NodePlan::new("client")
+            .allow_out(vec![tcp(81)])
+            .peer_services(vec![service(Proto::Tcp, 81)]),
+    )
+    .await;
+    let services = FakeHost::new(&pair.a).services();
+    for cut_on_close in [false, true] {
+        let backend = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let options = ExposeOptions {
+            cut_on_close,
+            ..ExposeOptions::default()
+        };
+        let listener = pair.a.layer.listen_tcp(81).expect("listen");
+        let local = backend.local_addr().unwrap();
+        let handle = services.expose_tcp_options(listener, 81, local, options);
+        let dial = pair.b.layer.dial_tcp(pair.a.id(), 81);
+        let mut stream = timeout(STEP, dial).await.unwrap().expect("dial");
+        stream.write_all(b"before").await.unwrap();
+        // The first connection may be the reachability probe.
+        let mut buffer = [0u8; 6];
+        let mut machine = loop {
+            let (mut machine, _) = timeout(STEP, backend.accept()).await.unwrap().unwrap();
+            if machine.read_exact(&mut buffer).await.is_ok() {
+                break machine;
+            }
+        };
+        timeout(STEP, handle.closed()).await.unwrap();
+        if cut_on_close {
+            let end = timeout(STEP, stream.read(&mut buffer)).await.unwrap();
+            assert!(end.is_err(), "the peer sees a cut, not a clean end");
+            let end = timeout(STEP, machine.read(&mut buffer)).await.unwrap();
+            assert!(!matches!(end, Ok(1..)));
+        } else {
+            machine.write_all(b"after!").await.unwrap();
+            let read = timeout(STEP, stream.read_exact(&mut buffer)).await.unwrap();
+            read.unwrap();
+            assert_eq!(&buffer, b"after!");
+        }
+    }
 }
 
 /// Reads one PROXY protocol version 2 header from a local connection.
