@@ -1418,16 +1418,20 @@ pub unsafe extern "C" fn latchet_packet_input(
         if !state.accepts_input() {
             return Err(unknown_packet());
         }
+        let permit = match state.inbound.try_reserve() {
+            Ok(permit) => permit,
+            Err(mpsc::error::TrySendError::Full(())) => {
+                return Err(FfiError::full(
+                    "The packet queue is full; the packet was dropped.",
+                    "Call latchet_packet_input from the interface read loop as packets arrive; TCP retransmits a dropped packet.",
+                ));
+            }
+            Err(mpsc::error::TrySendError::Closed(())) => return Err(unknown_packet()),
+        };
         // SAFETY: the caller guarantees the pointer is readable for len bytes.
         let packet = unsafe { std::slice::from_raw_parts(bytes, len) }.to_vec();
-        match state.inbound.try_send(packet) {
-            Ok(()) => Ok(()),
-            Err(mpsc::error::TrySendError::Full(_)) => Err(FfiError::full(
-                "The packet queue is full; the packet was dropped.",
-                "Call latchet_packet_input from the interface read loop as packets arrive; TCP retransmits a dropped packet.",
-            )),
-            Err(mpsc::error::TrySendError::Closed(_)) => Err(unknown_packet()),
-        }
+        permit.send(packet);
+        Ok(())
     })
 }
 

@@ -2898,3 +2898,87 @@ fn reset_on_opened_interface_flushes_rst_through_start_interface() {
     );
     assert_eq!(detach(handle), crate::error::STATUS_OK);
 }
+
+#[test]
+fn latchet_packet_input_rejects_when_queue_is_full_and_recovers_after_draining() {
+    let (inbound, mut receiver) = mpsc::channel(PACKET_QUEUE);
+    let state = Arc::new(PacketState::reserved(inbound, Vec::new()));
+    assert!(state.start(Vec::new));
+    let identifier = registry().insert(Entry::Packet(Arc::clone(&state)));
+    let handle = LatchetPacket::from_raw(identifier);
+
+    for seq in 0..PACKET_QUEUE {
+        let packet = [seq as u8; 20];
+        // SAFETY: `packet` is readable for `packet.len()` bytes.
+        let status = unsafe {
+            latchet_packet_input(handle, packet.as_ptr(), packet.len(), std::ptr::null_mut())
+        };
+        assert_eq!(
+            status,
+            crate::error::STATUS_OK,
+            "packet {seq} should fit in the {PACKET_QUEUE}-slot queue"
+        );
+    }
+
+    let overflow = [0xffu8; 20];
+    let mut err_ptr: *mut c_char = std::ptr::null_mut();
+    // SAFETY: `overflow` is readable for `overflow.len()` bytes and `err_ptr` is writable.
+    let status =
+        unsafe { latchet_packet_input(handle, overflow.as_ptr(), overflow.len(), &mut err_ptr) };
+    assert_eq!(status, crate::error::STATUS_ERROR);
+    assert!(!err_ptr.is_null(), "full queue should report an error JSON");
+    // SAFETY: `err_ptr` was allocated by `latchet_packet_input` and is freed below.
+    let err_json = unsafe { std::ffi::CStr::from_ptr(err_ptr) }
+        .to_str()
+        .expect("error JSON is valid UTF-8")
+        .to_owned();
+    // SAFETY: `err_ptr` was returned by an FFI call.
+    unsafe { crate::latchet_string_free(err_ptr) };
+    assert!(
+        err_json.contains("resource_limit"),
+        "expected resource_limit error, got: {err_json}"
+    );
+
+    // Draining one packet frees a slot so the next input succeeds.
+    let first = receiver
+        .try_recv()
+        .expect("first queued packet should be present");
+    assert_eq!(first, vec![0u8; 20]);
+
+    let recovered = [0xabu8; 20];
+    // SAFETY: `recovered` is readable for `recovered.len()` bytes.
+    let status = unsafe {
+        latchet_packet_input(
+            handle,
+            recovered.as_ptr(),
+            recovered.len(),
+            std::ptr::null_mut(),
+        )
+    };
+    assert_eq!(status, crate::error::STATUS_OK);
+
+    let mut drained = Vec::new();
+    while let Ok(pkt) = receiver.try_recv() {
+        drained.push(pkt);
+    }
+    assert_eq!(drained.len(), PACKET_QUEUE);
+    assert_eq!(
+        drained.last().map(Vec::as_slice),
+        Some(recovered.as_slice())
+    );
+
+    // Once the receiver is dropped, input reports an unknown/closed interface.
+    drop(receiver);
+    // SAFETY: `recovered` is readable for `recovered.len()` bytes.
+    let status = unsafe {
+        latchet_packet_input(
+            handle,
+            recovered.as_ptr(),
+            recovered.len(),
+            std::ptr::null_mut(),
+        )
+    };
+    assert_eq!(status, crate::error::STATUS_INVALID_ARGUMENT);
+
+    assert_eq!(detach(handle), crate::error::STATUS_OK);
+}
