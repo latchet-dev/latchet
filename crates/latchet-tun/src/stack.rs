@@ -2823,6 +2823,33 @@ mod tests {
         assert!(stack.connections.is_empty() && stack.deferred_syn.is_empty());
     }
 
+    /// The node at the other end must not take half a transfer for the whole.
+    #[tokio::test]
+    async fn an_application_that_broke_off_does_not_look_finished() {
+        use smoltcp::wire::TcpControl::{Fin, Rst};
+        use tokio::io::AsyncReadExt;
+        for (port, control) in [(42_100, Fin), (42_101, Rst)] {
+            let mut stack =
+                Stack::new(Config::new(Ipv4Addr::new(100, 64, 0, 0), 10)).expect("stack");
+            let (mut flow, local, remote, seq, ack) = establish_tcp(&mut stack, port, 0);
+            let none = smoltcp::wire::TcpControl::None;
+            stack.ingest(
+                &tcp_segment(local, remote, none, seq, Some(ack), b"half"),
+                1,
+            );
+            stack.poll(1, &mut |_| {});
+            stack.ingest(
+                &tcp_segment(local, remote, control, seq + 4, Some(ack), &[]),
+                2,
+            );
+            stack.poll(2, &mut |_| {});
+            let mut got = Vec::new();
+            let end = flow.read_to_end(&mut got).await;
+            assert_eq!(got, b"half");
+            assert_eq!(end.is_ok(), control == Fin, "{control:?}: {end:?}");
+        }
+    }
+
     #[tokio::test]
     async fn housekeep_reaps_sockets_closed_by_internal_smoltcp_timers() {
         let mut config = Config::new(Ipv4Addr::new(100, 64, 0, 0), 10);
