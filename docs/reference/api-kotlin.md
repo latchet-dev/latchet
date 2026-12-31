@@ -181,5 +181,5 @@ supported. Windows and macOS JVMs and 32-bit Android ABIs are not supported.
 ## Size and memory
 
 <!-- sdk-footprint:kotlin -->
-Measured footprint on Android arm64-v8a (`v0.2.0` sizes, `v0.1.0` Android memory, `v0.2.7` Linux JVM memory): **4.2 MiB** APK increment (code and resource shrinking enabled; **4.4 MiB** multi-ABI AAR) and **5.3 MiB** idle PSS increment (`v0.1.0`; 12.7 MiB `VmRSS` on Linux JVM; [size and memory table](../resource-usage.md)).
+Measured footprint on Android arm64-v8a (`v0.2.0` sizes, `v0.1.0` Android memory, `v0.2.8` Linux JVM memory): **4.2 MiB** APK increment (code and resource shrinking enabled; **4.4 MiB** multi-ABI AAR) and **5.3 MiB** idle PSS increment (`v0.1.0`; 11.6 MiB `VmRSS` on Linux JVM; [size and memory table](../resource-usage.md)).
 <!-- /sdk-footprint:kotlin -->
