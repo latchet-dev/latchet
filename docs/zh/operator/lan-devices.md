@@ -1,4 +1,4 @@
-<!-- source-sha256: cd087778220d216b438e29e39dcb33a443bdd91d76dcad5aab0dd7d6185f8625 -->
+<!-- source-sha256: c4ca53a41f5b0f9d25c56d923b3d54bf31dd82410090a91ece7048e115f749bb -->
 # 把打印机、摄像头等设备接入网络
 
 有些机器装不了 Latchet：打印机、录像机、工业控制器。`latchet-gateway` 运行在同一子网的一台 Linux 主机上，给每台机器一个自己的节点，有自己的名字、标签和访问规则。其他节点在任何地方都可以用 `printer-1:9100` 打印，打印机上什么都不用改。
@@ -84,6 +84,7 @@ latchet-gateway add recorder-1 10.0.1.40 --tag device --forward tcp:5432=db:5432
 
 - 局域网里谁占用了这个地址，谁就会收到发给 `printer-1` 的内容。
 - 网关会记住第一台使用转发的机器的网卡，以后别的机器拿到同一个地址也用不了。如果有人连网卡地址也一起复制，就会得到 `recorder-1` 的访问权限，所以只放行它需要的端口。
+- 不要添加路由器的地址，否则它后面的所有机器都会得到同样的权限。有的 Wi-Fi 中继会把机器的网卡地址换成自己的，网关也就分不清它后面的机器。
 - 网关和机器之间的流量和现在在局域网里一样。从网关到其他节点这一段由 Latchet 加密。
 - 网关保存着这些节点的密钥，也看得到它们的流量，所以要放在你自己管理的主机上。
 
@@ -99,7 +100,8 @@ latchet-gateway add recorder-1 10.0.1.40 --tag device --forward tcp:5432=db:5432
 | `address_is_this_host` | 这是网关主机自己的地址 | 要发布这台主机上的服务，直接在上面运行 Latchet。 |
 | `address_not_allowed` | 这是本机回环、链路本地或组播地址，或者是子网的第一个或最后一个地址 | 填机器自己在局域网里的地址。 |
 | `already_added`、`already_approved` | 这个地址或名字已经添加过 | 运行 `devices` 查看。要换地址或端口，用 `change`。 |
-| `machine_changed` | 别的机器占用了这个地址，并且想用它的转发 | 如果是你换了机器，运行 `latchet-gateway change recorder-1 --address 10.0.1.40`。如果不是，查一下是谁占用了地址。 |
+| `machine_changed` | 别的机器占用了这个地址，并且想用它的转发 | 如果是你换了机器，运行 `latchet-gateway change recorder-1 --address 10.0.1.40`。如果不是，查一下是谁占用了地址，网关的输出里有两张网卡的地址。 |
+| `machine_unknown` | 网关查不到这台机器的网卡 | 把机器接到网关所在的局域网里，中间不要隔着路由器。 |
 | `port_in_use` | 网关主机上的其他程序占用了转发的端口 | 给转发换一个端口。 |
 | `listen_failed` | 网关没有权限打开转发的端口 | 换成 1023 以上的端口，或者用 root 运行网关。 |
 | `gateway_not_ready` | 网关还在连接 | 过几秒再试。如果一直这样，看网关的输出。 |

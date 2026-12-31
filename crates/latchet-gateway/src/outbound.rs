@@ -31,6 +31,11 @@ use crate::sys;
 
 /// Another machine has the address now.
 pub const MACHINE_CHANGED: &str = "machine_changed";
+/// The machine's hardware address is not known, so it cannot be told from
+/// another one.
+pub const MACHINE_UNKNOWN: &str = "machine_unknown";
+/// The hardware address of the machine could not be saved.
+pub const IO_ERROR: &str = "io_error";
 /// Something else on this host has the port.
 pub const PORT_IN_USE: &str = "port_in_use";
 /// This host does not let the gateway listen on the port.
@@ -121,6 +126,13 @@ pub fn explain(code: &str, name: &str, address: IpAddr) -> Option<String> {
         MACHINE_CHANGED => Some(format!(
             "Another machine answers at {address} now, so it gets no access. If you replaced {name}, run `latchet-gateway change {name} --address {address}`."
         )),
+        MACHINE_UNKNOWN => Some(format!(
+            "The gateway could not find out the network card of {name}, so it gets no access. It has to be on the same local network, not behind a router."
+        )),
+        IO_ERROR => Some(
+            "The gateway could not write its state. Check that the disk is not full and that the gateway may write to its state directory."
+                .to_owned(),
+        ),
         PORT_IN_USE => Some(
             "Another program on this host uses the port. Stop it, or give the forward another port."
                 .to_owned(),
@@ -133,10 +145,20 @@ pub fn explain(code: &str, name: &str, address: IpAddr) -> Option<String> {
     }
 }
 
-/// Ends a connection with an error, so the machine does not take it for a
-/// finished one.
-fn cut(socket: &socket2::Socket) {
-    let _ = socket.set_linger(Some(Duration::ZERO));
+/// A second handle on the socket of a machine. Unless the connection finished,
+/// dropping it ends the connection with an error, so the machine does not take
+/// it for a finished one.
+struct Connection {
+    socket: socket2::Socket,
+    finished: bool,
+}
+
+impl Drop for Connection {
+    fn drop(&mut self) {
+        if !self.finished {
+            let _ = self.socket.set_linger(Some(Duration::ZERO));
+        }
+    }
 }
 
 impl Gateway {
@@ -260,20 +282,19 @@ impl Gateway {
                         let Ok(socket) = sys::watch_socket(&stream) else {
                             continue;
                         };
+                        let connection = Connection { socket, finished: false };
                         let Some((device, forward)) = self.machine_at(source, port) else {
                             debug!(%source, port, "a connection of an unknown machine was refused");
-                            cut(&socket);
                             continue;
                         };
                         let Ok(place) = device.outgoing.clone().try_acquire_owned() else {
                             debug!(device = %device.name(), port, "too many connections of a machine");
-                            cut(&socket);
                             continue;
                         };
                         let gateway = self.clone();
                         connections.spawn(async move {
                             let _place = place;
-                            gateway.carry(&device, source, &forward, stream, socket).await;
+                            gateway.carry(&device, source, &forward, stream, connection).await;
                         });
                     }
                     // Out of file descriptors, for one; do not spin.
@@ -300,43 +321,42 @@ impl Gateway {
         source: IpAddr,
         forward: &Forward,
         stream: TcpStream,
-        socket: socket2::Socket,
+        mut connection: Connection,
     ) {
         let mut changed = device.changed.subscribe();
+        let hardware = match self.known_machine(device, source).await {
+            Ok(hardware) => hardware,
+            Err(code) => {
+                device.set_forward_fault(Some(code));
+                return;
+            }
+        };
         let withdrawn = async {
-            while device.forward(source, forward.listen).as_ref() == Some(forward) {
+            while device.forward(source, forward.listen).as_ref() == Some(forward)
+                && device.has_hardware(&hardware)
+            {
                 if changed.changed().await.is_err() {
                     break;
                 }
             }
         };
-        let finished = tokio::select! {
+        connection.finished = tokio::select! {
             biased;
             () = device.kept.cancelled() => false,
             () = withdrawn => false,
-            finished = self.connect(device, source, forward, stream, &socket) => finished,
+            finished = self.connect(device, forward, stream, &connection.socket) => finished,
         };
-        if !finished {
-            cut(&socket);
-        }
     }
 
     /// Returns whether both sides ended the connection in order.
     async fn connect(
         &self,
         device: &Arc<Device>,
-        source: IpAddr,
         forward: &Forward,
         stream: TcpStream,
         socket: &socket2::Socket,
     ) -> bool {
         if sys::keepalive(&stream).is_err() {
-            return false;
-        }
-        if !self.is_known_machine(device, source).await {
-            if device.set_forward_fault(Some(MACHINE_CHANGED)) {
-                warn!(device = %device.name(), %source, code = MACHINE_CHANGED, "another machine has the address, so it gets no access");
-            }
             return false;
         }
         let Some(node) = lock(&device.kept.node).clone() else {
@@ -364,25 +384,44 @@ impl Gateway {
     /// The first machine that uses a forward is remembered by its hardware
     /// address, so another one that is given the address later gets nothing.
     /// Someone who copies both addresses is not told apart.
-    async fn is_known_machine(&self, device: &Arc<Device>, source: IpAddr) -> bool {
-        let Ok(seen) = sys::hardware_address(source) else {
-            return false;
-        };
+    async fn known_machine(
+        &self,
+        device: &Arc<Device>,
+        source: IpAddr,
+    ) -> Result<String, &'static str> {
+        let interfaces = Interfaces::read().map_err(|_| MACHINE_UNKNOWN)?;
+        let seen = sys::hardware_address(source, &interfaces.names_facing(source))
+            .map_err(|_| MACHINE_UNKNOWN)?;
         {
             let mut record = lock(&device.record);
             // The address may have been given to another machine meanwhile.
             if record.lan != Some(source) {
-                return false;
+                return Err(MACHINE_CHANGED);
             }
             match &record.hardware {
-                Some(known) => return *known == seen,
-                None => record.hardware = Some(seen),
+                Some(known) if *known == seen => return Ok(seen),
+                Some(known) => {
+                    if device.set_forward_fault(Some(MACHINE_CHANGED)) {
+                        warn!(device = %record.name, %source, %known, %seen, code = MACHINE_CHANGED, "another machine has the address, so it gets no access");
+                    }
+                    return Err(MACHINE_CHANGED);
+                }
+                None => record.hardware = Some(seen.clone()),
             }
         }
         if self.save_kept(device).await.is_err() {
-            warn!(device = %device.name(), code = "io_error", "the device record was not updated");
+            // After a restart the next machine would be taken for the first.
+            let mut record = lock(&device.record);
+            if record.hardware.as_ref() == Some(&seen) {
+                record.hardware = None;
+            }
+            drop(record);
+            device.changed.send_replace(());
+            warn!(device = %device.name(), code = IO_ERROR, "the device record was not updated, so the machine gets no access");
+            return Err(IO_ERROR);
         }
-        true
+        info!(device = %device.name(), %source, hardware = %seen, "a machine used its forward for the first time");
+        Ok(seen)
     }
 }
 

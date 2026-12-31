@@ -109,21 +109,24 @@ pub fn keepalive(stream: &tokio::net::TcpStream) -> io::Result<()> {
     socket.set_tcp_keepalive(&settings)
 }
 
-/// The hardware address of a machine that this host has just talked to.
+/// The hardware address of a machine that this host has just talked to over one
+/// of `interfaces`.
 #[cfg(target_os = "linux")]
-pub fn hardware_address(address: IpAddr) -> io::Result<String> {
-    hardware_address_in(&fs::read_to_string("/proc/self/net/arp")?, address)
+pub fn hardware_address(address: IpAddr, interfaces: &[&str]) -> io::Result<String> {
+    let table = fs::read_to_string("/proc/self/net/arp")?;
+    hardware_address_in(&table, address, interfaces)
 }
 
 #[cfg(not(target_os = "linux"))]
-pub fn hardware_address(_: IpAddr) -> io::Result<String> {
+pub fn hardware_address(_: IpAddr, _: &[&str]) -> io::Result<String> {
     Err(io::ErrorKind::Unsupported.into())
 }
 
 /// Reads the address from the kernel's table: IP address, type, flags, hardware
-/// address, mask and device. Two interfaces that disagree say nothing.
+/// address, mask and device. Other interfaces are left out, as anyone there can
+/// claim the address. Two of `interfaces` that disagree say nothing.
 #[cfg(any(target_os = "linux", test))]
-fn hardware_address_in(table: &str, address: IpAddr) -> io::Result<String> {
+fn hardware_address_in(table: &str, address: IpAddr, interfaces: &[&str]) -> io::Result<String> {
     /// The kernel knows the hardware address.
     const COMPLETE: u32 = 0x2;
     let mut found = table.lines().skip(1).filter_map(|line| {
@@ -132,7 +135,8 @@ fn hardware_address_in(table: &str, address: IpAddr) -> io::Result<String> {
         let flags = fields.nth(1)?.strip_prefix("0x")?;
         let flags = u32::from_str_radix(flags, 16).ok()?;
         let hardware = fields.next()?;
-        (ip == address && flags & COMPLETE != 0).then_some(hardware)
+        let here = interfaces.contains(&fields.nth(1)?);
+        (ip == address && here && flags & COMPLETE != 0).then_some(hardware)
     });
     match found.next() {
         Some(first) if found.all(|other| other == first) => Ok(first.to_ascii_lowercase()),
@@ -184,7 +188,15 @@ mod tests {
 10.0.1.25        0x1         0x2         02:42:ac:11:00:03     *        eth0
 10.0.1.25        0x1         0x2         02:42:ac:11:00:04     *        eth1
 ";
-        let read = |address: &str| hardware_address_in(table, address.parse().unwrap()).ok();
+        let on = |address: &str, interfaces: &[&str]| {
+            hardware_address_in(table, address.parse().unwrap(), interfaces).ok()
+        };
+        let read = |address: &str| on(address, &["eth0", "eth1"]);
+        assert_eq!(
+            on("10.0.1.25", &["eth0"]).as_deref(),
+            Some("02:42:ac:11:00:03")
+        );
+        assert_eq!(on("10.0.1.23", &["eth1"]), None);
         assert_eq!(read("10.0.1.23").as_deref(), Some("02:42:ac:11:00:02"));
         assert_eq!(read("10.0.1.2").as_deref(), Some("02:42:ac:11:00:09"));
         for unknown in ["10.0.1.24", "10.0.1.25", "10.0.1.26"] {

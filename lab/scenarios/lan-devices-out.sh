@@ -261,6 +261,11 @@ lab_compose exec -T node_a2 sh -c "ip addr add $STRANGER/24 dev \$(ip -o -4 addr
 check stranger cut "$(connect 15432 "$STRANGER")"
 check recorder-stays echo "$(connect 15432 "$RECORDER")"
 
+# Anyone on another network of this host can claim the address there.
+lab_compose exec -T node_a sh -c "ip link add other0 type dummy && ip addr add 10.98.76.1/24 dev other0 \
+    && ip link set other0 up && ip neigh replace $RECORDER lladdr 02:00:00:00:88:01 dev other0"
+check claimed-elsewhere echo "$(connect 15432)"
+
 hold 15432 && pass_step held || fail_step held "$(held)"
 changed="$(gateway change recorder --forward tcp:15433=db:5433)"
 check changed '["tcp:15433=db:5433"]' "$(printf '%s' "$changed" | json_field changed.forwards)"
@@ -288,6 +293,12 @@ check other-machine cut "$(reaches cut 15432)"
 check other-machine-said machine_changed "$(recorder forward_error)"
 gateway change recorder --address "$RECORDER" >/dev/null
 check replaced echo "$(reaches echo 15432)"
+
+# Trusting the machine again ends what the one before had open.
+hold 15432 && pass_step held-replaced || fail_step held-replaced "$(held)"
+gateway change recorder --address "$RECORDER" >/dev/null
+check replaced-cut cut "$(ends)"
+check replaced-again echo "$(reaches echo 15432)"
 
 hold 15432 && pass_step held-again || fail_step held-again "$(held)"
 admin node remove recorder >/dev/null

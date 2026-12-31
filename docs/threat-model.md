@@ -365,7 +365,9 @@ things follow besides the above:
   forward, whoever connects from its address gets the access of its node to the
   targets of its forwards. The gateway remembers the hardware address of the
   first machine that used one and refuses another. That stops a machine that is
-  given the address later, not someone who copies both.
+  given the address later, not someone who copies both. The gateway sees only
+  the hardware address of the last hop: behind a router, or a Wi-Fi repeater that
+  uses its own, all machines look the same.
 - **The last part of the way is not encrypted by Latchet.** Traffic between the
   gateway and the machine is as exposed as other traffic on that network.
 

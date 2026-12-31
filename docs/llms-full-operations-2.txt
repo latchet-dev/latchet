@@ -1843,6 +1843,9 @@ The machine has no key, so its address is all the gateway knows about it:
   forward, and refuses another one that is given the same address later. Someone
   who copies the address of the card too gets the access of `recorder-1`. Allow it
   only the ports it needs.
+- Never add the address of a router. Every machine behind it would get the same
+  access. A Wi-Fi repeater that replaces the machines' card addresses with its own
+  has the same effect on what the gateway can tell apart.
 - Between the gateway and the machine, traffic is as it is on your local network
   now. Latchet encrypts it from the gateway to the other node.
 - The gateway holds the keys of these nodes and sees their traffic. Run it on a
@@ -1866,7 +1869,8 @@ it also shows why the last connection failed, such as `policy_denied` or
 | `address_is_this_host` | The address belongs to the gateway host | To publish a service of this host, run Latchet on it. |
 | `address_not_allowed` | The address is loopback, link-local, multicast, or the first or last of its subnet | Use the machine's own address on the local network. |
 | `already_added`, `already_approved` | The address or the name was added before | Run `devices` to see it. To give it another address or other ports, use `change`. |
-| `machine_changed` | Another machine has the address and tried to use its forward | If you replaced the machine, run `latchet-gateway change recorder-1 --address 10.0.1.40`. If not, find out which one has the address. |
+| `machine_changed` | Another machine has the address and tried to use its forward | If you replaced the machine, run `latchet-gateway change recorder-1 --address 10.0.1.40`. If not, find out which one has the address: the gateway's output names both network cards. |
+| `machine_unknown` | The gateway could not find out the network card of the machine | Connect the machine to the same local network as the gateway, not behind a router. |
 | `port_in_use` | Another program on the gateway host uses the port of a forward | Give the forward another port. |
 | `listen_failed` | The gateway may not open the port of a forward | Choose a port above 1023, or run the gateway as root. |
 | `gateway_not_ready` | The gateway is still connecting | Try again in a few seconds. If it stays, look at the gateway's output. |

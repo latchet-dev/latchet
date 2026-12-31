@@ -166,18 +166,26 @@ impl Interfaces {
 
     /// The address this machine has in the subnet that holds `address`.
     pub fn address_facing(&self, address: IpAddr) -> Option<IpAddr> {
-        let subnet = self.subnet_holding(address)?;
-        self.0
-            .iter()
-            .filter(|interface| {
-                let prefix = match &interface.addr {
-                    if_addrs::IfAddr::V4(v4) => v4.prefixlen,
-                    if_addrs::IfAddr::V6(v6) => v6.prefixlen,
-                };
-                IpNet::new(interface.ip(), prefix) == subnet
-            })
-            .map(if_addrs::Interface::ip)
-            .next()
+        self.facing(address).map(if_addrs::Interface::ip).next()
+    }
+
+    /// The names of the interfaces in the subnet that holds `address`.
+    pub fn names_facing(&self, address: IpAddr) -> Vec<&str> {
+        // A further address of an interface may carry a label, as in "eth0:1".
+        self.facing(address)
+            .filter_map(|interface| interface.name.split(':').next())
+            .collect()
+    }
+
+    fn facing(&self, address: IpAddr) -> impl Iterator<Item = &if_addrs::Interface> {
+        let subnet = self.subnet_holding(address);
+        self.0.iter().filter(move |interface| {
+            let prefix = match &interface.addr {
+                if_addrs::IfAddr::V4(v4) => v4.prefixlen,
+                if_addrs::IfAddr::V6(v6) => v6.prefixlen,
+            };
+            Some(IpNet::new(interface.ip(), prefix)) == subnet
+        })
     }
 
     /// The subnets of the interfaces that have `address`.

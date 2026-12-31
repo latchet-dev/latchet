@@ -202,6 +202,11 @@ impl Device {
         forwards.find(|forward| forward.listen == port).cloned()
     }
 
+    /// Whether the machine is still the one with this hardware address.
+    pub(crate) fn has_hardware(&self, address: &str) -> bool {
+        lock(&self.record).hardware.as_deref() == Some(address)
+    }
+
     /// Returns whether `fault` is one, and another than before.
     pub(crate) fn set_forward_fault(&self, fault: Option<&'static str>) -> bool {
         let before = std::mem::replace(&mut *lock(&self.forward_fault), fault);

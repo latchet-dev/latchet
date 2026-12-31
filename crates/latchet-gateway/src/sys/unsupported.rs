@@ -64,7 +64,7 @@ pub async fn connect_local(_: &Path) -> io::Result<LocalStream> {
 pub fn keepalive(_: &TcpStream) -> io::Result<()> {
     unsupported()
 }
-pub fn hardware_address(_: IpAddr) -> io::Result<String> {
+pub fn hardware_address(_: IpAddr, _: &[&str]) -> io::Result<String> {
     unsupported()
 }
 pub fn watch_socket(_: &TcpStream) -> io::Result<socket2::Socket> {
