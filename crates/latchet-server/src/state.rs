@@ -3886,10 +3886,10 @@ impl Server {
                 gone.push(node.id);
             }
         }
-        for id in gone {
-            changes += remove_node_and_children(
+        if !gone.is_empty() {
+            changes += remove_nodes_and_children(
                 state,
-                id,
+                &gone,
                 TombstoneReason::Expired,
                 now,
                 latchet_audit::NODE_OPERATOR_UID,
@@ -7154,19 +7154,169 @@ fn record_child(
     );
 }
 
-/// Removes a node and every node it minted a key for.
+/// Removes a batch of nodes and every node they minted a key for in linear time.
 ///
-/// Delegation is one level deep, so this is normally the node plus its direct
-/// children, but the loop walks the parent links until none are left: a removed
-/// parent must never leave a child behind that still looks live, and the caller
-/// raises the map generation so peers drop them within the five second rule.
-/// Outstanding child keys are revoked, so a token minted before the removal
-/// cannot bring a child back.
+/// Delegation is one level deep, so this is normally each target plus its direct
+/// children, but the worklist walks parent-to-child links until none are left: a
+/// removed parent must never leave a child behind that still looks live, and the
+/// caller raises the map generation so peers drop them within the five second
+/// rule. Outstanding child keys are revoked, so a token minted before the
+/// removal cannot bring a child back.
 ///
 /// Every persistent child among them leaves an entry for the approval log, with
 /// `operator_uid` as the one who caused it.
 ///
 /// Returns the number of node records removed.
+fn remove_nodes_and_children(
+    state: &mut ServerState,
+    targets: &[NodeId],
+    reason: TombstoneReason,
+    now: u64,
+    operator_uid: u32,
+) -> usize {
+    if targets.is_empty() {
+        return 0;
+    }
+
+    let node_count = state.nodes.len();
+    let mut id_to_index = HashMap::with_capacity(node_count);
+    let mut children_by_parent: HashMap<NodeId, Vec<usize>> = HashMap::new();
+    for (index, node) in state.nodes.iter().enumerate() {
+        id_to_index.insert(node.id, index);
+        if let Some(parent) = node.parent {
+            children_by_parent.entry(parent).or_default().push(index);
+        }
+    }
+
+    let mut removal_pos: Vec<Option<usize>> = vec![None; node_count];
+    let mut removed_count = 0usize;
+    let mut removed_ids = HashSet::new();
+    let mut pending = Vec::new();
+    for &target in targets {
+        let Some(&root_index) = id_to_index.get(&target) else {
+            continue;
+        };
+        if removal_pos[root_index].is_some() {
+            continue;
+        }
+        pending.push(root_index);
+        while let Some(node_index) = pending.pop() {
+            if removal_pos[node_index].is_some() {
+                continue;
+            }
+            removal_pos[node_index] = Some(removed_count);
+            removed_count += 1;
+            let node_id = state.nodes[node_index].id;
+            removed_ids.insert(node_id);
+            if let Some(children) = children_by_parent.get(&node_id) {
+                for &child_index in children {
+                    if removal_pos[child_index].is_none() {
+                        pending.push(child_index);
+                    }
+                }
+            }
+        }
+    }
+
+    if removed_count > 0 {
+        let old_nodes = std::mem::take(&mut state.nodes);
+        let mut surviving = Vec::with_capacity(node_count - removed_count);
+        let mut removed_nodes: Vec<Option<NodeRecord>> = (0..removed_count).map(|_| None).collect();
+        for (index, node) in old_nodes.into_iter().enumerate() {
+            if let Some(pos) = removal_pos[index] {
+                removed_nodes[pos] = Some(node);
+            } else {
+                surviving.push(node);
+            }
+        }
+        state.nodes = surviving;
+
+        let mut last_removed_by_name: HashMap<&NodeName, usize> =
+            HashMap::with_capacity(removed_count);
+        for (pos, slot) in removed_nodes.iter().enumerate() {
+            if let Some(node) = slot.as_ref() {
+                last_removed_by_name.insert(&node.name, pos);
+            }
+        }
+
+        // Clear any prior ephemeral reclaim claim for any removed name so at
+        // most the most recently removed node's own state governs future
+        // reclaims.
+        for tombstone in &mut state.tombstones {
+            if tombstone
+                .ephemeral_owner
+                .as_ref()
+                .is_some_and(|owner| last_removed_by_name.contains_key(&owner.name))
+            {
+                tombstone.ephemeral_owner = None;
+            }
+        }
+
+        state.tombstones.reserve(removed_count);
+        for (pos, slot) in removed_nodes.iter().enumerate() {
+            let Some(node) = slot.as_ref() else {
+                continue;
+            };
+            record_child(
+                &mut state.child_leaves,
+                node,
+                latchet_audit::ChildEvent::Removed,
+                operator_uid,
+                now,
+            );
+            let is_last_for_name = last_removed_by_name.get(&node.name) == Some(&pos);
+            let ephemeral_owner = if is_last_for_name
+                && reason == TombstoneReason::Expired
+                && node.ephemeral
+                && node.parent.is_none()
+                && node.delegation.is_none()
+                && !node.hostname.is_empty()
+            {
+                node.join_key_id.map(|join_key_id| EphemeralOwner {
+                    name: node.name.clone(),
+                    join_key_id,
+                    hostname: node.hostname.clone(),
+                })
+            } else {
+                None
+            };
+            state.tombstones.push(Tombstone {
+                id: node.id,
+                reason,
+                at: now,
+                ephemeral_owner,
+            });
+        }
+
+        for record in &mut state.join_keys {
+            if record
+                .parent
+                .is_some_and(|parent| removed_ids.contains(&parent))
+            {
+                record.revoked = true;
+            }
+        }
+    }
+
+    state
+        .tombstones
+        .retain(|tombstone| now.saturating_sub(tombstone.at) < TOMBSTONE_RETENTION_SECS);
+    if state.tombstones.len() > MAX_TOMBSTONES {
+        let excess = state.tombstones.len() - MAX_TOMBSTONES;
+        state.tombstones.drain(0..excess);
+    }
+    if removed_count > 0 {
+        // A node the fields of the compile no longer have must leave the maps,
+        // and the map generation is raised by the caller for that.
+        state.selector_generation = state.selector_generation.saturating_add(1);
+    }
+    removed_count
+}
+
+/// Removes a node and every node it minted a key for.
+///
+/// Delegates to [`remove_nodes_and_children`] so single-node and batch callers
+/// share the same removal semantics.
 fn remove_node_and_children(
     state: &mut ServerState,
     target: NodeId,
@@ -7174,69 +7324,7 @@ fn remove_node_and_children(
     now: u64,
     operator_uid: u32,
 ) -> usize {
-    let mut removed = 0;
-    let mut pending = vec![target];
-    while let Some(parent) = pending.pop() {
-        let Some(index) = state.nodes.iter().position(|node| node.id == parent) else {
-            continue;
-        };
-        let node = state.nodes.remove(index);
-        record_child(
-            &mut state.child_leaves,
-            &node,
-            latchet_audit::ChildEvent::Removed,
-            operator_uid,
-            now,
-        );
-        // Clear any prior ephemeral reclaim claim for this name regardless of
-        // removal reason so at most the most recently removed node's own state
-        // governs future reclaims (admin removal, replacement, or permanent
-        // node expiry always leaves zero reclaim claim).
-        clear_ephemeral_owner_for_name(&mut state.tombstones, &node.name);
-        let ephemeral_owner = if reason == TombstoneReason::Expired
-            && node.ephemeral
-            && node.parent.is_none()
-            && node.delegation.is_none()
-            && !node.hostname.is_empty()
-        {
-            node.join_key_id.map(|join_key_id| EphemeralOwner {
-                name: node.name.clone(),
-                join_key_id,
-                hostname: node.hostname.clone(),
-            })
-        } else {
-            None
-        };
-        state.tombstones.push(Tombstone {
-            id: node.id,
-            reason,
-            at: now,
-            ephemeral_owner,
-        });
-        for child in &state.nodes {
-            if child.parent == Some(parent) {
-                pending.push(child.id);
-            }
-        }
-        for record in &mut state.join_keys {
-            if record.parent == Some(parent) {
-                record.revoked = true;
-            }
-        }
-        removed += 1;
-    }
-    while state.tombstones.len() > MAX_TOMBSTONES {
-        state.tombstones.remove(0);
-    }
-    state
-        .tombstones
-        .retain(|tombstone| now.saturating_sub(tombstone.at) < TOMBSTONE_RETENTION_SECS);
-    if removed > 0 {
-        // A node the fields of the compile no longer have must leave the maps,
-        // and the map generation is raised by the caller for that.
-        state.selector_generation = state.selector_generation.saturating_add(1);
-    }
-    removed
+    remove_nodes_and_children(state, &[target], reason, now, operator_uid)
 }
 
 /// True when the compiled policy depends on the clock.
@@ -7699,6 +7787,7 @@ fn check_map_sizes(
 
 #[cfg(test)]
 mod tests {
+    mod reap_batch;
     mod relay_load;
     use super::*;
     use latchet_control::netmap::{encode_map_event, push_map, NetmapChange};
