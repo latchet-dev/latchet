@@ -10,7 +10,7 @@ use std::io;
 use std::net::SocketAddr;
 use std::path::PathBuf;
 
-use latchet_core::tls::TlsError;
+use latchet_net::tls::TlsError;
 
 /// Something the relay could not do.
 #[derive(Debug, thiserror::Error)]

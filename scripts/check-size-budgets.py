@@ -77,6 +77,11 @@ REQUIRED_BUDGET_SCHEMA = {
             "aarch64-pc-windows-msvc",
         ),
         "mcu_gateway_binary_bytes": ("x86_64-unknown-linux-gnu",),
+        "relay_binary_bytes": (
+            "x86_64-unknown-linux-gnu",
+            "aarch64-unknown-linux-gnu",
+            "riscv64gc-unknown-linux-gnu",
+        ),
         "installer_archive_bytes": (
             "latchet-linux-amd64.tar.gz",
             "latchet-linux-arm64.tar.gz",
@@ -433,6 +438,7 @@ def check_release_dir(release_dir: pathlib.Path, budgets: dict, strict: bool = F
     problems: list[str] = []
     rel_cfg = budgets.get("release_artifacts", {})
     cli_budgets = rel_cfg.get("cli_binary_bytes", {})
+    relay_budgets = rel_cfg.get("relay_binary_bytes", {})
     targets_dir = release_dir / "targets"
     if targets_dir.is_dir():
         for triple_dir in sorted(p for p in targets_dir.iterdir() if p.is_dir()):
@@ -447,6 +453,15 @@ def check_release_dir(release_dir: pathlib.Path, budgets: dict, strict: bool = F
                         problems.append(
                             f"release-dir targets/{triple}/{exe_name} size={exe.stat().st_size} exceeds budget {limit}"
                         )
+            relay_exe = triple_dir / "latchet-relay"
+            if relay_exe.is_file():
+                relay_limit = relay_budgets.get(triple)
+                if not _positive_int(relay_limit):
+                    problems.append(f"release-dir relay[{triple}]: missing budget entry")
+                elif relay_exe.stat().st_size > relay_limit:
+                    problems.append(
+                        f"release-dir targets/{triple}/latchet-relay size={relay_exe.stat().st_size} exceeds budget {relay_limit}"
+                    )
     bindings_dir = release_dir / "bindings"
     if bindings_dir.is_dir():
         problems.extend(check_sdk_dir(bindings_dir, budgets, strict=strict))
@@ -457,11 +472,12 @@ def check_binary(spec: str, budgets: dict) -> list[str]:
     """Check one built binary given as TRIPLE=PATH; the file name says which limit."""
     triple, _, raw = spec.partition("=")
     path = pathlib.Path(raw)
-    kind, section = (
-        ("mcu-gateway", "mcu_gateway_binary_bytes")
-        if path.name == "latchet-mcu-gateway"
-        else ("cli", "cli_binary_bytes")
-    )
+    if path.name == "latchet-mcu-gateway":
+        kind, section = "mcu-gateway", "mcu_gateway_binary_bytes"
+    elif path.name == "latchet-relay":
+        kind, section = "relay", "relay_binary_bytes"
+    else:
+        kind, section = "cli", "cli_binary_bytes"
     limit = budgets.get("release_artifacts", {}).get(section, {}).get(triple)
     if not triple or not raw or not path.is_file():
         return [f"binary {spec!r}: expected TRIPLE=PATH of an existing file"]
@@ -813,6 +829,7 @@ def run_self_test() -> int:
         "release_artifacts": {
             "cli_binary_bytes": {"x86_64-unknown-linux-gnu": 2000},
             "mcu_gateway_binary_bytes": {"x86_64-unknown-linux-gnu": 1800},
+            "relay_binary_bytes": {"x86_64-unknown-linux-gnu": 1600},
             "installer_archive_bytes": {"latchet-linux-amd64.tar.gz": 1500},
         },
         "sdk_idle_memory_kb": {
@@ -963,6 +980,21 @@ def run_self_test() -> int:
         gw.write_bytes(b"g" * 1801)
         probs = check_binary(f"x86_64-unknown-linux-gnu={gw}", budgets)
         assert probs and "mcu_gateway_binary_bytes" in probs[0], "over-budget gateway binary must fail"
+
+        relay = tmp / "latchet-relay"
+        relay.write_bytes(b"r" * 1600)
+        assert not check_binary(f"x86_64-unknown-linux-gnu={relay}", budgets), "relay binary at its limit must pass"
+        relay.write_bytes(b"r" * 1601)
+        probs = check_binary(f"x86_64-unknown-linux-gnu={relay}", budgets)
+        assert probs and "relay_binary_bytes" in probs[0], "over-budget relay binary must fail"
+        rel_relay = rel_dir / "targets" / "x86_64-unknown-linux-gnu" / "latchet-relay"
+        cli.write_bytes(b"a" * 2000)
+        rel_relay.write_bytes(b"r" * 1600)
+        assert not check_release_dir(rel_dir, budgets), "valid relay in release-dir under budget must pass"
+        rel_relay.write_bytes(b"r" * 1601)
+        probs = check_release_dir(rel_dir, budgets)
+        assert probs and "latchet-relay size=1601" in probs[0], "over-budget relay in release-dir must fail"
+        rel_relay.unlink()
 
         inst_dir = tmp / "installer"
         inst_dir.mkdir()

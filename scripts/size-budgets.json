@@ -101,6 +101,11 @@
     "mcu_gateway_binary_bytes": {
       "x86_64-unknown-linux-gnu": 5980000
     },
+    "relay_binary_bytes": {
+      "x86_64-unknown-linux-gnu": 3200000,
+      "aarch64-unknown-linux-gnu": 3200000,
+      "riscv64gc-unknown-linux-gnu": 3200000
+    },
     "installer_archive_bytes": {
       "latchet-linux-amd64.tar.gz": 4480000,
       "latchet-linux-arm64.tar.gz": 3910000,

@@ -105,7 +105,7 @@ jobs:
       - name: Unit tests of the join-side crates
         id: tests
         continue-on-error: true
-        run: cargo test --locked --no-fail-fast -p latchet-proto -p latchet-sys -p latchet-core -p latchet -p latchet-cli
+        run: cargo test --locked --no-fail-fast -p latchet-proto -p latchet-sys -p latchet-net -p latchet-core -p latchet -p latchet-cli
 
       - name: Two daemons, a published service, the node key access list
         run: |
@@ -193,7 +193,7 @@ jobs:
       - name: Unit tests of the join-side crates
         id: tests
         continue-on-error: true
-        run: cargo test --locked --no-fail-fast -p latchet-proto -p latchet-sys -p latchet-core -p latchet -p latchet-cli
+        run: cargo test --locked --no-fail-fast -p latchet-proto -p latchet-sys -p latchet-net -p latchet-core -p latchet -p latchet-cli
 
       - name: Two daemons, a published service, the node key mode
         run: |

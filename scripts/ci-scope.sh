@@ -27,7 +27,7 @@ else
                 | .github/workflows/go-sdk.yml) go=true ;;
         esac
         case "$file" in
-            crates/latchet-cli/* | crates/latchet-core/* | crates/latchet-proto/* | crates/latchet-sys/* | crates/latchet-tun/* | crates/latchet/* \
+            crates/latchet-cli/* | crates/latchet-core/* | crates/latchet-net/* | crates/latchet-proto/* | crates/latchet-sys/* | crates/latchet-tun/* | crates/latchet/* \
                 | crates/latchet-audit/* | crates/latchet-control/* | crates/latchet-policy/* | crates/latchet-relay/* \
                 | crates/latchet-relay-core/* | crates/latchet-server/* | lab/helpers/open_connections.py \
                 | third_party/* | Cargo.toml | Cargo.lock | rust-toolchain.toml | .github/workflows/platform-integration.yml) mac=true ;;

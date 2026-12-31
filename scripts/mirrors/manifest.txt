@@ -50,6 +50,7 @@ latchet-go	crates/latchet-cli/	native/crates/latchet-cli/
 latchet-go	crates/latchet-control/	native/crates/latchet-control/
 latchet-go	crates/latchet-core/	native/crates/latchet-core/
 latchet-go	crates/latchet-ffi/	native/crates/latchet-ffi/
+latchet-go	crates/latchet-net/	native/crates/latchet-net/
 latchet-go	crates/latchet-policy/	native/crates/latchet-policy/
 latchet-go	crates/latchet-proto/	native/crates/latchet-proto/
 latchet-go	crates/latchet-sys/	native/crates/latchet-sys/

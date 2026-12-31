@@ -307,6 +307,7 @@ def without_tests(source):
 go_crates = (
     "crates/latchet/",
     "crates/latchet-core/",
+    "crates/latchet-net/",
     "crates/latchet-proto/",
     "crates/latchet-sys/",
     "crates/latchet-tun/",
@@ -362,7 +363,7 @@ def unused_in_build(rel):
         return True
     return rel.endswith("/tests.rs") or "/src/tests/" in rel
 
-sdk_crates = ("crates/latchet/", "crates/latchet-core/", "crates/latchet-proto/", "crates/latchet-sys/")
+sdk_crates = ("crates/latchet/", "crates/latchet-core/", "crates/latchet-net/", "crates/latchet-proto/", "crates/latchet-sys/")
 base_files = ("Cargo.toml", "Cargo.lock", "rust-toolchain.toml", "LICENSE-APACHE", "NOTICE", "README.md")
 tracked = subprocess.check_output(["git", "-C", str(root), "ls-files", "-z"]).split(b"\0")
 for raw in tracked:

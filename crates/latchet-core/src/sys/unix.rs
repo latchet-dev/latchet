@@ -18,15 +18,6 @@ use socket2::{Domain, Protocol, Type};
 use super::{icmp_checksum, validate_icmp_payload, IcmpEchoError, IcmpEchoOutcome, IcmpSupport};
 use super::{temporary_path, Ipv6AddressFlags};
 
-/// Puts a socket into a reuse port group.
-///
-/// The kernel then hashes each incoming datagram over the four tuple and hands
-/// it to one socket of the group, which keeps every peer's datagrams on the
-/// same socket. A relay uses that to pin a session to one forwarding task.
-pub(crate) fn set_reuse_port(socket: &socket2::Socket) -> io::Result<()> {
-    socket.set_reuse_port(true)
-}
-
 /// Makes the kernel fail an oversized send instead of fragmenting it.
 ///
 /// The path socket carries QUIC, whose path MTU probes only mean something when

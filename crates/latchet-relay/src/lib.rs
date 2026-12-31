@@ -21,7 +21,7 @@
 //!
 //!     use std::net::SocketAddr;
 //!     use std::sync::Arc;
-//!     use latchet_core::tls::Identity;
+//!     use latchet_net::tls::Identity;
 //!     use latchet_proto::identity::NodeId;
 //!     use latchet_relay::{Relay, RelayConfig};
 //!

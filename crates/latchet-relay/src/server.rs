@@ -28,7 +28,7 @@ use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
-use latchet_core::tls::server_config_relay_fallback;
+use latchet_net::tls::server_config_relay_fallback;
 use latchet_proto::identity::NodeId;
 use latchet_proto::ip::EndpointAddr;
 use latchet_proto::limits::{MAX_LINK_PROBE_LEN, MAX_RELAY_DATAGRAM, MAX_RELAY_TCP_MESSAGE};
@@ -262,7 +262,7 @@ impl Relay {
         // The sockets are a reuse port group: the kernel pins each source
         // address to one socket, so every session keeps arriving at one
         // forwarding task and the tasks need no lock between them.
-        let udp = latchet_core::transport::bind_udp_group(config.listen, forward_workers())
+        let udp = latchet_net::socket::bind_udp_group(config.listen, forward_workers())
             .await
             .map_err(|source| RelayError::Bind {
                 addr: config.listen,
@@ -321,13 +321,12 @@ impl Relay {
 
         let tcp_address = match config.tcp_listen {
             Some(address) => {
-                let listener =
-                    latchet_core::transport::bind_tcp(address)
-                        .await
-                        .map_err(|source| RelayError::Bind {
-                            addr: address,
-                            source,
-                        })?;
+                let listener = latchet_net::socket::bind_tcp(address)
+                    .await
+                    .map_err(|source| RelayError::Bind {
+                        addr: address,
+                        source,
+                    })?;
                 let bound = listener.local_addr().map_err(RelayError::LocalAddr)?;
                 let mut server_config = server_config_relay_fallback(&config.identity)?;
                 // The fallback offers TLS 1.3 only and no session resumption, so

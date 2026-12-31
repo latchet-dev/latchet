@@ -205,16 +205,15 @@ dependencies = [
  "base64",
  "bytes",
  "getrandom 0.2.17",
- "graviola",
  "hex",
  "if-addrs",
+ "latchet-net",
  "latchet-proto",
  "latchet-sys",
  "quinn",
  "quinn-proto",
  "ring",
  "rustls",
- "rustls-graviola",
  "rustls-webpki",
  "serde",
  "serde_json",
@@ -224,6 +223,22 @@ dependencies = [
  "tokio-rustls",
  "tracing",
  "windows-sys 0.61.2",
+ "zeroize",
+]
+
+[[package]]
+name = "latchet-net"
+version = "0.2.8"
+dependencies = [
+ "graviola",
+ "latchet-proto",
+ "ring",
+ "rustls",
+ "rustls-graviola",
+ "rustls-webpki",
+ "socket2",
+ "thiserror",
+ "tokio",
  "zeroize",
 ]
 

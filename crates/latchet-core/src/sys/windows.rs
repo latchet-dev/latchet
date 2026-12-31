@@ -531,17 +531,6 @@ pub fn probe_daemon_pipe(name: &str) -> io::Result<()> {
     open_pipe_handle(name).map(drop)
 }
 
-/// Reuse port groups do not exist on this platform.
-///
-/// The caller falls back to one socket, which is the behaviour this platform
-/// has always had: nothing here runs on it.
-pub(crate) fn set_reuse_port(_socket: &socket2::Socket) -> io::Result<()> {
-    Err(io::Error::new(
-        io::ErrorKind::Unsupported,
-        "reuse port groups are not supported on this platform",
-    ))
-}
-
 /// Makes Windows fail an oversized send instead of fragmenting it.
 ///
 /// The path socket carries QUIC, whose path MTU probes only mean something when

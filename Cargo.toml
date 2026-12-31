@@ -2,6 +2,7 @@
 resolver = "2"
 members = [
     "crates/latchet-proto",
+    "crates/latchet-net",
     "crates/latchet-policy",
     "crates/latchet-audit",
     "crates/latchet-core",

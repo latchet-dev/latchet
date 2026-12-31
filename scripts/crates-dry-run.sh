@@ -21,7 +21,7 @@ ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$ROOT"
 WORK="${1:-$ROOT/target/crates-dry-run}"
 # The order the release workflow publishes in.
-CRATES="latchet-proto latchet-sys latchet-audit latchet-policy latchet-core latchet-tun latchet latchet-control latchet-ffi"
+CRATES="latchet-proto latchet-sys latchet-net latchet-audit latchet-policy latchet-core latchet-tun latchet latchet-control latchet-ffi"
 
 rm -rf "$WORK"
 mkdir -p "$WORK/unpacked"

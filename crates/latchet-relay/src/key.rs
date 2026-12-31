@@ -19,7 +19,7 @@ use std::io::{self, Write};
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
 
-use latchet_core::tls::Identity;
+use latchet_net::tls::Identity;
 
 use crate::error::RelayError;
 

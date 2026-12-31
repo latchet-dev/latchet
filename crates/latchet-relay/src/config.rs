@@ -18,7 +18,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
-use latchet_core::tls::Identity;
+use latchet_net::tls::Identity;
 use latchet_proto::identity::NodeId;
 use latchet_proto::limits::{MAX_RELAY_PAIR_ENTRIES, MAX_RELAY_PAYLOAD};
 use latchet_proto::relay::DEFAULT_KEEPALIVE_SECS;

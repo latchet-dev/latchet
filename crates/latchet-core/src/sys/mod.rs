@@ -103,7 +103,7 @@ pub use unix::{
     write_new_private,
 };
 #[cfg(unix)]
-pub(crate) use unix::{forbid_fragmentation, ipv6_address_flags, set_reuse_port, NetworkMonitor};
+pub(crate) use unix::{forbid_fragmentation, ipv6_address_flags, NetworkMonitor};
 #[cfg(all(unix, feature = "daemon"))]
 pub use unix::{probe_unprivileged_icmp, process_rss_bytes, send_icmp_echo, send_icmp_probe};
 /// A socket the platform can put a firewall mark on.
@@ -135,8 +135,7 @@ pub use windows::{
 };
 #[cfg(windows)]
 pub(crate) use windows::{
-    forbid_fragmentation, ipv6_address_flags, secure_existing_node_key, set_reuse_port,
-    NetworkMonitor,
+    forbid_fragmentation, ipv6_address_flags, secure_existing_node_key, NetworkMonitor,
 };
 #[cfg(windows)]
 pub use windows::{is_account_sid, owned_by_administrators, OperatorSid};

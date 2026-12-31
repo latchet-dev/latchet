@@ -195,7 +195,7 @@ jobs:
           set -euo pipefail
           mkdir -p dist/crates
           : > dist/cargo-list.txt
-          for crate in latchet-proto latchet-sys latchet-audit latchet-policy latchet-core latchet-tun latchet latchet-control latchet-ffi; do
+          for crate in latchet-proto latchet-sys latchet-net latchet-audit latchet-policy latchet-core latchet-tun latchet latchet-control latchet-ffi; do
             echo "=== $crate ===" >> dist/cargo-list.txt
             cargo package -p "$crate" --list >> dist/cargo-list.txt
           done
@@ -989,6 +989,7 @@ jobs:
           for name in "${names[@]}"; do
             cp "target/${{ matrix.target }}/release/$name" "out/${{ matrix.target }}/$name"
           done
+          python3 scripts/check-size-budgets.py --binary "${{ matrix.target }}=out/${{ matrix.target }}/latchet-relay"
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: linux-bin-${{ matrix.target }}

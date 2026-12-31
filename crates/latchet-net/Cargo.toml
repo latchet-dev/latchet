@@ -1,0 +1,38 @@
+[package]
+name = "latchet-net"
+description = "Shared TLS identity, relay fallback TLS config, and dual-stack socket helpers for Latchet"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+repository.workspace = true
+homepage.workspace = true
+documentation.workspace = true
+license = "Apache-2.0"
+readme = "../../README.md"
+keywords = ["latchet", "networking", "tls", "ed25519", "sockets"]
+categories = ["network-programming", "asynchronous"]
+include = ["Cargo.toml", "src/**"]
+
+[features]
+default = []
+# Post-quantum hybrid key exchange (X25519MLKEM768) on 64-bit x86 and arm.
+# Enabled by latchet-core; omitted by latchet-relay to keep the relay binary small.
+hybrid-kx = ["dep:graviola", "dep:rustls-graviola"]
+
+[dependencies]
+latchet-proto = { version = "0.2.8", path = "../latchet-proto" }
+ring = { workspace = true }
+rustls = { workspace = true }
+rustls-webpki = { workspace = true }
+socket2 = { workspace = true }
+thiserror = { workspace = true }
+tokio = { workspace = true }
+zeroize = { workspace = true }
+
+# Post-quantum hybrid key exchange (X25519MLKEM768). Only the key exchange group
+# comes from here; signatures, AEAD and hashing stay on ring. graviola builds on
+# 64-bit x86 and arm only; every other target is ring-only at compile time.
+[target.'cfg(any(target_arch = "x86_64", target_arch = "aarch64"))'.dependencies]
+graviola = { version = "0.4", optional = true }
+rustls-graviola = { version = "0.4", optional = true }

@@ -15,7 +15,7 @@
 # revoked right after: those tokens last 30 minutes, shorter than the waits.
 set -euo pipefail
 
-CRATES="latchet-proto latchet-sys latchet-audit latchet-policy latchet-core latchet-tun latchet latchet-control latchet-ffi"
+CRATES="latchet-proto latchet-sys latchet-net latchet-audit latchet-policy latchet-core latchet-tun latchet latchet-control latchet-ffi"
 BURST=5
 SHORT_WAIT="${PUBLISH_SHORT_WAIT:-20}"
 LONG_WAIT="${PUBLISH_LONG_WAIT:-600}"
