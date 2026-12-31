@@ -82,14 +82,35 @@ type onlyWriter struct{ io.Writer }
 // acknowledged to the peer.
 const drainTime = time.Second
 
+// resetDelay is how long a broken connection stays open for what was sent before
+// the break: a reset discards what the other side has not received yet.
+const resetDelay = time.Second
+
+// closeSide closes a connection. Its other end gets an error unless it was told
+// that nothing more follows, or it would take what it has for the whole.
+func closeSide(c halfCloser, told bool) {
+	if !told {
+		switch c := c.(type) {
+		case interface{ Reset() }:
+			c.Reset()
+		case interface{ SetLinger(int) error }:
+			_ = c.SetLinger(0)
+		}
+	}
+	c.Close()
+}
+
 // splice carries bytes both ways until both directions are over. A direction
 // that breaks ends the other one too.
 func (n *Node) splice(a, b halfCloser) {
 	var broken sync.Once
+	var toldA, toldB atomic.Bool
+	ended := make(chan struct{})
 	end := func() {
 		broken.Do(func() {
-			a.Close()
-			b.Close()
+			close(ended)
+			closeSide(a, toldA.Load())
+			closeSide(b, toldB.Load())
 		})
 	}
 	// A side that neither reads nor sends blocks both directions, so neither
@@ -100,15 +121,21 @@ func (n *Node) splice(a, b halfCloser) {
 		}
 	}
 	defer context.AfterFunc(n.ctx, func() { time.AfterFunc(drainTime, end) })()
-	pump := func(to, from halfCloser) {
+	pump := func(to, from halfCloser, told *atomic.Bool) {
 		buffer := copyBuffers.Get().(*[copyBuffer]byte)
 		defer copyBuffers.Put(buffer)
 		// Hiding the other methods keeps the pooled buffer in use.
 		_, err := io.CopyBuffer(onlyWriter{to}, onlyReader{from}, buffer[:])
 		if err == nil {
-			err = to.CloseWrite()
+			if err = to.CloseWrite(); err == nil {
+				told.Store(true)
+			}
 		}
 		if err != nil {
+			select {
+			case <-ended:
+			case <-time.After(resetDelay):
+			}
 			end()
 		} else if peer, ok := from.(interface{ OnBroken(func()) }); ok {
 			// The peer finished sending, so no read notices when it goes away.
@@ -119,9 +146,9 @@ func (n *Node) splice(a, b halfCloser) {
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
-		pump(a, b)
+		pump(a, b, &toldA)
 	}()
-	pump(b, a)
+	pump(b, a, &toldB)
 	<-done
 	a.Close()
 	b.Close()
@@ -457,7 +484,7 @@ func (n *Node) serveLocal(listener net.Listener, limit int, serve func(*net.TCPC
 				defer func() { <-places }()
 				defer conn.Close()
 				// A stopping node does not wait for local programs.
-				defer context.AfterFunc(n.ctx, func() { conn.Close() })()
+				defer context.AfterFunc(n.ctx, func() { closeSide(conn.(*net.TCPConn), false) })()
 				serve(conn.(*net.TCPConn))
 			}) {
 				conn.Close()
