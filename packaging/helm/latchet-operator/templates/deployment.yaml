@@ -40,6 +40,10 @@ spec:
               value: {{ $fullname }}
             - name: LATCHET_ROTATE_SECONDS
               value: {{ .Values.injection.rotateSeconds | default 86400 | quote }}
+            {{- with (.Values.injection | default dict).tags }}
+            - name: LATCHET_INJECT_TAGS
+              value: {{ if kindIs "string" . }}{{ . | quote }}{{ else }}{{ join "," . | quote }}{{ end }}
+            {{- end }}
             {{- end }}
           {{- end }}
           args:

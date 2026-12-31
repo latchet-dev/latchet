@@ -34,9 +34,10 @@ helm install latchet-operator oci://ghcr.io/latchet-dev/charts/latchet-operator 
 | `joinSecret.name` | `latchet-operator-join` | Pre-created Secret holding the reusable ephemeral join key |
 | `joinSecret.key` | `LATCHET_JOIN` | Secret key name holding the join token |
 | `manageNetworkPolicies` | `true` | Create a per-proxy `NetworkPolicy` |
-| `cloud.enabled` | `false` | Use an operator token instead of the join Secret. Works for Services, Connectors (with `operator_allow_connectors`), and sidecars (with `operator_allow_sidecars`). |
+| `cloud.enabled` | `false` | Use an operator token instead of the join Secret. Works for Services, Connectors (with `operator_allow_connectors`), and sidecars (with `operator_allow_sidecars`). The operator token itself expires and must be rotated in `cloud.tokenSecretName` before expiry. |
 | `injection.namespace` | `""` | Enable Pod admission in one trusted application namespace (Kubernetes 1.30+). Pre-create `latchet-sidecar-join` in static mode, or let cloud mode auto-rotate it. |
 | `injection.rotateSeconds` | `86400` | Replace the in-memory serving key and certificate every 30 to 604800 seconds. |
+| `injection.tags` | `[]` | Tags requested for the auto-rotated sidecar join key in cloud mode (must be allowed by the operator token). |
 | `connectors.enabled` | `false` | Reconcile Connectors in the release namespace (uses the join Secret in static mode, or per-Connector minted Secrets in cloud mode). |
 
 Both features work with either a join Secret or an operator token. Injection grants get on ServiceAccounts and get (plus create, update, and patch when `cloud.enabled` is true) on the single named Secret `latchet-sidecar-join`, list on Pods, ResourceQuotas and LimitRanges, and

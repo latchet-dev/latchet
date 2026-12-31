@@ -89,6 +89,7 @@ jobs:
           run_helm template latchet-operator packaging/helm/latchet-operator --namespace latchet-system >/dev/null
           run_helm template latchet-operator packaging/helm/latchet-operator --namespace latchet-system --set cloud.enabled=true --set cloud.apiUrl=https://api.example.invalid >/dev/null
           run_helm template latchet-operator packaging/helm/latchet-operator --namespace latchet-system --set injection.namespace=apps --set connectors.enabled=true >/dev/null
+          run_helm template latchet-operator packaging/helm/latchet-operator --namespace latchet-system --set cloud.enabled=true --set cloud.apiUrl=https://api.example.invalid --set injection.namespace=apps --set 'injection.tags={k8s-sidecar}' --set connectors.enabled=true >/dev/null
           bash scripts/render-k8s-manifest.sh --check
       - name: Guard against unapproved SDK budget increases
         env:

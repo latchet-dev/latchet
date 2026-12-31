@@ -5,13 +5,20 @@
 //! enforce isolation. Admission is limited to opted-in creates in one namespace.
 use crate::{
     config::{OperatorConfig, LABEL_MANAGED_BY, LABEL_ROLE, MANAGED_BY_VALUE},
-    credentials::{CredentialProvider, ProxyIdentityRequest, ProxyJoinSource},
+    credentials::{
+        renewal_deadline, secret_renew_at, CredentialProvider, ProxyIdentityRequest,
+        ProxyJoinSource,
+    },
     events::timestamp,
     k8s::{encode_query_value, K8sApi, K8sClient},
     workloads,
 };
 use base64::{engine::general_purpose::STANDARD, Engine};
-use latchet_proto::{discovery::JoinCredential, identity::NodeName, limits::MAX_JOIN_TOKEN_LEN};
+use latchet_proto::{
+    discovery::JoinCredential,
+    identity::{NodeName, Tag},
+    limits::MAX_JOIN_TOKEN_LEN,
+};
 use rustls::{pki_types::PrivatePkcs8KeyDer, ServerConfig};
 use serde_json::{json, Value};
 use std::{
@@ -32,7 +39,28 @@ const LIMIT: usize = 256 * 1024;
 const HEADER: usize = 8192;
 const INJECT: &str = "/metadata/annotations/latchet.dev~1inject";
 const SIDECAR_SECRET_NAME: &str = "latchet-sidecar-join";
-const RENEW_LEAD_SECS: u64 = 30;
+
+fn parse_sidecar_tags(raw: Option<&str>) -> Result<Vec<Tag>, String> {
+    let Some(raw) = raw else {
+        return Ok(Vec::new());
+    };
+    let mut tags = Vec::new();
+    for part in raw.split(',') {
+        let trimmed = part.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let tag = Tag::parse(trimmed)
+            .map_err(|_| format!("invalid tag `{trimmed}` in `LATCHET_INJECT_TAGS`"))?;
+        if !tags.contains(&tag) {
+            tags.push(tag);
+        }
+    }
+    if tags.len() > 16 {
+        return Err("`LATCHET_INJECT_TAGS` may list at most 16 tags".to_owned());
+    }
+    Ok(tags)
+}
 
 pub fn start(
     api: Arc<K8sClient>,
@@ -47,6 +75,7 @@ pub fn start(
         .and_then(|s| s.parse::<u64>().ok())
         .filter(|n| (30..=604800).contains(n))
         .ok_or("Set the rotation interval to 30 through 604800 seconds.")?;
+    let tags = parse_sidecar_tags(std::env::var("LATCHET_INJECT_TAGS").ok().as_deref())?;
     let name = format!("{service}.{}", cfg.proxy_namespace);
     let dns = format!("{name}.svc");
     let path =
@@ -58,6 +87,7 @@ pub fn start(
             cfg.clone(),
             creds,
             ns.clone(),
+            tags,
             cred_error.clone(),
         ));
     }
@@ -504,10 +534,11 @@ async fn maintain_sidecar_secret(
     cfg: OperatorConfig,
     creds: Arc<dyn CredentialProvider>,
     ns: String,
+    tags: Vec<Tag>,
     cred_error: Arc<Mutex<Option<String>>>,
 ) {
     loop {
-        match sync_sidecar_secret(&*api, &cfg, creds.as_ref(), &ns).await {
+        match sync_sidecar_secret(&*api, &cfg, creds.as_ref(), &ns, &tags).await {
             Ok(wait) => {
                 if let Ok(mut guard) = cred_error.lock() {
                     *guard = None;
@@ -530,15 +561,17 @@ async fn sync_sidecar_secret(
     cfg: &OperatorConfig,
     creds: &dyn CredentialProvider,
     ns: &str,
+    tags: &[Tag],
 ) -> Result<Duration, String> {
-    let req = ProxyIdentityRequest::for_sidecar(&cfg.cluster_name, ns);
+    let req = ProxyIdentityRequest::for_sidecar(&cfg.cluster_name, ns, tags.to_vec());
     let issuer = creds.scope_id()?;
     let scope = json!([
         issuer,
         req.cluster,
         req.namespace,
         req.workload.node_kind(),
-        req.workload.mode_str()
+        req.workload.mode_str(),
+        req.requested_tags
     ])
     .to_string();
     let secret_path = format!("/api/v1/namespaces/{ns}/secrets/{SIDECAR_SECRET_NAME}");
@@ -558,16 +591,17 @@ async fn sync_sidecar_secret(
             .as_str()
             .is_some_and(valid_join_key);
         if has_valid_key {
-            if let Some(expiry) = annotations["latchet.dev/join-expiry"]
+            let expiry = annotations["latchet.dev/join-expiry"]
                 .as_str()
-                .and_then(|s| s.parse::<u64>().ok())
-                .filter(|&t| {
-                    t > now + RENEW_LEAD_SECS
-                        && annotations["latchet.dev/join-scope"].as_str() == Some(scope.as_str())
-                })
+                .and_then(|s| s.parse::<u64>().ok());
+            let renew_at = secret_renew_at(annotations);
+            if expiry.is_some_and(|e| e > now)
+                && annotations["latchet.dev/join-scope"].as_str() == Some(scope.as_str())
             {
-                let remaining = expiry.saturating_sub(now + RENEW_LEAD_SECS);
-                return Ok(Duration::from_secs(remaining.clamp(5, 60)));
+                if let Some(deadline) = renew_at.filter(|&r| now < r) {
+                    let remaining = deadline.saturating_sub(now);
+                    return Ok(Duration::from_secs(remaining.clamp(5, 60)));
+                }
             }
         }
         previous = annotations["latchet.dev/cloud-key-id"]
@@ -588,6 +622,11 @@ async fn sync_sidecar_secret(
             expires_at,
             ..
         } => {
+            let now = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map_err(|e| e.to_string())?
+                .as_secs();
+            let renew_at = expires_at.map(|exp| renewal_deadline(now, exp));
             let mut annotations = serde_json::Map::new();
             if let Some(id) = key_id.as_deref() {
                 annotations.insert("latchet.dev/cloud-key-id".to_owned(), json!(id));
@@ -602,6 +641,12 @@ async fn sync_sidecar_secret(
                 "latchet.dev/join-expiry".to_owned(),
                 json!(expires_at.unwrap_or(u64::MAX).to_string()),
             );
+            if let Some(deadline) = renew_at {
+                annotations.insert(
+                    "latchet.dev/join-renew-at".to_owned(),
+                    json!(deadline.to_string()),
+                );
+            }
             let secret = json!({
                 "apiVersion": "v1",
                 "kind": "Secret",
@@ -619,14 +664,26 @@ async fn sync_sidecar_secret(
                     "LATCHET_JOIN": STANDARD.encode(token.as_bytes()),
                 }
             });
-            write_sidecar_secret(
+            if let Err(err) = write_sidecar_secret(
                 api,
                 &format!("/api/v1/namespaces/{ns}/secrets"),
                 &secret_path,
                 &secret,
                 existed,
             )
-            .await?;
+            .await
+            {
+                if let Some(id) = key_id.as_deref() {
+                    if let Err(revoke_err) = creds.revoke(id, false).await {
+                        tracing::warn!(
+                            key_id = id,
+                            error = %revoke_err,
+                            "failed to revoke freshly minted sidecar key after Secret write failure"
+                        );
+                    }
+                }
+                return Err(err);
+            }
             revoke_previous_sidecar_key(
                 api,
                 creds,
@@ -638,8 +695,8 @@ async fn sync_sidecar_secret(
                 .duration_since(UNIX_EPOCH)
                 .map_err(|e| e.to_string())?
                 .as_secs();
-            let wait = expires_at
-                .map(|t| t.saturating_sub(now + RENEW_LEAD_SECS).clamp(5, 60))
+            let wait = renew_at
+                .map(|r| r.saturating_sub(now).clamp(5, 60))
                 .unwrap_or(60);
             Ok(Duration::from_secs(wait))
         }
@@ -913,6 +970,7 @@ mod tests {
         struct MockSecretK8s {
             secrets: Mutex<BTreeMap<String, Value>>,
             deny_post: bool,
+            fail_writes: Mutex<bool>,
         }
 
         fn merge_val(target: &mut Value, patch: &Value) {
@@ -953,6 +1011,12 @@ mod tests {
                             },
                         }),
                         "POST" => {
+                            if *self.fail_writes.lock().unwrap() {
+                                return Ok(K8sResponse {
+                                    status: 500,
+                                    body: json!({}),
+                                });
+                            }
                             if self.deny_post {
                                 return Ok(K8sResponse {
                                     status: 403,
@@ -968,6 +1032,12 @@ mod tests {
                             })
                         }
                         "PATCH" => {
+                            if *self.fail_writes.lock().unwrap() {
+                                return Ok(K8sResponse {
+                                    status: 500,
+                                    body: json!({}),
+                                });
+                            }
                             let patch = body.unwrap();
                             let entry = secrets
                                 .entry(base.to_owned())
@@ -991,6 +1061,7 @@ mod tests {
             next_expiry: Mutex<u64>,
             minted: Mutex<Vec<String>>,
             revoked: Mutex<Vec<String>>,
+            seen_tags: Mutex<Vec<Vec<String>>>,
         }
 
         impl CredentialProvider for FakeSidecarCreds {
@@ -1010,6 +1081,12 @@ mod tests {
                     assert_eq!(req.workload.node_kind(), "k8s_sidecar");
                     assert_eq!(req.workload.mode_str(), "sidecar");
                     assert_eq!(req.namespace, "apps");
+                    self.seen_tags.lock().unwrap().push(
+                        req.requested_tags
+                            .iter()
+                            .map(|t| t.as_str().to_owned())
+                            .collect(),
+                    );
                     let mut minted = self.minted.lock().unwrap();
                     let idx = minted.len() + 1;
                     let key_id = format!("jk-sidecar-{idx}");
@@ -1043,6 +1120,15 @@ mod tests {
             }
         }
 
+        assert_eq!(
+            parse_sidecar_tags(Some("k8s-sidecar, apps, k8s-sidecar")).unwrap(),
+            vec![
+                Tag::parse("k8s-sidecar").unwrap(),
+                Tag::parse("apps").unwrap()
+            ]
+        );
+        assert!(parse_sidecar_tags(Some("bad tag!")).is_err());
+
         let cfg = OperatorConfig {
             cluster_name: "prod".into(),
             proxy_namespace: "latchet-system".into(),
@@ -1062,31 +1148,38 @@ mod tests {
         let api = MockSecretK8s {
             secrets: Mutex::new(BTreeMap::new()),
             deny_post: true,
+            fail_writes: Mutex::new(false),
         };
         let creds = FakeSidecarCreds {
             next_expiry: Mutex::new(now + 3600),
             minted: Mutex::new(vec![]),
             revoked: Mutex::new(vec![]),
+            seen_tags: Mutex::new(vec![]),
         };
         let secret_path = "/api/v1/namespaces/apps/secrets/latchet-sidecar-join";
+        let tags = vec![Tag::parse("k8s-sidecar").unwrap()];
 
-        // First sync creates latchet-sidecar-join (falling back to named SSA PATCH when collection POST is 403).
-        sync_sidecar_secret(&api, &cfg, &creds, "apps")
+        // First sync creates latchet-sidecar-join with requested tags (falling back to named SSA PATCH when collection POST is 403).
+        sync_sidecar_secret(&api, &cfg, &creds, "apps", &tags)
             .await
             .unwrap();
         assert_eq!(creds.minted.lock().unwrap().as_slice(), &["jk-sidecar-1"]);
+        assert_eq!(
+            creds.seen_tags.lock().unwrap().as_slice(),
+            &[vec!["k8s-sidecar".to_owned()]]
+        );
         assert!(api.secrets.lock().unwrap().contains_key(secret_path));
 
         // Second sync reuses valid key without re-minting.
-        sync_sidecar_secret(&api, &cfg, &creds, "apps")
+        sync_sidecar_secret(&api, &cfg, &creds, "apps", &tags)
             .await
             .unwrap();
         assert_eq!(creds.minted.lock().unwrap().as_slice(), &["jk-sidecar-1"]);
 
-        // Expiring key triggers rotation and revokes previous cloud key.
+        // Reaching renewal deadline (well before expiry) triggers rotation and revokes previous cloud key.
         api.secrets.lock().unwrap().get_mut(secret_path).unwrap()["metadata"]["annotations"]
-            ["latchet.dev/join-expiry"] = json!((now + 10).to_string());
-        sync_sidecar_secret(&api, &cfg, &creds, "apps")
+            ["latchet.dev/join-renew-at"] = json!(now.to_string());
+        sync_sidecar_secret(&api, &cfg, &creds, "apps", &tags)
             .await
             .unwrap();
         assert_eq!(
@@ -1094,5 +1187,45 @@ mod tests {
             &["jk-sidecar-1", "jk-sidecar-2"]
         );
         assert_eq!(creds.revoked.lock().unwrap().as_slice(), &["jk-sidecar-1"]);
+
+        // Updating configured sidecar tags changes scope, rotating and revoking the old key.
+        let updated_tags = vec![
+            Tag::parse("k8s-sidecar").unwrap(),
+            Tag::parse("apps").unwrap(),
+        ];
+        sync_sidecar_secret(&api, &cfg, &creds, "apps", &updated_tags)
+            .await
+            .unwrap();
+        assert_eq!(
+            creds.minted.lock().unwrap().as_slice(),
+            &["jk-sidecar-1", "jk-sidecar-2", "jk-sidecar-3"]
+        );
+        assert_eq!(
+            creds.revoked.lock().unwrap().as_slice(),
+            &["jk-sidecar-1", "jk-sidecar-2"]
+        );
+
+        // Failing to write the Secret immediately revokes the freshly minted key.
+        *api.fail_writes.lock().unwrap() = true;
+        api.secrets.lock().unwrap().get_mut(secret_path).unwrap()["metadata"]["annotations"]
+            ["latchet.dev/join-renew-at"] = json!(now.to_string());
+        assert!(
+            sync_sidecar_secret(&api, &cfg, &creds, "apps", &updated_tags)
+                .await
+                .is_err()
+        );
+        assert_eq!(
+            creds.minted.lock().unwrap().as_slice(),
+            &[
+                "jk-sidecar-1",
+                "jk-sidecar-2",
+                "jk-sidecar-3",
+                "jk-sidecar-4"
+            ]
+        );
+        assert_eq!(
+            creds.revoked.lock().unwrap().as_slice(),
+            &["jk-sidecar-1", "jk-sidecar-2", "jk-sidecar-4"]
+        );
     }
 }

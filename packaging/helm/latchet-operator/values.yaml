@@ -87,5 +87,7 @@ securityContext:
 injection:
   namespace: ""
   rotateSeconds: 86400
+  # Tags requested for the auto-rotated sidecar join key in cloud mode (must be allowed by the operator token).
+  tags: []
 connectors:
   enabled: false

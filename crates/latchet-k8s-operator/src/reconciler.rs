@@ -676,9 +676,6 @@ impl<A: K8sApi> Reconciler<A> {
                 expires_at,
                 ..
             } => {
-                if let Some(t) = expires_at {
-                    summary.schedule_renewal(t);
-                }
                 let mut secret =
                     build_minted_join_secret(&self.cfg, plan, token.as_str(), key_id.as_deref());
                 let annotations = &mut secret["metadata"]["annotations"];
@@ -690,12 +687,28 @@ impl<A: K8sApi> Reconciler<A> {
                 annotations["latchet.dev/join-scope"] = json!(scope);
                 annotations["latchet.dev/join-expiry"] =
                     json!(expires_at.unwrap_or(u64::MAX).to_string());
-                self.apply_object(
-                    &format!("/api/v1/namespaces/{}/secrets", self.cfg.proxy_namespace),
-                    &minted_path,
-                    &secret,
-                )
-                .await?;
+                if let Err(err) = self
+                    .apply_object(
+                        &format!("/api/v1/namespaces/{}/secrets", self.cfg.proxy_namespace),
+                        &minted_path,
+                        &secret,
+                    )
+                    .await
+                {
+                    if let Some(id) = key_id.as_deref() {
+                        if let Err(revoke_err) = self.creds.revoke(id, false).await {
+                            warn!(
+                                key_id = id,
+                                error = %revoke_err,
+                                "failed to revoke freshly minted key after Secret write failure"
+                            );
+                        }
+                    }
+                    return Err(err);
+                }
+                if let Some(t) = expires_at {
+                    summary.schedule_renewal(t);
+                }
                 // A replacement token may own the old key. Mint first so the
                 // control plane can transfer the existing replica name.
                 self.revoke_previous(&minted_path, &secret["metadata"]["annotations"])

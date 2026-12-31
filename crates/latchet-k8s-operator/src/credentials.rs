@@ -32,6 +32,38 @@ use crate::config::{ProxyMode, ServicePlan};
 const CLOUD_API_TIMEOUT: Duration = Duration::from_secs(15);
 const MAX_CLOUD_RESPONSE_BYTES: usize = 64 * 1024;
 
+/// Default renewal lead time (5 minutes) when a Secret only records expiry.
+pub const FALLBACK_RENEW_LEAD_SECS: u64 = 300;
+
+/// Computes the Unix timestamp at which a newly minted key should be renewed.
+///
+/// Renews once two-thirds of the key's lifetime has elapsed (one-third
+/// remaining), with a floor of `min(FALLBACK_RENEW_LEAD_SECS, lifetime / 2)`
+/// so both short-lived (60s) and long-lived (hours/days) keys renew well
+/// before expiry without thrashing.
+pub fn renewal_deadline(now: u64, expires_at: u64) -> u64 {
+    let lifetime = expires_at.saturating_sub(now);
+    let lead = (lifetime / 3)
+        .max(FALLBACK_RENEW_LEAD_SECS)
+        .min(lifetime / 2);
+    expires_at.saturating_sub(lead)
+}
+
+/// Reads the renewal deadline from Secret annotations, falling back to
+/// `FALLBACK_RENEW_LEAD_SECS` before `latchet.dev/join-expiry`.
+pub fn secret_renew_at(annotations: &serde_json::Value) -> Option<u64> {
+    if let Some(renew_at) = annotations["latchet.dev/join-renew-at"]
+        .as_str()
+        .and_then(|s| s.parse::<u64>().ok())
+    {
+        return Some(renew_at);
+    }
+    annotations["latchet.dev/join-expiry"]
+        .as_str()
+        .and_then(|s| s.parse::<u64>().ok())
+        .map(|expiry| expiry.saturating_sub(FALLBACK_RENEW_LEAD_SECS))
+}
+
 /// Kind of Kubernetes workload requesting a join key.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum WorkloadKind {
@@ -114,7 +146,7 @@ impl ProxyIdentityRequest {
     }
 
     /// Builds a credential request for the auto-rotated namespace sidecar Secret.
-    pub fn for_sidecar(cluster: &str, namespace: &str) -> Self {
+    pub fn for_sidecar(cluster: &str, namespace: &str, requested_tags: Vec<Tag>) -> Self {
         Self {
             cluster: cluster.to_owned(),
             namespace: namespace.to_owned(),
@@ -123,7 +155,7 @@ impl ProxyIdentityRequest {
             node_name: "latchet-sidecar".to_owned(),
             service_group: None,
             workload: WorkloadKind::Sidecar,
-            requested_tags: Vec::new(),
+            requested_tags,
         }
     }
 }
@@ -777,11 +809,36 @@ mod tests {
         assert_eq!(connector.workload.mode_str(), "connector");
         assert_eq!(connector.service_group, None);
 
-        let sidecar = ProxyIdentityRequest::for_sidecar("prod", "apps");
+        let sidecar = ProxyIdentityRequest::for_sidecar(
+            "prod",
+            "apps",
+            vec![Tag::parse("k8s-sidecar").unwrap()],
+        );
         assert_eq!(sidecar.workload.node_kind(), "k8s_sidecar");
         assert_eq!(sidecar.workload.mode_str(), "sidecar");
         assert_eq!(sidecar.namespace, "apps");
         assert_eq!(sidecar.service_group, None);
+        assert_eq!(
+            sidecar.requested_tags,
+            vec![Tag::parse("k8s-sidecar").unwrap()]
+        );
+
+        // Renewal deadline renews well before expiry across short and long TTLs.
+        assert_eq!(renewal_deadline(1_000, 1_060), 1_030);
+        assert_eq!(renewal_deadline(1_000, 1_600), 1_300);
+        assert_eq!(renewal_deadline(1_000, 4_600), 3_400);
+        assert_eq!(renewal_deadline(1_000, 87_400), 58_600);
+        assert_eq!(
+            secret_renew_at(&serde_json::json!({"latchet.dev/join-expiry": "4600"})),
+            Some(4_300)
+        );
+        assert_eq!(
+            secret_renew_at(&serde_json::json!({
+                "latchet.dev/join-expiry": "4600",
+                "latchet.dev/join-renew-at": "3400"
+            })),
+            Some(3_400)
+        );
 
         let err = format_cloud_error(
             403,

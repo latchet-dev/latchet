@@ -1,4 +1,4 @@
-<!-- source-sha256: 3593d67e7e6ce6ce74c565c75039e2b2ea38389edb814605312b45bc37c6ffb7 -->
+<!-- source-sha256: d5ee19a094413721d2adfb7cddd35eeb7be32837de0410ba78a5ae3f417416f7 -->
 # Kubernetes operator
 
 `latchet-k8s-operator` 把标准的 Kubernetes `Service` 映射为相互隔离的 Latchet 代理节点。每个副本对应一个非 root 的代理 `Deployment`，各自拥有独立的内存 Ed25519 身份、节点名和 Latchet IP。
@@ -13,12 +13,12 @@ Operator 用你在 <https://app.latchet.dev> 的网络凭据接入节点，两�
 |---|---|---|
 | 在哪里创建 | **加入密钥**页，**新建密钥** | 组织所有者在 **API 令牌** 创建 |
 | 能用在 | Service、[sidecar](#给-pod-加-latchet-sidecar) 和 [Connector](#用-connector-提供集群网段) | Service、[sidecar](#给-pod-加-latchet-sidecar) 和 [Connector](#用-connector-提供集群网段) |
-| 标签 | 所有节点的标签相同 | 每个 Service 用 `latchet.dev/tags` 各自申请 |
-| 有效期 | 最长 90 天。到期前把 Secret 换成新密钥，否则重启的 Pod 无法加入。 | 为每个 Service 副本和 Connector 单独签发密钥，并自动轮换 `latchet-sidecar-join` |
+| 标签 | 所有节点的标签相同 | 每个 Service 用 `latchet.dev/tags` 各自申请；sidecar 用 `injection.tags` 申请 |
+| 有效期 | 最长 90 天。到期前把 Secret 换成新密钥，否则重启的 Pod 无法加入。 | 为每个 Service 副本、Connector 和 sidecar 命名空间自动签发并续期短期密钥。Operator 令牌本身也会过期，必须在到期前轮换对应 Secret，否则 Operator 无法签发或续期密钥。 |
 
 创建加入密钥时，展开**高级：节点有效期与选项**，打开**仅限临时节点**，**使用次数**选**不限次数**，**密钥有效期**选 **90 天**，**标签**填 `k8s-svc`。规则里按 `node:<名字>` 区分不同服务。
 
-Operator 令牌是只有 `keys:create` 权限、只限一个网络、并设了 `key_ephemeral_only: true` 的令牌。`operator_namespace` 填 Service（以及注入 sidecar 的 Pod）所在的命名空间，`operator_services` 填多个副本共用的名字，`key_allowed_tags` 填 Service 可以申请的标签。要让同一个 Operator 令牌同时用于 Connector 或 Pod sidecar，创建令牌时需显式开启 `operator_allow_connectors: true` 或 `operator_allow_sidecars: true`；仅用于 Service 的令牌默认拒绝为 Connector 和 sidecar 签发密钥。
+Operator 令牌是只有 `keys:create` 权限、只限一个网络、并设了 `key_ephemeral_only: true` 的令牌。`operator_namespace` 填 Service（以及注入 sidecar 的 Pod）所在的命名空间，`operator_services` 填多个副本共用的名字，`key_allowed_tags` 填 Service 和 sidecar 可以申请的标签。要让同一个 Operator 令牌同时用于 Connector 或 Pod sidecar，创建令牌时需显式开启 `operator_allow_connectors: true` 或 `operator_allow_sidecars: true`；仅用于 Service 的令牌默认拒绝为 Connector 和 sidecar 签发密钥。Operator 令牌本身也会过期：请在过期前轮换令牌并更新 `latchet-operator-cloud-token`。Operator 每次请求都会重新读取挂载的令牌文件，更新 Secret 无需重启 Operator。
 
 ## 用 Helm 安装
 
@@ -208,7 +208,7 @@ Operator 会启动 `web-0`、`web-1` 和 `web-2`，每个副本用自己的密�
 
 需要 Kubernetes 1.30 或更高版本。选一个应用命名空间。能在里面创建 Pod 的人都能用到它的加入密钥。
 
-* **用 Operator 令牌：** 创建令牌时把 `operator_namespace` 设为该应用命名空间并开启 `operator_allow_sidecars: true`，然后用 `--set injection.namespace=<命名空间>` 升级 chart。Operator 会自动在该命名空间签发并轮换 `latchet-sidecar-join`，并在更新后撤销旧密钥，无需手动轮换。
+* **用 Operator 令牌：** 创建令牌时把 `operator_namespace` 设为该应用命名空间、开启 `operator_allow_sidecars: true`，并把 sidecar 需要的标签加入 `key_allowed_tags`。升级 chart 时加上 `--set injection.namespace=<命名空间> --set 'injection.tags={k8s-sidecar}'`，让访问规则能按标签匹配注入的 sidecar。Operator 会自动在该命名空间签发并轮换 `latchet-sidecar-join` 并撤销旧密钥；请记得在到期前轮换 `latchet-operator-cloud-token` 中的 Operator 令牌本身。
 * **用加入密钥：** 照第一把的设置再建一把，只带这些 Pod 需要的标签，比如 `k8s-sidecar`，在开启 `injection.namespace` 前存入 `latchet-sidecar-join`：
 
 运行下一行，粘贴刚创建的密钥，按回车。再运行剩下的命令。

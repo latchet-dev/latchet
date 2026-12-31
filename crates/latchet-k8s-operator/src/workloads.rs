@@ -1,7 +1,10 @@
 //! Isolated ephemeral workloads. Credentials are references, never secret data.
 use crate::{
     config::{OperatorConfig, LABEL_MANAGED_BY, LABEL_ROLE, MANAGED_BY_VALUE},
-    credentials::{CredentialProvider, ProxyIdentityRequest, ProxyJoinSource},
+    credentials::{
+        renewal_deadline, secret_renew_at, CredentialProvider, ProxyIdentityRequest,
+        ProxyJoinSource,
+    },
     events::{Reporter, Subject},
     k8s::{encode_query_value, K8sApi, K8sClient},
 };
@@ -15,7 +18,6 @@ use std::{
 };
 
 const CONNECTOR_JOIN_ROLE: &str = "connector-join";
-const RENEW_LEAD_SECS: u64 = 30;
 
 pub fn container(cfg: &OperatorConfig, secret: &str, key: &str, args: Vec<String>) -> Value {
     json!({"name":"latchet","image":cfg.proxy_image,"imagePullPolicy":cfg.proxy_image_pull_policy,
@@ -120,18 +122,16 @@ async fn check(
         );
         events.warn(api, subject, "InvalidCIDR", &message).await;
     }
-    match reconcile(api, cfg, creds, item).await {
-        Ok(()) => {}
-        Err(ReconcileError::Credentials(err)) => {
-            let message = format!("Connector {ns}/{name}: could not provision join key: {err}");
-            events.warn(api, subject, "CredentialError", &message).await;
-        }
-        Err(ReconcileError::Apply) => {
-            let message = format!(
-                "Could not apply Connector {ns}/{name}. Check that its name is a lowercase DNS label, that spec.cidrs has 1 to 32 entries and that the operator has its permissions."
-            );
-            events.warn(api, subject, "ReconcileFailed", &message).await;
-        }
+    let outcome = reconcile(api, cfg, creds, item).await;
+    if let Some(err) = outcome.cred_error {
+        let message = format!("Connector {ns}/{name}: could not provision join key: {err}");
+        events.warn(api, subject, "CredentialError", &message).await;
+    }
+    if outcome.apply_failed {
+        let message = format!(
+            "Could not apply Connector {ns}/{name}. Check that its name is a lowercase DNS label, that spec.cidrs has 1 to 32 entries and that the operator has its permissions."
+        );
+        events.warn(api, subject, "ReconcileFailed", &message).await;
     }
     let selector = encode_query_value(&format!("latchet.dev/connector={uid}"));
     let path = format!("/api/v1/namespaces/{ns}/pods?labelSelector={selector}&limit=4");
@@ -145,9 +145,24 @@ async fn check(
     }
 }
 
-enum ReconcileError {
-    Credentials(String),
-    Apply,
+#[derive(Default)]
+struct ReconcileOutcome {
+    cred_error: Option<String>,
+    apply_failed: bool,
+}
+
+impl ReconcileOutcome {
+    fn apply_error() -> Self {
+        Self {
+            cred_error: None,
+            apply_failed: true,
+        }
+    }
+
+    #[cfg(test)]
+    fn is_ok(&self) -> bool {
+        self.cred_error.is_none() && !self.apply_failed
+    }
 }
 
 async fn reconcile(
@@ -155,26 +170,33 @@ async fn reconcile(
     cfg: &OperatorConfig,
     creds: &dyn CredentialProvider,
     item: &Value,
-) -> Result<(), ReconcileError> {
+) -> ReconcileOutcome {
     let ns = &cfg.proxy_namespace;
     let meta = &item["metadata"];
-    let name = meta["name"].as_str().ok_or(ReconcileError::Apply)?;
-    NodeName::parse(name).map_err(|_| ReconcileError::Apply)?;
-    let uid = meta["uid"]
+    let Some(name) = meta["name"].as_str() else {
+        return ReconcileOutcome::apply_error();
+    };
+    if NodeName::parse(name).is_err() {
+        return ReconcileOutcome::apply_error();
+    }
+    let Some(uid) = meta["uid"]
         .as_str()
         .filter(|v| v.len() == 36 && v.bytes().all(|b| b.is_ascii_hexdigit() || b == b'-'))
-        .ok_or(ReconcileError::Apply)?;
-    let ranges = item["spec"]["cidrs"]
+    else {
+        return ReconcileOutcome::apply_error();
+    };
+    let Some(ranges) = item["spec"]["cidrs"]
         .as_array()
         .filter(|a| (1..=32).contains(&a.len()))
-        .ok_or(ReconcileError::Apply)?;
+    else {
+        return ReconcileOutcome::apply_error();
+    };
     let mut parsed = Vec::new();
     let mut replicas = 1;
     for range in ranges {
-        let text = range
-            .as_str()
-            .filter(|s| s.len() <= 18)
-            .ok_or(ReconcileError::Apply)?;
+        let Some(text) = range.as_str().filter(|s| s.len() <= 18) else {
+            return ReconcileOutcome::apply_error();
+        };
         // An invalid edit must withdraw the previous offer.
         if Ipv4Cidr::parse(text).is_err() {
             replicas = 0;
@@ -182,9 +204,18 @@ async fn reconcile(
         }
         parsed.push(text);
     }
-    let (secret, key) = ensure_connector_secret(api, cfg, creds, name, uid)
-        .await
-        .map_err(ReconcileError::Credentials)?;
+    let mut outcome = ReconcileOutcome::default();
+    let (secret, key) = match ensure_connector_secret(api, cfg, creds, name, uid).await {
+        Ok(pair) => pair,
+        Err(err) => {
+            outcome.cred_error = Some(err);
+            if creds.kind() == "static-join-secret" {
+                return outcome;
+            }
+            // Narrowing or withdrawing access must never wait for a credential.
+            (format!("router-{uid}-join"), "LATCHET_JOIN".to_owned())
+        }
+    };
     // UID names keep a replacement separate while the old owner's children exit.
     let id = format!("router-{uid}");
     let labels = json!({"latchet.dev/connector":uid});
@@ -235,11 +266,8 @@ async fn reconcile(
         &deployment,
     )
     .await;
-    if updated && policy_ready {
-        Ok(())
-    } else {
-        Err(ReconcileError::Apply)
-    }
+    outcome.apply_failed = !(updated && policy_ready);
+    outcome
 }
 
 async fn ensure_connector_secret(
@@ -287,13 +315,13 @@ async fn ensure_connector_secret(
             .duration_since(UNIX_EPOCH)
             .map_err(|e| e.to_string())?
             .as_secs();
-        if annotations["latchet.dev/join-expiry"]
+        let expiry = annotations["latchet.dev/join-expiry"]
             .as_str()
-            .and_then(|s| s.parse::<u64>().ok())
-            .is_some_and(|t| {
-                t > now + RENEW_LEAD_SECS
-                    && annotations["latchet.dev/join-scope"].as_str() == Some(scope.as_str())
-            })
+            .and_then(|s| s.parse::<u64>().ok());
+        let renew_at = secret_renew_at(annotations);
+        if expiry.is_some_and(|e| e > now)
+            && renew_at.is_some_and(|r| now < r)
+            && annotations["latchet.dev/join-scope"].as_str() == Some(scope.as_str())
         {
             return Ok((secret_name, "LATCHET_JOIN".to_owned()));
         }
@@ -324,11 +352,21 @@ async fn ensure_connector_secret(
                 annotations.insert("latchet.dev/previous-key-id".to_owned(), json!(old));
                 annotations.insert("latchet.dev/previous-issuer".to_owned(), old_issuer);
             }
+            let now = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map_err(|e| e.to_string())?
+                .as_secs();
             annotations.insert("latchet.dev/join-scope".to_owned(), json!(scope));
             annotations.insert(
                 "latchet.dev/join-expiry".to_owned(),
                 json!(expires_at.unwrap_or(u64::MAX).to_string()),
             );
+            if let Some(exp) = expires_at {
+                annotations.insert(
+                    "latchet.dev/join-renew-at".to_owned(),
+                    json!(renewal_deadline(now, exp).to_string()),
+                );
+            }
             let secret = json!({
                 "apiVersion": "v1",
                 "kind": "Secret",
@@ -347,14 +385,26 @@ async fn ensure_connector_secret(
                     "LATCHET_JOIN": STANDARD.encode(token.as_bytes()),
                 }
             });
-            write_secret(
+            if let Err(err) = write_secret(
                 api,
                 &format!("/api/v1/namespaces/{ns}/secrets"),
                 &secret_path,
                 &secret,
                 existed,
             )
-            .await?;
+            .await
+            {
+                if let Some(id) = key_id.as_deref() {
+                    if let Err(revoke_err) = creds.revoke(id, false).await {
+                        tracing::warn!(
+                            key_id = id,
+                            error = %revoke_err,
+                            "failed to revoke freshly minted Connector key after Secret write failure"
+                        );
+                    }
+                }
+                return Err(err);
+            }
             revoke_previous_secret_key(
                 api,
                 creds,
@@ -515,6 +565,7 @@ mod tests {
         secrets: Mutex<BTreeMap<String, Value>>,
         deployments: Mutex<BTreeMap<String, Value>>,
         events: Mutex<Vec<Value>>,
+        fail_secret_writes: Mutex<bool>,
     }
 
     impl K8sApi for MockK8s {
@@ -558,6 +609,12 @@ mod tests {
                         });
                     }
                     if method == "POST" {
+                        if *self.fail_secret_writes.lock().unwrap() {
+                            return Ok(K8sResponse {
+                                status: 500,
+                                body: json!({}),
+                            });
+                        }
                         let obj = body.unwrap().clone();
                         let name = obj["metadata"]["name"].as_str().unwrap();
                         let key = format!("{base_path}/{name}");
@@ -568,6 +625,12 @@ mod tests {
                         });
                     }
                     if method == "PATCH" {
+                        if *self.fail_secret_writes.lock().unwrap() {
+                            return Ok(K8sResponse {
+                                status: 500,
+                                body: json!({}),
+                            });
+                        }
                         let patch = body.unwrap();
                         let entry = secrets
                             .entry(base_path.to_owned())
@@ -786,9 +849,9 @@ mod tests {
         assert!(reconcile(&api, &cfg, &creds, &connector).await.is_ok());
         assert_eq!(creds.minted.lock().unwrap().as_slice(), &["jk-conn-1"]);
 
-        // Expiring Secret triggers renewal and revokes the previous cloud key.
+        // Approaching renewal deadline (well before expiry) triggers renewal and revokes the previous cloud key.
         api.secrets.lock().unwrap().get_mut(&secret_path).unwrap()["metadata"]["annotations"]
-            ["latchet.dev/join-expiry"] = json!((now + 10).to_string());
+            ["latchet.dev/join-renew-at"] = json!(now.to_string());
         assert!(reconcile(&api, &cfg, &creds, &connector).await.is_ok());
         assert_eq!(
             creds.minted.lock().unwrap().as_slice(),
@@ -831,5 +894,91 @@ mod tests {
             .as_str()
             .unwrap()
             .contains("operator_allow_connectors"));
+    }
+
+    #[tokio::test]
+    async fn connector_edit_applies_when_credential_mint_fails_and_reports_error() {
+        let api = MockK8s::default();
+        let cfg = test_cfg();
+        let events = Reporter::default();
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        let uid = "550e8400-e29b-41d4-a716-446655440000";
+        let wide_connector = json!({
+            "metadata": {"name": "cluster-router", "uid": uid},
+            "spec": {"cidrs": ["10.0.0.0/8"]}
+        });
+        let ok_creds = FakeCloudCreds {
+            next_expiry: Mutex::new(now + 3600),
+            minted: Mutex::new(vec![]),
+            revoked: Mutex::new(vec![]),
+            fail_with: None,
+        };
+        assert!(reconcile(&api, &cfg, &ok_creds, &wide_connector)
+            .await
+            .is_ok());
+
+        // Mark the Secret due for renewal and simulate a credential outage while narrowing CIDRs.
+        let secret_path = format!("/api/v1/namespaces/latchet-system/secrets/router-{uid}-join");
+        api.secrets.lock().unwrap().get_mut(&secret_path).unwrap()["metadata"]["annotations"]
+            ["latchet.dev/join-renew-at"] = json!(now.to_string());
+        let failing_creds = FakeCloudCreds {
+            next_expiry: Mutex::new(0),
+            minted: Mutex::new(vec![]),
+            revoked: Mutex::new(vec![]),
+            fail_with: Some("cloud API unavailable".into()),
+        };
+        let narrowed_connector = json!({
+            "metadata": {"name": "cluster-router", "uid": uid},
+            "spec": {"cidrs": ["10.43.0.0/16"]}
+        });
+        check(&api, &events, &cfg, &failing_creds, &narrowed_connector).await;
+
+        let deploy = api
+            .deployments
+            .lock()
+            .unwrap()
+            .get(&format!(
+                "/apis/apps/v1/namespaces/latchet-system/deployments/router-{uid}"
+            ))
+            .unwrap()
+            .clone();
+        let args = deploy["spec"]["template"]["spec"]["containers"][0]["args"]
+            .as_array()
+            .unwrap();
+        assert!(args.iter().any(|a| a == "--router-cidrs=10.43.0.0/16"));
+
+        let recorded = api.events.lock().unwrap();
+        assert_eq!(recorded.len(), 1);
+        assert_eq!(recorded[0]["reason"], "CredentialError");
+    }
+
+    #[tokio::test]
+    async fn secret_write_failure_revokes_freshly_minted_connector_key() {
+        let api = MockK8s::default();
+        *api.fail_secret_writes.lock().unwrap() = true;
+        let cfg = test_cfg();
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        let creds = FakeCloudCreds {
+            next_expiry: Mutex::new(now + 3600),
+            minted: Mutex::new(vec![]),
+            revoked: Mutex::new(vec![]),
+            fail_with: None,
+        };
+        let uid = "550e8400-e29b-41d4-a716-446655440000";
+        let connector = json!({
+            "metadata": {"name": "cluster-router", "uid": uid},
+            "spec": {"cidrs": ["10.43.0.0/16"]}
+        });
+        let outcome = reconcile(&api, &cfg, &creds, &connector).await;
+        assert!(outcome.cred_error.is_some());
+        assert!(!outcome.apply_failed);
+        assert_eq!(creds.minted.lock().unwrap().as_slice(), &["jk-conn-1"]);
+        assert_eq!(creds.revoked.lock().unwrap().as_slice(), &["jk-conn-1"]);
     }
 }
