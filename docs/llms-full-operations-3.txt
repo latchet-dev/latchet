@@ -325,7 +325,7 @@ in `server.json`. Change policy only through the proposal and approval commands
 ## When the approval log is full
 
 The approval log holds at most 64 MiB, more than 400,000 entries. New persistent
-children, such as the devices of an [MCU gateway](operator/mcu-gateway.md), are refused
+children, such as the devices of a [gateway](operator/gateway.md), are refused
 with `resource_limit` once it is half full, and the server log says so. When it is
 full, the server keeps running and you can still remove nodes, but policy applies,
 tag changes and cross-organization records fail with `resource_limit` too. Start a

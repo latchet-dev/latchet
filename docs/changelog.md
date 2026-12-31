@@ -6,13 +6,13 @@ What changed for users, newest release first. [What is stable](stability.md) say
 
 ### New
 
-- [Printers, cameras and other machines](operator/lan-devices.md) that cannot run
+- [Printers, cameras and other machines](operator/gateway.md) that cannot run
   Latchet can have a node of their own, with its own name and access rules,
   through `latchet-gateway` on their local network. They can also reach the ports
   of your nodes that you allow them.
 - `latchet-gateway` is a download for Linux on x64 and ARM64. It no longer has to
   be built from source.
-- The [MCU gateway](operator/mcu-gateway.md) works on networks at
+- The [MCU gateway](operator/gateway.md#microcontrollers) works on networks at
   <https://app.latchet.dev>. A join key can allow sub-nodes that stay in the
   network while they are offline.
 - `latchet exit-node list` covers every network this machine is in.
@@ -54,7 +54,7 @@ the package manager. Read [Before you upgrade](#before-you-upgrade) first.
   [Forwards for other machines](reference/cli.md#forwards-for-other-machines-on-the-local-network).
 - `latchet-mcu-gateway`, built from source, gives microcontrollers on your local
   network their own nodes, names and access rules. It needs a self-hosted
-  server. See [the MCU gateway](operator/mcu-gateway.md). After the first key with
+  server. See [the MCU gateway](operator/gateway.md#microcontrollers). After the first key with
   `--delegable-persistent`, the server cannot go back to 0.2.7, except from a
   backup made before. To check an approval log export that records one of these
   nodes, use `latchet audit verify` from this version.

@@ -356,7 +356,7 @@ Treat a gateway like the devices it serves: run it on a host you control,
 give its key only the tags the devices need, keep the child limit close to the
 number of devices, and remove the gateway as soon as you suspect it.
 
-A machine [added by its address](operator/lan-devices.md) has no key at all. Two
+A machine [added by its address](operator/gateway.md#printers-cameras-and-other-machines) has no key at all. Two
 things follow besides the above:
 
 - **Its address is its identity.** Whoever answers at the address on the local
