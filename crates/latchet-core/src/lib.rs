@@ -30,7 +30,7 @@ mod foreign;
 #[doc(hidden)]
 pub mod gateway;
 /// Forwards that listen on an address of the local network.
-#[cfg(feature = "daemon")]
+#[cfg(feature = "lan")]
 pub mod lan;
 #[cfg(feature = "daemon")]
 #[doc(hidden)]

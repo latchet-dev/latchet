@@ -4,6 +4,7 @@
 //! takes connections from named ranges only and no single address can use up
 //! all of its places.
 
+#[cfg(feature = "daemon")]
 use std::collections::HashMap;
 use std::fmt;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
@@ -14,9 +15,11 @@ use std::time::{Duration, Instant};
 use tokio::sync::watch;
 use tracing::warn;
 
+#[cfg(feature = "daemon")]
 use crate::services::FORWARD_CONNECTIONS;
 
 /// Most TCP connections one address may hold open on one forward.
+#[cfg(feature = "daemon")]
 const PER_SOURCE: usize = FORWARD_CONNECTIONS / 4;
 /// How often a refused connection is logged.
 const LOG_EVERY: Duration = Duration::from_secs(60);
@@ -175,6 +178,7 @@ impl Interfaces {
 pub struct Sources {
     listen: SocketAddr,
     allowed: watch::Sender<Vec<IpNet>>,
+    #[cfg(feature = "daemon")]
     open: Mutex<HashMap<IpAddr, usize>>,
     logged: Mutex<Option<Instant>>,
 }
@@ -189,6 +193,7 @@ impl Sources {
         Arc::new(Self {
             listen,
             allowed: watch::Sender::new(allowed),
+            #[cfg(feature = "daemon")]
             open: Mutex::default(),
             logged: Mutex::default(),
         })
@@ -232,6 +237,7 @@ impl Sources {
 
     /// A place for one TCP connection from `source`, or none when it is not
     /// allowed or already holds its share.
+    #[cfg(feature = "daemon")]
     pub(crate) fn admit(self: &Arc<Self>, source: IpAddr) -> Option<SourceSlot> {
         if !self.allows(source) {
             return None;
@@ -250,11 +256,13 @@ impl Sources {
 }
 
 /// One connection counted against its address until dropped.
+#[cfg(feature = "daemon")]
 pub(crate) struct SourceSlot {
     sources: Arc<Sources>,
     source: IpAddr,
 }
 
+#[cfg(feature = "daemon")]
 impl SourceSlot {
     /// Returns when the connection's source may not use the listener any more.
     pub(crate) async fn revoked(&self) {
@@ -262,6 +270,7 @@ impl SourceSlot {
     }
 }
 
+#[cfg(feature = "daemon")]
 impl Drop for SourceSlot {
     fn drop(&mut self) {
         let mut open = self
@@ -316,6 +325,7 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "daemon")]
     #[test]
     fn an_address_holds_a_share_of_the_places_and_a_stranger_none() {
         let sources = Sources::new("10.0.1.10:5432".parse().unwrap(), vec![net("10.0.1.0/24")]);

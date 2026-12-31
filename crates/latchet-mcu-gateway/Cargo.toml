@@ -13,7 +13,7 @@ publish = false
 
 [dependencies]
 latchet = { version = "0.2.8", path = "../latchet", default-features = false }
-latchet-core = { version = "0.2.8", path = "../latchet-core", features = ["daemon"] }
+latchet-core = { version = "0.2.8", path = "../latchet-core", features = ["lan"] }
 latchet-proto = { version = "0.2.8", path = "../latchet-proto" }
 clap = { workspace = true }
 hex = { workspace = true }
