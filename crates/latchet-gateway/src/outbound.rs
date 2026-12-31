@@ -63,7 +63,10 @@ impl FromStr for Forward {
             .ok_or(FORM)?;
         let (target, to_port) = to.rsplit_once(':').ok_or(FORM)?;
         // An address would be one of the node's own network, which changes.
-        if !is_name(target.as_bytes()) || target.contains([':', '=', '/', '[']) {
+        if !is_name(target.as_bytes())
+            || target.contains([':', '=', '/', '['])
+            || target.parse::<IpAddr>().is_ok()
+        {
             return Err(FORM);
         }
         Ok(Self {
@@ -133,6 +136,9 @@ pub fn explain(code: &str, name: &str, address: IpAddr) -> Option<String> {
             "The gateway could not write its state. Check that the disk is not full and that the gateway may write to its state directory."
                 .to_owned(),
         ),
+        "not_found" | "policy_denied" => Some(format!(
+            "No access rule lets {name} reach the target, or no node has that name. Check the name, and allow the access for {name}."
+        )),
         PORT_IN_USE => Some(
             "Another program on this host uses the port. Stop it, or give the forward another port."
                 .to_owned(),
@@ -195,6 +201,8 @@ impl Gateway {
                 };
                 return Err(Failure::new(code, &message, hint));
             }
+            // What was wrong with the port before is over.
+            lock(&self.listening).remove(&listen);
         }
         Ok(())
     }
@@ -356,7 +364,9 @@ impl Gateway {
         stream: TcpStream,
         socket: &socket2::Socket,
     ) -> bool {
-        if sys::keepalive(&stream).is_err() {
+        // No limit on how long a machine may stop reading, as nobody would tell
+        // it why the connection ended.
+        if sys::keepalive(&stream).is_err() || stream.set_nodelay(true).is_err() {
             return false;
         }
         let Some(node) = lock(&device.kept.node).clone() else {
@@ -449,6 +459,7 @@ mod tests {
             "tcp:5432=:5432",
             "tcp:5432=d b:5432",
             "tcp:5432=fd00::1:5432",
+            "tcp:5432=10.0.0.5:5432",
             "tcp:5432=[fd00::1]:5432",
             "tcp:70000=db:5432",
         ] {

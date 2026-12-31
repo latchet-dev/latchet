@@ -103,10 +103,17 @@ pub fn keepalive(stream: &tokio::net::TcpStream) -> io::Result<()> {
         .with_time(KEEPALIVE_IDLE)
         .with_interval(KEEPALIVE_INTERVAL)
         .with_retries(KEEPALIVE_PROBES);
-    let socket = SockRef::from(stream);
+    SockRef::from(stream).set_tcp_keepalive(&settings)
+}
+
+/// Ends a connection whose data is not taken for this long. That includes a peer
+/// that is alive but does not read.
+pub fn user_timeout(stream: &tokio::net::TcpStream) -> io::Result<()> {
     #[cfg(any(target_os = "linux", target_os = "android"))]
-    socket.set_tcp_user_timeout(Some(USER_TIMEOUT))?;
-    socket.set_tcp_keepalive(&settings)
+    SockRef::from(stream).set_tcp_user_timeout(Some(USER_TIMEOUT))?;
+    #[cfg(not(any(target_os = "linux", target_os = "android")))]
+    let _ = stream;
+    Ok(())
 }
 
 /// The hardware address of a machine that this host has just talked to over one
@@ -170,6 +177,9 @@ mod tests {
             .await
             .unwrap();
         keepalive(&stream).unwrap();
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        assert_eq!(SockRef::from(&stream).tcp_user_timeout().unwrap(), None);
+        user_timeout(&stream).unwrap();
         let socket = SockRef::from(&stream);
         assert!(socket.keepalive().unwrap());
         assert_eq!(socket.tcp_keepalive_time().unwrap(), KEEPALIVE_IDLE);

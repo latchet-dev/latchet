@@ -711,6 +711,7 @@ impl Gateway {
         let device = registry.devices.remove(spki)?;
         registry.removing.insert(device.id.clone(), None);
         device.kept.cancel.send_replace(true);
+        self.forwards_changed.notify_one();
         Some(device)
     }
 
@@ -1085,7 +1086,8 @@ impl Gateway {
             }
             before = record.clone();
             let machine = address.or(record.lan);
-            if let Some(machine) = machine {
+            // A change of the published ports has nothing to do with them.
+            if let (Some(machine), true) = (machine, address.is_some() || forwards.is_some()) {
                 let forwards = forwards.unwrap_or(&record.forwards);
                 check_forwards(machine, forwards)?;
                 self.check_listen(machine, forwards)?;
@@ -1112,6 +1114,7 @@ impl Gateway {
             record.hardware = before.hardware;
             // The periodic check may have acted on the change meanwhile.
             device.changed.send_replace(());
+            self.forwards_changed.notify_one();
             return Err(Failure::io(error));
         }
         device.set_forward_fault(None);
@@ -1342,6 +1345,7 @@ impl Gateway {
         socket2::Socket,
     )> {
         sys::keepalive(&stream).ok()?;
+        sys::user_timeout(&stream).ok()?;
         let socket = sys::watch_socket(&stream).ok()?;
         let accepted = tokio::time::timeout(HANDSHAKE_TIMEOUT, async {
             match self.acceptor.accept(stream).into_fallible().await {

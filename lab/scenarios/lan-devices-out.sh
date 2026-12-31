@@ -168,21 +168,28 @@ reaches() { # WANTED PORT [SOURCE]
     printf '%s' "$got"
 }
 
-# Opens a connection that stays open. /tmp/hold.out gets "open" once an answer
-# came, and then how it ended.
+# Opens 50 connections that stay open. /tmp/hold.out gets "open" once each had an
+# answer, and then how they ended: "cut" when every one was reset.
 hold() { # PORT
     lab_compose exec -T node_a2 rm -f /tmp/hold.out
     lab_exec_detached node_a2 sh -c 'exec python3 -c "$1" "$2" "$3" >/tmp/hold.out 2>&1' sh '
 import socket, sys
-sock = socket.create_connection((sys.argv[1], int(sys.argv[2])), timeout=20)
-sock.sendall(b"hold")
-assert sock.recv(64) == b"hold"
+socks = []
+for _ in range(50):
+    sock = socket.create_connection((sys.argv[1], int(sys.argv[2])), timeout=20)
+    sock.sendall(b"hold")
+    assert sock.recv(64) == b"hold"
+    sock.settimeout(120)
+    socks.append(sock)
 print("open", flush=True)
-sock.settimeout(120)
-try:
-    print("finished" if not sock.recv(64) else "data", flush=True)
-except ConnectionResetError:
-    print("cut", flush=True)
+clean = 0
+for sock in socks:
+    try:
+        sock.recv(64)
+        clean += 1
+    except ConnectionResetError:
+        pass
+print(f"{clean} ended cleanly" if clean else "cut", flush=True)
 ' "$HOST_IP" "$1"
     lab_wait_for_text node_a2 /tmp/hold.out open 30
 }
@@ -286,8 +293,9 @@ check back echo "$(reaches echo 15432)"
 
 stop_gateway
 if start_gateway; then pass_step restart; else fail_step restart "$(lab_compose exec -T node_a tail -3 /tmp/gateway.log | cut -c1-200)"; fi
-check restart-reached echo "$(reaches echo 15432)"
 
+# Before the recorder itself connects again, so only the state on disk can tell
+# the two apart.
 other_card
 check other-machine cut "$(reaches cut 15432)"
 check other-machine-said machine_changed "$(recorder forward_error)"

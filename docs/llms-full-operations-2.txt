@@ -1827,7 +1827,9 @@ latchet-gateway add recorder-1 10.0.1.40 --tag device --forward tcp:5432=db:5432
 
 The gateway prints the address to enter on the recorder, such as
 `10.0.1.10:5432`. Then allow access, with **Who** set to `recorder-1`, **Can
-reach** to `db` and **On ports** to `5432`. The node `db` sees `recorder-1`, not the
+reach** to `db` and **On ports** to `5432`. On `db`, publish the port with
+`latchet expose add 5432`. If the gateway host has a firewall, let the recorder
+in on the port there. The node `db` sees `recorder-1`, not the
 gateway. The gateway refuses every other machine that connects to the port.
 
 A machine that has ports of its own takes `--publish` and `--forward` together.

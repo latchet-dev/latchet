@@ -64,6 +64,9 @@ pub async fn connect_local(_: &Path) -> io::Result<LocalStream> {
 pub fn keepalive(_: &TcpStream) -> io::Result<()> {
     unsupported()
 }
+pub fn user_timeout(_: &TcpStream) -> io::Result<()> {
+    unsupported()
+}
 pub fn hardware_address(_: IpAddr, _: &[&str]) -> io::Result<String> {
     unsupported()
 }
