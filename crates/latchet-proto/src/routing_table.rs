@@ -1,6 +1,7 @@
 //! Bounded reader and path selection helpers for signed relay routing tables.
 
 use std::collections::{HashMap, HashSet};
+use std::ops::Deref;
 
 use ring::signature::{UnparsedPublicKey, ED25519};
 use serde::{Deserialize, Serialize};
@@ -159,6 +160,163 @@ pub struct RoutingTable {
     /// Optional intermediate transit forwarding entries keyed by `tag`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub transit: Vec<TransitRule>,
+}
+
+/// Pre-indexed immutable view of a [`RoutingTable`] for O(1) forwarding lookups.
+///
+/// The index maps are constructed once when a verified table is installed and
+/// never mutated afterwards because `&mut RoutingTable` is intentionally not
+/// exposed.
+#[derive(Debug, Clone)]
+pub struct IndexedRoutingTable {
+    table: RoutingTable,
+    forward_index: HashMap<(RelayWireId, u8, RelayServiceClass), usize>,
+    transit_index: HashMap<u32, usize>,
+    neighbor_set: HashSet<NodeId>,
+}
+
+impl IndexedRoutingTable {
+    /// Builds O(1) forward, transit, and neighbor indexes from `table`.
+    pub fn new(table: RoutingTable) -> Self {
+        let mut forward_index = HashMap::with_capacity(table.forward.len());
+        for (idx, rule) in table.forward.iter().enumerate() {
+            forward_index
+                .entry((relay_wire_id(rule.exit), rule.cp, rule.service_class))
+                .or_insert(idx);
+        }
+        let mut transit_index = HashMap::with_capacity(table.transit.len());
+        for (idx, rule) in table.transit.iter().enumerate() {
+            transit_index.entry(rule.tag).or_insert(idx);
+        }
+        let mut neighbor_set = HashSet::with_capacity(table.neighbors.len());
+        for &peer in &table.neighbors {
+            neighbor_set.insert(peer);
+        }
+        Self {
+            table,
+            forward_index,
+            transit_index,
+            neighbor_set,
+        }
+    }
+
+    /// Returns a shared reference to the underlying [`RoutingTable`].
+    pub fn table(&self) -> &RoutingTable {
+        &self.table
+    }
+
+    /// Consumes the indexed view and returns the underlying [`RoutingTable`].
+    pub fn into_inner(self) -> RoutingTable {
+        self.table
+    }
+
+    /// Returns `true` if `peer` is listed in the table's allowed `neighbors`.
+    pub fn contains_neighbor(&self, peer: &NodeId) -> bool {
+        self.neighbor_set.contains(peer)
+    }
+
+    /// Looks up a `forward` rule by `(exit, cp, service_class)` in O(1) time.
+    pub fn find_forward_rule(
+        &self,
+        exit: RelayWireId,
+        cp: u8,
+        service_class: RelayServiceClass,
+    ) -> Option<&ForwardRule> {
+        self.forward_index
+            .get(&(exit, cp, service_class))
+            .map(|&idx| &self.table.forward[idx])
+    }
+
+    /// Looks up a `transit` rule by `path_tag` in O(1) time.
+    pub fn find_transit_rule(&self, path_tag: u32) -> Option<&TransitRule> {
+        self.transit_index
+            .get(&path_tag)
+            .map(|&idx| &self.table.transit[idx])
+    }
+
+    /// Evaluates eligibility and deterministically selects a path from an already-resolved rule.
+    pub fn select_forward_path_for_rule(
+        &self,
+        rule: &ForwardRule,
+        query: &ForwardFlowQuery,
+        link_healthy: impl Fn(NodeId, Option<EndpointAddr>) -> bool,
+    ) -> Result<SelectedForwardPath, ForwardReject> {
+        select_forward_path_with_rule(
+            relay_wire_id(self.table.relay),
+            rule,
+            query,
+            |exit| self.neighbor_set.contains(&exit),
+            link_healthy,
+        )
+    }
+
+    /// Deterministically selects a forwarding path for an entry `MULTIHOP_SEND` flow in O(1) time.
+    pub fn select_forward_path(
+        &self,
+        query: &ForwardFlowQuery,
+        link_healthy: impl Fn(NodeId, Option<EndpointAddr>) -> bool,
+    ) -> Result<SelectedForwardPath, ForwardReject> {
+        let entry_wire = relay_wire_id(self.table.relay);
+        if query.exit == entry_wire {
+            return Err(ForwardReject::NoRoute);
+        }
+        let rule = self
+            .find_forward_rule(query.exit, query.cp, query.service_class)
+            .ok_or(ForwardReject::NotOffered)?;
+        select_forward_path_with_rule(
+            entry_wire,
+            rule,
+            query,
+            |exit| self.neighbor_set.contains(&exit),
+            link_healthy,
+        )
+    }
+
+    /// Resolves both the exit relay identity and forwarding step for an intermediate relay in one O(1) lookup.
+    pub fn lookup_transit_with_exit(
+        &self,
+        path_tag: u32,
+        remaining_hops: u8,
+        destination: RelayWireId,
+        link_healthy: impl Fn(NodeId, Option<EndpointAddr>) -> bool,
+    ) -> Result<(NodeId, TransitForwardStep), ForwardReject> {
+        let new_hops = validate_transit_hops(remaining_hops)?;
+        if path_tag == 0 || destination == relay_wire_id(self.table.relay) {
+            return Err(ForwardReject::NoRoute);
+        }
+        let rule = self
+            .find_transit_rule(path_tag)
+            .filter(|r| relay_wire_id(r.exit) == destination)
+            .ok_or(ForwardReject::NoRoute)?;
+        let step = evaluate_transit_rule(rule, new_hops, destination, link_healthy)?;
+        Ok((rule.exit, step))
+    }
+
+    /// Resolves the next hop and decremented hop budget for an intermediate relay in O(1) time.
+    pub fn lookup_transit(
+        &self,
+        path_tag: u32,
+        remaining_hops: u8,
+        destination: RelayWireId,
+        link_healthy: impl Fn(NodeId, Option<EndpointAddr>) -> bool,
+    ) -> Result<TransitForwardStep, ForwardReject> {
+        self.lookup_transit_with_exit(path_tag, remaining_hops, destination, link_healthy)
+            .map(|(_, step)| step)
+    }
+}
+
+impl From<RoutingTable> for IndexedRoutingTable {
+    fn from(table: RoutingTable) -> Self {
+        Self::new(table)
+    }
+}
+
+impl Deref for IndexedRoutingTable {
+    type Target = RoutingTable;
+
+    fn deref(&self) -> &Self::Target {
+        &self.table
+    }
 }
 
 /// Entry flow query passed to [`RoutingTable::select_forward_path`].
@@ -371,37 +529,13 @@ impl RoutingTable {
                     && r.service_class == query.service_class
             })
             .ok_or(ForwardReject::NotOffered)?;
-        if !multihop_eligible(query.sender_network, entry_wire, query.exit, rule.share) {
-            return Err(ForwardReject::NotOffered);
-        }
-        if let Some(best) = select_best_hrw(rule, query, entry_wire, &link_healthy) {
-            return Ok(best);
-        }
-        if let Some(backup) = rule.backup {
-            if (1..=MAX_REMAINING_RELAY_HOPS).contains(&backup.hops)
-                && link_healthy(backup.next_hop, backup.next_hop_addr)
-            {
-                return Ok(SelectedForwardPath {
-                    path_tag: backup.tag,
-                    next_hop: backup.next_hop,
-                    next_hop_addr: backup.next_hop_addr,
-                    remaining_hops: backup.hops,
-                    is_backup: true,
-                    is_direct_fallback: false,
-                });
-            }
-        }
-        if self.neighbors.contains(&rule.exit) && link_healthy(rule.exit, None) {
-            return Ok(SelectedForwardPath {
-                path_tag: 0,
-                next_hop: rule.exit,
-                next_hop_addr: None,
-                remaining_hops: 1,
-                is_backup: false,
-                is_direct_fallback: true,
-            });
-        }
-        Err(ForwardReject::NoRoute)
+        select_forward_path_with_rule(
+            entry_wire,
+            rule,
+            query,
+            |exit| self.neighbors.contains(&exit),
+            link_healthy,
+        )
     }
 
     /// Resolves the next hop and decremented hop budget for an intermediate relay.
@@ -412,16 +546,7 @@ impl RoutingTable {
         destination: RelayWireId,
         link_healthy: impl Fn(NodeId, Option<EndpointAddr>) -> bool,
     ) -> Result<TransitForwardStep, ForwardReject> {
-        if remaining_hops == 0 {
-            return Err(ForwardReject::HopsExhausted);
-        }
-        if remaining_hops > MAX_REMAINING_RELAY_HOPS {
-            return Err(ForwardReject::HopLimitExceeded);
-        }
-        let new_hops = remaining_hops - 1;
-        if new_hops == 0 {
-            return Err(ForwardReject::HopsExhausted);
-        }
+        let new_hops = validate_transit_hops(remaining_hops)?;
         if path_tag == 0 || destination == relay_wire_id(self.relay) {
             return Err(ForwardReject::NoRoute);
         }
@@ -430,29 +555,7 @@ impl RoutingTable {
             .iter()
             .find(|r| r.tag == path_tag && relay_wire_id(r.exit) == destination)
             .ok_or(ForwardReject::NoRoute)?;
-        if link_healthy(rule.next_hop, rule.next_hop_addr)
-            && (new_hops > 1 || relay_wire_id(rule.next_hop) == destination)
-        {
-            return Ok(TransitForwardStep {
-                next_hop: rule.next_hop,
-                next_hop_addr: rule.next_hop_addr,
-                remaining_hops: new_hops,
-                is_backup: false,
-            });
-        }
-        if let Some(backup) = rule.backup_next_hop {
-            if link_healthy(backup, rule.backup_next_hop_addr)
-                && (new_hops > 1 || relay_wire_id(backup) == destination)
-            {
-                return Ok(TransitForwardStep {
-                    next_hop: backup,
-                    next_hop_addr: rule.backup_next_hop_addr,
-                    remaining_hops: new_hops,
-                    is_backup: true,
-                });
-            }
-        }
-        Err(ForwardReject::NoRoute)
+        evaluate_transit_rule(rule, new_hops, destination, link_healthy)
     }
 
     fn validate_neighbors(
@@ -626,6 +729,94 @@ fn validate_target_tag_and_hops(
         2 if tag >= 1 && next_hop != exit => Ok(()),
         _ => Err(RoutingTableError::Payload),
     }
+}
+
+fn select_forward_path_with_rule(
+    entry_wire: RelayWireId,
+    rule: &ForwardRule,
+    query: &ForwardFlowQuery,
+    has_neighbor: impl Fn(NodeId) -> bool,
+    link_healthy: impl Fn(NodeId, Option<EndpointAddr>) -> bool,
+) -> Result<SelectedForwardPath, ForwardReject> {
+    if query.exit == entry_wire {
+        return Err(ForwardReject::NoRoute);
+    }
+    if !multihop_eligible(query.sender_network, entry_wire, query.exit, rule.share) {
+        return Err(ForwardReject::NotOffered);
+    }
+    if let Some(best) = select_best_hrw(rule, query, entry_wire, &link_healthy) {
+        return Ok(best);
+    }
+    if let Some(backup) = rule.backup {
+        if (1..=MAX_REMAINING_RELAY_HOPS).contains(&backup.hops)
+            && link_healthy(backup.next_hop, backup.next_hop_addr)
+        {
+            return Ok(SelectedForwardPath {
+                path_tag: backup.tag,
+                next_hop: backup.next_hop,
+                next_hop_addr: backup.next_hop_addr,
+                remaining_hops: backup.hops,
+                is_backup: true,
+                is_direct_fallback: false,
+            });
+        }
+    }
+    if has_neighbor(rule.exit) && link_healthy(rule.exit, None) {
+        return Ok(SelectedForwardPath {
+            path_tag: 0,
+            next_hop: rule.exit,
+            next_hop_addr: None,
+            remaining_hops: 1,
+            is_backup: false,
+            is_direct_fallback: true,
+        });
+    }
+    Err(ForwardReject::NoRoute)
+}
+
+fn validate_transit_hops(remaining_hops: u8) -> Result<u8, ForwardReject> {
+    if remaining_hops == 0 {
+        return Err(ForwardReject::HopsExhausted);
+    }
+    if remaining_hops > MAX_REMAINING_RELAY_HOPS {
+        return Err(ForwardReject::HopLimitExceeded);
+    }
+    let new_hops = remaining_hops - 1;
+    if new_hops == 0 {
+        return Err(ForwardReject::HopsExhausted);
+    }
+    Ok(new_hops)
+}
+
+fn evaluate_transit_rule(
+    rule: &TransitRule,
+    new_hops: u8,
+    destination: RelayWireId,
+    link_healthy: impl Fn(NodeId, Option<EndpointAddr>) -> bool,
+) -> Result<TransitForwardStep, ForwardReject> {
+    if link_healthy(rule.next_hop, rule.next_hop_addr)
+        && (new_hops > 1 || relay_wire_id(rule.next_hop) == destination)
+    {
+        return Ok(TransitForwardStep {
+            next_hop: rule.next_hop,
+            next_hop_addr: rule.next_hop_addr,
+            remaining_hops: new_hops,
+            is_backup: false,
+        });
+    }
+    if let Some(backup) = rule.backup_next_hop {
+        if link_healthy(backup, rule.backup_next_hop_addr)
+            && (new_hops > 1 || relay_wire_id(backup) == destination)
+        {
+            return Ok(TransitForwardStep {
+                next_hop: backup,
+                next_hop_addr: rule.backup_next_hop_addr,
+                remaining_hops: new_hops,
+                is_backup: true,
+            });
+        }
+    }
+    Err(ForwardReject::NoRoute)
 }
 
 fn select_best_hrw(
@@ -964,5 +1155,151 @@ mod tests {
             table.lookup_transit(42, 3, exit_wire, |_, _| true),
             Err(ForwardReject::HopLimitExceeded)
         );
+    }
+
+    #[test]
+    fn indexed_routing_table_matches_linear_lookups_across_all_paths() {
+        let mut table = full_sample_table();
+        let entry = table.relay;
+        let entry_wire = relay_wire_id(entry);
+        let mid_bravo = NodeId::from_bytes([0x05; 32]);
+        let exit = NodeId::from_bytes([0x06; 32]);
+        let exit_wire = relay_wire_id(exit);
+        let unknown_exit = NodeId::from_bytes([0x09; 32]);
+        let unknown_wire = relay_wire_id(unknown_exit);
+        let leased = EndpointAddr::new(Ipv4Addr::new(10, 8, 0, 6), 7301);
+
+        // Add an ineligible (share = 0) bulk rule to exercise NotOffered on a matched rule.
+        table.forward.push(ForwardRule {
+            exit,
+            cp: 0,
+            service_class: RelayServiceClass::Bulk,
+            share: 0,
+            paths: vec![ForwardPath {
+                tag: 20,
+                next_hop: mid_bravo,
+                next_hop_addr: None,
+                hops: 2,
+                weight: 100,
+            }],
+            backup: None,
+        });
+
+        let indexed = IndexedRoutingTable::new(table.clone());
+        assert_eq!(indexed.table(), &table);
+        assert!(indexed.contains_neighbor(&exit));
+        assert!(indexed.contains_neighbor(&mid_bravo));
+        assert!(!indexed.contains_neighbor(&unknown_exit));
+
+        let net = relay_network_id(NetworkId::from_bytes([0x11; 16]));
+        let src = NodeId::from_bytes([0x12; 32]);
+        let dst = NodeId::from_bytes([0x13; 32]);
+
+        let queries = [
+            // Active hit
+            ForwardFlowQuery {
+                exit: exit_wire,
+                cp: 0,
+                service_class: RelayServiceClass::Interactive,
+                sender_network: net,
+                src,
+                dst,
+            },
+            // Matched rule, share = 0 (NotOffered)
+            ForwardFlowQuery {
+                exit: exit_wire,
+                cp: 0,
+                service_class: RelayServiceClass::Bulk,
+                sender_network: net,
+                src,
+                dst,
+            },
+            // Missing rule (NotOffered)
+            ForwardFlowQuery {
+                exit: unknown_wire,
+                cp: 0,
+                service_class: RelayServiceClass::Interactive,
+                sender_network: net,
+                src,
+                dst,
+            },
+            // Wrong cp (NotOffered)
+            ForwardFlowQuery {
+                exit: exit_wire,
+                cp: 7,
+                service_class: RelayServiceClass::Interactive,
+                sender_network: net,
+                src,
+                dst,
+            },
+            // Self exit (NoRoute)
+            ForwardFlowQuery {
+                exit: entry_wire,
+                cp: 0,
+                service_class: RelayServiceClass::Interactive,
+                sender_network: net,
+                src,
+                dst,
+            },
+        ];
+
+        let health_cases: [&dyn Fn(NodeId, Option<EndpointAddr>) -> bool; 5] = [
+            &|_, _| true,
+            &|hop, _| hop != mid_bravo,
+            &|hop, _| hop == exit,
+            &|hop, addr| hop == exit && addr.is_none(),
+            &|_, _| false,
+        ];
+
+        for query in &queries {
+            for health in &health_cases {
+                let linear = table.select_forward_path(query, health);
+                let fast = indexed.select_forward_path(query, health);
+                assert_eq!(fast, linear);
+
+                if query.exit != entry_wire {
+                    if let Some(rule) =
+                        indexed.find_forward_rule(query.exit, query.cp, query.service_class)
+                    {
+                        assert_eq!(
+                            indexed.select_forward_path_for_rule(rule, query, health),
+                            linear
+                        );
+                    }
+                }
+            }
+        }
+
+        for (tag, hops, dest) in [
+            (42, 2, exit_wire),
+            (42, 2, unknown_wire),
+            (42, 2, entry_wire),
+            (42, 1, exit_wire),
+            (42, 0, exit_wire),
+            (42, 3, exit_wire),
+            (0, 2, exit_wire),
+            (999, 2, exit_wire),
+        ] {
+            for health in [
+                (&|_, _| true) as &dyn Fn(NodeId, Option<EndpointAddr>) -> bool,
+                &|_, addr| addr != Some(leased),
+                &|_, _| false,
+            ] {
+                let linear = table.lookup_transit(tag, hops, dest, health);
+                let fast = indexed.lookup_transit(tag, hops, dest, health);
+                assert_eq!(fast, linear);
+                let with_exit = indexed.lookup_transit_with_exit(tag, hops, dest, health);
+                match (&linear, &with_exit) {
+                    (Ok(step), Ok((resolved_exit, fast_step))) => {
+                        assert_eq!(*resolved_exit, exit);
+                        assert_eq!(fast_step, step);
+                    }
+                    (Err(e1), Err(e2)) => assert_eq!(e1, e2),
+                    _ => panic!(
+                        "mismatched transit result: linear={linear:?}, indexed={with_exit:?}"
+                    ),
+                }
+            }
+        }
     }
 }

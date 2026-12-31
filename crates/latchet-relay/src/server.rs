@@ -401,7 +401,9 @@ impl Relay {
     pub fn routing_table(&self) -> Option<Arc<RoutingTable>> {
         let now = self.inner.clock.unix_secs();
         let tables = self.inner.tables.lock().unwrap_or_else(|e| e.into_inner());
-        tables.active_unexpired(now)
+        tables
+            .active_unexpired(now)
+            .map(|indexed| Arc::new(indexed.table().clone()))
     }
 
     /// Requests an immediate routing table poll/reload cycle if configured.
