@@ -9912,12 +9912,14 @@ mod tests {
         .await;
         assert_eq!((out, fired), (2, 0));
 
-        let out = run_with_slow_notice(true, Duration::from_millis(5), || fired += 1, async {
-            tokio::time::sleep(Duration::from_millis(25)).await;
-            3
-        })
-        .await;
-        assert_eq!((out, fired), (3, 1));
+        // It ends only after the notice, however busy the machine is.
+        let (notice, noticed) = tokio::sync::oneshot::channel();
+        let on_slow = || {
+            fired += 1;
+            let _ = notice.send(3);
+        };
+        let out = run_with_slow_notice(true, Duration::from_millis(5), on_slow, noticed).await;
+        assert_eq!((out, fired), (Ok(3), 1));
     }
 
     #[test]
