@@ -4,6 +4,11 @@ What changed for users, newest release first. [What is stable](stability.md) say
 
 ## Unreleased
 
+### New
+
+- `latchet-mcu-gateway` takes its state directory from
+  `LATCHET_MCU_STATE_DIR` when `--state-dir` is not given.
+
 ### Changed
 
 - `latchet update --dry-run` now checks the release signature, fails where the
