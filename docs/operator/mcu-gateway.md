@@ -45,6 +45,7 @@ On the gateway host, put the key in `LATCHET_JOIN` and start the gateway with
 the address devices will connect to. The key is needed for the first start only.
 
 ```sh
+sudo install -d -m 700 -o "$USER" /var/lib/latchet-gateway
 export LATCHET_GATEWAY_STATE_DIR=/var/lib/latchet-gateway
 export LATCHET_JOIN='PASTE_KEY_HERE'
 latchet-gateway run --listen 10.0.1.10:7443
@@ -59,8 +60,8 @@ further. A new device gets as far as asking, and only while claim mode is open.
 Like every Latchet node, the gateway's node and each device's node also use a UDP
 port for their connections to peers.
 
-Run the commands below on the same host, as the same user, with the same
-`LATCHET_GATEWAY_STATE_DIR`.
+The gateway stays in the foreground. Run the commands below in a second terminal
+on the same host, as the same user, and set `LATCHET_GATEWAY_STATE_DIR` there too.
 
 ## 4. Flash the gateway key
 
@@ -104,6 +105,35 @@ approve later.
 
 If your network has a rule that lets every node reach every other one, new
 devices are covered by it as well. Remove that rule first.
+
+## 7. Start the gateway with the host
+
+Without the gateway, its devices are offline. To let systemd run it, stop the one
+in the terminal and create `/etc/systemd/system/latchet-gateway.service`, with
+your user and your address:
+
+```ini
+[Unit]
+Description=Latchet gateway
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+User=YOUR_USER
+ExecStart=/usr/local/bin/latchet-gateway --state-dir /var/lib/latchet-gateway run --listen 10.0.1.10:7443
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target
+```
+
+```sh
+sudo systemctl daemon-reload
+sudo systemctl enable --now latchet-gateway
+```
+
+It needs no join key here, because it joined before.
 
 ## When something is wrong
 

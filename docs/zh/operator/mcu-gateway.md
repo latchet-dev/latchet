@@ -1,4 +1,4 @@
-<!-- source-sha256: 6942c8665ba5dae188766aac7716ca4c1a2d05af14f9534a570a13177f88a791 -->
+<!-- source-sha256: b9b6e33758d02a423559c3e0515972c6948349160925a49c4ea73e3dd51cc8d5 -->
 # 把单片机接入网络
 
 单片机跑不了 Latchet 节点。`latchet-gateway` 运行在同一局域网的一台 Linux 主机上，给每个设备一个自己的节点，有自己的名字、标签、发布的端口和访问规则。设备和网关之间用一个很小的 TLS 1.3 协议通信，见 [MCU 网关规格](../spec/mcu-gateway.md)。固件要支持这个协议，可以从 C 语言的示例 [`examples/mcu-device`](https://github.com/latchet-dev/latchet/tree/main/examples/mcu-device) 开始。
@@ -35,6 +35,7 @@ sudo install target/release/latchet-gateway /usr/local/bin/
 在网关主机上，把密钥放进 `LATCHET_JOIN`，用设备要连接的地址启动网关。只有第一次启动需要密钥。
 
 ```sh
+sudo install -d -m 700 -o "$USER" /var/lib/latchet-gateway
 export LATCHET_GATEWAY_STATE_DIR=/var/lib/latchet-gateway
 export LATCHET_JOIN='PASTE_KEY_HERE'
 latchet-gateway run --listen 10.0.1.10:7443
@@ -42,7 +43,7 @@ latchet-gateway run --listen 10.0.1.10:7443
 
 `--listen` 是网关给设备开的唯一端口，要写这台主机的一个具体地址，不能写 `0.0.0.0` 或 `::`。写私有地址时，只有同一子网的机器能连。要允许别的网段，用 `--from`，每个网段写一次，例如 `--from 10.0.2.0/24`。写公网地址时必须带 `--from`。能连上网关的机器都可以尝试 TLS 握手，但只有你批准过的设备能继续。新设备最多只能提出申请，而且只在接受申请期间。和其他 Latchet 节点一样，网关和每个设备的节点还各用一个 UDP 端口和其他节点连接。
 
-下面的命令都在同一台主机上、用同一个用户和同样的 `LATCHET_GATEWAY_STATE_DIR` 运行。
+网关会一直在前台运行。下面的命令在同一台主机的另一个终端里、用同一个用户运行，那里也要设置 `LATCHET_GATEWAY_STATE_DIR`。
 
 ## 4. 把网关公钥写进固件
 
@@ -75,6 +76,33 @@ latchet-gateway claim close
 没有访问规则时，设备不能访问别人，别人也不能访问它。例如让 `sensor-1` 访问节点 `api` 的 8000 端口：在面板里打开**访问**，点**允许访问**，**谁**填 `sensor-1`，**访问谁**填 `api`，**端口**填 `8000`。规则写标签 `device` 时，对所有设备生效，包括以后批准的设备。
 
 如果网络里有一条“所有节点可以互相访问”的规则，新设备也会被它放行。先删掉那条规则。
+
+## 7. 开机自动启动
+
+网关不运行时，它的设备都会离线。要交给 systemd 运行，先停掉终端里的网关，再创建 `/etc/systemd/system/latchet-gateway.service`，填上你的用户名和地址：
+
+```ini
+[Unit]
+Description=Latchet gateway
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+User=YOUR_USER
+ExecStart=/usr/local/bin/latchet-gateway --state-dir /var/lib/latchet-gateway run --listen 10.0.1.10:7443
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target
+```
+
+```sh
+sudo systemctl daemon-reload
+sudo systemctl enable --now latchet-gateway
+```
+
+网关之前已经加入过网络，这里不需要加入密钥。
 
 ## 出问题时
 
