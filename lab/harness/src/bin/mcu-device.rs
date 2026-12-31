@@ -18,9 +18,9 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use latchet_lab_harness::{emit, hex, misuse, Args};
-use latchet_mcu_gateway::cert::{generate_key, subject_public_key, LinkIdentity};
-use latchet_mcu_gateway::code::{claim_code, fingerprint};
-use latchet_mcu_gateway::tls::ALPN;
+use latchet_gateway::cert::{generate_key, subject_public_key, LinkIdentity};
+use latchet_gateway::code::{claim_code, fingerprint};
+use latchet_gateway::tls::ALPN;
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
 use rustls::crypto::ring as provider;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer, ServerName, UnixTime};

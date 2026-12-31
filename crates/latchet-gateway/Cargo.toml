@@ -1,6 +1,6 @@
 [package]
-name = "latchet-mcu-gateway"
-description = "Latchet gateway that stands in for microcontrollers on its local network"
+name = "latchet-gateway"
+description = "Latchet gateway that gives microcontrollers on its local network their own nodes"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

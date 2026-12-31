@@ -247,16 +247,15 @@ dependencies = [
  "base64",
  "bytes",
  "getrandom 0.2.17",
- "graviola",
  "hex",
  "if-addrs",
+ "latchet-net",
  "latchet-proto",
  "latchet-sys",
  "quinn",
  "quinn-proto",
  "ring",
  "rustls",
- "rustls-graviola",
  "rustls-webpki",
  "serde",
  "serde_json",
@@ -270,22 +269,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "latchet-lab-harness"
-version = "0.1.0"
-dependencies = [
- "latchet",
- "latchet-mcu-gateway",
- "ring",
- "rustls",
- "serde_json",
- "tokio",
- "tokio-rustls",
- "tracing",
- "tracing-subscriber",
-]
-
-[[package]]
-name = "latchet-mcu-gateway"
+name = "latchet-gateway"
 version = "0.2.8"
 dependencies = [
  "clap",
@@ -303,6 +287,37 @@ dependencies = [
  "tokio-rustls",
  "tracing",
  "tracing-subscriber",
+ "zeroize",
+]
+
+[[package]]
+name = "latchet-lab-harness"
+version = "0.1.0"
+dependencies = [
+ "latchet",
+ "latchet-gateway",
+ "ring",
+ "rustls",
+ "serde_json",
+ "tokio",
+ "tokio-rustls",
+ "tracing",
+ "tracing-subscriber",
+]
+
+[[package]]
+name = "latchet-net"
+version = "0.2.8"
+dependencies = [
+ "graviola",
+ "latchet-proto",
+ "ring",
+ "rustls",
+ "rustls-graviola",
+ "rustls-webpki",
+ "socket2",
+ "thiserror",
+ "tokio",
  "zeroize",
 ]
 
