@@ -1,4 +1,4 @@
-<!-- source-sha256: 06dadaf43a95de19fd301cf83e363fa67c3ba86d13614be08740ab7346155791 -->
+<!-- source-sha256: 5774bf7d424bd0b063db58430f5b15251b333876e2522ed04869ab61706175e2 -->
 # Kubernetes operator
 
 `latchet-k8s-operator` 把标准的 Kubernetes `Service` 映射为相互隔离的 Latchet 代理节点。每个副本对应一个非 root 的代理 `Deployment`，各自拥有独立的内存 Ed25519 身份、节点名和 Latchet IP。
@@ -18,7 +18,7 @@ Operator 用你在 <https://app.latchet.dev> 的网络凭据接入节点，两�
 
 创建加入密钥时，展开**高级：节点有效期与选项**，打开**仅限临时节点**，**使用次数**选**不限次数**，**密钥有效期**选 **90 天**，**标签**填 `k8s-svc`。规则里按 `node:<名字>` 区分不同服务。
 
-创建 Operator 令牌时，点**新建令牌**，预设选 **Kubernetes Operator**，再填 Service（以及注入 sidecar 的 Pod）所在的命名空间、可以申请的标签和多个副本共用的名称。创建后，面板会给出填好令牌的安装命令。用 API 创建时，它是只有 `keys:create` 权限、只限一个网络的令牌，要设置 `key_ephemeral_only: true`、`operator_namespace`、`key_allowed_tags` 和 `operator_services`。要让同一个 Operator 令牌同时用于 Connector 或 Pod sidecar，创建令牌时需显式开启 `operator_allow_connectors: true` 或 `operator_allow_sidecars: true`；仅用于 Service 的令牌默认拒绝为 Connector 和 sidecar 签发密钥。Operator 令牌本身也会过期：请在过期前轮换令牌并更新 `latchet-operator-cloud-token`。Operator 每次请求都会重新读取挂载的令牌文件，更新 Secret 无需重启 Operator。
+创建 Operator 令牌时，点**新建令牌**，预设选 **Kubernetes Operator**，再填 Service（以及注入 sidecar 的 Pod）所在的命名空间、可以申请的标签和多个副本共用的名称。创建后，面板会给出填好令牌的安装命令。用 API 创建时，它是只有 `keys:create` 权限、只限一个网络的令牌，要设置 `key_ephemeral_only: true`、`operator_namespace`、`key_allowed_tags` 和 `operator_services`。要让同一个 Operator 令牌同时用于 Connector 或 Pod sidecar，创建或轮换令牌时需显式设置 `operator_connectors: ["cluster-router"]`（列出允许的 Connector 名称）或 `operator_allow_sidecars: true`；仅用于 Service 的令牌默认拒绝为 Connector 和 sidecar 签发密钥。Operator 令牌本身也会过期：请在过期前轮换令牌并更新 `latchet-operator-cloud-token`。Operator 每次请求都会重新读取挂载的令牌文件，更新 Secret 无需重启 Operator。
 
 ## 用 Helm 安装
 
@@ -247,7 +247,7 @@ Operator 停机时，Pod 照常创建，只是没有 sidecar。Operator 恢复�
 
 ## 用 Connector 提供集群网段
 
-Connector 会运行一个路由节点，把集群能访问的 IPv4 网段（比如 Service 网段）提供给私网。支持[加入密钥](#用加入密钥)或开启了 `operator_allow_connectors: true` 的 [Operator 令牌](#用-operator-令牌)（后者会为每个 Connector 单独签发、续期并撤销临时 Secret）：
+Connector 会运行一个路由节点，把集群能访问的 IPv4 网段（比如 Service 网段）提供给私网。支持[加入密钥](#用加入密钥)或设置了 `operator_connectors: ["cluster-router"]` 的 [Operator 令牌](#用-operator-令牌)（后者会为每个获批的 Connector 单独签发、续期并撤销临时 Secret）：
 
 ```sh
 helm upgrade latchet-operator oci://ghcr.io/latchet-dev/charts/latchet-operator -n latchet-system --reuse-values --set connectors.enabled=true

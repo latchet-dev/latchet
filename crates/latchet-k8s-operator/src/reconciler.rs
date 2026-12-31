@@ -13,13 +13,16 @@ use crate::config::{
 };
 
 const ANN_SPEC_HASH: &str = "latchet.dev/spec-hash";
-use crate::credentials::{CredentialProvider, ProxyIdentityRequest, ProxyJoinSource};
+use crate::credentials::{
+    ensure_join_secret, revoke_previous_secret_key, CredentialProvider, EnsuredJoinSecret,
+    JoinSecretTarget, ProxyIdentityRequest,
+};
 use crate::events::{Reporter, Subject};
 use crate::k8s::{encode_query_value, K8sApi};
 use crate::resources::{
-    build_config_map, build_deployment, build_egress_endpoints, build_minted_join_secret,
-    build_network_policy, build_service_account, build_status_config_map, build_status_role,
-    build_status_role_binding, ProxyResourceNames,
+    build_config_map, build_deployment, build_egress_endpoints, build_network_policy,
+    build_service_account, build_status_config_map, build_status_role, build_status_role_binding,
+    common_labels, ProxyResourceNames,
 };
 
 /// Outcome of one full reconciliation pass.
@@ -36,11 +39,9 @@ pub struct ReconcileSummary {
 }
 
 impl ReconcileSummary {
-    fn schedule_renewal(&mut self, expiry: u64) {
+    fn schedule_renewal(&mut self, renew_at: u64) {
         use std::time::{Duration, UNIX_EPOCH};
-        if let Some(deadline) =
-            UNIX_EPOCH.checked_add(Duration::from_secs(expiry.saturating_sub(30)))
-        {
+        if let Some(deadline) = UNIX_EPOCH.checked_add(Duration::from_secs(renew_at)) {
             self.renew_at = Some(self.renew_at.map_or(deadline, |old| old.min(deadline)));
         }
     }
@@ -631,120 +632,33 @@ impl<A: K8sApi> Reconciler<A> {
             req.requested_tags
         ])
         .to_string();
-        let minted_path = format!(
-            "/api/v1/namespaces/{}/secrets/{}",
-            self.cfg.proxy_namespace, names.minted_join_secret
-        );
-        let mut previous = None;
-        if self.creds.kind() != "static-join-secret" {
-            let existing = self.api.request("GET", &minted_path, None, None).await?;
-            if existing.status == 200 {
-                let annotations = &existing.body["metadata"]["annotations"];
-                self.revoke_previous(&minted_path, annotations).await?;
-                let now = std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .map_err(|e| e.to_string())?
-                    .as_secs();
-                if let Some(expiry) = annotations["latchet.dev/join-expiry"]
-                    .as_str()
-                    .and_then(|s| s.parse::<u64>().ok())
-                    .filter(|&t| {
-                        t > now + 30
-                            && annotations["latchet.dev/join-scope"].as_str()
-                                == Some(scope.as_str())
-                    })
-                {
-                    summary.schedule_renewal(expiry);
-                    return Ok((
-                        names.minted_join_secret.clone(),
-                        "LATCHET_JOIN".to_owned(),
-                        Some(scope),
-                    ));
-                }
-                previous = annotations["latchet.dev/cloud-key-id"]
-                    .as_str()
-                    .map(|id| (id.to_owned(), annotations["latchet.dev/issuer"].clone()));
-            } else if existing.status != 404 {
-                expect_ok(&existing, "GET", &minted_path)?;
-            }
-        }
-        match self.creds.provision(&req).await? {
-            ProxyJoinSource::SharedSecret { secret_name, key } => Ok((secret_name, key, None)),
-            ProxyJoinSource::MintedKey {
-                token,
-                key_id,
-                expires_at,
-                ..
+        match ensure_join_secret(
+            &*self.api,
+            self.creds.as_ref(),
+            &req,
+            JoinSecretTarget {
+                namespace: &self.cfg.proxy_namespace,
+                secret_name: &names.minted_join_secret,
+                labels: common_labels(plan, "join"),
+                scope: &scope,
+                validate_encoded_token: None,
+                ssa_field_manager: None,
+            },
+        )
+        .await?
+        {
+            EnsuredJoinSecret::Shared { secret_name, key } => Ok((secret_name, key, None)),
+            EnsuredJoinSecret::Minted {
+                secret_name,
+                key,
+                renew_at,
             } => {
-                let mut secret =
-                    build_minted_join_secret(&self.cfg, plan, token.as_str(), key_id.as_deref());
-                let annotations = &mut secret["metadata"]["annotations"];
-                annotations["latchet.dev/issuer"] = json!(issuer);
-                if let Some((old, old_issuer)) = previous {
-                    annotations["latchet.dev/previous-key-id"] = json!(old);
-                    annotations["latchet.dev/previous-issuer"] = old_issuer;
+                if let Some(deadline) = renew_at {
+                    summary.schedule_renewal(deadline);
                 }
-                annotations["latchet.dev/join-scope"] = json!(scope);
-                annotations["latchet.dev/join-expiry"] =
-                    json!(expires_at.unwrap_or(u64::MAX).to_string());
-                if let Err(err) = self
-                    .apply_object(
-                        &format!("/api/v1/namespaces/{}/secrets", self.cfg.proxy_namespace),
-                        &minted_path,
-                        &secret,
-                    )
-                    .await
-                {
-                    if let Some(id) = key_id.as_deref() {
-                        if let Err(revoke_err) = self.creds.revoke(id, false).await {
-                            warn!(
-                                key_id = id,
-                                error = %revoke_err,
-                                "failed to revoke freshly minted key after Secret write failure"
-                            );
-                        }
-                    }
-                    return Err(err);
-                }
-                if let Some(t) = expires_at {
-                    summary.schedule_renewal(t);
-                }
-                // A replacement token may own the old key. Mint first so the
-                // control plane can transfer the existing replica name.
-                self.revoke_previous(&minted_path, &secret["metadata"]["annotations"])
-                    .await?;
-                Ok((
-                    names.minted_join_secret.clone(),
-                    "LATCHET_JOIN".to_owned(),
-                    Some(scope),
-                ))
+                Ok((secret_name, key, Some(scope)))
             }
         }
-    }
-
-    // Keep the old ID until revocation succeeds, including across restarts.
-    async fn revoke_previous(&self, path: &str, annotations: &Value) -> Result<(), String> {
-        let Some(id) = annotations["latchet.dev/previous-key-id"].as_str() else {
-            return Ok(());
-        };
-        let issuer = self.creds.scope_id()?;
-        self.creds
-            .revoke(
-                id,
-                annotations["latchet.dev/previous-issuer"].as_str() != Some(issuer.as_str()),
-            )
-            .await?;
-        let patch = json!({"metadata":{"annotations":{"latchet.dev/previous-key-id":null,"latchet.dev/previous-issuer":null}}});
-        let resp = self
-            .api
-            .request(
-                "PATCH",
-                path,
-                Some("application/merge-patch+json"),
-                Some(&patch),
-            )
-            .await?;
-        expect_ok(&resp, "PATCH", path)
     }
 
     /// Tears down one proxy Deployment and its child objects.
@@ -799,8 +713,13 @@ impl<A: K8sApi> Reconciler<A> {
                             != Some(issuer.as_str());
                     self.creds.revoke(key_id, previous_account).await?;
                 }
-                self.revoke_previous(&minted_path, &resp.body["metadata"]["annotations"])
-                    .await?;
+                revoke_previous_secret_key(
+                    &*self.api,
+                    self.creds.as_ref(),
+                    &minted_path,
+                    &resp.body["metadata"]["annotations"],
+                )
+                .await?;
                 self.delete_if_present(&minted_path).await?;
             } else if resp.status != 404 {
                 expect_ok(&resp, "GET", &minted_path)?;
@@ -1293,7 +1212,7 @@ mod tests {
     use std::sync::Mutex;
 
     use crate::config::{proxy_resource_name, LABEL_PROXY};
-    use crate::credentials::{BoxFuture, StaticJoinKeyProvider};
+    use crate::credentials::{BoxFuture, ProxyJoinSource, StaticJoinKeyProvider};
     use crate::k8s::ApiResponse;
 
     #[derive(Default)]
@@ -1559,15 +1478,23 @@ mod tests {
         );
         let expired = api.get(&secret).unwrap();
         let renewed = rec.reconcile_all().await.unwrap();
+        let fresh = api.get(&secret).unwrap();
+        let expected_renew_at = fresh["metadata"]["annotations"]["latchet.dev/join-renew-at"]
+            .as_str()
+            .and_then(|s| s.parse::<u64>().ok())
+            .expect("join-renew-at annotation");
+        assert!(
+            expected_renew_at < 3_999_999_000,
+            "service proxy renewal should happen well before expiry"
+        );
         assert_eq!(
             renewed.renew_at,
-            Some(std::time::UNIX_EPOCH + std::time::Duration::from_secs(3_999_999_970))
+            Some(std::time::UNIX_EPOCH + std::time::Duration::from_secs(expected_renew_at))
         );
         assert_eq!(
             rec.reconcile_all().await.unwrap().renew_at,
             renewed.renew_at
         );
-        let fresh = api.get(&secret).unwrap();
         assert_ne!(
             fresh["data"]["LATCHET_JOIN"],
             expired["data"]["LATCHET_JOIN"]

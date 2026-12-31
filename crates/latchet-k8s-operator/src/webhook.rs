@@ -6,8 +6,8 @@
 use crate::{
     config::{OperatorConfig, LABEL_MANAGED_BY, LABEL_ROLE, MANAGED_BY_VALUE},
     credentials::{
-        renewal_deadline, secret_renew_at, CredentialProvider, ProxyIdentityRequest,
-        ProxyJoinSource,
+        ensure_join_secret, CredentialProvider, EnsuredJoinSecret, JoinSecretTarget,
+        ProxyIdentityRequest,
     },
     events::timestamp,
     k8s::{encode_query_value, K8sApi, K8sClient},
@@ -574,123 +574,26 @@ async fn sync_sidecar_secret(
         req.requested_tags
     ])
     .to_string();
-    let secret_path = format!("/api/v1/namespaces/{ns}/secrets/{SIDECAR_SECRET_NAME}");
-    let mut previous = None;
-    let mut existed = false;
-
-    let existing = api.request("GET", &secret_path, None, None).await?;
-    if existing.status == 200 {
-        existed = true;
-        let annotations = &existing.body["metadata"]["annotations"];
-        revoke_previous_sidecar_key(api, creds, &secret_path, annotations).await?;
-        let now = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map_err(|e| e.to_string())?
-            .as_secs();
-        let has_valid_key = existing.body["data"]["LATCHET_JOIN"]
-            .as_str()
-            .is_some_and(valid_join_key);
-        if has_valid_key {
-            let expiry = annotations["latchet.dev/join-expiry"]
-                .as_str()
-                .and_then(|s| s.parse::<u64>().ok());
-            let renew_at = secret_renew_at(annotations);
-            if expiry.is_some_and(|e| e > now)
-                && annotations["latchet.dev/join-scope"].as_str() == Some(scope.as_str())
-            {
-                if let Some(deadline) = renew_at.filter(|&r| now < r) {
-                    let remaining = deadline.saturating_sub(now);
-                    return Ok(Duration::from_secs(remaining.clamp(5, 60)));
-                }
-            }
-        }
-        previous = annotations["latchet.dev/cloud-key-id"]
-            .as_str()
-            .map(|id| (id.to_owned(), annotations["latchet.dev/issuer"].clone()));
-    } else if existing.status != 404 {
-        return Err(format!(
-            "GET {secret_path} returned HTTP {}",
-            existing.status
-        ));
-    }
-
-    match creds.provision(&req).await? {
-        ProxyJoinSource::SharedSecret { .. } => Ok(Duration::from_secs(60)),
-        ProxyJoinSource::MintedKey {
-            token,
-            key_id,
-            expires_at,
-            ..
-        } => {
-            let now = SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .map_err(|e| e.to_string())?
-                .as_secs();
-            let renew_at = expires_at.map(|exp| renewal_deadline(now, exp));
-            let mut annotations = serde_json::Map::new();
-            if let Some(id) = key_id.as_deref() {
-                annotations.insert("latchet.dev/cloud-key-id".to_owned(), json!(id));
-            }
-            annotations.insert("latchet.dev/issuer".to_owned(), json!(issuer));
-            if let Some((old, old_issuer)) = previous {
-                annotations.insert("latchet.dev/previous-key-id".to_owned(), json!(old));
-                annotations.insert("latchet.dev/previous-issuer".to_owned(), old_issuer);
-            }
-            annotations.insert("latchet.dev/join-scope".to_owned(), json!(scope));
-            annotations.insert(
-                "latchet.dev/join-expiry".to_owned(),
-                json!(expires_at.unwrap_or(u64::MAX).to_string()),
-            );
-            if let Some(deadline) = renew_at {
-                annotations.insert(
-                    "latchet.dev/join-renew-at".to_owned(),
-                    json!(deadline.to_string()),
-                );
-            }
-            let secret = json!({
-                "apiVersion": "v1",
-                "kind": "Secret",
-                "type": "Opaque",
-                "metadata": {
-                    "name": SIDECAR_SECRET_NAME,
-                    "namespace": ns,
-                    "labels": {
-                        LABEL_MANAGED_BY: MANAGED_BY_VALUE,
-                        LABEL_ROLE: "sidecar-join",
-                    },
-                    "annotations": annotations,
-                },
-                "data": {
-                    "LATCHET_JOIN": STANDARD.encode(token.as_bytes()),
-                }
-            });
-            if let Err(err) = write_sidecar_secret(
-                api,
-                &format!("/api/v1/namespaces/{ns}/secrets"),
-                &secret_path,
-                &secret,
-                existed,
-            )
-            .await
-            {
-                if let Some(id) = key_id.as_deref() {
-                    if let Err(revoke_err) = creds.revoke(id, false).await {
-                        tracing::warn!(
-                            key_id = id,
-                            error = %revoke_err,
-                            "failed to revoke freshly minted sidecar key after Secret write failure"
-                        );
-                    }
-                }
-                return Err(err);
-            }
-            revoke_previous_sidecar_key(
-                api,
-                creds,
-                &secret_path,
-                &secret["metadata"]["annotations"],
-            )
-            .await?;
+    match ensure_join_secret(
+        api,
+        creds,
+        &req,
+        JoinSecretTarget {
+            namespace: ns,
+            secret_name: SIDECAR_SECRET_NAME,
+            labels: json!({
+                LABEL_MANAGED_BY: MANAGED_BY_VALUE,
+                LABEL_ROLE: "sidecar-join",
+            }),
+            scope: &scope,
+            validate_encoded_token: Some(valid_join_key),
+            ssa_field_manager: Some("latchet-sidecar"),
+        },
+    )
+    .await?
+    {
+        EnsuredJoinSecret::Shared { .. } => Ok(Duration::from_secs(60)),
+        EnsuredJoinSecret::Minted { renew_at, .. } => {
             let now = SystemTime::now()
                 .duration_since(UNIX_EPOCH)
                 .map_err(|e| e.to_string())?
@@ -700,95 +603,6 @@ async fn sync_sidecar_secret(
                 .unwrap_or(60);
             Ok(Duration::from_secs(wait))
         }
-    }
-}
-
-async fn write_sidecar_secret(
-    api: &impl K8sApi,
-    collection_path: &str,
-    item_path: &str,
-    body: &Value,
-    existed: bool,
-) -> Result<(), String> {
-    if !existed {
-        let resp = api
-            .request(
-                "POST",
-                collection_path,
-                Some("application/json"),
-                Some(body),
-            )
-            .await?;
-        if (200..300).contains(&resp.status) {
-            return Ok(());
-        }
-        if resp.status == 403 {
-            // RBAC scoped by resourceNames may reject collection POST while permitting named SSA PATCH.
-            let ssa = format!("{item_path}?fieldManager=latchet-sidecar");
-            let resp = api
-                .request(
-                    "PATCH",
-                    &ssa,
-                    Some("application/apply-patch+yaml"),
-                    Some(body),
-                )
-                .await?;
-            if (200..300).contains(&resp.status) {
-                return Ok(());
-            }
-            return Err(format!("PATCH {ssa} returned HTTP {}", resp.status));
-        }
-        if resp.status != 409 {
-            return Err(format!(
-                "POST {collection_path} returned HTTP {}",
-                resp.status
-            ));
-        }
-    }
-    let resp = api
-        .request(
-            "PATCH",
-            item_path,
-            Some("application/merge-patch+json"),
-            Some(body),
-        )
-        .await?;
-    if (200..300).contains(&resp.status) {
-        Ok(())
-    } else {
-        Err(format!("PATCH {item_path} returned HTTP {}", resp.status))
-    }
-}
-
-async fn revoke_previous_sidecar_key(
-    api: &impl K8sApi,
-    creds: &dyn CredentialProvider,
-    path: &str,
-    annotations: &Value,
-) -> Result<(), String> {
-    let Some(id) = annotations["latchet.dev/previous-key-id"].as_str() else {
-        return Ok(());
-    };
-    let issuer = creds.scope_id()?;
-    creds
-        .revoke(
-            id,
-            annotations["latchet.dev/previous-issuer"].as_str() != Some(issuer.as_str()),
-        )
-        .await?;
-    let patch = json!({"metadata":{"annotations":{"latchet.dev/previous-key-id":null,"latchet.dev/previous-issuer":null}}});
-    let resp = api
-        .request(
-            "PATCH",
-            path,
-            Some("application/merge-patch+json"),
-            Some(&patch),
-        )
-        .await?;
-    if (200..300).contains(&resp.status) || resp.status == 404 {
-        Ok(())
-    } else {
-        Err(format!("PATCH {path} returned HTTP {}", resp.status))
     }
 }
 
@@ -915,6 +729,7 @@ async fn observe(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::credentials::ProxyJoinSource;
 
     #[test]
     fn accepts_api_server_timeout_but_not_ambiguous_body_lengths() {
@@ -1099,7 +914,7 @@ mod tests {
                     )
                     .encode();
                     let exp = *self.next_expiry.lock().unwrap();
-                    Ok(ProxyJoinSource::MintedKey {
+                    Ok(crate::credentials::ProxyJoinSource::MintedKey {
                         token: Zeroizing::new(secret_body),
                         key_id: Some(key_id),
                         expires_at: Some(exp),

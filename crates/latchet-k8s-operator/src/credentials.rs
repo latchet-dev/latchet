@@ -16,18 +16,21 @@ use std::future::Future;
 use std::path::PathBuf;
 use std::pin::Pin;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use base64::{engine::general_purpose::STANDARD, Engine};
 use latchet_proto::identity::Tag;
 use rustls::pki_types::ServerName;
 use rustls::{ClientConfig, RootCertStore};
 use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio_rustls::TlsConnector;
 use zeroize::Zeroizing;
 
 use crate::config::{ProxyMode, ServicePlan};
+use crate::k8s::K8sApi;
 
 const CLOUD_API_TIMEOUT: Duration = Duration::from_secs(15);
 const MAX_CLOUD_RESPONSE_BYTES: usize = 64 * 1024;
@@ -62,6 +65,349 @@ pub fn secret_renew_at(annotations: &serde_json::Value) -> Option<u64> {
         .as_str()
         .and_then(|s| s.parse::<u64>().ok())
         .map(|expiry| expiry.saturating_sub(FALLBACK_RENEW_LEAD_SECS))
+}
+
+/// Target Secret metadata and behavior for [`ensure_join_secret`].
+pub struct JoinSecretTarget<'a> {
+    /// Kubernetes namespace storing the join Secret.
+    pub namespace: &'a str,
+    /// Kubernetes Secret name.
+    pub secret_name: &'a str,
+    /// Labels applied to the minted Secret.
+    pub labels: Value,
+    /// Serialized scope string used to detect issuer, workload, or tag changes.
+    pub scope: &'a str,
+    /// Optional validator for the existing base64-encoded `LATCHET_JOIN` value.
+    pub validate_encoded_token: Option<fn(&str) -> bool>,
+    /// Optional Server-Side Apply field manager used if collection `POST` returns
+    /// HTTP 403 (for example under `resourceNames`-scoped RBAC).
+    pub ssa_field_manager: Option<&'a str>,
+}
+
+/// Result of [`ensure_join_secret`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum EnsuredJoinSecret {
+    /// Static join-key mode: mount an existing pre-created Secret.
+    Shared {
+        /// Secret name in the proxy namespace.
+        secret_name: String,
+        /// Key inside the Secret holding the join token.
+        key: String,
+    },
+    /// Hosted Cloud mode: a minted Secret was reused or freshly written.
+    Minted {
+        /// Secret name in the target namespace.
+        secret_name: String,
+        /// Key inside the Secret holding the join token (`LATCHET_JOIN`).
+        key: String,
+        /// Unix timestamp when this key should be renewed.
+        renew_at: Option<u64>,
+    },
+}
+
+/// Ensures a workload's join-key Secret exists and is up to date.
+///
+/// Shared across Service proxies, Connectors, and Pod sidecars so all three use
+/// the same renewal rule, read-back verification before revoking a freshly
+/// minted key on Secret write failure, and superseded-key revocation.
+pub async fn ensure_join_secret(
+    api: &impl K8sApi,
+    creds: &dyn CredentialProvider,
+    req: &ProxyIdentityRequest,
+    target: JoinSecretTarget<'_>,
+) -> Result<EnsuredJoinSecret, String> {
+    if creds.kind() == "static-join-secret" {
+        return match creds.provision(req).await? {
+            ProxyJoinSource::SharedSecret { secret_name, key } => {
+                Ok(EnsuredJoinSecret::Shared { secret_name, key })
+            }
+            ProxyJoinSource::MintedKey { .. } => {
+                Err("static credential provider unexpectedly returned a minted key".to_owned())
+            }
+        };
+    }
+
+    let issuer = creds.scope_id()?;
+    let collection_path = format!("/api/v1/namespaces/{}/secrets", target.namespace);
+    let secret_path = format!("{collection_path}/{}", target.secret_name);
+    let mut previous = None;
+    let mut existed = false;
+
+    let existing = api.request("GET", &secret_path, None, None).await?;
+    if existing.status == 200 {
+        existed = true;
+        let annotations = &existing.body["metadata"]["annotations"];
+        revoke_previous_secret_key(api, creds, &secret_path, annotations).await?;
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_err(|e| e.to_string())?
+            .as_secs();
+        let token_valid = target.validate_encoded_token.is_none_or(|check| {
+            existing.body["data"]["LATCHET_JOIN"]
+                .as_str()
+                .is_some_and(check)
+        });
+        if token_valid {
+            let expiry = annotations["latchet.dev/join-expiry"]
+                .as_str()
+                .and_then(|s| s.parse::<u64>().ok());
+            let renew_at = secret_renew_at(annotations);
+            if expiry.is_some_and(|e| e > now)
+                && renew_at.is_some_and(|r| now < r)
+                && annotations["latchet.dev/join-scope"].as_str() == Some(target.scope)
+            {
+                return Ok(EnsuredJoinSecret::Minted {
+                    secret_name: target.secret_name.to_owned(),
+                    key: "LATCHET_JOIN".to_owned(),
+                    renew_at,
+                });
+            }
+        }
+        previous = annotations["latchet.dev/cloud-key-id"]
+            .as_str()
+            .map(|id| (id.to_owned(), annotations["latchet.dev/issuer"].clone()));
+    } else if existing.status != 404 {
+        return Err(format!(
+            "GET {secret_path} returned HTTP {}",
+            existing.status
+        ));
+    }
+
+    match creds.provision(req).await? {
+        ProxyJoinSource::SharedSecret { secret_name, key } => {
+            Ok(EnsuredJoinSecret::Shared { secret_name, key })
+        }
+        ProxyJoinSource::MintedKey {
+            token,
+            key_id,
+            expires_at,
+            ..
+        } => {
+            let now = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map_err(|e| e.to_string())?
+                .as_secs();
+            let renew_at = expires_at.map(|exp| renewal_deadline(now, exp));
+            let mut annotations = serde_json::Map::new();
+            if let Some(id) = key_id.as_deref() {
+                annotations.insert("latchet.dev/cloud-key-id".to_owned(), json!(id));
+            }
+            annotations.insert("latchet.dev/issuer".to_owned(), json!(issuer));
+            if let Some((old, old_issuer)) = previous {
+                annotations.insert("latchet.dev/previous-key-id".to_owned(), json!(old));
+                annotations.insert("latchet.dev/previous-issuer".to_owned(), old_issuer);
+            }
+            annotations.insert("latchet.dev/join-scope".to_owned(), json!(target.scope));
+            annotations.insert(
+                "latchet.dev/join-expiry".to_owned(),
+                json!(expires_at.unwrap_or(u64::MAX).to_string()),
+            );
+            if let Some(deadline) = renew_at {
+                annotations.insert(
+                    "latchet.dev/join-renew-at".to_owned(),
+                    json!(deadline.to_string()),
+                );
+            }
+            let secret = json!({
+                "apiVersion": "v1",
+                "kind": "Secret",
+                "type": "Opaque",
+                "metadata": {
+                    "name": target.secret_name,
+                    "namespace": target.namespace,
+                    "labels": target.labels,
+                    "annotations": annotations,
+                },
+                "data": {
+                    "LATCHET_JOIN": STANDARD.encode(token.as_bytes()),
+                }
+            });
+            if let Err(err) = write_join_secret(
+                api,
+                &collection_path,
+                &secret_path,
+                &secret,
+                existed,
+                target.ssa_field_manager,
+            )
+            .await
+            {
+                if let Some(id) = key_id.as_deref() {
+                    revoke_if_unwritten(api, creds, &secret_path, id).await;
+                }
+                return Err(err);
+            }
+            // A replacement token may own the old key. Mint and write first so the
+            // control plane can transfer the existing replica name before revocation.
+            revoke_previous_secret_key(
+                api,
+                creds,
+                &secret_path,
+                &secret["metadata"]["annotations"],
+            )
+            .await?;
+            Ok(EnsuredJoinSecret::Minted {
+                secret_name: target.secret_name.to_owned(),
+                key: "LATCHET_JOIN".to_owned(),
+                renew_at,
+            })
+        }
+    }
+}
+
+/// Reads the Secret back after a failed write and revokes `minted_key_id` only
+/// when the read succeeds and proves the new key was not stored.
+///
+/// A write whose HTTP reply was lost is still stored in Kubernetes; revoking it
+/// unconditionally would leave a revoked key in the Secret until the next
+/// renewal deadline.
+async fn revoke_if_unwritten(
+    api: &impl K8sApi,
+    creds: &dyn CredentialProvider,
+    secret_path: &str,
+    minted_key_id: &str,
+) {
+    match api.request("GET", secret_path, None, None).await {
+        Ok(resp) if resp.status == 200 => {
+            let stored_id =
+                resp.body["metadata"]["annotations"]["latchet.dev/cloud-key-id"].as_str();
+            if stored_id == Some(minted_key_id) {
+                tracing::warn!(
+                    key_id = minted_key_id,
+                    path = secret_path,
+                    "Secret write reported failure, but read-back shows the new key is stored; keeping it active"
+                );
+                return;
+            }
+            if let Err(revoke_err) = creds.revoke(minted_key_id, false).await {
+                tracing::warn!(
+                    key_id = minted_key_id,
+                    error = %revoke_err,
+                    "failed to revoke freshly minted key after confirmed Secret write failure"
+                );
+            }
+        }
+        Ok(resp) if resp.status == 404 => {
+            if let Err(revoke_err) = creds.revoke(minted_key_id, false).await {
+                tracing::warn!(
+                    key_id = minted_key_id,
+                    error = %revoke_err,
+                    "failed to revoke freshly minted key after Secret create failure"
+                );
+            }
+        }
+        Ok(resp) => {
+            tracing::warn!(
+                key_id = minted_key_id,
+                path = secret_path,
+                status = resp.status,
+                "could not verify Secret after write failure; skipping revocation to avoid revoking a stored key"
+            );
+        }
+        Err(read_err) => {
+            tracing::warn!(
+                key_id = minted_key_id,
+                path = secret_path,
+                error = %read_err,
+                "could not read back Secret after write failure; skipping revocation to avoid revoking a stored key"
+            );
+        }
+    }
+}
+
+async fn write_join_secret(
+    api: &impl K8sApi,
+    collection_path: &str,
+    item_path: &str,
+    body: &Value,
+    existed: bool,
+    ssa_field_manager: Option<&str>,
+) -> Result<(), String> {
+    if !existed {
+        let resp = api
+            .request(
+                "POST",
+                collection_path,
+                Some("application/json"),
+                Some(body),
+            )
+            .await?;
+        if (200..300).contains(&resp.status) {
+            return Ok(());
+        }
+        if resp.status == 403 {
+            if let Some(manager) = ssa_field_manager {
+                // RBAC scoped by resourceNames may reject collection POST while
+                // permitting named Server-Side Apply PATCH.
+                let ssa = format!("{item_path}?fieldManager={manager}");
+                let resp = api
+                    .request(
+                        "PATCH",
+                        &ssa,
+                        Some("application/apply-patch+yaml"),
+                        Some(body),
+                    )
+                    .await?;
+                if (200..300).contains(&resp.status) {
+                    return Ok(());
+                }
+                return Err(format!("PATCH {ssa} returned HTTP {}", resp.status));
+            }
+        }
+        if resp.status != 409 {
+            return Err(format!(
+                "POST {collection_path} returned HTTP {}",
+                resp.status
+            ));
+        }
+    }
+    let resp = api
+        .request(
+            "PATCH",
+            item_path,
+            Some("application/merge-patch+json"),
+            Some(body),
+        )
+        .await?;
+    if (200..300).contains(&resp.status) {
+        Ok(())
+    } else {
+        Err(format!("PATCH {item_path} returned HTTP {}", resp.status))
+    }
+}
+
+/// Revokes a superseded cloud key recorded in `latchet.dev/previous-key-id` and
+/// clears the pending annotations once revocation succeeds.
+pub async fn revoke_previous_secret_key(
+    api: &impl K8sApi,
+    creds: &dyn CredentialProvider,
+    path: &str,
+    annotations: &Value,
+) -> Result<(), String> {
+    let Some(id) = annotations["latchet.dev/previous-key-id"].as_str() else {
+        return Ok(());
+    };
+    let issuer = creds.scope_id()?;
+    creds
+        .revoke(
+            id,
+            annotations["latchet.dev/previous-issuer"].as_str() != Some(issuer.as_str()),
+        )
+        .await?;
+    let patch = json!({"metadata":{"annotations":{"latchet.dev/previous-key-id":null,"latchet.dev/previous-issuer":null}}});
+    let resp = api
+        .request(
+            "PATCH",
+            path,
+            Some("application/merge-patch+json"),
+            Some(&patch),
+        )
+        .await?;
+    if (200..300).contains(&resp.status) || resp.status == 404 {
+        Ok(())
+    } else {
+        Err(format!("PATCH {path} returned HTTP {}", resp.status))
+    }
 }
 
 /// Kind of Kubernetes workload requesting a join key.
@@ -842,10 +1188,271 @@ mod tests {
 
         let err = format_cloud_error(
             403,
-            br#"{"error":{"code":"operator_scope","message":"The operator token does not allow Connector join keys.","hint":"Enable operator_allow_connectors on the operator token."}}"#,
+            br#"{"error":{"code":"operator_scope","message":"The operator token does not allow Connector `cluster-router`.","hint":"Rotate the operator token in the panel or API with operator_connectors including `cluster-router`."}}"#,
         );
         assert!(err.contains("HTTP 403"));
         assert!(err.contains("operator_scope"));
-        assert!(err.contains("operator_allow_connectors"));
+        assert!(err.contains("operator_connectors"));
+    }
+
+    #[derive(Clone, Copy)]
+    enum WriteFailureMode {
+        None,
+        /// Write fails without modifying the stored Secret.
+        Reject,
+        /// Write is stored in Kubernetes, but the reply is lost / reported as failed.
+        StoreThenFail,
+        /// Write fails AND the subsequent read-back GET also fails.
+        RejectAndFailRead,
+    }
+
+    struct SecretTestK8s {
+        secrets: std::sync::Mutex<std::collections::BTreeMap<String, Value>>,
+        mode: std::sync::Mutex<WriteFailureMode>,
+        fail_next_get: std::sync::Mutex<bool>,
+    }
+
+    impl SecretTestK8s {
+        fn new() -> Self {
+            Self {
+                secrets: std::sync::Mutex::new(std::collections::BTreeMap::new()),
+                mode: std::sync::Mutex::new(WriteFailureMode::None),
+                fail_next_get: std::sync::Mutex::new(false),
+            }
+        }
+    }
+
+    fn merge_test_json(target: &mut Value, patch: &Value) {
+        match (target, patch) {
+            (Value::Object(t), Value::Object(p)) => {
+                for (k, v) in p {
+                    if v.is_null() {
+                        t.remove(k);
+                    } else {
+                        merge_test_json(t.entry(k.clone()).or_insert(Value::Null), v);
+                    }
+                }
+            }
+            (t, p) => *t = p.clone(),
+        }
+    }
+
+    impl K8sApi for SecretTestK8s {
+        fn request<'a>(
+            &'a self,
+            method: &'a str,
+            path: &'a str,
+            _content_type: Option<&'a str>,
+            body: Option<&'a Value>,
+        ) -> BoxFuture<'a, Result<crate::k8s::ApiResponse, String>> {
+            Box::pin(async move {
+                let base = path.split('?').next().unwrap_or(path);
+                let mut secrets = self.secrets.lock().unwrap();
+                match method {
+                    "GET" => {
+                        let mut fail_get = self.fail_next_get.lock().unwrap();
+                        if *fail_get {
+                            *fail_get = false;
+                            return Ok(crate::k8s::ApiResponse {
+                                status: 500,
+                                body: json!({}),
+                            });
+                        }
+                        Ok(match secrets.get(base) {
+                            Some(v) => crate::k8s::ApiResponse {
+                                status: 200,
+                                body: v.clone(),
+                            },
+                            None => crate::k8s::ApiResponse {
+                                status: 404,
+                                body: json!({}),
+                            },
+                        })
+                    }
+                    "POST" => {
+                        let mode = *self.mode.lock().unwrap();
+                        if matches!(
+                            mode,
+                            WriteFailureMode::Reject | WriteFailureMode::RejectAndFailRead
+                        ) {
+                            if matches!(mode, WriteFailureMode::RejectAndFailRead) {
+                                *self.fail_next_get.lock().unwrap() = true;
+                            }
+                            return Ok(crate::k8s::ApiResponse {
+                                status: 500,
+                                body: json!({}),
+                            });
+                        }
+                        let obj = body.unwrap().clone();
+                        let name = obj["metadata"]["name"].as_str().unwrap();
+                        secrets.insert(format!("{base}/{name}"), obj);
+                        if matches!(mode, WriteFailureMode::StoreThenFail) {
+                            return Err("connection reset while reading POST reply".to_owned());
+                        }
+                        Ok(crate::k8s::ApiResponse {
+                            status: 201,
+                            body: json!({}),
+                        })
+                    }
+                    "PATCH" => {
+                        let mode = *self.mode.lock().unwrap();
+                        if matches!(
+                            mode,
+                            WriteFailureMode::Reject | WriteFailureMode::RejectAndFailRead
+                        ) {
+                            if matches!(mode, WriteFailureMode::RejectAndFailRead) {
+                                *self.fail_next_get.lock().unwrap() = true;
+                            }
+                            return Ok(crate::k8s::ApiResponse {
+                                status: 500,
+                                body: json!({}),
+                            });
+                        }
+                        let patch = body.unwrap();
+                        let entry = secrets
+                            .entry(base.to_owned())
+                            .or_insert_with(|| json!({"metadata":{"annotations":{}}}));
+                        merge_test_json(entry, patch);
+                        if matches!(mode, WriteFailureMode::StoreThenFail) {
+                            return Err("connection reset while reading PATCH reply".to_owned());
+                        }
+                        Ok(crate::k8s::ApiResponse {
+                            status: 200,
+                            body: entry.clone(),
+                        })
+                    }
+                    _ => Ok(crate::k8s::ApiResponse {
+                        status: 405,
+                        body: json!({}),
+                    }),
+                }
+            })
+        }
+    }
+
+    struct SecretTestCreds {
+        next_expiry: std::sync::Mutex<u64>,
+        minted: std::sync::Mutex<Vec<String>>,
+        revoked: std::sync::Mutex<Vec<String>>,
+    }
+
+    impl CredentialProvider for SecretTestCreds {
+        fn kind(&self) -> &'static str {
+            "hosted-cloud-scoped-token"
+        }
+
+        fn scope_id(&self) -> Result<String, String> {
+            Ok("issuer-1".to_owned())
+        }
+
+        fn provision<'a>(
+            &'a self,
+            _req: &'a ProxyIdentityRequest,
+        ) -> BoxFuture<'a, Result<ProxyJoinSource, String>> {
+            Box::pin(async move {
+                let mut minted = self.minted.lock().unwrap();
+                let idx = minted.len() + 1;
+                let key_id = format!("jk-{idx}");
+                minted.push(key_id.clone());
+                let exp = *self.next_expiry.lock().unwrap();
+                Ok(ProxyJoinSource::MintedKey {
+                    token: Zeroizing::new(format!("latchet1_token_{idx}")),
+                    key_id: Some(key_id),
+                    expires_at: Some(exp),
+                    granted_tags: vec![],
+                })
+            })
+        }
+
+        fn revoke<'a>(
+            &'a self,
+            key_id: &'a str,
+            _previous_account: bool,
+        ) -> BoxFuture<'a, Result<(), String>> {
+            Box::pin(async move {
+                self.revoked.lock().unwrap().push(key_id.to_owned());
+                Ok(())
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn ensure_join_secret_keeps_key_when_failed_write_was_stored() {
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        let api = SecretTestK8s::new();
+        let creds = SecretTestCreds {
+            next_expiry: std::sync::Mutex::new(now + 3600),
+            minted: std::sync::Mutex::new(vec![]),
+            revoked: std::sync::Mutex::new(vec![]),
+        };
+        let req = ProxyIdentityRequest::for_sidecar("prod", "apps", vec![]);
+        let secret_path = "/api/v1/namespaces/apps/secrets/latchet-sidecar-join";
+        let target = || JoinSecretTarget {
+            namespace: "apps",
+            secret_name: "latchet-sidecar-join",
+            labels: json!({"app.kubernetes.io/managed-by": "latchet-operator"}),
+            scope: "scope-v1",
+            validate_encoded_token: None,
+            ssa_field_manager: Some("latchet-sidecar"),
+        };
+
+        // Initial write succeeds: mints jk-1.
+        ensure_join_secret(&api, &creds, &req, target())
+            .await
+            .unwrap();
+        assert_eq!(creds.minted.lock().unwrap().as_slice(), &["jk-1"]);
+        assert!(creds.revoked.lock().unwrap().is_empty());
+
+        // Trigger renewal with a write that IS stored in Kubernetes, but whose
+        // reply is lost. Read-back sees jk-2 stored, so jk-2 must NOT be revoked.
+        api.secrets.lock().unwrap().get_mut(secret_path).unwrap()["metadata"]["annotations"]
+            ["latchet.dev/join-renew-at"] = json!(now.to_string());
+        *api.mode.lock().unwrap() = WriteFailureMode::StoreThenFail;
+        let err = ensure_join_secret(&api, &creds, &req, target())
+            .await
+            .unwrap_err();
+        assert!(err.contains("connection reset"));
+        assert_eq!(creds.minted.lock().unwrap().as_slice(), &["jk-1", "jk-2"]);
+        assert!(
+            creds.revoked.lock().unwrap().is_empty(),
+            "stored key jk-2 must not be revoked when write reply is lost"
+        );
+
+        // Next pass sees jk-2 stored with matching scope and future renewal date:
+        // it revokes superseded jk-1 and reuses jk-2 without minting a third key.
+        *api.mode.lock().unwrap() = WriteFailureMode::None;
+        ensure_join_secret(&api, &creds, &req, target())
+            .await
+            .unwrap();
+        assert_eq!(creds.minted.lock().unwrap().as_slice(), &["jk-1", "jk-2"]);
+        assert_eq!(creds.revoked.lock().unwrap().as_slice(), &["jk-1"]);
+
+        // Trigger another renewal where the write genuinely fails (Secret still
+        // holds jk-2): read-back confirms a different key ID, so jk-3 IS revoked.
+        api.secrets.lock().unwrap().get_mut(secret_path).unwrap()["metadata"]["annotations"]
+            ["latchet.dev/join-renew-at"] = json!(now.to_string());
+        *api.mode.lock().unwrap() = WriteFailureMode::Reject;
+        assert!(ensure_join_secret(&api, &creds, &req, target())
+            .await
+            .is_err());
+        assert_eq!(
+            creds.minted.lock().unwrap().as_slice(),
+            &["jk-1", "jk-2", "jk-3"]
+        );
+        assert_eq!(creds.revoked.lock().unwrap().as_slice(), &["jk-1", "jk-3"]);
+
+        // If the write fails AND the read-back GET also fails, do not revoke jk-4.
+        *api.mode.lock().unwrap() = WriteFailureMode::RejectAndFailRead;
+        assert!(ensure_join_secret(&api, &creds, &req, target())
+            .await
+            .is_err());
+        assert_eq!(
+            creds.minted.lock().unwrap().as_slice(),
+            &["jk-1", "jk-2", "jk-3", "jk-4"]
+        );
+        assert_eq!(creds.revoked.lock().unwrap().as_slice(), &["jk-1", "jk-3"]);
     }
 }

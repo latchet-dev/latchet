@@ -110,7 +110,7 @@ pub fn render_node_conf(plan: &ServicePlan) -> String {
     text
 }
 
-fn common_labels(plan: &ServicePlan, role: &str) -> Value {
+pub(crate) fn common_labels(plan: &ServicePlan, role: &str) -> Value {
     json!({
         LABEL_MANAGED_BY: MANAGED_BY_VALUE,
         "app.kubernetes.io/name": "latchet-proxy",

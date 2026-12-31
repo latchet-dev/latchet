@@ -1120,9 +1120,10 @@ the install commands with the token filled in. Through the API, it is a
 `keys:create` token for one network with `key_ephemeral_only: true`,
 `operator_namespace`, `key_allowed_tags`, and `operator_services`. To use the
 same operator token for Connectors or Pod sidecars, explicitly opt in by setting
-`operator_allow_connectors: true` or `operator_allow_sidecars: true` when
-creating the token; Service-only tokens deny Connector and sidecar minting by
-default. The operator token itself expires: rotate it and update
+`operator_connectors: ["cluster-router"]` (listing the approved Connector names)
+or `operator_allow_sidecars: true` when creating or rotating the token;
+Service-only tokens deny Connector and sidecar minting by default. The operator
+token itself expires: rotate it and update
 `latchet-operator-cloud-token` before it expires. The operator re-reads the
 mounted token file on each request, so updating the Secret does not require
 restarting the operator.
@@ -1426,8 +1427,8 @@ starting. Use a Service with `latchet.dev/expose` there instead.
 A Connector runs a router node that offers IPv4 ranges the cluster can reach,
 such as the Service range, to the private network. It works with either a
 [join key](operator/kubernetes-operator.md#with-a-join-key) or an [operator token](operator/kubernetes-operator.md#with-an-operator-token)
-created with `operator_allow_connectors: true` (which mints, renews, and
-revokes a dedicated ephemeral Secret per Connector):
+created with `operator_connectors: ["cluster-router"]` (which mints, renews, and
+revokes a dedicated ephemeral Secret per approved Connector):
 
 ```sh
 helm upgrade latchet-operator oci://ghcr.io/latchet-dev/charts/latchet-operator -n latchet-system --reuse-values --set connectors.enabled=true

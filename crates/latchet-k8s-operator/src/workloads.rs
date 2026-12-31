@@ -2,20 +2,15 @@
 use crate::{
     config::{OperatorConfig, LABEL_MANAGED_BY, LABEL_ROLE, MANAGED_BY_VALUE},
     credentials::{
-        renewal_deadline, secret_renew_at, CredentialProvider, ProxyIdentityRequest,
-        ProxyJoinSource,
+        ensure_join_secret, revoke_previous_secret_key, CredentialProvider, EnsuredJoinSecret,
+        JoinSecretTarget, ProxyIdentityRequest,
     },
     events::{Reporter, Subject},
     k8s::{encode_query_value, K8sApi, K8sClient},
 };
-use base64::{engine::general_purpose::STANDARD, Engine};
 use latchet_proto::{identity::NodeName, ip::Ipv4Cidr};
 use serde_json::{json, Value};
-use std::{
-    collections::BTreeSet,
-    sync::Arc,
-    time::{Duration, SystemTime, UNIX_EPOCH},
-};
+use std::{collections::BTreeSet, sync::Arc, time::Duration};
 
 const CONNECTOR_JOIN_ROLE: &str = "connector-join";
 
@@ -279,15 +274,6 @@ async fn ensure_connector_secret(
 ) -> Result<(String, String), String> {
     let req =
         ProxyIdentityRequest::for_connector(&cfg.cluster_name, &cfg.proxy_namespace, name, uid);
-    if creds.kind() == "static-join-secret" {
-        return match creds.provision(&req).await? {
-            ProxyJoinSource::SharedSecret { secret_name, key } => Ok((secret_name, key)),
-            ProxyJoinSource::MintedKey { .. } => {
-                Err("static credential provider unexpectedly returned a minted key".to_owned())
-            }
-        };
-    }
-
     let issuer = creds.scope_id()?;
     let scope = json!([
         issuer,
@@ -301,193 +287,29 @@ async fn ensure_connector_secret(
     ])
     .to_string();
     let secret_name = format!("router-{uid}-join");
-    let ns = &cfg.proxy_namespace;
-    let secret_path = format!("/api/v1/namespaces/{ns}/secrets/{secret_name}");
-    let mut previous = None;
-    let mut existed = false;
-
-    let existing = api.request("GET", &secret_path, None, None).await?;
-    if existing.status == 200 {
-        existed = true;
-        let annotations = &existing.body["metadata"]["annotations"];
-        revoke_previous_secret_key(api, creds, &secret_path, annotations).await?;
-        let now = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map_err(|e| e.to_string())?
-            .as_secs();
-        let expiry = annotations["latchet.dev/join-expiry"]
-            .as_str()
-            .and_then(|s| s.parse::<u64>().ok());
-        let renew_at = secret_renew_at(annotations);
-        if expiry.is_some_and(|e| e > now)
-            && renew_at.is_some_and(|r| now < r)
-            && annotations["latchet.dev/join-scope"].as_str() == Some(scope.as_str())
-        {
-            return Ok((secret_name, "LATCHET_JOIN".to_owned()));
-        }
-        previous = annotations["latchet.dev/cloud-key-id"]
-            .as_str()
-            .map(|id| (id.to_owned(), annotations["latchet.dev/issuer"].clone()));
-    } else if existing.status != 404 {
-        return Err(format!(
-            "GET {secret_path} returned HTTP {}",
-            existing.status
-        ));
-    }
-
-    match creds.provision(&req).await? {
-        ProxyJoinSource::SharedSecret { secret_name, key } => Ok((secret_name, key)),
-        ProxyJoinSource::MintedKey {
-            token,
-            key_id,
-            expires_at,
-            ..
-        } => {
-            let mut annotations = serde_json::Map::new();
-            if let Some(id) = key_id.as_deref() {
-                annotations.insert("latchet.dev/cloud-key-id".to_owned(), json!(id));
-            }
-            annotations.insert("latchet.dev/issuer".to_owned(), json!(issuer));
-            if let Some((old, old_issuer)) = previous {
-                annotations.insert("latchet.dev/previous-key-id".to_owned(), json!(old));
-                annotations.insert("latchet.dev/previous-issuer".to_owned(), old_issuer);
-            }
-            let now = SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .map_err(|e| e.to_string())?
-                .as_secs();
-            annotations.insert("latchet.dev/join-scope".to_owned(), json!(scope));
-            annotations.insert(
-                "latchet.dev/join-expiry".to_owned(),
-                json!(expires_at.unwrap_or(u64::MAX).to_string()),
-            );
-            if let Some(exp) = expires_at {
-                annotations.insert(
-                    "latchet.dev/join-renew-at".to_owned(),
-                    json!(renewal_deadline(now, exp).to_string()),
-                );
-            }
-            let secret = json!({
-                "apiVersion": "v1",
-                "kind": "Secret",
-                "type": "Opaque",
-                "metadata": {
-                    "name": secret_name,
-                    "namespace": ns,
-                    "labels": {
-                        LABEL_MANAGED_BY: MANAGED_BY_VALUE,
-                        LABEL_ROLE: CONNECTOR_JOIN_ROLE,
-                        "latchet.dev/connector": uid,
-                    },
-                    "annotations": annotations,
-                },
-                "data": {
-                    "LATCHET_JOIN": STANDARD.encode(token.as_bytes()),
-                }
-            });
-            if let Err(err) = write_secret(
-                api,
-                &format!("/api/v1/namespaces/{ns}/secrets"),
-                &secret_path,
-                &secret,
-                existed,
-            )
-            .await
-            {
-                if let Some(id) = key_id.as_deref() {
-                    if let Err(revoke_err) = creds.revoke(id, false).await {
-                        tracing::warn!(
-                            key_id = id,
-                            error = %revoke_err,
-                            "failed to revoke freshly minted Connector key after Secret write failure"
-                        );
-                    }
-                }
-                return Err(err);
-            }
-            revoke_previous_secret_key(
-                api,
-                creds,
-                &secret_path,
-                &secret["metadata"]["annotations"],
-            )
-            .await?;
-            Ok((secret_name, "LATCHET_JOIN".to_owned()))
-        }
-    }
-}
-
-async fn write_secret(
-    api: &impl K8sApi,
-    collection_path: &str,
-    item_path: &str,
-    body: &Value,
-    existed: bool,
-) -> Result<(), String> {
-    if !existed {
-        let resp = api
-            .request(
-                "POST",
-                collection_path,
-                Some("application/json"),
-                Some(body),
-            )
-            .await?;
-        if (200..300).contains(&resp.status) {
-            return Ok(());
-        }
-        if resp.status != 409 {
-            return Err(format!(
-                "POST {collection_path} returned HTTP {}",
-                resp.status
-            ));
-        }
-    }
-    let resp = api
-        .request(
-            "PATCH",
-            item_path,
-            Some("application/merge-patch+json"),
-            Some(body),
-        )
-        .await?;
-    if (200..300).contains(&resp.status) {
-        Ok(())
-    } else {
-        Err(format!("PATCH {item_path} returned HTTP {}", resp.status))
-    }
-}
-
-// Keep the old ID until revocation succeeds, including across operator restarts.
-async fn revoke_previous_secret_key(
-    api: &impl K8sApi,
-    creds: &dyn CredentialProvider,
-    path: &str,
-    annotations: &Value,
-) -> Result<(), String> {
-    let Some(id) = annotations["latchet.dev/previous-key-id"].as_str() else {
-        return Ok(());
-    };
-    let issuer = creds.scope_id()?;
-    creds
-        .revoke(
-            id,
-            annotations["latchet.dev/previous-issuer"].as_str() != Some(issuer.as_str()),
-        )
-        .await?;
-    let patch = json!({"metadata":{"annotations":{"latchet.dev/previous-key-id":null,"latchet.dev/previous-issuer":null}}});
-    let resp = api
-        .request(
-            "PATCH",
-            path,
-            Some("application/merge-patch+json"),
-            Some(&patch),
-        )
-        .await?;
-    if (200..300).contains(&resp.status) || resp.status == 404 {
-        Ok(())
-    } else {
-        Err(format!("PATCH {path} returned HTTP {}", resp.status))
+    match ensure_join_secret(
+        api,
+        creds,
+        &req,
+        JoinSecretTarget {
+            namespace: &cfg.proxy_namespace,
+            secret_name: &secret_name,
+            labels: json!({
+                LABEL_MANAGED_BY: MANAGED_BY_VALUE,
+                LABEL_ROLE: CONNECTOR_JOIN_ROLE,
+                "latchet.dev/connector": uid,
+            }),
+            scope: &scope,
+            validate_encoded_token: None,
+            ssa_field_manager: None,
+        },
+    )
+    .await?
+    {
+        EnsuredJoinSecret::Shared { secret_name, key }
+        | EnsuredJoinSecret::Minted {
+            secret_name, key, ..
+        } => Ok((secret_name, key)),
     }
 }
 
@@ -554,10 +376,11 @@ async fn apply(api: &impl K8sApi, path: &str, body: &Value) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::credentials::{BoxFuture, StaticJoinKeyProvider};
+    use crate::credentials::{BoxFuture, ProxyJoinSource, StaticJoinKeyProvider};
     use crate::k8s::ApiResponse as K8sResponse;
     use std::collections::BTreeMap;
     use std::sync::Mutex;
+    use std::time::{SystemTime, UNIX_EPOCH};
     use zeroize::Zeroizing;
 
     #[derive(Default)]
@@ -878,7 +701,7 @@ mod tests {
             minted: Mutex::new(vec![]),
             revoked: Mutex::new(vec![]),
             fail_with: Some(
-                "cloud API returned HTTP 403 (operator_scope): The operator token does not allow Connector join keys. Enable operator_allow_connectors on the operator token.".into(),
+                "cloud API returned HTTP 403 (operator_scope): The operator token does not allow Connector `cluster-router`. Rotate the operator token in the panel or API with operator_connectors including `cluster-router`.".into(),
             ),
         };
         let uid = "550e8400-e29b-41d4-a716-446655440000";
@@ -893,7 +716,7 @@ mod tests {
         assert!(recorded[0]["message"]
             .as_str()
             .unwrap()
-            .contains("operator_allow_connectors"));
+            .contains("operator_connectors"));
     }
 
     #[tokio::test]
