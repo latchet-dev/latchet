@@ -10,9 +10,6 @@ use crate::error::CoreError;
 /// Seconds without a message after which a session is dropped.
 pub const SESSION_EXPIRY_SECS: u64 = 60;
 
-/// Hard upper bound on concurrent hosted sessions for a daemon peer relay.
-pub const PEER_RELAY_HARD_MAX_SESSIONS: usize = 256;
-
 /// Token buckets, table capacities, and payload ceilings for the forwarding core.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ForwardLimits {
