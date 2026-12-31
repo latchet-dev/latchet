@@ -517,6 +517,28 @@ dependencies = [
 ]
 
 [[package]]
+name = "latchet-gateway"
+version = "0.2.8"
+dependencies = [
+ "clap",
+ "hex",
+ "latchet",
+ "latchet-core",
+ "latchet-proto",
+ "ring",
+ "rustls",
+ "rustls-webpki",
+ "serde",
+ "serde_json",
+ "socket2",
+ "tokio",
+ "tokio-rustls",
+ "tracing",
+ "tracing-subscriber",
+ "zeroize",
+]
+
+[[package]]
 name = "latchet-k8s-operator"
 version = "0.2.8"
 dependencies = [
@@ -535,28 +557,6 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
  "webpki-roots",
- "zeroize",
-]
-
-[[package]]
-name = "latchet-mcu-gateway"
-version = "0.2.8"
-dependencies = [
- "clap",
- "hex",
- "latchet",
- "latchet-core",
- "latchet-proto",
- "ring",
- "rustls",
- "rustls-webpki",
- "serde",
- "serde_json",
- "socket2",
- "tokio",
- "tokio-rustls",
- "tracing",
- "tracing-subscriber",
  "zeroize",
 ]
 

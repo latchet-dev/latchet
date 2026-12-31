@@ -1,4 +1,4 @@
-<!-- source-sha256: d5ee19a094413721d2adfb7cddd35eeb7be32837de0410ba78a5ae3f417416f7 -->
+<!-- source-sha256: 06dadaf43a95de19fd301cf83e363fa67c3ba86d13614be08740ab7346155791 -->
 # Kubernetes operator
 
 `latchet-k8s-operator` 把标准的 Kubernetes `Service` 映射为相互隔离的 Latchet 代理节点。每个副本对应一个非 root 的代理 `Deployment`，各自拥有独立的内存 Ed25519 身份、节点名和 Latchet IP。
@@ -11,14 +11,14 @@ Operator 用你在 <https://app.latchet.dev> 的网络凭据接入节点，两�
 
 | | 加入密钥 | Operator 令牌 |
 |---|---|---|
-| 在哪里创建 | **加入密钥**页，**新建密钥** | 组织所有者在 **API 令牌** 创建 |
+| 在哪里创建 | **加入密钥**页，**新建密钥** | **API 令牌**页，**新建令牌**（要组织所有者） |
 | 能用在 | Service、[sidecar](#给-pod-加-latchet-sidecar) 和 [Connector](#用-connector-提供集群网段) | Service、[sidecar](#给-pod-加-latchet-sidecar) 和 [Connector](#用-connector-提供集群网段) |
 | 标签 | 所有节点的标签相同 | 每个 Service 用 `latchet.dev/tags` 各自申请；sidecar 用 `injection.tags` 申请 |
 | 有效期 | 最长 90 天。到期前把 Secret 换成新密钥，否则重启的 Pod 无法加入。 | 为每个 Service 副本、Connector 和 sidecar 命名空间自动签发并续期短期密钥。Operator 令牌本身也会过期，必须在到期前轮换对应 Secret，否则 Operator 无法签发或续期密钥。 |
 
 创建加入密钥时，展开**高级：节点有效期与选项**，打开**仅限临时节点**，**使用次数**选**不限次数**，**密钥有效期**选 **90 天**，**标签**填 `k8s-svc`。规则里按 `node:<名字>` 区分不同服务。
 
-Operator 令牌是只有 `keys:create` 权限、只限一个网络、并设了 `key_ephemeral_only: true` 的令牌。`operator_namespace` 填 Service（以及注入 sidecar 的 Pod）所在的命名空间，`operator_services` 填多个副本共用的名字，`key_allowed_tags` 填 Service 和 sidecar 可以申请的标签。要让同一个 Operator 令牌同时用于 Connector 或 Pod sidecar，创建令牌时需显式开启 `operator_allow_connectors: true` 或 `operator_allow_sidecars: true`；仅用于 Service 的令牌默认拒绝为 Connector 和 sidecar 签发密钥。Operator 令牌本身也会过期：请在过期前轮换令牌并更新 `latchet-operator-cloud-token`。Operator 每次请求都会重新读取挂载的令牌文件，更新 Secret 无需重启 Operator。
+创建 Operator 令牌时，点**新建令牌**，预设选 **Kubernetes Operator**，再填 Service（以及注入 sidecar 的 Pod）所在的命名空间、可以申请的标签和多个副本共用的名称。创建后，面板会给出填好令牌的安装命令。用 API 创建时，它是只有 `keys:create` 权限、只限一个网络的令牌，要设置 `key_ephemeral_only: true`、`operator_namespace`、`key_allowed_tags` 和 `operator_services`。要让同一个 Operator 令牌同时用于 Connector 或 Pod sidecar，创建令牌时需显式开启 `operator_allow_connectors: true` 或 `operator_allow_sidecars: true`；仅用于 Service 的令牌默认拒绝为 Connector 和 sidecar 签发密钥。Operator 令牌本身也会过期：请在过期前轮换令牌并更新 `latchet-operator-cloud-token`。Operator 每次请求都会重新读取挂载的令牌文件，更新 Secret 无需重启 Operator。
 
 ## 用 Helm 安装
 

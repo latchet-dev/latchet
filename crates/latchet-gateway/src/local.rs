@@ -183,7 +183,7 @@ async fn connection(gateway: Arc<Gateway>, mut stream: sys::LocalStream) -> io::
         },
         Err(_) => Reply::Error(Failure::invalid(
             "The gateway did not understand the command.",
-            "Use the same version of latchet-mcu-gateway as the running gateway.",
+            "Use the same version of latchet-gateway as the running gateway.",
         )),
     };
     let mut bytes = serde_json::to_vec(&reply).map_err(io::Error::other)?;
@@ -219,7 +219,7 @@ pub async fn call(state_dir: &Path, command: &Command) -> Result<Answer, Failure
         Failure::new(
             "not_running",
             "No gateway answered in that state directory.",
-            "Start it with `latchet-mcu-gateway run`, and run this as the same user.",
+            "Start it with `latchet-gateway run`, and run this as the same user.",
         )
     };
     let exchange = async {

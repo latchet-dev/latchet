@@ -17,7 +17,7 @@ The operator joins its nodes with a credential from your network at
 
 | | Join key | Operator token |
 |---|---|---|
-| Create it | **Join keys** tab, **New key** | An owner creates it under **API tokens** |
+| Create it | **Join keys** tab, **New key** | **API tokens**, **New token** (organization owner) |
 | Works for | Services, [sidecars](#add-latchet-to-a-pod-as-a-sidecar) and [Connectors](#offer-cluster-networks-with-a-connector) | Services, [sidecars](#add-latchet-to-a-pod-as-a-sidecar) and [Connectors](#offer-cluster-networks-with-a-connector) |
 | Tags | The same tags for every node | Each Service requests its own with `latchet.dev/tags`; sidecars request `injection.tags` |
 | Lifetime | Up to 90 days. Put a new key in the Secret before then, or restarted Pods cannot join. | Mints and renews short-lived keys per Service replica, Connector, and sidecar namespace. The operator token itself expires and must be rotated in its Secret before expiry, or the operator cannot mint or renew keys. |
@@ -27,17 +27,19 @@ For a join key, open **Advanced: node lifetime and options** and turn on
 **90 days** and **Tags** to `k8s-svc`. Tell services apart in access rules by
 `node:<name>`.
 
-An operator token is a `keys:create` token for one network with
-`key_ephemeral_only: true`. Set `operator_namespace` to the namespace of the
-Services (and sidecar-injected Pods), `operator_services` to the names that
-replicas share, and `key_allowed_tags` to the tags that Services and sidecars
-can request. To use the same operator token for Connectors or Pod sidecars,
-explicitly opt in by setting `operator_allow_connectors: true` or
-`operator_allow_sidecars: true` when creating the token; Service-only tokens
-deny Connector and sidecar minting by default. The operator token itself
-expires: rotate it and update `latchet-operator-cloud-token` before it expires.
-The operator re-reads the mounted token file on each request, so updating the
-Secret does not require restarting the operator.
+For an operator token, choose **New token**, then the **Kubernetes Operator**
+preset. Enter the namespace of the Services (and sidecar-injected Pods), the
+tags they can request, and the names that replicas share. The panel then shows
+the install commands with the token filled in. Through the API, it is a
+`keys:create` token for one network with `key_ephemeral_only: true`,
+`operator_namespace`, `key_allowed_tags`, and `operator_services`. To use the
+same operator token for Connectors or Pod sidecars, explicitly opt in by setting
+`operator_allow_connectors: true` or `operator_allow_sidecars: true` when
+creating the token; Service-only tokens deny Connector and sidecar minting by
+default. The operator token itself expires: rotate it and update
+`latchet-operator-cloud-token` before it expires. The operator re-reads the
+mounted token file on each request, so updating the Secret does not require
+restarting the operator.
 
 ## Install with Helm
 
