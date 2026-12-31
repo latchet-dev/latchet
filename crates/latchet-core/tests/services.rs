@@ -680,6 +680,7 @@ async fn an_exposed_service_receives_the_proxy_header_before_the_first_byte() {
         local,
         ExposeOptions {
             proxy_protocol: true,
+            ..ExposeOptions::default()
         },
     );
     assert!(handle.options().proxy_protocol);

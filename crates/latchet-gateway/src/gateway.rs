@@ -5,17 +5,19 @@ use std::collections::{HashMap, HashSet};
 use std::io;
 use std::net::{IpAddr, SocketAddr};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
 use latchet::{ConnectionState, ErrorCode, Node, NodeEvent};
-use latchet_core::lan::Sources;
+use latchet_core::lan::{Interfaces, Sources};
 use latchet_core::node::Target;
+use latchet_core::services::{ExposeHandle, ExposeOptions};
 use latchet_core::session;
 use latchet_proto::identity::NodeName;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::{oneshot, watch, Semaphore};
+use tokio::sync::{oneshot, watch, Notify, Semaphore};
 use tokio::task::{JoinHandle, JoinSet};
 use tokio_rustls::server::TlsStream;
 use tokio_rustls::TlsAcceptor;
@@ -25,11 +27,12 @@ use crate::cert::{self, subject_public_key, LinkIdentity};
 use crate::claims::{Claimed, Claims};
 use crate::code;
 use crate::guard::{HandshakeSlot, Handshakes, Sessions};
+use crate::lan;
 use crate::limits::*;
 use crate::local::{Answer, ApprovedDevice, ClaimMode, Devices, Failure, PendingDevice};
 use crate::relay::{relay, PeerStream};
 use crate::request::{is_name, parse, Parsed, Request};
-use crate::store::{device_id, Record, Status, Store};
+use crate::store::{device_id, lan_key, Record, Status, Store};
 use crate::sys;
 use crate::tls::{server_config, Admission, ALPN};
 
@@ -45,6 +48,9 @@ const CLOSE_TIMEOUT: Duration = Duration::from_secs(5);
 const MAX_DRAIN: usize = 64 * 1024;
 /// How often a published port that could not be published is tried again.
 const PUBLISH_RETRY: Duration = Duration::from_secs(5);
+/// How often the address of a local machine is compared with the interfaces of
+/// this host, which can move to another network.
+const LAN_CHECK: Duration = Duration::from_secs(10);
 
 // Stream status bytes of the peer session protocol.
 const STATUS_OK: u8 = 0x00;
@@ -135,6 +141,8 @@ struct Device {
     sessions: Sessions,
     waiters: Mutex<HashMap<u16, Vec<oneshot::Sender<Inbound>>>>,
     claimed_at: Mutex<Option<Instant>>,
+    /// Told when the address or the ports of a machine change.
+    changed: Notify,
     /// The address in the record on disk, and when this run wrote it.
     address_written: Mutex<(Option<IpAddr>, Option<Instant>)>,
 }
@@ -153,6 +161,7 @@ impl Device {
             files: Mutex::default(),
             kept: Kept::default(),
             sessions: Sessions::default(),
+            changed: Notify::new(),
             waiters: Mutex::default(),
             claimed_at: Mutex::new(None),
         })
@@ -162,8 +171,34 @@ impl Device {
         lock(&self.record).name.clone()
     }
 
-    fn fingerprint(&self) -> String {
-        code::fingerprint(&self.spki)
+    /// What tells this device from another: the fingerprint of its key, or the
+    /// address of a machine that has none.
+    fn identity(&self) -> String {
+        match self.lan() {
+            Some(address) => address.to_string(),
+            None => code::fingerprint(&self.spki),
+        }
+    }
+
+    fn lan(&self) -> Option<IpAddr> {
+        lock(&self.record).lan
+    }
+
+    /// How the local commands show this device. `gateway` is the device link
+    /// key, which is half of a claim code.
+    fn shown(&self, gateway: &[u8], state: &str, error: Option<&str>) -> ApprovedDevice {
+        let record = lock(&self.record).clone();
+        let key = record.lan.is_none().then_some(self.spki.as_slice());
+        ApprovedDevice {
+            name: record.name,
+            fingerprint: key.map(code::fingerprint),
+            code: key.map(|key| code::claim_code(key, gateway)),
+            address: record.lan,
+            tags: record.tags,
+            publish: record.ports,
+            state: state.to_owned(),
+            error: error.map(str::to_owned),
+        }
     }
 
     /// The answer to a claim of this approved device, or `None` when it came
@@ -208,6 +243,61 @@ struct Registry {
     removing: HashMap<String, Option<Arc<Device>>>,
 }
 
+impl Registry {
+    /// Whether no other device has `address`: a machine is one node.
+    fn is_free(&self, address: IpAddr, name: &str) -> Result<(), Failure> {
+        let holds = |device: &&Arc<Device>| device.lan() == Some(address);
+        match self
+            .devices
+            .values()
+            .find(holds)
+            .map(|device| device.name())
+        {
+            Some(known) if known != name => Err(Failure::new(
+                "already_added",
+                &format!("{address} is here already, as {known}."),
+                "Run `devices` to see it.",
+            )),
+            _ => Ok(()),
+        }
+    }
+
+    /// Whether a device with this key and name can be added.
+    fn has_room(&self, spki: &[u8], name: &str) -> Result<(), Failure> {
+        if let Some(known) = self.devices.get(spki) {
+            return Err(Failure::new(
+                "already_approved",
+                &format!("That device is here already, as {}.", known.name()),
+                "Run `devices` to see it.",
+            ));
+        }
+        let failed = self.removing.values().flatten();
+        let mut known = self.devices.values().chain(failed);
+        if known.any(|device| device.name() == name) {
+            return Err(Failure::new(
+                "name_taken",
+                "Another device of this gateway has that name.",
+                "Choose another name, or forget that device first.",
+            ));
+        }
+        if self.devices.len() >= MAX_DEVICES {
+            return Err(Failure::new(
+                "limit_reached",
+                "This gateway already serves as many devices as it can.",
+                "Forget a device first.",
+            ));
+        }
+        if self.removing.contains_key(&device_id(spki)) {
+            return Err(Failure::new(
+                "busy",
+                "That device is still being removed.",
+                "Try again in a moment. If `forget` failed, run it again.",
+            ));
+        }
+        Ok(())
+    }
+}
+
 struct Shared(Mutex<Registry>);
 
 impl Admission for Shared {
@@ -229,6 +319,8 @@ pub struct Gateway {
     /// The gateway's own node.
     parent: Kept,
     abandoned_keys: Mutex<Vec<String>>,
+    /// False when no device can connect, only machines added by address.
+    device_link: AtomicBool,
     _state_lock: sys::StateLock,
 }
 
@@ -264,8 +356,14 @@ impl Gateway {
             starts: Semaphore::new(CONCURRENT_STARTS),
             parent: Kept::default(),
             abandoned_keys: Mutex::new(found.abandoned_keys),
+            device_link: AtomicBool::new(true),
             _state_lock: state_lock,
         }))
+    }
+
+    /// Says that this run has no listener for devices, so claims are pointless.
+    pub fn without_device_link(&self) {
+        self.device_link.store(false, Ordering::Relaxed);
     }
 
     fn registry(&self) -> MutexGuard<'_, Registry> {
@@ -448,8 +546,10 @@ impl Gateway {
                 if let Some(assigned) = node.name() {
                     self.keep_name(device, assigned).await;
                 }
-                info!(device = %device.name(), fingerprint = %device.fingerprint(), "device node ready");
-                unpublished = lock(&device.record).ports.clone();
+                info!(device = %device.name(), identity = %device.identity(), "device node ready");
+                if device.lan().is_none() {
+                    unpublished = lock(&device.record).ports.clone();
+                }
             }
         }
         let failure = |state| match state {
@@ -459,6 +559,13 @@ impl Gateway {
         let mut ended = failure(node.status().state);
         // A listener outlives its node, so its task ends with this function.
         let mut accepting = JoinSet::new();
+        let machine = async {
+            match owner {
+                Owner::Device(device) if device.lan().is_some() => stand_in(device, node).await,
+                _ => std::future::pending().await,
+            }
+        };
+        tokio::pin!(machine);
         while ended.is_none() && !*kept.cancel.borrow() {
             let mut failed = Vec::new();
             for port in unpublished.drain(..) {
@@ -493,6 +600,7 @@ impl Gateway {
                     None => kept.cancelled().await,
                 },
                 () = tokio::time::sleep(PUBLISH_RETRY), if !unpublished.is_empty() => {}
+                () = &mut machine => {}
                 () = kept.cancelled() => {}
             }
         }
@@ -505,7 +613,13 @@ impl Gateway {
         if !change(&mut lock(&device.record)) {
             return;
         }
-        let written = self.on_disk(device, |store, device| {
+        if self.save_kept(device).await.is_err() {
+            warn!(device = %device.name(), code = "io_error", "the device record was not updated");
+        }
+    }
+
+    async fn save_kept(&self, device: &Arc<Device>) -> io::Result<()> {
+        self.on_disk(device, |store, device| {
             // Read under the lock: a removal that came first leaves nothing
             // to write.
             if *device.kept.cancel.borrow() {
@@ -513,10 +627,8 @@ impl Gateway {
             }
             let record = lock(&device.record).clone();
             store.save(&device.id, &record)
-        });
-        if written.await.is_err() {
-            warn!(device = %device.name(), code = "io_error", "the device record was not updated");
-        }
+        })
+        .await
     }
 
     /// Records the name the server gave a child, which is the one its removal
@@ -586,7 +698,7 @@ impl Gateway {
         match self.delete(device).await {
             Ok(()) => info!(
                 device = %device.name(),
-                fingerprint = %device.fingerprint(),
+                identity = %device.identity(),
                 "device removed by the administrator"
             ),
             Err(_) => {
@@ -619,13 +731,20 @@ impl Gateway {
 
     // ------------------------------------------------------------ changes
 
-    pub(crate) fn claim_open(&self, duration: Duration) -> Answer {
+    pub(crate) fn claim_open(&self, duration: Duration) -> Result<Answer, Failure> {
+        if !self.device_link.load(Ordering::Relaxed) {
+            return Err(Failure::new(
+                "not_listening",
+                "This gateway does not listen for devices.",
+                "Start it with --listen IP:PORT, the address the devices connect to.",
+            ));
+        }
         let opened = self.registry().claims.open(Instant::now(), duration);
         info!(seconds = opened.as_secs(), "claim mode opened");
-        Answer::ClaimMode(ClaimMode {
+        Ok(Answer::ClaimMode(ClaimMode {
             open: true,
             seconds_left: opened.as_secs(),
-        })
+        }))
     }
 
     pub(crate) fn claim_close(&self) -> Answer {
@@ -635,6 +754,23 @@ impl Gateway {
             open: false,
             seconds_left: 0,
         })
+    }
+
+    fn listed(&self, device: &Device) -> ApprovedDevice {
+        let status = lock(&device.record).status;
+        let fault = *lock(&device.kept.fault);
+        let running = lock(&device.kept.node).is_some();
+        let refused = device.lan().and_then(refused_now);
+        let (state, error) = match (status, fault, running) {
+            (Status::Joining, ..) => ("joining", fault.map(ErrorCode::as_str)),
+            (Status::Active, Some(code), _) => ("failed", Some(code.as_str())),
+            (Status::Active, None, _) if refused.is_some() => {
+                ("failed", refused.map(lan::Refused::code))
+            }
+            (Status::Active, None, false) => ("starting", None),
+            (Status::Active, None, true) => ("ready", None),
+        };
+        device.shown(&self.spki, state, error)
     }
 
     pub(crate) fn devices(&self) -> Answer {
@@ -656,26 +792,7 @@ impl Gateway {
         let mut approved: Vec<_> = registry
             .devices
             .values()
-            .map(|device| {
-                let record = lock(&device.record);
-                let fault = *lock(&device.kept.fault);
-                let running = lock(&device.kept.node).is_some();
-                let state = match (record.status, fault, running) {
-                    (Status::Joining, ..) => "joining",
-                    (Status::Active, Some(_), _) => "failed",
-                    (Status::Active, None, false) => "starting",
-                    (Status::Active, None, true) => "ready",
-                };
-                ApprovedDevice {
-                    name: record.name.clone(),
-                    fingerprint: device.fingerprint(),
-                    code: code::claim_code(&device.spki, &self.spki),
-                    tags: record.tags.clone(),
-                    publish: record.ports.clone(),
-                    state: state.to_owned(),
-                    error: fault.map(|code| code.as_str().to_owned()),
-                }
-            })
+            .map(|device| self.listed(device))
             .collect();
         approved.sort_by(|a, b| a.name.cmp(&b.name));
         Answer::Devices(Devices {
@@ -703,26 +820,7 @@ impl Gateway {
                 "Copy the code that `devices` shows.",
             )
         })?;
-        NodeName::parse(name).map_err(|_| {
-            Failure::invalid(
-                "That is not a valid node name.",
-                "Use lowercase letters, digits and hyphens.",
-            )
-        })?;
-        if tags.is_empty() || tags.len() > MAX_TAGS {
-            return Err(Failure::invalid(
-                "A device needs 1 to 16 tags.",
-                "Pass --tag with tags the gateway's join key may delegate.",
-            ));
-        }
-        let distinct: HashSet<_> = ports.iter().collect();
-        if ports.len() > MAX_PUBLISHED_PORTS || distinct.len() != ports.len() || ports.contains(&0)
-        {
-            return Err(Failure::invalid(
-                "A device publishes at most 4 different ports.",
-                "Pass --publish tcp:PORT once for each.",
-            ));
-        }
+        check_request(name, tags, ports)?;
         let (spki, device) = {
             let now = Instant::now();
             let mut registry = self.registry();
@@ -747,40 +845,7 @@ impl Gateway {
                     "Run `devices`; a claim expires 10 minutes after the last request.",
                 )
             })?;
-            if registry.devices.contains_key(&spki) {
-                return Err(Failure::new(
-                    "already_approved",
-                    "That device is approved already.",
-                    "Run `devices` to see it.",
-                ));
-            }
-            let failed = registry.removing.values().flatten();
-            if registry
-                .devices
-                .values()
-                .chain(failed)
-                .any(|device| device.name() == name)
-            {
-                return Err(Failure::new(
-                    "name_taken",
-                    "Another device of this gateway has that name.",
-                    "Choose another name, or forget that device first.",
-                ));
-            }
-            if registry.devices.len() >= MAX_DEVICES {
-                return Err(Failure::new(
-                    "limit_reached",
-                    "This gateway already serves as many devices as it can.",
-                    "Forget a device first.",
-                ));
-            }
-            if registry.removing.contains_key(&device_id(&spki)) {
-                return Err(Failure::new(
-                    "busy",
-                    "That device is still being removed.",
-                    "Try again in a moment. If `forget` failed, run it again.",
-                ));
-            }
+            registry.has_room(&spki, name)?;
             let record = Record {
                 key: hex::encode(&spki),
                 name: name.to_owned(),
@@ -789,26 +854,34 @@ impl Gateway {
                 status: Status::Joining,
                 key_id: None,
                 address: None,
+                lan: None,
             };
             let device = Device::new(spki.clone(), record);
             registry.devices.insert(spki.clone(), device.clone());
             (spki, device)
         };
-        if let Err(error) = self.save_record(&device).await {
+        self.write_new(&device).await?;
+        // Only now: after a failed write the claim is still there to approve.
+        self.registry().claims.remove(&spki);
+        Ok(device)
+    }
+
+    /// Writes the record of a device that was just entered, or takes the device
+    /// out again.
+    async fn write_new(&self, device: &Arc<Device>) -> Result<(), Failure> {
+        if let Err(error) = self.save_record(device).await {
             device.kept.cancel.send_replace(true);
             let mut registry = self.registry();
             if registry
                 .devices
-                .get(&spki)
-                .is_some_and(|current| Arc::ptr_eq(current, &device))
+                .get(&device.spki)
+                .is_some_and(|current| Arc::ptr_eq(current, device))
             {
-                registry.devices.remove(&spki);
+                registry.devices.remove(&device.spki);
             }
             return Err(Failure::io(error));
         }
-        // Only now: after a failed write the claim is still there to approve.
-        self.registry().claims.remove(&spki);
-        Ok(device)
+        Ok(())
     }
 
     /// Takes back an approval whose child never joined.
@@ -839,18 +912,126 @@ impl Gateway {
         tags: &[String],
         ports: &[u16],
     ) -> Result<Answer, Failure> {
-        let parent = lock(&self.parent.node).clone().ok_or_else(|| {
+        let parent = self.parent_node()?;
+        let device = self.admit(typed, name, tags, ports).await?;
+        self.enrol(&parent, device).await
+    }
+
+    fn parent_node(&self) -> Result<Node, Failure> {
+        lock(&self.parent.node).clone().ok_or_else(|| {
             Failure::new(
                 "gateway_not_ready",
                 "The gateway's own node is not connected yet.",
                 "Check the gateway log and try again.",
             )
-        })?;
-        let device = self.admit(typed, name, tags, ports).await?;
-        let node = match self.join(&parent, &device).await {
+        })
+    }
+
+    /// Gives a machine of the local network that cannot run Latchet a node.
+    /// Its address is all that identifies it, so there is nothing to claim.
+    pub(crate) async fn add(
+        self: &Arc<Self>,
+        address: IpAddr,
+        name: &str,
+        tags: &[String],
+        ports: &[u16],
+    ) -> Result<Answer, Failure> {
+        let parent = self.parent_node()?;
+        check_request(name, tags, ports)?;
+        if ports.is_empty() {
+            return Err(Failure::invalid(
+                "Say which port of the machine peers may reach.",
+                "Pass --publish tcp:PORT, once for each port.",
+            ));
+        }
+        check_address(address)?;
+        let device = {
+            let spki = lan_key(name);
+            let mut registry = self.registry();
+            registry.has_room(&spki, name)?;
+            registry.is_free(address, name)?;
+            let device = Device::new(
+                spki.clone(),
+                Record {
+                    key: hex::encode(&spki),
+                    name: name.to_owned(),
+                    tags: tags.to_vec(),
+                    ports: ports.to_vec(),
+                    status: Status::Joining,
+                    key_id: None,
+                    address: None,
+                    lan: Some(address),
+                },
+            );
+            registry.devices.insert(spki, device.clone());
+            device
+        };
+        self.write_new(&device).await?;
+        self.enrol(&parent, device).await
+    }
+
+    /// Gives a machine another address or other ports. Its node stays, and so do
+    /// the access rules that name it.
+    pub(crate) async fn change(
+        &self,
+        name: &str,
+        address: Option<IpAddr>,
+        ports: &[u16],
+    ) -> Result<Answer, Failure> {
+        if let Some(address) = address {
+            check_address(address)?;
+        }
+        check_ports(ports)?;
+        let before;
+        let device = {
+            let registry = self.registry();
+            if let Some(address) = address {
+                registry.is_free(address, name)?;
+            }
+            let mut devices = registry.devices.values();
+            let device = devices.find(|device| device.name() == name).cloned();
+            let device = device.ok_or_else(unknown_name)?;
+            let mut record = lock(&device.record);
+            if record.lan.is_none() {
+                return Err(Failure::invalid(
+                    "That device has a key of its own, so it has no address to change.",
+                    "To give it other ports, forget it and approve it again.",
+                ));
+            }
+            if record.status == Status::Joining {
+                return Err(busy());
+            }
+            before = record.clone();
+            record.lan = address.or(record.lan);
+            if !ports.is_empty() {
+                record.ports = ports.to_vec();
+            }
+            drop(record);
+            device
+        };
+        if let Err(error) = self.save_kept(&device).await {
+            let mut record = lock(&device.record);
+            record.lan = before.lan;
+            record.ports = before.ports;
+            return Err(Failure::io(error));
+        }
+        device.changed.notify_one();
+        info!(device = %name, identity = %device.identity(), "machine changed");
+        Ok(Answer::Changed {
+            changed: self.listed(&device),
+        })
+    }
+
+    /// Joins the node of a device that was just entered and starts to serve it.
+    async fn enrol(
+        self: &Arc<Self>,
+        parent: &Node,
+        device: Arc<Device>,
+    ) -> Result<Answer, Failure> {
+        let node = match self.join(parent, &device).await {
             Ok(node) => node,
             Err(failure) => {
-                warn!(device = %name, code = %failure.code, "a device was not approved");
+                warn!(device = %device.name(), code = %failure.code, "a device was not approved");
                 return Err(failure);
             }
         };
@@ -868,17 +1049,8 @@ impl Gateway {
             true
         })
         .await;
-        let record = lock(&device.record).clone();
-        info!(device = %record.name, fingerprint = %device.fingerprint(), "device approved");
-        Ok(Answer::Approved(ApprovedDevice {
-            name: record.name,
-            fingerprint: device.fingerprint(),
-            code: code::claim_code(&device.spki, &self.spki),
-            tags: record.tags,
-            publish: record.ports,
-            state: state.to_owned(),
-            error: None,
-        }))
+        info!(device = %device.name(), identity = %device.identity(), "device approved");
+        Ok(Answer::Approved(device.shown(&self.spki, state, None)))
     }
 
     /// Gives an admitted device its child node. `None` means the child is a
@@ -952,13 +1124,6 @@ impl Gateway {
     }
 
     pub(crate) async fn forget(&self, name: &str) -> Result<Answer, Failure> {
-        let busy = || {
-            Failure::new(
-                "busy",
-                "That device is being approved or removed.",
-                "Try again in a moment.",
-            )
-        };
         // Claimed by marking it in progress, so only one caller retries it.
         let retried = self
             .registry()
@@ -975,13 +1140,7 @@ impl Gateway {
                     .values()
                     .find(|device| device.name() == name)
                     .map(|device| (device.spki.clone(), lock(&device.record).status));
-                let (spki, status) = found.ok_or_else(|| {
-                    Failure::new(
-                        "not_found",
-                        "This gateway has no device of that name.",
-                        "Run `devices` to see the names.",
-                    )
-                })?;
+                let (spki, status) = found.ok_or_else(unknown_name)?;
                 if status == Status::Joining {
                     return Err(busy());
                 }
@@ -999,7 +1158,7 @@ impl Gateway {
             hint: "Fix the state directory, then run `forget` again.".to_owned(),
             ..Failure::io(error)
         })?;
-        info!(device = %name, fingerprint = %device.fingerprint(), "device forgotten");
+        info!(device = %name, identity = %device.identity(), "device forgotten");
         Ok(Answer::Forgotten {
             forgotten: name.to_owned(),
             remove_node_command: format!(
@@ -1225,6 +1384,128 @@ impl Gateway {
     }
 }
 
+/// What an approval says about the new node, checked before anything is asked
+/// of the server.
+fn check_request(name: &str, tags: &[String], ports: &[u16]) -> Result<(), Failure> {
+    NodeName::parse(name).map_err(|_| {
+        Failure::invalid(
+            "That is not a valid node name.",
+            "Use lowercase letters, digits and hyphens.",
+        )
+    })?;
+    if tags.is_empty() || tags.len() > MAX_TAGS {
+        return Err(Failure::invalid(
+            "A device needs 1 to 16 tags.",
+            "Pass --tag with tags the gateway's join key may delegate.",
+        ));
+    }
+    check_ports(ports)
+}
+
+fn check_ports(ports: &[u16]) -> Result<(), Failure> {
+    let distinct: HashSet<_> = ports.iter().collect();
+    if ports.len() > MAX_PUBLISHED_PORTS || distinct.len() != ports.len() || ports.contains(&0) {
+        return Err(Failure::invalid(
+            "A device publishes at most 4 different ports.",
+            "Pass --publish tcp:PORT once for each.",
+        ));
+    }
+    Ok(())
+}
+
+/// Whether the gateway can stand in for the machine at `address`.
+fn check_address(address: IpAddr) -> Result<(), Failure> {
+    let interfaces = Interfaces::read().map_err(|error| {
+        Failure::new(
+            "io_error",
+            &format!("The network interfaces could not be listed: {error}."),
+            "Check the host network configuration and try again.",
+        )
+    })?;
+    lan::check(address, &interfaces).map_err(|refused| {
+        let (message, hint) = refused.explain(address);
+        Failure::new(refused.code(), &message, hint)
+    })
+}
+
+fn unknown_name() -> Failure {
+    Failure::new(
+        "not_found",
+        "This gateway has no device of that name.",
+        "Run `devices` to see the names.",
+    )
+}
+
+fn busy() -> Failure {
+    Failure::new(
+        "busy",
+        "That device is being approved or removed.",
+        "Try again in a moment.",
+    )
+}
+
+/// Publishes the ports of a machine that has no key on its node, and connects
+/// the peers that dial them to the machine, until it is dropped.
+async fn stand_in(device: &Device, node: &Node) {
+    let options = ExposeOptions {
+        on_demand: true,
+        ..ExposeOptions::default()
+    };
+    let mut served = None;
+    // Closing or dropping one withdraws its port and ends its connections.
+    let mut exposed: Vec<ExposeHandle> = Vec::new();
+    loop {
+        let (address, ports) = {
+            let record = lock(&device.record);
+            (record.lan, record.ports.clone())
+        };
+        let Some(address) = address else {
+            return std::future::pending().await;
+        };
+        let refused = refused_now(address);
+        if let (Some(refused), false) = (refused, exposed.is_empty()) {
+            warn!(device = %device.name(), %address, code = refused.code(), "a machine is not served from here now");
+        }
+        if refused.is_some() || served != Some(address) {
+            for handle in exposed.drain(..) {
+                handle.closed().await;
+            }
+        }
+        exposed.retain(|handle| ports.contains(&handle.port()));
+        served = Some(address);
+        if refused.is_none() {
+            for port in &ports {
+                if exposed.iter().any(|handle| handle.port() == *port) {
+                    continue;
+                }
+                let target = SocketAddr::new(address, *port).to_string();
+                let node = node.runtime_unstable();
+                match node.expose_tcp_with_options(*port, target, options).await {
+                    Ok(handle) => exposed.push(handle),
+                    Err(error) => {
+                        warn!(device = %device.name(), port, code = error.code.as_str(), "a port was not published");
+                    }
+                }
+            }
+        }
+        let wait = if exposed.len() < ports.len() {
+            PUBLISH_RETRY
+        } else {
+            LAN_CHECK
+        };
+        tokio::select! {
+            () = device.changed.notified() => {}
+            () = tokio::time::sleep(wait) => {}
+        }
+    }
+}
+
+/// Why this host cannot stand in for the machine at `address` now. Interfaces
+/// that cannot be listed say nothing about it.
+fn refused_now(address: IpAddr) -> Option<lan::Refused> {
+    lan::check(address, &Interfaces::read().ok()?).err()
+}
+
 fn removed(code: ErrorCode) -> bool {
     matches!(code, ErrorCode::NodeRemoved | ErrorCode::NodeExpired)
 }
@@ -1328,6 +1609,7 @@ mod tests {
             status: Status::Active,
             key_id: None,
             address: None,
+            lan: None,
         };
         let device = Device::new(spki, record);
         let file = dir.join("devices").join(&device.id).join("device.json");
@@ -1379,6 +1661,7 @@ mod tests {
                 status: Status::Active,
                 key_id: None,
                 address: None,
+                lan: None,
             };
             let device = Device::new(spki.clone(), record);
             gateway.registry().devices.insert(spki, device);
@@ -1559,6 +1842,7 @@ mod tests {
             status: Status::Active,
             key_id: None,
             address: None,
+            lan: None,
         };
         let device = Device::new(spki.clone(), record);
         gateway

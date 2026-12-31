@@ -2477,6 +2477,7 @@ impl DaemonState {
                         spec.target.clone(),
                         ExposeOptions {
                             proxy_protocol: spec.proxy_protocol,
+                            ..ExposeOptions::default()
                         },
                     )
                     .await?;
@@ -3371,6 +3372,7 @@ impl DaemonState {
                         target.clone(),
                         ExposeOptions {
                             proxy_protocol: params.proxy_protocol,
+                            ..ExposeOptions::default()
                         },
                     )
                     .await?;
@@ -3456,7 +3458,14 @@ impl DaemonState {
             let handle = self
                 .inner
                 .node
-                .expose_tcp_with_options(port, target, ExposeOptions { proxy_protocol })
+                .expose_tcp_with_options(
+                    port,
+                    target,
+                    ExposeOptions {
+                        proxy_protocol,
+                        ..ExposeOptions::default()
+                    },
+                )
                 .await?;
             Ok(StagedExpose::Tcp(Exposed::new(handle, port, local)))
         }

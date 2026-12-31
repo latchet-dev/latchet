@@ -32,6 +32,8 @@ pub const MAX_CERTIFICATE_LEN: usize = 1024;
 pub const MAX_RECORD_PLAINTEXT: usize = 4096;
 /// Ports one device publishes.
 pub const MAX_PUBLISHED_PORTS: usize = 4;
+/// Connections one machine without a key gets at a time.
+pub const MACHINE_CONNECTIONS: usize = 64;
 /// Maximum number of `--from` source ranges allowed on `--listen`.
 pub const MAX_FROM: usize = 16;
 /// Idle time before the first TCP keepalive probe.

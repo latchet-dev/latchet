@@ -164,6 +164,13 @@ pub struct ExposeOptions {
     /// connection: the header is not application data and a service that treats
     /// it as such fails. It is never on by default.
     pub proxy_protocol: bool,
+    /// Contact the service only for a peer that dials it.
+    ///
+    /// By default its reachability is probed with a connection every
+    /// [`SERVICE_PROBE_INTERVAL`]. A printer or a controller that serves one or
+    /// two connections at a time cannot spare one for that. Peers then learn
+    /// that it is unreachable from the dial, not from the network map.
+    pub on_demand: bool,
 }
 
 /// The local service helpers of one node.
@@ -269,21 +276,23 @@ impl Services {
         ));
         // A service that is unreachable when it is published is reported at
         // once; afterwards one probe every interval keeps the map current.
-        let probe = tokio::spawn(probe_loop(
-            self.host.clone(),
-            Proto::Tcp,
-            port,
-            local.clone(),
-            SERVICE_PROBE_INTERVAL,
-            shutdown_rx,
-        ));
+        let probe = (!options.on_demand).then(|| {
+            tokio::spawn(probe_loop(
+                self.host.clone(),
+                Proto::Tcp,
+                port,
+                local.clone(),
+                SERVICE_PROBE_INTERVAL,
+                shutdown_rx,
+            ))
+        });
         ExposeHandle {
             port,
             local,
             options,
             shutdown,
             task,
-            probe: Some(probe),
+            probe,
             services: self.clone(),
         }
     }
@@ -708,6 +717,13 @@ impl ExposeHandle {
 
     /// Stops the listener and unpublishes the port.
     pub fn close(self) {}
+
+    /// Like [`close`](Self::close), and returns when the listener is gone, so
+    /// that the port can be published again at once.
+    pub async fn closed(mut self) {
+        self.shutdown.send_replace(true);
+        let _ = (&mut self.task).await;
+    }
 }
 
 impl fmt::Debug for ExposeHandle {
