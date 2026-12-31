@@ -108,7 +108,7 @@ hint_check 'ephemeral, local proxy' 'latchet peers --state-dir /tmp/latchet-node
 # path or the state directory may hold spaces, and global options may come
 # before the up subcommand.
 {
-    sed -n '/^daemon_pids() {/,/^}/p' "$here/get.sh"
+    sed -n '/^list_processes() {/,/^}/p; /^daemon_pids() {/,/^}/p' "$here/get.sh"
 } > "$work/pids.sh"
 cat > "$work/bin/ps" <<'PS'
 #!/bin/sh
@@ -128,6 +128,16 @@ pid_check 'backslash in the directory' '18 ' '/home/a\nb/.latchet' ' 18 /home/a\
 pid_check 'another state directory' '' /h/.latchet ' 15 /h/.local/bin/latchet up --state-dir /h/.latchet2'
 pid_check 'a command that is not up' '' /h/.latchet ' 16 /h/.local/bin/latchet status --state-dir /h/.latchet'
 pid_check 'another program' '' /h/.latchet ' 17 /usr/bin/vim up --state-dir /h/.latchet'
+# Without a usable ps the list comes from /proc: here a copy with one node, one
+# kernel thread without a command line, and one process that is already gone.
+mkdir -p "$work/no-ps" "$work/proc/21" "$work/proc/22" "$work/proc/23" "$work/proc/self"
+printf '#!/bin/sh\necho "ps: unrecognized option: a" >&2\nexit 1\n' > "$work/no-ps/ps"
+chmod +x "$work/no-ps/ps"
+printf '/usr/local/bin/latchet\0up\0--state-dir\0/h/a b\0--json\0' > "$work/proc/21/cmdline"
+: > "$work/proc/22/cmdline"
+sed "s#/proc/#$work/proc/#" "$work/pids.sh" > "$work/pids-proc.sh"
+got=$(env PATH="$work/no-ps:$PATH" state_dir='/h/a b' work="$work" sh -c 'set -eu; . "$work/pids-proc.sh"; daemon_pids' 2>&1) || got="exit $?"
+if [ "$got" = 21 ]; then echo 'PASS pids: no usable ps'; else echo "FAIL pids: no usable ps: got '$got'"; failures=$((failures + 1)); fi
 # --network: only a plain ID may reach the sign-in command, and it is passed on.
 sed -n '/^network_id_ok() {/,/^}/p' "$here/get.sh" > "$work/network.sh"
 network_check() {
@@ -153,7 +163,7 @@ re=$(awk -v s="$rs" 'NR > s && /^start_service\(\) \{/ {print NR; exit}' "$here/
 {
     sed -n '/^unit_word() /,/^xml_text() /p' "$here/get.sh"
     sed -n '/^gap() {/,/^indented() /p' "$here/get.sh"
-    sed -n '/^daemon_pids() {/,/^}/p' "$here/get.sh"
+    sed -n '/^list_processes() {/,/^}/p; /^daemon_pids() {/,/^}/p' "$here/get.sh"
     sed -n "${rs},$((re - 1))p" "$here/get.sh"
 } > "$work/retire.sh"
 mkdir "$work/svc"
