@@ -30,7 +30,7 @@ defer node.Close()
 | `StateDir` | the directory that keeps `node.key` across runs |
 | `Name` | requested on the first registration |
 | `Ephemeral` | keep the key in memory and write nothing to disk |
-| `Gateway` | serve the public ingress entries a self-hosted network assigns to a gateway node |
+| `Gateway` | serve the public ingress entries that the policy assigns to this node |
 | `Timeout` | default deadline for control calls |
 | `ShutdownTimeout` | how long `Close` waits for peers to acknowledge in-flight data (default 2 s) |
 

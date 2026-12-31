@@ -36,8 +36,7 @@ latchet request --list --json                      # check request status and ad
 Write the policy draft to `latchet-policy.json` (rules, tests with at least one
 `deny`, `endpoints: []`). On the hosted service (`https://app.latchet.dev`),
 submit it as a proposal via the REST API or hand it to the human to review in
-the panel's **Access** tab (see [Add Latchet to a project](reference/workflow.md#5-hand-the-draft-to-the-human);
-self-hosted commands are in its [Self-hosted](reference/workflow.md#self-hosted) section).
+the panel's **Access** tab (see [Add Latchet to a project](reference/workflow.md#5-hand-the-draft-to-the-human)).
 Any command accepts `--help`; every command has `--json`.
 
 ## Choose the setup
@@ -79,8 +78,8 @@ task below.
 | Put a private TCP or UDP service behind your own public reverse proxy | [Recipe: publish a private TCP or UDP service with your own nginx](<DOCS_URL>/reference/recipe-public-tcp-udp.md) |
 | Open a private service in the user's browser or proxy app | [Use private DNS in the user's browser or proxy app](reference/browser-access.md) |
 | Handle an error code | [Handling errors](reference/error-codes.md) |
-| Standby control plane (self-hosted server) | [Running a standby control plane](<DOCS_URL>/reference/cold-standby.md) |
 | All safety limits | [Guardrails](reference/guardrails.md) |
+| A self-hosted control server | [Commands on your own server](reference/workflow.md#self-hosted), [Running a standby control plane](<DOCS_URL>/reference/cold-standby.md) |
 
 ## Safety
 

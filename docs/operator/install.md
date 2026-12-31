@@ -28,7 +28,7 @@ curl -fsSL https://get.latchet.dev | sh
 
 The installer prints a link and a code, and opens the link if there is a
 browser. Confirm in the browser that this machine may join. The installer then
-finishes by itself. A self-hosted server has no sign-in page; use a join key.
+finishes by itself.
 
 The installer puts `latchet` in `/usr/local/bin`, keeps state in
 `/var/lib/latchet`, and starts the service at boot (systemd on Linux, launchd
@@ -455,7 +455,7 @@ See [Run a Latchet node in Kubernetes](kubernetes.md).
 ## Install only the command-line tool
 
 To get the `latchet` program without a background service or a browser login,
-for example to join a network on your own server, download the archive yourself:
+download the archive yourself:
 
 ~~~sh
 curl -fsSLO https://get.latchet.dev/<version>/latchet-linux-amd64.tar.gz
@@ -532,8 +532,7 @@ latchet uninstall --purge --yes --json
   `%LOCALAPPDATA%\Latchet\state`) and `/etc/latchet`.
 * **Always kept:** application code and data, other services, any non-Latchet
   files, and the node's entry on the server (remove it on the **Nodes** tab of
-  the panel at <https://app.latchet.dev>, or on a self-hosted server with
-  `latchet-server --data /var/lib/latchet admin node remove <node-name>`).
+  the panel at <https://app.latchet.dev>).
 
 ### Manual uninstall (fallback)
 
@@ -546,3 +545,14 @@ remove the installed files by hand:
 * **macOS (`--user`):** `launchctl bootout "gui/$(id -u)/com.latchet.agent" 2>/dev/null || true`, then remove `~/Library/LaunchAgents/com.latchet.agent.plist`, `~/.local/bin/latchet`, and (if purging) `~/.latchet`.
 * **Windows (system, elevated PowerShell):** `Stop-ScheduledTask -TaskName Latchet -ErrorAction SilentlyContinue; Unregister-ScheduledTask -TaskName Latchet -Confirm:$false -ErrorAction SilentlyContinue`, stop any running `latchet` process, remove any NRPT rules matching `latchet*: managed rule*` and the `# latchet*: managed host names` block from `%SystemRoot%\System32\drivers\etc\hosts`, and remove `%ProgramFiles%\Latchet` and (if purging) `%ProgramData%\Latchet`.
 * **Windows (`-User`):** stop any running `%LOCALAPPDATA%\Latchet\latchet.exe` process, restore your browser proxy settings if they still point to `http://127.0.0.1:7378/latchet/proxy.pac`, and remove `%LOCALAPPDATA%\Latchet` (keep its `state` subfolder if you want to preserve node identity).
+
+## Self-hosted
+
+Your own server has no sign-in page. Create a join key on it and use the
+[unattended install](#unattended-installs-with-a-join-key). After you uninstall
+a node, remove its entry on the server:
+
+```sh
+latchet-server --data /var/lib/latchet admin key create
+latchet-server --data /var/lib/latchet admin node remove <node-name>
+```

@@ -203,8 +203,7 @@ Run `latchet doctor --connect <peer>:<port>` and check:
   the ports the policy denies and fails only for the other errors.
 * Run `latchet policy explain <src> <dst> tcp:<port>` (add `--json` for structured output) to inspect the allow verdict, port publication status, route details, and reason from this node's network map. This check is advisory and covers only peers and routes visible to this node.
 * Check the active policy rules on the **Access** tab of the panel at
-  <https://app.latchet.dev> (or, on a self-hosted control host, run
-  `latchet-server --data <dir> admin policy explain <src> <dst> tcp:<port>`). To validate a policy draft locally before proposing it, run `latchet policy draft-check <file> --json` (advisory local-netmap scope).
+  <https://app.latchet.dev>. To validate a policy draft locally before proposing it, run `latchet policy draft-check <file> --json` (advisory local-netmap scope).
 
 ### Join key expired, invalid, or already used
 
@@ -212,7 +211,7 @@ Run `latchet doctor` and check **`token`**:
 
 * `join_secret_expired`, `join_secret_revoked`, or `join_secret_exhausted`:
   create a new join key on the **Join keys** tab of the panel at
-  <https://app.latchet.dev> (or on your self-hosted control server).
+  <https://app.latchet.dev>.
 * `join_secret_invalid` or `invalid_join_token`: re-copy the full key including
   its `latchet1.` or `latchet1_` prefix, without extra whitespace.
 * To rejoin an already registered host with a new key, run `latchet logout`
@@ -288,12 +287,11 @@ plane's administration interface.
 
 **How to confirm.** Run `latchet status --json`; if `control.state` is
 `registered` the key is admitted. Administration actions run in the panel or
-hosted REST API (or on a self-hosted control host with `--data` pointing at the
-server directory).
+the REST API.
 
 **What to do.** Join again with `latchet login` or the join key for this
-network, or perform the administration action in the panel or hosted REST API
-(on a self-hosted server, on the control host). Administration is never
+network, or perform the administration action in the panel or the REST API.
+Administration is never
 available from a node or an SDK.
 
 ### `forbidden`
@@ -305,9 +303,7 @@ changes.
 **How to confirm.** Run `latchet doctor --json`, `latchet events --json`, and
 `latchet policy explain <src> <dst> tcp:<port> --json` (advisory for this node's
 local network map). For the authoritative network-wide view, check the network's
-rules on the **Access** tab of the panel (or, on a self-hosted server, ask the
-operator to run `latchet-server --data <dir> admin policy explain <src> <dst> tcp:<port>`
-for the access you meant).
+rules on the **Access** tab of the panel.
 
 **What to do.** Ask an administrator whether the network allows that operation
 for this node. Do not work around a denial by opening a local port or a tunnel.
@@ -335,8 +331,7 @@ unlocked network (the default), a name collision does not fail with
 example `web-2`), logs a warning, and returns the assigned name on `node.name`
 (or `latchet status`).
 
-**How to confirm.** Check the **Nodes** tab of the panel (or, on a self-hosted
-server, run `latchet-server --data <dir> admin node list`) and look for the name
+**How to confirm.** Check the **Nodes** tab of the panel and look for the name
 and its numbered variants. In a locked network, the join log shows the rejected
 registration.
 
@@ -349,8 +344,7 @@ assigned.
 ### `node_key_in_use`
 
 **When it appears.** A node joined a hosted network while its saved node key is
-still registered in a different network. A self-hosted server holds one network
-and never sends this code.
+still registered in a different network.
 
 **How to confirm.** The node has a `node.key` in its state directory from an
 earlier join. The error from the failed start carries the code.
@@ -371,8 +365,8 @@ versions of their local protocol.
 the control check message. When the message names the local protocol, it is the
 command and the daemon that differ.
 
-**What to do.** Follow the hint: upgrade the control plane to the release the
-node runs, or upgrade the node to the release the control plane runs. For
+**What to do.** Follow the hint, which names the side to upgrade and the
+release. For a node, run the installer again. For
 a command and a daemon from different releases, restart the daemon with the
 installed binary: restart its service (for example `systemctl restart latchet`), or end the old
 `latchet` process and start it again with `latchet up`. Running the installer
@@ -407,9 +401,7 @@ not restart in a loop, which only extends the wait.
 **When it appears.** A configured limit is reached: join key uses, child nodes of
 a delegable key, registered nodes or connections.
 
-**How to confirm.** Check the **Join keys** and **Nodes** tabs of the panel (or,
-on a self-hosted server, run `latchet-server --data <dir> admin key list` and
-`latchet-server --data <dir> admin node list`, and read the server log).
+**How to confirm.** Check the **Join keys** and **Nodes** tabs of the panel.
 
 **What to do.** Free the resource, send smaller batches, or ask the operator to
 raise the limit for this network.
@@ -456,8 +448,7 @@ print the token itself: it is a credential.
 control plane, or reached its maximum number of admitted nodes.
 
 **How to confirm.** Check the key's status, lifetime, and remaining uses on the
-**Join keys** tab of the panel (or, on a self-hosted server, run
-`latchet-server --data <dir> admin key list`); `latchet doctor --json` reports the
+**Join keys** tab of the panel; `latchet doctor --json` reports the
 same code on the token check.
 
 **What to do.** Create a new join key in the panel or ask an administrator for one.
@@ -472,8 +463,7 @@ foreground daemon's output. A running daemon clears its saved identity and
 exits when it receives this notice. After exit, `latchet status --json` reports
 `not_running`.
 
-**What to do.** On a hosted network, run `latchet login` to join again.
-On a self-hosted network, create a new join key on the control server.
+**What to do.** Run `latchet login` to join again, or use a new join key.
 
 ### `node_removed`
 
@@ -484,8 +474,7 @@ foreground daemon's output. A running daemon clears its saved identity and
 exits when it receives this notice. After exit, `latchet status --json` reports
 `not_running`.
 
-**What to do.** On a hosted network, run `latchet login` to join again.
-On a self-hosted network, create a new join key on the control server.
+**What to do.** Run `latchet login` to join again, or use a new join key.
 
 ### `node_limit`
 
@@ -493,11 +482,10 @@ On a self-hosted network, create a new join key on the control server.
 operator allows, so a new node cannot register.
 
 **How to confirm.** `latchet status --json` shows this code in `control`. Check
-the **Nodes** tab in the panel (or, on a self-hosted server,
-`latchet-server --data <dir> admin node list`) to see the nodes that are counted.
+the **Nodes** tab in the panel to see the nodes that are counted.
 
-**What to do.** Remove nodes you no longer use, or upgrade your plan (on a
-self-hosted server, raise the configured limit).
+**What to do.** Remove nodes you no longer use, or contact
+support to raise the limit.
 
 ### `server_key_changed`
 
@@ -505,8 +493,7 @@ self-hosted server, raise the configured limit).
 only the old key, so it cannot authenticate. Retrying does not help.
 
 **How to confirm.** `latchet doctor --json` reports this code on the control
-check. On a self-hosted server, `latchet-server --data <dir> admin key list` marks
-keys issued before the rotation with this code and the switch time.
+check.
 
 **What to do.** Sign in again with `latchet login`, or create a new join key in
 the panel, put it in `LATCHET_JOIN`, and start the same node again. The join key
@@ -554,8 +541,7 @@ fingerprint is not the one in the short key: the domain serves another network's
 document, or the server key was rotated after the key was printed.
 
 **How to confirm.** Compare the URL the key points at with the network the key
-was created for; on a self-hosted server, `latchet-server --data <dir> admin key list`
-marks keys created before a rotation.
+was created for.
 
 **What to do.** Fix the domain's document, or ask the administrator for a new
 join key.
@@ -620,8 +606,7 @@ way.
 state file that this release cannot read.
 
 **What to do.** The old node cannot be carried over. Remove it on the **Nodes**
-tab of the panel (or, on a self-hosted server, with
-`latchet-server admin node remove <node-name>`), so its name is free. Move the state
+tab of the panel, so its name is free. Move the state
 directory away (the default is `/var/lib/latchet` for a system install and
 `~/.latchet` with `--user`), then join again with `latchet login` or a new join
 key. A state file that is broken rather than old reports `state_corrupt`.
@@ -632,9 +617,7 @@ key. A state file that is broken rather than old reports `state_corrupt`.
 has no delegation scope.
 
 **How to confirm.** Check the key's delegation setting on the **Join keys** tab
-of the panel (or, on a self-hosted server, run
-`latchet-server --data <dir> admin key list`; `delegable` is `null` for a key that
-may not mint tokens).
+of the panel.
 
 **What to do.** Create a delegable join key in the panel (or ask an
 administrator for one), or create the child join key directly in the panel.
@@ -646,8 +629,7 @@ An empty tag list fails earlier with `invalid_argument` in SDK clients or
 `invalid_params` on direct control requests.
 
 **How to confirm.** Check the parent join key's allowed tags on the **Join keys**
-tab of the panel (or, on a self-hosted server, run
-`latchet-server --data <dir> admin key list` and check `delegable.tags`).
+tab of the panel.
 
 **What to do.** Have the orchestrator request a non-empty subset of the tags the parent key allows.
 
@@ -657,8 +639,7 @@ tab of the panel (or, on a self-hosted server, run
 delegation scope allows.
 
 **How to confirm.** Check the parent join key's maximum lifetime on the
-**Join keys** tab of the panel (or, on a self-hosted server, run
-`latchet-server --data <dir> admin key list` and check `delegable.max_ttl`).
+**Join keys** tab of the panel.
 
 **What to do.** Ask for a shorter lifetime, no longer than the scope maximum.
 
@@ -667,9 +648,7 @@ delegation scope allows.
 **When it appears.** This node already holds the maximum number of live child
 nodes its delegable key allows.
 
-**How to confirm.** Check the live child nodes on the **Nodes** tab of the panel
-(or, on a self-hosted server, run `latchet-server --data <dir> admin node list`).
-The key's scope shows the maximum.
+**How to confirm.** Check the live child nodes on the **Nodes** tab of the panel. The key's scope shows the maximum.
 
 **What to do.** Wait for a child to expire, or ask an administrator to raise the
 limit of the delegable key.
@@ -692,9 +671,7 @@ authorization or vendor node key, the authorization's concurrent stream limit
 exhausted, or the request is UDP to a routed address.
 
 **How to confirm.** Run `latchet events --json`; denied accesses appear with
-result `denied`. Check the active rules on the **Access** tab of the panel (or,
-on a self-hosted server, run
-`latchet-server --data <dir> admin policy explain <src> <dst> tcp:<port>`).
+result `denied`. Check the active rules on the **Access** tab of the panel.
 `latchet doctor --json` reports a policy that relates this node to no peer. For
 a cross-organization connector, run it with `RUST_LOG=debug` to log gate
 refusals: the debug line reports the reason as `Subject` or `Limit` with no
@@ -921,9 +898,7 @@ or a stopping node.
 selector, a port or a route is invalid.
 
 **How to confirm.** Read the validation error on the **Access** tab of the panel
-or in the hosted API response (on a self-hosted server, run
-`latchet-server --data <dir> admin policy check latchet-policy.json`; it names the
-invalid part without creating a proposal).
+or in the API response.
 
 **What to do.** Fix the named rule, selector or port and submit the proposal
 again.
@@ -934,8 +909,7 @@ again.
 message names the test index.
 
 **How to confirm.** Read the failing test index on the **Access** tab of the
-panel or in the hosted API response (on a self-hosted server, run
-`latchet-server --data <dir> admin policy check latchet-policy.json`).
+panel or in the API response.
 
 **What to do.** Correct the draft rules to meet the test expectation, then submit
 the proposal again.
@@ -945,10 +919,7 @@ the proposal again.
 **When it appears.** A public ingress declaration is invalid: a gateway, target,
 protocol, port or CIDR is wrong.
 
-**How to confirm.** Check the **Public ingress** tab of the panel (on a
-self-hosted server, run
-`latchet-server --data <dir> admin policy check latchet-policy.json` and
-`latchet-server --data <dir> admin endpoint list`).
+**How to confirm.** Check the **Public ingress** tab of the panel.
 
 **What to do.** Fix the name, gateway, target, protocol, port or CIDR list and
 submit the proposal again. Only a human decides on public ingress.
@@ -959,23 +930,10 @@ submit the proposal again. Only a human decides on public ingress.
 listen port.
 
 **How to confirm.** Check existing entries on the **Public ingress** tab of the
-panel (or, on a self-hosted server, run
-`latchet-server --data <dir> admin endpoint list`) and compare them with the
-proposed endpoints.
+panel and compare them with the proposed ones.
 
 **What to do.** Pick a different name, listen port or gateway, or remove the
 conflicting entry.
-
-### `policy_modified`
-
-**When it appears.** On a self-hosted server, the `policy.json` file changed
-outside the proposal and approval flow. The server refuses to load it.
-
-**How to confirm.** Run `latchet-server --data <dir> admin policy show` and compare
-its version with the last proposal you approved. The server log names the file.
-
-**What to do.** Restore the policy file from a proposal and apply it again. Only
-the server writes the policy file.
 
 ### `confirmation_required`
 
@@ -983,36 +941,9 @@ the server writes the policy file.
 request ran without one.
 
 **How to confirm.** Review the proposal's reachability difference in the panel
-(or in the self-hosted CLI diff) before applying it.
+before applying it.
 
-**What to do.** Approve the proposal in the panel (or, on a self-hosted server,
-run the apply interactively or pass `--yes-i-reviewed <proposal-id>` with the same proposal
-id after reviewing the difference).
-
-### `audit_log_invalid`
-
-**When it appears.** A self-hosted approval log export, an entry or the
-checkpoint is not valid, or the checkpoint was signed by a different key.
-
-**How to confirm.** Run
-`latchet audit verify <dir> --log-key <hex-key>` with the key that
-`latchet-server --data <dir> admin audit key` prints. This command checks
-self-hosted transparency log exports only.
-
-**What to do.** Check that the directory is the export the control plane wrote
-and that the key belongs to the same log. If both are right, the export cannot be
-trusted.
-
-### `audit_inconsistent`
-
-**When it appears.** The earlier checkpoint is not a prefix of this log: entries
-were rewritten, or the checkpoint belongs to another log or network.
-
-**How to confirm.** Run
-`latchet audit verify <new-export> --log-key <hex-key> --previous <old-export>/checkpoint.txt`.
-
-**What to do.** Use the previous checkpoint of the same log and network, and keep
-verified checkpoints between reviews.
+**What to do.** Approve the proposal in the panel.
 
 ### `netmap_invalid`
 
@@ -1522,3 +1453,59 @@ the system proxy at Latchet's script; see
 [Use private DNS names from a browser, curl and git](operator/local-proxy.md). For the
 second, send the Latchet process directly in the app: `PROCESS-NAME,latchet,DIRECT`
 in Clash, Mihomo and Surge, `process_name` with the direct outbound in sing-box.
+
+## Self-hosted
+
+On your own server, use these commands where this page names a tab of the
+panel. Run them on the server with `--data` set to its data directory.
+
+| Panel | Command |
+|---|---|
+| **Nodes** | `latchet-server --data <dir> admin node list`, `admin node remove <node-name>` |
+| **Join keys** | `latchet-server --data <dir> admin key list`, `admin key create` |
+| **Access**, active rules | `latchet-server --data <dir> admin policy explain <src> <dst> tcp:<port>` |
+| **Access**, a proposal | `latchet-server --data <dir> admin policy check latchet-policy.json`, `admin policy propose`, `admin policy apply <id> --yes-i-reviewed <id>` |
+| **Public ingress** | `latchet-server --data <dir> admin endpoint list` |
+
+`admin key list` marks keys made before the server key was rotated, and shows
+what a key may delegate under `delegable` (`null` when it may not). A server
+without a sign-in page needs a new join key where this page says
+`latchet login`. The node limit is a server setting. A server holds one network,
+so it never sends `node_key_in_use`.
+
+These codes appear only here:
+
+### `policy_modified`
+
+**When it appears.** The server's `policy.json` file changed
+outside the proposal and approval flow. The server refuses to load it.
+
+**How to confirm.** Run `latchet-server --data <dir> admin policy show` and compare
+its version with the last proposal you approved. The server log names the file.
+
+**What to do.** Restore the policy file from a proposal and apply it again. Only
+the server writes the policy file.
+
+### `audit_log_invalid`
+
+**When it appears.** An approval log export, an entry or the
+checkpoint is not valid, or the checkpoint was signed by a different key.
+
+**How to confirm.** Run
+`latchet audit verify <dir> --log-key <hex-key>` with the key that
+`latchet-server --data <dir> admin audit key` prints.
+
+**What to do.** Check that the directory is the export the control plane wrote
+and that the key belongs to the same log. If both are right, the export cannot be
+trusted.
+
+### `audit_inconsistent`
+
+**When it appears.** The earlier checkpoint is not a prefix of this log: entries
+were rewritten, or the checkpoint belongs to another log or network.
+
+**How to confirm.** Run
+`latchet audit verify <new-export> --log-key <hex-key> --previous <old-export>/checkpoint.txt`.
+
+**What to do.** Use the previous checkpoint of the same log and network, and keep
+verified checkpoints between reviews.

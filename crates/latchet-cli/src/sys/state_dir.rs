@@ -251,7 +251,7 @@ pub fn rejoin_hint(scope: Option<InstalledScope>, state_dir: &Path) -> String {
         None => format!("latchet login --state-dir {}", state_dir.display()),
     };
     format!(
-        "To sign in with your account at {}, run: {sign_in}. On a self-hosted network, get a join key from its administrator and run: {}",
+        "To sign in with your account at {}, run: {sign_in}. With a join key, run: {}",
         latchet_proto::naming::login_base(),
         join_key_command(scope, state_dir)
     )

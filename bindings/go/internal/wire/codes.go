@@ -268,7 +268,7 @@ var defaults = map[string]struct{ message, hint string }{
 	},
 	CodeStateOld: {
 		"The node state was written by an older release of Latchet, which this one cannot read.",
-		"Remove this node in the panel or with latchet-server admin node remove, move the state directory away, then join again with an account login or a new join key.",
+		"Remove this node from the network, move the state directory away, then join again with an account login or a new join key.",
 	},
 	CodePermissionDenied: {
 		"The operation is not permitted on this system.",

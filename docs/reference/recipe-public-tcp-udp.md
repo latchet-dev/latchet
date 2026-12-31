@@ -49,10 +49,10 @@ printf 'Authorization: Bearer %s\n' "$LATCHET_API_TOKEN" |
 
 The policy is the `document` field of the response.
 
-The starter rule allows every port, including TCP 22. Ask the administrator
-to review existing traffic and replace that rule and its starter tests with
-explicit rules and tests for the access the network needs. Keep other rules,
-tests, routes and endpoints. Add the following entries if `edge` should have
+A network with a rule that allows every port also allows TCP 22 here. Ask the
+administrator to replace such a rule with explicit rules and tests for the
+access the network needs (**Allow one by one** on the **Access** tab). Keep
+other rules, tests, routes and endpoints. Add the following entries if `edge` should have
 access to TCP 8080 but not TCP 22 on `app`.
 
 ```json

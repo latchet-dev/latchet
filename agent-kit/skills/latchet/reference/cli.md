@@ -78,9 +78,9 @@ It stops with an error when:
 * the person refuses (`forbidden`);
 * the code runs out (`timeout`; run it again);
 * the service is rate limiting (`rate_limited`);
-* the server is self-hosted (`unsupported`; self-hosted servers use join keys).
+* the server has no sign-in page (`unsupported`; use a join key).
 
-For unattended hosts, containers, CI or self-hosted servers, set `LATCHET_JOIN`
+For unattended hosts, containers or CI, set `LATCHET_JOIN`
 and run `latchet up`:
 
 ```sh
@@ -316,8 +316,8 @@ To start with a setting instead, pass the flag:
 latchet up --name connector1 --state-dir /tmp/connector1 --router
 ```
 
-Use `--gateway` to serve assigned public ingress entries on a self-hosted
-network, or `--ephemeral` to keep the node key in memory.
+Use `--gateway` to serve public ingress entries that the policy
+assigns to this node, or `--ephemeral` to keep the node key in memory.
 
 `up` runs in the foreground (run it under systemd, launchd, or a process
 manager). Non-TUN mode needs no root; `--tun` requires root on Linux and macOS
@@ -501,7 +501,7 @@ permitted publisher of the requested port. A failed open can try up to three
 replicas in total. UDP keeps the same replica while it remains eligible.
 Check `replicas` in `latchet status --json` for the last successful choice.
 A node name takes precedence over a service name. Only an administrator
-can bind a name on a self-hosted server.
+can bind a service name.
 
 ### Forwards for other machines on the local network
 
@@ -916,7 +916,7 @@ manage offline cross-organization authorization keys, bodies, signatures, and
 revocation lists. `keygen` never replaces an existing
 file (see
 [Recipe: cross-organization access through a connector](recipe-cross-org.md));
-`latchet audit verify` verifies an exported self-hosted approval log offline
+`latchet audit verify` verifies an exported approval log offline
 (see [Verify an approval log](<DOCS_URL>/audit.md)).
 
 ## Doctor
@@ -975,7 +975,7 @@ map to evaluate; both `policy explain` and `policy draft-check` print
 Without `--network`, `policy explain` infers the network from a qualified `src`
 or `dst` name (such as `db.beta-owl`) before falling back to the first network.
 
-Both commands are strictly read-only and advisory: they evaluate only what this node can observe from its local network map (peers and routes visible to this node). `latchet policy draft-check` exits 0 when `valid` is `true` and 1 when `valid` is `false`. Pass `--offline` to validate raw policy bytes without a running daemon; offline mode runs `latchet-policy` validation (including duplicate JSON keys, expired endpoints, and route self-routing, assuming the default endpoint listen port range `1024..=65535`), skips live netmap diffing, and reports `widening: unknown`. Add `--nodes <file>` (a JSON array of `{"name": "...", "tags": [...]}` objects) to also check `node:` selector existence, gateway `gateway` tags, compiled per-pair limits, and embedded self tests against the fixture nodes (without `--nodes`, those node-dependent checks are skipped; `shared:` destinations are treated as inactive shares since fixtures cannot describe shares). When connected to a daemon, it prints `widening: yes` only when it observes added local access, or a declared route or public ingress that affects this node and is not already in force. A declared route or public ingress that does not affect this node, or is already in force, prints `widening: unknown`. For an authoritative network-wide check, submit a proposal on the hosted service or run `latchet-server --data <dir> admin policy explain` on a self-hosted control host.
+Both commands are strictly read-only and advisory: they evaluate only what this node can observe from its local network map (peers and routes visible to this node). `latchet policy draft-check` exits 0 when `valid` is `true` and 1 when `valid` is `false`. Pass `--offline` to validate raw policy bytes without a running daemon; offline mode runs `latchet-policy` validation (including duplicate JSON keys, expired endpoints, and route self-routing, assuming the default endpoint listen port range `1024..=65535`), skips live netmap diffing, and reports `widening: unknown`. Add `--nodes <file>` (a JSON array of `{"name": "...", "tags": [...]}` objects) to also check `node:` selector existence, gateway `gateway` tags, compiled per-pair limits, and embedded self tests against the fixture nodes (without `--nodes`, those node-dependent checks are skipped; `shared:` destinations are treated as inactive shares since fixtures cannot describe shares). When connected to a daemon, it prints `widening: yes` only when it observes added local access, or a declared route or public ingress that affects this node and is not already in force. A declared route or public ingress that does not affect this node, or is already in force, prints `widening: unknown`. For an authoritative network-wide check, submit a proposal.
 
 ## Update
 

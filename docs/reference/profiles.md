@@ -9,7 +9,7 @@ A service profile is a starting point for the policy of a well-known service. It
 1. Pick the service from the table below and copy its JSON policy fragment into `latchet-policy.json`.
 2. Replace `node:app` and `node:<service>` with the selectors (`node:<name>` or `tag:<tag>`) that name your client and server in the network.
 3. A fragment is already a complete `latchet-policy.json` for that one service, with `endpoints` empty. To merge several services into one document, concatenate their `rules` and their `tests` and keep one `endpoints` list; add `routes` only when the deployment has a router. Keep every deny test.
-4. Submit `latchet-policy.json` as a proposal under **Access** in the hosted panel (`https://app.latchet.dev`), review the reachability diff, and select **Approve and apply**. On a self-hosted server, see the [Self-hosted](policy-guide.md#self-hosted) section of the policy guide to check, propose, and apply the document with `latchet-server`.
+4. Submit `latchet-policy.json` as a proposal under **Access** in the panel (`https://app.latchet.dev`), review the reachability diff, and select **Approve and apply**.
 
 ## Profiles
 
@@ -89,7 +89,7 @@ Node-graph UI and API for image generation.
 
 ## Gitea
 
-Self-hosted Git service with an HTTP web UI and API, plus an optional SSH server.
+Git service with an HTTP web UI and API, plus an optional SSH server.
 
 **Ports it listens on**
 
@@ -366,7 +366,7 @@ Serves local language models over an HTTP API.
 
 ## Open WebUI
 
-Self-hosted chat UI and OpenAI-compatible API in front of one or more model servers.
+Chat UI and OpenAI-compatible API in front of one or more model servers.
 
 **Ports it listens on**
 

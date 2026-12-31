@@ -1,6 +1,6 @@
 {
   "service": "Gitea",
-  "summary": "Self-hosted Git service with an HTTP web UI and API, plus an optional SSH server.",
+  "summary": "Git service with an HTTP web UI and API, plus an optional SSH server.",
   "listening_ports": [
     {
       "port": 3000,

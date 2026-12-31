@@ -33,7 +33,7 @@ curl -fsSL https://get.latchet.dev | sh
 
 The installer prints a link and a code, and opens the link if there is a
 browser. Confirm in the browser that this machine may join. The installer then
-finishes by itself. A self-hosted server has no sign-in page; use a join key.
+finishes by itself.
 
 The installer puts `latchet` in `/usr/local/bin`, keeps state in
 `/var/lib/latchet`, and starts the service at boot (systemd on Linux, launchd
@@ -460,7 +460,7 @@ See [Run a Latchet node in Kubernetes](operator/kubernetes.md).
 ## Install only the command-line tool
 
 To get the `latchet` program without a background service or a browser login,
-for example to join a network on your own server, download the archive yourself:
+download the archive yourself:
 
 ~~~sh
 curl -fsSLO https://get.latchet.dev/<version>/latchet-linux-amd64.tar.gz
@@ -537,8 +537,7 @@ latchet uninstall --purge --yes --json
   `%LOCALAPPDATA%\Latchet\state`) and `/etc/latchet`.
 * **Always kept:** application code and data, other services, any non-Latchet
   files, and the node's entry on the server (remove it on the **Nodes** tab of
-  the panel at <https://app.latchet.dev>, or on a self-hosted server with
-  `latchet-server --data /var/lib/latchet admin node remove <node-name>`).
+  the panel at <https://app.latchet.dev>).
 
 ### Manual uninstall (fallback)
 
@@ -551,6 +550,17 @@ remove the installed files by hand:
 * **macOS (`--user`):** `launchctl bootout "gui/$(id -u)/com.latchet.agent" 2>/dev/null || true`, then remove `~/Library/LaunchAgents/com.latchet.agent.plist`, `~/.local/bin/latchet`, and (if purging) `~/.latchet`.
 * **Windows (system, elevated PowerShell):** `Stop-ScheduledTask -TaskName Latchet -ErrorAction SilentlyContinue; Unregister-ScheduledTask -TaskName Latchet -Confirm:$false -ErrorAction SilentlyContinue`, stop any running `latchet` process, remove any NRPT rules matching `latchet*: managed rule*` and the `# latchet*: managed host names` block from `%SystemRoot%\System32\drivers\etc\hosts`, and remove `%ProgramFiles%\Latchet` and (if purging) `%ProgramData%\Latchet`.
 * **Windows (`-User`):** stop any running `%LOCALAPPDATA%\Latchet\latchet.exe` process, restore your browser proxy settings if they still point to `http://127.0.0.1:7378/latchet/proxy.pac`, and remove `%LOCALAPPDATA%\Latchet` (keep its `state` subfolder if you want to preserve node identity).
+
+## Self-hosted
+
+Your own server has no sign-in page. Create a join key on it and use the
+[unattended install](operator/install.md#unattended-installs-with-a-join-key). After you uninstall
+a node, remove its entry on the server:
+
+```sh
+latchet-server --data /var/lib/latchet admin key create
+latchet-server --data /var/lib/latchet admin node remove <node-name>
+```
 
 
 <!-- source: https://docs.latchet.dev/operator/android.md -->
@@ -580,8 +590,7 @@ egress to private Latchet nodes), see the
 
 Create a join key on the **Join keys** tab of your network at
 <https://app.latchet.dev> and export it as `LATCHET_JOIN` before running the
-commands below. On a self-hosted server, create it with `latchet-server`
-instead.
+commands below.
 
 ## Choose a setup
 
@@ -724,11 +733,18 @@ in the namespace**:
 kubectl delete -f https://get.latchet.dev/k8s.yaml
 ```
 
-The server still lists the node. Remove it on the **Nodes** tab, or on a
-self-hosted server with
-`latchet-server --data /var/lib/latchet admin node remove <node-name>`. Revoke
-a reusable join key on the **Join keys** tab, or with
-`latchet-server --data /var/lib/latchet admin key revoke <id>`.
+The server still lists the node. Remove it on the **Nodes** tab, and revoke
+a reusable join key on the **Join keys** tab.
+
+## Self-hosted
+
+On your own server, create and revoke the key and remove the node with:
+
+```sh
+latchet-server --data /var/lib/latchet admin key create
+latchet-server --data /var/lib/latchet admin key revoke <id>
+latchet-server --data /var/lib/latchet admin node remove <node-name>
+```
 
 
 <!-- source: https://docs.latchet.dev/operator/kubernetes-operator.md -->
@@ -743,49 +759,36 @@ its own Latchet IP.
 Access rules still control every connection: the operator cannot edit network
 policy or approve access. On a tightened or empty-policy network, an
 administrator allows traffic to or from each service node with `node:<name>`
-rules on the control plane.
+rules on the **Access** tab.
 
 ## How credentials work
 
-* **Self-hosted server:** create one reusable ephemeral join key on the control
-  server and store it in a Kubernetes `Secret` inside the operator namespace:
+The operator joins its nodes with a credential from your network at
+<https://app.latchet.dev>. Choose one:
 
-  ```sh
-  latchet-server --data /var/lib/latchet admin key create --reusable --ephemeral --tags k8s-svc
-  ```
+| | Join key | Operator token |
+|---|---|---|
+| Create it | **Join keys** tab, **New key** | An owner creates it under **API tokens** |
+| Works for | Services, [sidecars](operator/kubernetes-operator.md#add-latchet-to-a-pod-as-a-sidecar) and [Connectors](operator/kubernetes-operator.md#offer-cluster-networks-with-a-connector) | Services |
+| Tags | The same tags for every node | Each Service requests its own with `latchet.dev/tags` |
+| Lifetime | Up to 90 days. Put a new key in the Secret before then, or restarted Pods cannot join. | Mints a separate key for each replica |
 
-  Every proxy pod mounts that `Secret` read-only and joins with the fixed tags
-  of that key. Distinguish services in policy by `node:<name>`. Join-key
-  creation stays on the server's local admin socket.
+For a join key, open **Advanced: node lifetime and options** and turn on
+**Ephemeral nodes only**. Set **Uses** to **Unlimited**, **Key expiry** to
+**90 days** and **Tags** to `k8s-svc`. Tell services apart in access rules by
+`node:<name>`.
 
-* **Hosted cloud:** set the API base URL to `https://<host>/api`. An owner
-  issues a `keys:create` token for one network with `key_ephemeral_only: true`,
-  `operator_namespace` set to the Service namespace and `operator_services`
-  listing the shared labels. Set `key_allowed_tags` to the tags that Services
-  can request with `latchet.dev/tags`. The operator mints a separate join key
-  for each replica.
+An operator token is a `keys:create` token for one network with
+`key_ephemeral_only: true`. Set `operator_namespace` to the namespace of the
+Services, `operator_services` to the names that replicas share, and
+`key_allowed_tags` to the tags that Services can request.
 
 ## Install with Helm
 
-### Hosted cloud
+### With a join key
 
-Run the first line in Bash or zsh. Paste the owner's operator token and press
-Enter. Then run the remaining commands.
-
-```sh
-read -rs LATCHET_OPERATOR_TOKEN
-kubectl create namespace latchet-system
-printf '%s' "$LATCHET_OPERATOR_TOKEN" | kubectl -n latchet-system create secret generic latchet-operator-cloud-token \
-  --from-file=LATCHET_OPERATOR_TOKEN=/dev/stdin
-helm install latchet-operator oci://ghcr.io/latchet-dev/charts/latchet-operator \
-  --namespace latchet-system --set clusterName=prod \
-  --set cloud.enabled=true --set cloud.apiUrl=https://app.latchet.dev/api
-```
-
-### Self-hosted server
-
-After the first line, paste the reusable join key from above and press Enter.
-Then run the remaining commands.
+Run the first line in Bash or zsh. Paste the join key and press Enter. Then run
+the remaining commands.
 
 ```sh
 read -rs LATCHET_JOIN
@@ -795,6 +798,21 @@ printf '%s' "$LATCHET_JOIN" | kubectl -n latchet-system create secret generic la
 helm install latchet-operator oci://ghcr.io/latchet-dev/charts/latchet-operator \
   --namespace latchet-system \
   --set clusterName=prod
+```
+
+### With an operator token
+
+After the first line, paste the operator token and press Enter. Then run the
+remaining commands.
+
+```sh
+read -rs LATCHET_OPERATOR_TOKEN
+kubectl create namespace latchet-system
+printf '%s' "$LATCHET_OPERATOR_TOKEN" | kubectl -n latchet-system create secret generic latchet-operator-cloud-token \
+  --from-file=LATCHET_OPERATOR_TOKEN=/dev/stdin
+helm install latchet-operator oci://ghcr.io/latchet-dev/charts/latchet-operator \
+  --namespace latchet-system --set clusterName=prod \
+  --set cloud.enabled=true --set cloud.apiUrl=https://app.latchet.dev/api
 ```
 
 Pin a release with `--version <version>`. Set `--set watchNamespace=<ns>` to
@@ -945,7 +963,7 @@ kubectl -n latchet-system describe connector cluster-router
 | `latchet.dev/node-name` | All modes | Override the default `<service>-<namespace>` Latchet node name |
 | `latchet.dev/proxy-protocol` | Expose, LoadBalancer | Set `"true"` to prepend PROXY protocol v2 headers on TCP targets |
 | `latchet.dev/allow-from` | Egress (`target`) | Comma-separated `key=value` pod labels allowed by the egress `NetworkPolicy` |
-| `latchet.dev/tags` | Hosted cloud mode | Comma-separated tags requested within the operator token's allowed scope (ignored in static join-secret mode) |
+| `latchet.dev/tags` | With an operator token | Comma-separated tags, within the scope of the token. Ignored with a join key. |
 | `latchet.dev/replicas` | All modes | Set `"1"` to `"8"`. Each pod uses its own key. Keep the annotation at "1" to retain the shared name and replica zero when scaling down. Omit it for a standalone node. |
 
 ## Security model
@@ -954,7 +972,7 @@ kubectl -n latchet-system describe connector cluster-router
   own ephemeral in-memory Ed25519 key (never written to disk or Secrets), its
   own `ServiceAccount`, and a `Role` restricted by `resourceNames` to its own
   non-secret status `ConfigMap`.
-* **Least-privilege operator RBAC:** self-hosted Service and Connector management
+* **Least-privilege operator RBAC:** with a join key, Service and Connector management
   needs no Secret access. Admission can get only `latchet-sidecar-join` in
   the application namespace. The operator never holds `pods/exec`.
 * **Default-deny ingress on expose proxies:** expose and LoadBalancer proxies
@@ -986,19 +1004,13 @@ connections. `latchet status --json` on the caller shows the last choice under
 
 The name `web` must point at the replicas:
 
-* **Hosted cloud:** list `web` in the operator token's `operator_services`.
-  New replicas take the name automatically.
-* **Self-hosted server:** If only these replicas use the `svc-web` tag,
-  bind the name to that tag. New pods keep the binding after a restart.
-
-  ```sh
-  latchet-server --data /var/lib/latchet admin name add web.latchet.internal --tag svc-web
-  ```
-
-  If other services share the key, replace `--tag svc-web` with
-  `--node web-0 --node web-1 --node web-2`. After a pod restarts, run
-  `latchet-server --data /var/lib/latchet admin name remove web.latchet.internal`
-  before adding the node binding again. In a locked network, a signed policy
+* **With an operator token:** list `web` in its `operator_services`. New replicas
+  take the name automatically.
+* **With a join key:** open the **DNS** tab and add the custom name
+  `web.<suffix>`. If only these replicas carry the tag `svc-web`, set it under
+  **Target tags**, and new Pods keep the name after a restart. If other services
+  share the key, set **Target nodes** to `web-0, web-1, web-2` instead, and set
+  them again after a Pod restarts. In a locked network, a signed policy
   destination `tag:svc-web` does the binding.
 
 If a single node already uses the name `web`, the operator leaves it alone.
@@ -1008,13 +1020,10 @@ the annotation, so the name stays.
 
 ## Add Latchet to a Pod as a sidecar
 
-This needs Kubernetes 1.30 or later and a self-hosted server. Choose one
-application namespace. Anyone who can create Pods in it can use its join key,
-so create a separate key with only the tags these Pods need:
-
-```sh
-latchet-server --data /var/lib/latchet admin key create --reusable --ephemeral --tags k8s-sidecar
-```
+This needs Kubernetes 1.30 or later and an operator installed
+[with a join key](operator/kubernetes-operator.md#with-a-join-key). Choose one application namespace. Anyone
+who can create Pods in it can use its join key, so create a separate key, made
+like the first one, with only the tags these Pods need, such as `k8s-sidecar`.
 
 Run the next line, paste the new key and press Enter. Then run the remaining commands.
 
@@ -1047,7 +1056,7 @@ New Pods with `latchet.dev/inject: "true"` get a `latchet` container:
 * `latchet.dev/forward: "15432=k8s-a:15432"` lets the app reach `k8s-a:15432`
   at `127.0.0.1:15432`.
 
-Each connection still needs an allow rule in admin policy.
+Each connection still needs an access rule.
 
 If the operator is down, Pods are still created, without the sidecar. When it
 comes back it adds an `InjectionSkipped` event to those Pods; recreate them to
@@ -1059,8 +1068,8 @@ starting. Use a Service with `latchet.dev/expose` there instead.
 ## Offer cluster networks with a Connector
 
 A Connector runs a router node that offers IPv4 ranges the cluster can reach,
-such as the Service range, to the private network. It joins with the
-operator's join key, so it needs a self-hosted server:
+such as the Service range, to the private network. It needs an
+operator installed [with a join key](operator/kubernetes-operator.md#with-a-join-key):
 
 ```sh
 helm upgrade latchet-operator oci://ghcr.io/latchet-dev/charts/latchet-operator -n latchet-system --reuse-values --set connectors.enabled=true
@@ -1077,7 +1086,7 @@ EOF
 ```
 
 The example offers `10.43.0.0/16` as the node `cluster-router`. Nothing is
-reachable until an administrator approves a route. This entry in the server
+reachable until an administrator approves a route. This entry in the
 policy's `routes` lets `k8s-a` reach one Service on port 80:
 
 ```json
@@ -1147,16 +1156,27 @@ kubectl delete namespace latchet-system
 ```
 
 Deleting a Secret does not revoke the key in it, and the join keys are
-reusable. Revoke them on the **Join keys** tab, or on a self-hosted server:
-
-```sh
-latchet-server --data /var/lib/latchet admin key list
-latchet-server --data /var/lib/latchet admin key revoke <id>
-```
+reusable. Revoke them on the **Join keys** tab.
 
 Proxy nodes leave the network when their Pods stop. If one is still listed,
-remove it on the **Nodes** tab, or with
-`latchet-server --data /var/lib/latchet admin node remove <node-name>`.
+remove it on the **Nodes** tab.
+
+## Self-hosted
+
+On your own server, install the operator [with a join key](operator/kubernetes-operator.md#with-a-join-key).
+Create the keys on the server, and use these commands in place of the panel:
+
+```sh
+latchet-server --data /var/lib/latchet admin key create --reusable --ephemeral --tags k8s-svc
+latchet-server --data /var/lib/latchet admin name add web.latchet.internal --tag svc-web
+latchet-server --data /var/lib/latchet admin key list
+latchet-server --data /var/lib/latchet admin key revoke <id>
+latchet-server --data /var/lib/latchet admin node remove <node-name>
+```
+
+Use `--node web-0 --node web-1 --node web-2` in place of `--tag svc-web` to bind
+a name to nodes. To bind it again after a Pod restarts, first run
+`admin name remove web.latchet.internal`.
 
 
 <!-- source: https://docs.latchet.dev/operator/aws-vpc.md -->
@@ -1187,8 +1207,7 @@ creates the router. It takes a few minutes.
 
 Create a join key on the **Join keys** tab of your network at
 <https://app.latchet.dev>. Choose a key that can be used more than once, so that
-a replaced router can join again. On a self-hosted server, create it with
-`latchet-server`, as in [Operate a Latchet server](operator/server.md).
+a replaced router can join again.
 
 Paste the key when prompted, then store it. The key stays out of shell history
 and process arguments.
@@ -1250,7 +1269,6 @@ this entry under `routes`:
  "targets": ["10.0.12.0/24"], "ports": ["tcp:5432"], "src": ["tag:engineers"]}
 ```
 
-On a self-hosted server, add that entry to your policy file and apply it.
 [Deploy a router node](reference/recipe-router.md#write-the-route) explains
 every field.
 
@@ -1345,155 +1363,12 @@ cannot resolve does not work.
 To remove the router, run `terraform destroy`, then remove the node under
 **Nodes** and delete the route.
 
+## Self-hosted
 
-<!-- source: https://docs.latchet.dev/operator/mcu-gateway.md -->
-
-# Put microcontrollers on your network
-
-A microcontroller cannot run a Latchet node. `latchet-mcu-gateway` runs on a
-Linux host on the same local network and gives each device a node of
-its own, with its own name, tags, published ports and access rules. The device
-speaks a small TLS 1.3 protocol to the gateway, described in the
-[MCU gateway specification](spec/mcu-gateway.md). You need firmware that
-speaks it.
-
-The gateway holds the keys of every device's node and sees their traffic. Run
-it on a host you control. See the
-[threat model](threat-model.md#64-a-compromised-mcu-gateway).
-
-You need your own [server](operator/server.md); hosted networks do not support a gateway
-yet. Neither does a locked network.
-
-## Build
-
-There is no release package yet. Build it from the source repository:
-
-```sh
-cargo build --release -p latchet-mcu-gateway
-```
-
-## Start the gateway
-
-On the server, create a join key that may make device nodes. `device` is the
-tag your devices get. The child limit is the most devices this gateway serves.
-
-```sh
-latchet-server --data /var/lib/latchet admin key create --tags mcu-gateway \
-    --delegable-tags device --delegable-max-ttl 10m \
-    --delegable-max-children 32 --delegable-persistent --yes-delegable
-```
-
-After the first key with `--delegable-persistent`, the server cannot go back to
-0.2.7, except from a [backup](operator/server.md#backup-and-restore) made before.
-
-On the gateway host, put the key in `LATCHET_JOIN` and start the gateway with
-the address devices will connect to. The key is needed for the first start only.
-
-```sh
-latchet-mcu-gateway run --state-dir /var/lib/latchet-mcu --listen 10.0.1.10:7443
-```
-
-`--listen` is the only port the gateway opens for devices. It takes one address
-of this host, not `0.0.0.0` or `::`. On a private address, only machines in the
-same subnet may connect. To name other ranges instead, pass `--from`, once for
-each, such as `--from 10.0.2.0/24`. A public address needs `--from`. Anyone the
-gateway lets connect can try a TLS handshake. Only devices you approved get
-further. A new device gets as far as asking, and only while claim mode is open.
-Like every Latchet node, the gateway's node and each device's node also use a UDP
-port for their connections to peers.
-
-Run the commands below on the same host, as the same user.
-
-## Flash the gateway key
-
-```sh
-latchet-mcu-gateway key --state-dir /var/lib/latchet-mcu
-```
-
-This prints the gateway's public key (SubjectPublicKeyInfo DER, 91 bytes, in
-hex) and its fingerprint. Put the key into the firmware. A device without it
-remembers the first gateway it reaches. If the claim codes differ, reset the
-device.
-
-## Approve a device
-
-A network made by `latchet-server init` starts with one rule that lets every
-node reach every published port. A new device would be reachable by all of them.
-Replace that rule before you approve the first device. `admin policy show`
-prints the rules in force. Put the rules you want into `policy.json`. This file
-allows nothing:
-
-```json
-{"rules":[],"tests":[],"endpoints":[]}
-```
-
-The second command prints the number of the proposal. Use it in the third.
-
-```sh
-latchet-server --data /var/lib/latchet admin policy show
-latchet-server --data /var/lib/latchet admin policy propose policy.json
-latchet-server --data /var/lib/latchet admin policy apply 1 --yes-i-reviewed 1
-```
-
-Open claim mode, for at most 10 minutes, and power on the device.
-
-```sh
-latchet-mcu-gateway claim open --for 5m --state-dir /var/lib/latchet-mcu
-latchet-mcu-gateway devices --state-dir /var/lib/latchet-mcu
-```
-
-Compare the code in the list with the one the device shows. If they differ, do
-not approve it. If they match, approve it with a name, a tag and the ports it
-serves, at most 4:
-
-```sh
-latchet-mcu-gateway approve ABCD-EFGH-JKLM-NPQR --name sensor-1 --tag device --publish tcp:80 --state-dir /var/lib/latchet-mcu
-latchet-mcu-gateway claim close --state-dir /var/lib/latchet-mcu
-```
-
-The device now has a node. With the starting rule replaced, nothing can reach
-it, and it can reach nothing, until an access rule says so. For example, to let it send to port 8000 of the node
-`api`, apply a policy with the rule
-`{"src":["node:sensor-1"],"dst":["node:api"],"ports":["tcp:8000"]}`. See
-[how to write a policy](reference/policy-guide.md).
-
-`devices` shows `ready` for a device whose node runs. It shows `failed` with an
-error code for one whose node stopped. It also says when the gateway's own node
-is not running. The gateway tries again by itself, except for a node the server
-removed or let expire. `server_key_changed` means that something with another
-key answered at the server's address. If it stays, find out why: the gateway
-connects only to a server with the key it knows.
-
-## Remove a device
-
-Removing the node on the server is enough. The gateway then deletes the
-device's keys.
-
-```sh
-latchet-server --data /var/lib/latchet admin node remove sensor-1
-```
-
-`forget` does it from the gateway side. It drops the device here and prints the
-command above. It does not remove the node. It also prints the start of the
-device's node key, when it knows it. Before you remove the node, compare it with
-the key that `admin node list` shows next to that name:
-
-```sh
-latchet-server --data /var/lib/latchet admin node list
-```
-
-```sh
-latchet-mcu-gateway forget sensor-1 --state-dir /var/lib/latchet-mcu
-```
-
-Removing the gateway node removes all of its device nodes. If you no longer trust
-the gateway host, remove the gateway node, not single devices.
-
-Restoring a server backup removes the devices approved after the backup: the
-gateway deletes their keys, even if it was stopped during the restore. Approve
-them again.
-
-Every command takes `--json`.
+Create the join key on your own server with
+`latchet-server --data /var/lib/latchet admin key create --reusable`, and add the
+route to your policy file before you apply it. See
+[Operate a Latchet server](operator/server.md).
 
 
 <!-- source: https://docs.latchet.dev/operator/server.md -->
@@ -1645,6 +1520,112 @@ docker compose -f packaging/docker/compose.yml exec server latchet-server \
 
 [Operating a relay](operator/relay.md) covers relays behind NAT, standalone relays and
 moving a relay.
+
+## Try it on one machine
+
+This walkthrough runs its own control server on your machine, joins two nodes
+to it, and reaches a service published by one from the other.
+
+Run it in one Bash shell. You need the `latchet` CLI (see
+[Install only the command-line tool](operator/install.md#install-only-the-command-line-tool)),
+`latchet-server` (see [Run a server](operator/server.md#run-a-server)), Python 3, and `curl`.
+
+### 1. Prepare a temporary workspace
+
+Create a temporary directory and a cleanup handler for the demo processes.
+
+```sh
+DEMO="$(mktemp -d)"
+pids=()
+cleanup() {
+    if (( ${#pids[@]} )); then
+        kill "${pids[@]}" 2>/dev/null || true
+        wait "${pids[@]}" 2>/dev/null || true
+    fi
+}
+trap cleanup EXIT
+```
+
+### 2. Create a network
+
+Initialize the network and start the control server. The join key goes in
+`LATCHET_JOIN`, not in a file. A newly initialized
+network starts with one allow-all rule for published ports; tighten it with `admin policy propose` / `admin policy apply` before production use.
+
+```sh
+LATCHET_JOIN="$(latchet-server --json --data "$DEMO/server" init \
+    --listen 127.0.0.1:17300 --relay 127.0.0.1:17301 --advertise 127.0.0.1 \
+    | python3 -c 'import json, sys; print(json.load(sys.stdin)["join_key"])')"
+latchet-server --data "$DEMO/server" run > "$DEMO/server.log" 2>&1 &
+pids+=("$!")
+```
+
+Server logs go to `$DEMO/server.log`.
+
+### 3. Join two nodes
+
+Start `alice` and `bob`, wait until both are online, and ping `bob` from `alice`.
+
+```sh
+LATCHET_JOIN="$LATCHET_JOIN" latchet up --state-dir "$DEMO/alice" --name alice > "$DEMO/alice.log" 2>&1 &
+pids+=("$!")
+LATCHET_JOIN="$LATCHET_JOIN" latchet up --state-dir "$DEMO/bob" --name bob > "$DEMO/bob.log" 2>&1 &
+pids+=("$!")
+wait_for() {
+    local deadline=$((SECONDS + 30))
+    until "$@"; do
+        if (( SECONDS >= deadline )); then
+            printf 'Timed out. Check the logs in %s.\n' "$DEMO" >&2
+            return 1
+        fi
+        sleep 0.2
+    done
+}
+registered() {
+    latchet status --json --state-dir "$1" 2>/dev/null | grep '"registered"' >/dev/null
+}
+wait_for registered "$DEMO/alice"
+wait_for registered "$DEMO/bob"
+latchet ping bob --json --state-dir "$DEMO/alice"
+```
+
+Sample output from `latchet ping bob --json`:
+
+```json
+{"node":"<64-hex>","name":"bob","path":"direct","rtt_ms":1,"elapsed_ms":2}
+```
+
+### 4. Publish and reach a service
+
+Serve HTTP on `alice` port 18080 and publish it. On `bob`, forward local port 18081 to it, then fetch it.
+
+```sh
+mkdir "$DEMO/www"
+printf 'hello from Latchet\n' > "$DEMO/www/index.html"
+python3 -m http.server 18080 --bind 127.0.0.1 --directory "$DEMO/www" > "$DEMO/web.log" 2>&1 &
+pids+=("$!")
+wait_for curl -fs -o /dev/null http://127.0.0.1:18080/
+latchet expose add 18080 --target 127.0.0.1:18080 --state-dir "$DEMO/alice"
+latchet forward add 18081 alice:18080 --state-dir "$DEMO/bob"
+curl -fsS http://127.0.0.1:18081/
+```
+
+Sample output:
+
+```text
+hello from Latchet
+```
+
+### 5. Stop and clean up
+
+```sh
+latchet down --state-dir "$DEMO/alice"
+latchet down --state-dir "$DEMO/bob"
+cleanup
+trap - EXIT
+unset LATCHET_JOIN
+rm -r -- "${DEMO:?}"
+```
 
 ## Upgrade the server
 
@@ -2004,352 +1985,153 @@ bytes:
 ```
 
 
-<!-- source: https://docs.latchet.dev/operator/local-proxy.md -->
+<!-- source: https://docs.latchet.dev/operator/mcu-gateway.md -->
 
-# Use private DNS names from a browser, curl and git
+# Put microcontrollers on your network
 
-The node can run a small proxy on this machine, so browsers open private
-services by their own names, with the service's own certificate. There is no
-virtual network card and no change to the system's DNS.
+**Availability:** support on networks at <https://app.latchet.dev> is being
+added. The steps below are for a gateway on your own [server](operator/server.md). A
+locked network cannot use a gateway yet.
 
-```sh
-latchet set local-proxy on
-```
+A microcontroller cannot run a Latchet node. `latchet-mcu-gateway` runs on a
+Linux host on the same local network and gives each device a node of
+its own, with its own name, tags, published ports and access rules. The device
+speaks a small TLS 1.3 protocol to the gateway, described in the
+[MCU gateway specification](spec/mcu-gateway.md). You need firmware that
+speaks it.
 
-Private DNS names go through Latchet and everything else connects directly, so
-you can leave it on for all your traffic.
+The gateway holds the keys of every device's node and sees their traffic. Run
+it on a host you control. See the
+[threat model](threat-model.md#64-a-compromised-mcu-gateway).
 
-On a node that is not root and not ephemeral, turning it on also points the
-system's automatic proxy setting (PAC) at
-`http://127.0.0.1:7378/latchet/proxy.pac`. If you already have a system proxy
-or PAC, Latchet leaves it unchanged and tells you how to add Latchet to it.
-Turning `local-proxy` off, stopping the node or uninstalling restores your
-previous setting. While the daemon is stopped, browsers connect directly.
 
-For proxy apps such as Clash or Surge, you or your agent can add the
-rule list instead (see the [agent guide](reference/browser-access.md)).
+## Build
 
-## Start the proxy
-
-On a running node, turn it on with `latchet set local-proxy on`. The setting is saved
-and kept at the next start. Setting it restarts the node, which takes a few seconds
-and keeps its identity. To start with it instead, use the flag, the
-environment variable or the config file; a start option wins over `latchet set`. The
-default address is `127.0.0.1:7378`.
+There is no release package yet. Build it from the source repository:
 
 ```sh
-latchet set local-proxy on                   # 127.0.0.1:7378 (shorthand: latchet local-proxy on)
-latchet set local-proxy 127.0.0.1:9000       # another port
-latchet set local-proxy off                  # stop it (shorthand: latchet local-proxy off)
-latchet up --local-proxy                     # 127.0.0.1:7378
-latchet up --local-proxy=127.0.0.1:9000      # another port
-LATCHET_LOCAL_PROXY=on latchet up            # the same, from the environment
+cargo build --release -p latchet-mcu-gateway
 ```
 
-In a config file (see [declarative config](operator/node-networking.md)) write
-`local-proxy` or `local-proxy 127.0.0.1:9000`, or `"local_proxy": true` in JSON.
-The file's address is read when the daemon starts; a later change to it applies at
-the next start.
+## Start the gateway
 
-Only a loopback address is accepted, because the proxy asks for no password.
-
-**Every program on this machine can use it.** Any local program can reach whatever
-this node can reach, the same as with TUN mode. Use it on a machine you trust, and
-give the node a policy that allows only what this machine needs.
-
-## Command line programs (optional)
-
-Browsers read the system's automatic proxy setting, whereas command line
-programs such as `curl`, `git`, `npm` and `pip` read proxy environment
-variables. Latchet does not edit your shell profile. To point the current
-terminal at the local proxy, run `latchet local-proxy --env`, which uses the
-address the proxy really listens on.
+On the server, create a join key that may make device nodes. `device` is the
+tag your devices get. The child limit is the most devices this gateway serves.
 
 ```sh
-eval "$(latchet local-proxy --env)"
+latchet-server --data /var/lib/latchet admin key create --tags mcu-gateway \
+    --delegable-tags device --delegable-max-ttl 10m \
+    --delegable-max-children 32 --delegable-persistent --yes-delegable
 ```
 
-To keep it in your shell's startup file (`~/.zshrc`, `~/.bashrc`) without printing an error when Latchet is stopped, use:
+After the first key with `--delegable-persistent`, the server cannot go back to
+0.2.7, except from a [backup](operator/server.md#backup-and-restore) made before.
+
+On the gateway host, put the key in `LATCHET_JOIN` and start the gateway with
+the address devices will connect to. The key is needed for the first start only.
 
 ```sh
-eval "$(latchet local-proxy --env 2>/dev/null || true)"
+latchet-mcu-gateway run --state-dir /var/lib/latchet-mcu --listen 10.0.1.10:7443
 ```
 
-It sets `HTTP_PROXY`, `HTTPS_PROXY`, `ALL_PROXY` (SOCKS5, with the name looked up
-by the proxy), `NO_PROXY=localhost,127.0.0.1` and the same names in lower case,
-because some programs read only one spelling. `latchet local-proxy --env --json`
-gives the values for a script.
+`--listen` is the only port the gateway opens for devices. It takes one address
+of this host, not `0.0.0.0` or `::`. On a private address, only machines in the
+same subnet may connect. To name other ranges instead, pass `--from`, once for
+each, such as `--from 10.0.2.0/24`. A public address needs `--from`. Anyone the
+gateway lets connect can try a TLS handshake. Only devices you approved get
+further. A new device gets as far as asking, and only while claim mode is open.
+Like every Latchet node, the gateway's node and each device's node also use a UDP
+port for their connections to peers.
 
-On Windows, `--env` prints PowerShell lines:
+Run the commands below on the same host, as the same user.
 
-```powershell
-latchet local-proxy --env | Invoke-Expression
-```
-
-In a PowerShell profile, silence the error when the daemon is stopped:
-
-```powershell
-if ($lines = latchet local-proxy --env 2>$null) { $lines | Invoke-Expression }
-```
-
-Check it with a private DNS name and a public address:
+## Flash the gateway key
 
 ```sh
-curl https://wiki.example.com/
-curl https://example.org/
-git clone https://git.example.org/team/project.git
+latchet-mcu-gateway key --state-dir /var/lib/latchet-mcu
 ```
 
-## Browsers and the system
+This prints the gateway's public key (SubjectPublicKeyInfo DER, 91 bytes, in
+hex) and its fingerprint. Put the key into the firmware. A device without it
+remembers the first gateway it reaches. If the claim codes differ, reset the
+device.
 
-When `local-proxy` starts in user mode (a non-root, non-ephemeral node, such as
-`--user` / `-User` or running `latchet up` as your own account), Latchet
-automatically sets the automatic proxy URL to
-`http://127.0.0.1:7378/latchet/proxy.pac` (or the custom port you chose) if no
-other system proxy, PAC, or WPAD setting is active:
+## Approve a device
 
-- **Windows and Linux (GNOME or KDE)**: sets only the current user's automatic
-  proxy setting, without needing administrator rights.
-- **macOS**: uses `networksetup` on enabled network services (works without
-  `sudo` for standard macOS administrator accounts; on a restricted account,
-  Latchet keeps the proxy running and prints manual setup instructions). Because
-  macOS stores network service proxy settings machine-wide, the setting applies
-  to **all local users** on that Mac while active.
-
-Latchet records the previous setting in `<state-dir>/system-proxy.json` before
-changing anything and restores it when `local-proxy` turns off, the daemon
-stops, or you uninstall. If automatic restoration fails, the backup is preserved
-and Latchet prints a one-line recovery command; while the daemon is stopped,
-browsers fall back to direct connections. If another system proxy, PAC, or WPAD
-is already set, Latchet leaves it alone and prints a one-line note.
-
-System services (Linux `systemd`, macOS `launchd`, Windows `SYSTEM` task),
-`root`/`sudo` runs, and `--ephemeral` nodes **never** modify system proxy
-settings; they print a one-line instruction with the PAC URL so you can set it
-manually if needed.
-
-On a headless Linux machine, an unsupported desktop, or a browser that keeps
-its own proxy settings (such as Firefox), you can still configure the PAC URL
-or manual proxy yourself. The simplest manual setting is HTTP and HTTPS proxy
-`127.0.0.1`, port `7378`. Public sites then pass through the proxy and are
-connected from this machine, with this machine's DNS.
-
-To point the automatic proxy setting at the script manually (only private DNS
-names go to the proxy; everything else goes direct):
-
-macOS (use the name `networksetup -listallnetworkservices` prints):
-
-```sh
-networksetup -setautoproxyurl "Wi-Fi" http://127.0.0.1:7378/latchet/proxy.pac
-```
-
-To turn it off: `networksetup -setautoproxystate "Wi-Fi" off`.
-
-Linux with GNOME:
-
-```sh
-gsettings set org.gnome.system.proxy mode 'auto'
-gsettings set org.gnome.system.proxy autoconfig-url 'http://127.0.0.1:7378/latchet/proxy.pac'
-```
-
-To turn it off: `gsettings set org.gnome.system.proxy mode 'none'`.
-
-Windows (PowerShell):
-
-```powershell
-Set-ItemProperty -Path 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Internet Settings' -Name AutoConfigURL -Value 'http://127.0.0.1:7378/latchet/proxy.pac'
-```
-
-To turn it off: `Remove-ItemProperty -Path 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Internet Settings' -Name AutoConfigURL`.
-
-Firefox keeps its own setting: Settings, Network Settings, "Automatic proxy
-configuration URL", then the same address. In SwitchyOmega (or a similar
-extension) add a profile of type "PAC Profile" with that address and select it, or
-use it in the auto switch rules for the private DNS names.
-
-## What goes where
-
-Private destinations go through Latchet:
-
-- the nodes you can see, by short name (`db`) or full domain name (`db.<network suffix>`);
-- every other name under the network's suffix (the network refuses names that are no node);
-- custom names the network gives you (`wiki.example.com`);
-- host names and networks of the routes you may use.
-
-Everything else is connected directly from this machine, by its own DNS and its own
-network, as if there were no proxy. A private DNS name is never looked up in the
-public DNS. If your company requires a proxy for public traffic, send only the
-private DNS names to Latchet (the script above, or the rules of a proxy app below),
-because the Latchet proxy connects public destinations directly and skips the
-company proxy.
-
-The proxy speaks HTTP (`CONNECT` and plain requests) and SOCKS5 on the same port.
-For HTTPS it only copies bytes, so the program talks TLS to the service directly
-and sees the service's certificate under the name it typed. Each connection has
-the same limits whether it is private or public, and the port accepts connections
-from this machine only.
-
-## What the port serves
-
-Run `latchet local-proxy` for the addresses, or `latchet local-proxy --json` for
-a script. The rule files always reflect the current network, so a new node or a new
-name shows up at the next fetch.
-
-| Path | For |
-|---|---|
-| `/latchet/proxy.pac` | Browsers and the system: private DNS names to the proxy, the rest direct |
-| `/latchet/rules/clash.yaml` | Clash and Mihomo `rule-providers` (`behavior: classical`) |
-| `/latchet/rules/sing-box.json` | sing-box `rule_set` (source format) |
-| `/latchet/rules/surge.list` | Surge and Shadowrocket rule lists |
-| `/latchet/rules/domains.txt` | One name per line, for any other tool |
-| `/latchet/providers/clash.yaml` | Clash and Mihomo `proxy-providers`: one proxy named Latchet |
-| `/latchet/providers/surge.list` | Surge `policy-path`: one proxy named Latchet |
-| `/latchet/dns/clash.yaml` | The names only, for Clash and Mihomo DNS rules |
-| `/latchet/dns/sing-box.json` | The names only, for sing-box DNS rules |
-| `/latchet/dns/surge.conf` | `[Host]` lines for Surge |
-
-The rule files answer only when the `Host` header names the listener
-(`127.0.0.1:7378` or `localhost:7378`), so a web page cannot read them through a
-name that points at your machine.
-
-The same address answers DNS over UDP for those names. With TUN mode and `--dns`
-the answer is the local address TUN mode gave that name. Without TUN it is
-`100.127.255.254`, an address nothing routes to: a program that connects to it by
-address reaches nothing, and the private network is reached through the proxy, by
-name.
-
-## Reference: a proxy app with rules
-
-If you already run Clash, Mihomo, sing-box or Surge, do not point the system proxy
-at Latchet: the app owns it. Give the app three things instead: the Latchet proxy,
-the list of private DNS names, and a DNS rule so those names are not sent to the public
-DNS. The app fetches the lists itself and refreshes them.
-
-### Clash and Mihomo
-
-Add to the profile (in Clash Verge, put it in the profile's Merge file):
-
-```yaml
-proxy-providers:
-  latchet:
-    type: http
-    url: http://127.0.0.1:7378/latchet/providers/clash.yaml
-    path: ./latchet-proxy.yaml
-    interval: 3600
-rule-providers:
-  latchet:
-    type: http
-    behavior: classical
-    format: yaml
-    url: http://127.0.0.1:7378/latchet/rules/clash.yaml
-    path: ./latchet-rules.yaml
-    interval: 300
-  latchet-names:
-    type: http
-    behavior: classical
-    format: yaml
-    url: http://127.0.0.1:7378/latchet/dns/clash.yaml
-    path: ./latchet-names.yaml
-    interval: 300
-proxy-groups:
-  - name: Latchet
-    type: select
-    use:
-      - latchet
-rules:
-  - PROCESS-NAME,latchet,DIRECT
-  - RULE-SET,latchet,Latchet
-  # ... your other rules below
-dns:
-  fake-ip-filter:
-    - "rule-set:latchet-names"
-  nameserver-policy:
-    "rule-set:latchet-names": "udp://127.0.0.1:7378"
-```
-
-The two `rules` lines must come before the rules that catch everything. Keep the
-other keys of your `dns` section as they are. `fake-ip-filter` stops fake
-addresses for private DNS names, and `nameserver-policy` asks Latchet, not the public
-DNS, for them.
-
-### sing-box
-
-Add these members to the config. Merge `dns`, `outbounds` and `route` with the ones
-you have.
+A network made by `latchet-server init` starts with one rule that lets every
+node reach every published port. A new device would be reachable by all of them.
+Replace that rule before you approve the first device. `admin policy show`
+prints the rules in force. Put the rules you want into `policy.json`. This file
+allows nothing:
 
 ```json
-{
-  "dns": {
-    "servers": [
-      {"type": "udp", "tag": "latchet-dns", "server": "127.0.0.1", "server_port": 7378}
-    ],
-    "rules": [
-      {"rule_set": "latchet-names", "action": "route", "server": "latchet-dns"}
-    ]
-  },
-  "outbounds": [
-    {"type": "http", "tag": "latchet", "server": "127.0.0.1", "server_port": 7378}
-  ],
-  "route": {
-    "rule_set": [
-      {"type": "remote", "tag": "latchet", "format": "source", "url": "http://127.0.0.1:7378/latchet/rules/sing-box.json", "download_detour": "direct"},
-      {"type": "remote", "tag": "latchet-names", "format": "source", "url": "http://127.0.0.1:7378/latchet/dns/sing-box.json", "download_detour": "direct"}
-    ],
-    "rules": [
-      {"process_name": ["latchet"], "outbound": "direct"},
-      {"rule_set": "latchet", "outbound": "latchet"}
-    ]
-  }
-}
+{"rules":[],"tests":[],"endpoints":[]}
 ```
 
-sing-box has no way to import an outbound from a URL, so the `http` outbound is
-written out. The two route rules go before any rule that catches everything.
-
-### Surge and Shadowrocket
-
-```ini
-[Proxy Group]
-Latchet = select, policy-path=http://127.0.0.1:7378/latchet/providers/surge.list, update-interval=3600
-
-[Rule]
-PROCESS-NAME,latchet,DIRECT
-RULE-SET,http://127.0.0.1:7378/latchet/rules/surge.list,Latchet
-```
-
-For DNS, copy the lines of `http://127.0.0.1:7378/latchet/dns/surge.conf` into the
-`[Host]` section.
-
-### When the app runs its own TUN mode
-
-A proxy app in TUN mode captures all traffic, including the UDP that Latchet uses to
-reach other nodes. Direct paths then fail and only the relay is left. The first
-rule in each snippet above (`PROCESS-NAME,latchet,DIRECT`, or `process_name` in
-sing-box) sends the Latchet process around the app. On Windows the process is
-`latchet.exe`. `latchet doctor` tells you when another program's tunnel carries the
-default route.
-
-If you also run Latchet's own TUN mode, keep the address block Latchet uses out of
-the app's TUN routes. `latchet status` shows it as `tun.local_block` (for
-example `100.127.0.0/16`). The rule sets above list names and routed networks, not
-node addresses, so they do not cover it.
-
-## See what this machine does
+The second command prints the number of the proposal. Use it in the third.
 
 ```sh
-latchet local-proxy --json
+latchet-server --data /var/lib/latchet admin policy show
+latchet-server --data /var/lib/latchet admin policy propose policy.json
+latchet-server --data /var/lib/latchet admin policy apply 1 --yes-i-reviewed 1
 ```
 
-It prints the proxy and file addresses and what the machine already has:
-whether the system proxy is set and to what, whether another program's tunnel
-carries the default route, and which proxy apps have a configuration here.
-`latchet doctor` adds two checks, `local-proxy` and `proxy-app`, with the same
-information and what to do about it.
+Open claim mode, for at most 10 minutes, and power on the device.
 
-## Limits
+```sh
+latchet-mcu-gateway claim open --for 5m --state-dir /var/lib/latchet-mcu
+latchet-mcu-gateway devices --state-dir /var/lib/latchet-mcu
+```
 
-- IPv4 only.
-- Only TCP is proxied. UDP applications need TUN mode or the SDK.
-- The rule files list names and networks, never keys.
-- The lists reach a proxy app only when it fetches them, so a new name can take
-  the app's refresh interval to appear there.
+Compare the code in the list with the one the device shows. If they differ, do
+not approve it. If they match, approve it with a name, a tag and the ports it
+serves, at most 4:
+
+```sh
+latchet-mcu-gateway approve ABCD-EFGH-JKLM-NPQR --name sensor-1 --tag device --publish tcp:80 --state-dir /var/lib/latchet-mcu
+latchet-mcu-gateway claim close --state-dir /var/lib/latchet-mcu
+```
+
+The device now has a node. With the starting rule replaced, nothing can reach
+it, and it can reach nothing, until an access rule says so. For example, to let it send to port 8000 of the node
+`api`, apply a policy with the rule
+`{"src":["node:sensor-1"],"dst":["node:api"],"ports":["tcp:8000"]}`. See
+[how to write a policy](reference/policy-guide.md).
+
+`devices` shows `ready` for a device whose node runs. It shows `failed` with an
+error code for one whose node stopped. It also says when the gateway's own node
+is not running. The gateway tries again by itself, except for a node the server
+removed or let expire. `server_key_changed` means that something with another
+key answered at the server's address. If it stays, find out why: the gateway
+connects only to a server with the key it knows.
+
+## Remove a device
+
+Removing the node on the server is enough. The gateway then deletes the
+device's keys.
+
+```sh
+latchet-server --data /var/lib/latchet admin node remove sensor-1
+```
+
+`forget` does it from the gateway side. It drops the device here and prints the
+command above. It does not remove the node. It also prints the start of the
+device's node key, when it knows it. Before you remove the node, compare it with
+the key that `admin node list` shows next to that name:
+
+```sh
+latchet-server --data /var/lib/latchet admin node list
+```
+
+```sh
+latchet-mcu-gateway forget sensor-1 --state-dir /var/lib/latchet-mcu
+```
+
+Removing the gateway node removes all of its device nodes. If you no longer trust
+the gateway host, remove the gateway node, not single devices.
+
+Restoring a server backup removes the devices approved after the backup: the
+gateway deletes their keys, even if it was stopped during the restore. Approve
+them again.
+
+Every command takes `--json`.

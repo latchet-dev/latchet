@@ -83,8 +83,7 @@ public keys (each once, in any order), one `services` entry per exact address or
 exact host name plus a single TCP port, and the two stream limits.
 
 Place the finished `auth.final.coa` file in the connector's watched directory
-(`/etc/latchet/cross-org/`). On a self-hosted server, both sides can also record
-it in their approval logs (see [Self-hosted](#self-hosted)).
+(`/etc/latchet/cross-org/`).
 
 ## 4. Run the connector
 

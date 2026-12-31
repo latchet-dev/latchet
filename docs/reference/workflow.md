@@ -20,7 +20,7 @@ The [guardrails](guardrails.md) apply to every step.
    copy one from a file. Do not continue with a key that looks truncated, and do
    not repeat a key the human pasted into the conversation.
 
-   On the hosted service (`https://app.latchet.dev`) use this wording:
+   Use this wording (the panel is `https://app.latchet.dev`):
 
    > I need a Latchet join key for this project. In the panel, open the
    > network, select **Join keys**, then **New key**, and put the key it shows
@@ -29,7 +29,7 @@ The [guardrails](guardrails.md) apply to every step.
 
    For a daemon on a machine the human is sitting at, `latchet login` prints a
    link and a code to confirm in the browser. The SDK still reads
-   `LATCHET_JOIN`. For self-hosted servers, see [Self-hosted](#self-hosted).
+   `LATCHET_JOIN`.
 3. Read the project's own entry point and dependency files before editing.
 4. Establish what was asked for. "Add Latchet to this project" means: join,
    publish what the project serves, dial what it uses, draft a policy. Routing, a
@@ -133,7 +133,7 @@ Pass `-` (or omit the file path) to read the draft from standard input. The chec
 latchet policy explain <src> <dst> tcp:<port> --json
 ```
 
-Both CLI commands are advisory and scoped to this node's local network map (the peers and routes visible to this node). On the hosted service, submitting the draft as a proposal (see section 5) validates it against the current policy and shows the human the authoritative network-wide reachability diff and whether the change widens access. For self-hosted servers, see [Self-hosted](#self-hosted).
+Both CLI commands are advisory and scoped to this node's local network map (the peers and routes visible to this node). On the hosted service, submitting the draft as a proposal (see section 5) validates it against the current policy and shows the human the authoritative network-wide reachability diff and whether the change widens access.
 
 ### Routes, only when the task needs them
 
@@ -193,8 +193,7 @@ version; rejection leaves the current one in place.
 
 Any widening change, any route and any public ingress needs the human's explicit
 approval; wait for it. If they approve a different draft, rewrite the file rather
-than working around their decision. For self-hosted servers, see
-[Self-hosted](#self-hosted).
+than working around their decision.
 
 ## 6. Verify
 
@@ -220,7 +219,7 @@ permissive starting policy; the draft and its deny test do.
 Give the human:
 
 - the files you changed and the dependency you added, and how to run the project;
-- the draft policy and, for the hosted service, the proposal you submitted or, for a self-hosted server, the exact commands to check, propose and apply it;
+- the draft policy and the proposal you submitted;
 - the checks you ran with their output, and what you could not verify;
 - the draft's `widening` status as far as you could determine it, never a claim
   that a policy is applied;
@@ -235,7 +234,7 @@ Give the human:
   `latchet doctor --json --connect <node>:<port>`, report the failing check, and give
   the human the access you need in words and as a test case. In the hosted panel,
   the human can inspect recent denied connections under the network's
-  **Activity** tab and active rules under **Access**. Do not widen anything.
+  **Connections** tab and active rules under **Access**. Do not widen anything.
 - A routed target is denied: `latchet routes --json` shows no route that covers
   it, the source is outside the route's `src`, or the connector has its router
   role off (`latchet routes` says "router not enabled on the node"). Report which

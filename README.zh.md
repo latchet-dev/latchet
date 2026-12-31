@@ -16,28 +16,10 @@ with sync.up(name="app", state_dir="./latchet-state") as node:  # 读取 LATCHET
 
 - **SDK**：Rust、Python、Node.js 和 Go 可以从各自的包管理器安装。Android 和 iOS 用 Kotlin 和 Swift 绑定，需要从源码构建。
 - **不改代码**：用 `latchet` 命令发布和访问现有服务。
-- **访问权限**：没有发布的端口无法访问，已发布的端口由访问规则决定谁能访问。托管的网络一开始没有任何规则，你允许了什么才通什么。自建的网络由 `latchet-server init` 创建，自带一条允许所有节点互通的规则。
+- **访问权限**：没有发布的端口无法访问，已发布的端口由访问规则决定谁能访问。新网络一开始没有任何规则，你允许了什么才通什么。
 - **托管或自建**：可以用 [app.latchet.dev](https://app.latchet.dev)，也可以自己运行本仓库里的控制服务器和中继。
 
 SDK 和 CLI 使用 Apache-2.0，服务端和中继使用 AGPL-3.0。
-
-## 不注册先试一下
-
-有 Docker 就行。下面的命令会启动一个控制服务器、一个只监听自己容器 `127.0.0.1` 的 Postgres，以及一个通过 Latchet 查询它的应用：
-
-```sh
-git clone --depth 1 https://github.com/latchet-dev/latchet
-cd latchet/examples/private-database
-docker compose run --rm app
-```
-
-```text
-plain TCP to the database: Connection refused
-through Latchet: PostgreSQL 17.12
-a port nobody published: port_not_published
-```
-
-[它运行了什么、怎么删除](examples/private-database/README.md)（英文）。
 
 ## 安装
 
@@ -61,15 +43,23 @@ Windows（PowerShell）：
 
 也可以直接下载发行包：先[校验发行包](docs/verify.md)，解压后把 `latchet`（Windows 上为 `latchet.exe`）加入 `PATH`。发行包里附带 systemd 和 launchd 服务单元文件。
 
-## 自己运行服务器
+## 不注册先试一下
+
+有 Docker 就行。下面的命令会启动一个控制服务器、一个只监听自己容器 `127.0.0.1` 的 Postgres，以及一个通过 Latchet 查询它的应用：
 
 ```sh
-cargo build --release -p latchet-server -p latchet-relay
-latchet-server --data /var/lib/latchet init --advertise net.example.com
-latchet-server --data /var/lib/latchet run
+git clone --depth 1 https://github.com/latchet-dev/latchet
+cd latchet/examples/private-database
+docker compose run --rm app
 ```
 
-容器镜像是 `ghcr.io/latchet-dev/latchet-server` 和 `ghcr.io/latchet-dev/latchet-relay`，有 amd64、arm64、riscv64 三种架构；`packaging/docker/compose.yml` 同时启动这两个。要开放哪些端口、怎么管理，见[运行控制服务器](docs/operator/server.md)和[运行中继](docs/operator/relay.md)（英文）。
+```text
+plain TCP to the database: Connection refused
+through Latchet: PostgreSQL 17.12
+a port nobody published: port_not_published
+```
+
+[它运行了什么、怎么删除](examples/private-database/README.md)（英文）。
 
 ## 文档
 
@@ -104,3 +94,13 @@ Apache-2.0 的 crate 不依赖 AGPL-3.0 的 crate，`make check` 会检查这一
 ## 参与开发
 
 提交改动前先跑 `make check`。流程见 [CONTRIBUTING.md](CONTRIBUTING.md)，人和 Agent 都要遵守的规则见 [AGENTS.md](AGENTS.md)（英文）。
+
+## 自己运行服务器
+
+```sh
+cargo build --release -p latchet-server -p latchet-relay
+latchet-server --data /var/lib/latchet init --advertise net.example.com
+latchet-server --data /var/lib/latchet run
+```
+
+容器镜像是 `ghcr.io/latchet-dev/latchet-server` 和 `ghcr.io/latchet-dev/latchet-relay`，有 amd64、arm64、riscv64 三种架构；`packaging/docker/compose.yml` 同时启动这两个。要开放哪些端口、怎么管理，见[运行控制服务器](docs/operator/server.md)和[运行中继](docs/operator/relay.md)（英文）。

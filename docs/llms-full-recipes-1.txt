@@ -1225,9 +1225,8 @@ join key, and a node that disappears when the job ends.
 
 ## The join key
 
-Provide `LATCHET_JOIN` either from a stored ephemeral-only join key (works on
-both Latchet Cloud and self-hosted servers) or through keyless OIDC exchange
-(Latchet Cloud).
+Provide `LATCHET_JOIN` either from a stored ephemeral-only join key or through
+keyless OIDC exchange.
 
 ### Stored ephemeral join key
 
@@ -1254,7 +1253,7 @@ The `response` variable contains the key once:
 }
 ```
 
-Every node an ephemeral-only key admits disappears shortly after it disconnects. The lifetime (`ttl_seconds`) and use limit (`max_uses`) bound the damage if the key leaks. Ask the administrator to put the returned `key` in the CI secret store as `LATCHET_JOIN` and mark it secret, so CI logs do not echo it. On a self-hosted server, create the key with `latchet-server admin key create` as shown under [Self-hosted](reference/recipe-ci-ephemeral.md#self-hosted).
+Every node an ephemeral-only key admits disappears shortly after it disconnects. The lifetime (`ttl_seconds`) and use limit (`max_uses`) bound the damage if the key leaks. Ask the administrator to put the returned `key` in the CI secret store as `LATCHET_JOIN` and mark it secret, so CI logs do not echo it.
 
 ### Keyless OIDC exchange (Latchet Cloud)
 
@@ -1362,8 +1361,8 @@ latchet doctor --json --connect db:5432
 - Do not print or upload the join key, the node key or the state.
 - Do not create join keys, apply policies or create public ingress from CI.
   There is no SDK or node-side capability for that, so do not put an
-  administrative API token (`policy:write`, `keys:create`) in CI secrets or
-  reach for a self-hosted administration socket.
+  administrative API token (`policy:write`, `keys:create`) in CI
+  secrets.
 - Do not reuse one permanent key for every job: it is a credential that outlives
   the job.
 
@@ -1671,7 +1670,7 @@ administrator does it. An agent only uses the name.
 
 ## What the person does
 
-In the panel (https://app.latchet.dev), open the network, select **Names**, and
+In the panel (https://app.latchet.dev), open the network, select **DNS**, and
 select **Add name**. Enter `api.example.com` and list the target nodes (`web1`,
 or up to 8 nodes such as `web1, web2`) or target tags (`web`).
 
@@ -1688,7 +1687,7 @@ printf 'Authorization: Bearer %s\n' "$LATCHET_API_TOKEN" |
 
 A wildcard with a leading `*.` (`*.dev.example.com`) covers `a.dev.example.com`,
 `a.b.dev.example.com` and so on, but not `dev.example.com` itself. Edit or remove
-a name under **Names**, or with `PATCH` or `DELETE` on
+a name under **DNS**, or with `PATCH` or `DELETE` on
 `/api/v1/orgs/<org>/networks/<network>/names/<name_id>`.
 
 Only members that can reach the machine behind a name see the name. Everyone
@@ -2135,8 +2134,7 @@ public keys (each once, in any order), one `services` entry per exact address or
 exact host name plus a single TCP port, and the two stream limits.
 
 Place the finished `auth.final.coa` file in the connector's watched directory
-(`/etc/latchet/cross-org/`). On a self-hosted server, both sides can also record
-it in their approval logs (see [Self-hosted](reference/recipe-cross-org.md#self-hosted)).
+(`/etc/latchet/cross-org/`).
 
 ## 4. Run the connector
 

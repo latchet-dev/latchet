@@ -53,8 +53,7 @@ cross-org-state.json                 the connector's accepted-version watermarks
 ```
 
 The offline tooling that creates and signs the objects is `latchet cross-org
-keygen` and `latchet cross-org sign`; the control planes record approvals with
-`latchet-server admin cross-org record`. The connector watches the directory
+keygen` and `latchet cross-org sign`. The connector watches the directory
 and every change takes effect within the specification's five second budget.
 
 ## The route

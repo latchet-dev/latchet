@@ -24,8 +24,7 @@ creates the router. It takes a few minutes.
 
 Create a join key on the **Join keys** tab of your network at
 <https://app.latchet.dev>. Choose a key that can be used more than once, so that
-a replaced router can join again. On a self-hosted server, create it with
-`latchet-server`, as in [Operate a Latchet server](server.md).
+a replaced router can join again.
 
 Paste the key when prompted, then store it. The key stays out of shell history
 and process arguments.
@@ -87,7 +86,6 @@ this entry under `routes`:
  "targets": ["10.0.12.0/24"], "ports": ["tcp:5432"], "src": ["tag:engineers"]}
 ```
 
-On a self-hosted server, add that entry to your policy file and apply it.
 [Deploy a router node](../reference/recipe-router.md#write-the-route) explains
 every field.
 
@@ -181,3 +179,10 @@ cannot resolve does not work.
 
 To remove the router, run `terraform destroy`, then remove the node under
 **Nodes** and delete the route.
+
+## Self-hosted
+
+Create the join key on your own server with
+`latchet-server --data /var/lib/latchet admin key create --reusable`, and add the
+route to your policy file before you apply it. See
+[Operate a Latchet server](server.md).

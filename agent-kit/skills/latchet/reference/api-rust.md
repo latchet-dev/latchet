@@ -24,8 +24,7 @@ assigned name from `node.name()`. In a locked network, a collision fails with
 inspect and stop it through `node.status()`, `node.peers()`, and
 `node.shutdown()` rather than the CLI.
 
-A node that joined a self-hosted network with a join key carrying the `gateway`
-tag can serve public ingress with `.gateway(true)`.
+A node that joined with a join key carrying the `gateway` tag can serve public ingress with `.gateway(true)`.
 
 ## Serve and connect
 

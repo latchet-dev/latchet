@@ -1,4 +1,4 @@
-<!-- source-sha256: 36605ed7ed1842f35cc26d6f482f8380a033b921f33805d0eb01f4d34e723b8d -->
+<!-- source-sha256: cf271b7ea76c0e3f4f5dc75bf77b863eaf50fc824f5523d4cc2fcd0ecebf3509 -->
 # 接入 AWS VPC
 
 在 VPC 里放一个小的 Latchet 节点，其他节点就能访问那里的私有地址，比如 RDS 数据库或内部 API。这个节点叫路由节点。它不开任何入站端口，VPC 也不会暴露到公网。只有你批准的策略路由允许时，节点才能访问 VPC 里的地址。
@@ -14,7 +14,7 @@
 
 ## 1. 把加入密钥存进 Secrets Manager
 
-在 <https://app.latchet.dev> 对应网络的 **加入密钥**页创建加入密钥。选可以多次使用的密钥，这样路由节点被替换后还能重新加入。自建服务端用 `latchet-server` 创建，见[运维 Latchet 控制服务器](server.md)。
+在 <https://app.latchet.dev> 对应网络的 **加入密钥**页创建加入密钥。选可以多次使用的密钥，这样路由节点被替换后还能重新加入。
 
 按提示粘贴密钥，再存起来。密钥不会进入 shell 历史和进程参数。
 
@@ -69,7 +69,7 @@ terraform apply
  "targets": ["10.0.12.0/24"], "ports": ["tcp:5432"], "src": ["tag:engineers"]}
 ```
 
-自建服务端把这一项加进策略文件再应用。每个字段的含义见[部署路由节点](../reference/recipe-router.md#write-the-route)。
+每个字段的含义见[部署路由节点](../reference/recipe-router.md#write-the-route)。
 
 ## 4. 在目标服务上放行路由节点
 
@@ -141,3 +141,7 @@ psql -h 127.0.0.1 -p 15432 -U app mydb
 主机名由路由节点自己解析，用的是实例的解析器。在 VPC 里它就是 Amazon 提供的解析器，所以关联到该 VPC 的私有托管区能在那里解析。名字要匹配 `targets` 里的某一项，例如 `*.eu-west-1.rds.amazonaws.com`。在你自己的机器上，路由的主机名只有 TUN 模式加 `--dns` 才会解析。否则用 SDK、`latchet forward add --via` 或本地代理，它们都会把名字交给路由节点。路由节点解析不了的名字就用不了。
 
 要移除路由节点，运行 `terraform destroy`，再到**节点**页删除这个节点并删除路由。
+
+## 自建服务器
+
+在你自己的服务器上用 `latchet-server --data /var/lib/latchet admin key create --reusable` 创建加入密钥，并把路由写进策略文件再应用。见[运维 Latchet 控制服务器](server.md)。

@@ -202,7 +202,8 @@ class SyncTests(unittest.TestCase):
         self.assertEqual(reference["items"][2]["translations"]["zh-CN"], "\u793a\u4f8b")
         self.assertIn("Full text", by_label)
         operate = {i["slug"] for i in by_label["Operate"]["items"]}
-        self.assertLessEqual({"reference/cold-standby", "reference/recipe-public-tcp-udp"}, operate)
+        self.assertIn("reference/recipe-public-tcp-udp", operate)
+        self.assertIn("reference/cold-standby", {i["slug"] for i in by_label["Self-hosted"]["items"]})
         for group in reference["items"]:
             self.assertTrue(all(i["slug"].startswith("reference/") or i["slug"] in ("resource-usage", "c-abi", "troubleshooting") for i in group["items"]))
 

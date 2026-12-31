@@ -103,6 +103,7 @@ SECTION_LABELS = {
         "Operate": "\u8fd0\u7ef4",
         "Protocol specification": "\u534f\u8bae\u89c4\u8303",
         "Background": "\u80cc\u666f",
+        "Self-hosted": "\u81ea\u5efa\u670d\u52a1\u5668",
         "Hosted cloud": "\u6258\u7ba1\u4e91",
         "Full text": "\u5168\u6587\uff08LLM\uff09",
         "SDK": "SDK",
