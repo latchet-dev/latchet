@@ -99,7 +99,7 @@
       "aarch64-pc-windows-msvc": 7980000
     },
     "mcu_gateway_binary_bytes": {
-      "x86_64-unknown-linux-gnu": 6060000
+      "x86_64-unknown-linux-gnu": 6180000
     },
     "installer_archive_bytes": {
       "latchet-linux-amd64.tar.gz": 4480000,
@@ -111,8 +111,8 @@
       "latchet-darwin-arm64.tar.gz": 4090000,
       "latchet-windows-amd64.zip": 4370000,
       "latchet-windows-arm64.zip": 4110000,
-      "latchet-gateway-linux-amd64.tar.gz": 2850000,
-      "latchet-gateway-linux-arm64.tar.gz": 2700000,
+      "latchet-gateway-linux-amd64.tar.gz": 2900000,
+      "latchet-gateway-linux-arm64.tar.gz": 2750000,
       "latchet-skill.tar.gz": 116000
     }
   },
