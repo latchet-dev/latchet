@@ -83,13 +83,18 @@ pub fn lock_state(state_dir: &Path) -> io::Result<StateLock> {
 /// Binds the local socket, readable and writable by the owner only. The caller
 /// holds the state lock, so a socket file that exists is a leftover.
 pub fn bind_local(path: &Path) -> io::Result<LocalListener> {
-    match fs::remove_file(path) {
-        Err(error) if error.kind() != io::ErrorKind::NotFound => return Err(error),
-        _ => {}
-    }
-    let listener = LocalListener::bind(path)?;
-    fs::set_permissions(path, fs::Permissions::from_mode(0o600))?;
-    Ok(listener)
+    latchet_core::sys::unix_socket::bind_owner_only(
+        path,
+        latchet_core::sys::unix_socket::ExistingPolicy::ReplaceStaleSocket,
+    )
+}
+
+/// Verifies that a local control client belongs to the owning user or root.
+pub fn verify_local_peer(stream: &LocalStream) -> io::Result<u32> {
+    latchet_core::sys::unix_socket::verify_peer_uid(
+        stream,
+        latchet_core::sys::unix_socket::PeerUidPolicy::OwnerOrRoot,
+    )
 }
 
 pub async fn connect_local(path: &Path) -> io::Result<LocalStream> {
@@ -157,6 +162,46 @@ mod tests {
         let lock = lock_state(&dir).unwrap();
         assert!(lock_state(&dir).is_err());
         drop(lock);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn local_socket_binds_owner_only_replaces_stale_and_verifies_peer() {
+        let dir = std::env::temp_dir().join(format!("mcu-local-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o755)).unwrap();
+        let path = dir.join("control.sock");
+
+        let listener = bind_local(&path).unwrap();
+        assert_eq!(
+            fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        let entries: Vec<_> = fs::read_dir(&dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect();
+        assert_eq!(entries, vec![std::ffi::OsString::from("control.sock")]);
+
+        let (client, server) = tokio::join!(connect_local(&path), listener.accept());
+        let _client = client.unwrap();
+        let (server_stream, _) = server.unwrap();
+        use std::os::unix::fs::MetadataExt;
+        assert_eq!(
+            verify_local_peer(&server_stream).unwrap(),
+            fs::metadata(&dir).unwrap().uid()
+        );
+
+        // Stale socket is replaced cleanly after the previous listener drops.
+        drop(listener);
+        assert!(path.exists());
+        let replacement = bind_local(&path).unwrap();
+        assert_eq!(
+            fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        drop(replacement);
         fs::remove_dir_all(dir).unwrap();
     }
 }

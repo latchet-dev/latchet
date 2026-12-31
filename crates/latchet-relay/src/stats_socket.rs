@@ -10,14 +10,14 @@
 //! newline and is closed immediately without reading any input from the client.
 
 use std::fs;
-use std::io;
-use std::os::unix::fs::{FileTypeExt, PermissionsExt};
-use std::os::unix::net::UnixStream as StdUnixStream;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
+use latchet_core::sys::unix_socket::{
+    bind_owner_only, verify_peer_uid, ExistingPolicy, PeerUidPolicy,
+};
 use latchet_proto::relay_stats::RelayStatsSnapshot;
 use tokio::io::AsyncWriteExt;
 use tokio::net::UnixListener;
@@ -37,41 +37,12 @@ const STATS_WRITE_TIMEOUT: Duration = Duration::from_secs(5);
 /// Refuses to overwrite a non-socket file or a socket with a live listener;
 /// replaces a stale socket left behind by an earlier crash.
 pub(crate) fn bind_stats_socket(path: &Path) -> Result<UnixListener, RelayError> {
-    if let Ok(metadata) = fs::symlink_metadata(path) {
-        if !metadata.file_type().is_socket() {
-            return Err(RelayError::StatsSocket {
-                path: path.to_path_buf(),
-                source: io::Error::new(
-                    io::ErrorKind::AlreadyExists,
-                    "path exists and is not a unix socket",
-                ),
-            });
-        }
-        if StdUnixStream::connect(path).is_ok() {
-            return Err(RelayError::StatsSocket {
-                path: path.to_path_buf(),
-                source: io::Error::new(
-                    io::ErrorKind::AddrInUse,
-                    "another process is already listening on this statistics socket",
-                ),
-            });
-        }
-        fs::remove_file(path).map_err(|source| RelayError::StatsSocket {
+    let listener = bind_owner_only(path, ExistingPolicy::ReplaceStaleSocket).map_err(|source| {
+        RelayError::StatsSocket {
             path: path.to_path_buf(),
             source,
-        })?;
-    }
-    let listener = UnixListener::bind(path).map_err(|source| RelayError::StatsSocket {
-        path: path.to_path_buf(),
-        source,
+        }
     })?;
-    if let Err(source) = fs::set_permissions(path, fs::Permissions::from_mode(0o600)) {
-        let _ = fs::remove_file(path);
-        return Err(RelayError::StatsSocket {
-            path: path.to_path_buf(),
-            source,
-        });
-    }
     info!(path = %path.display(), "relay statistics socket ready");
     Ok(listener)
 }
@@ -114,6 +85,10 @@ pub(crate) async fn serve_stats_socket<F>(
                 continue;
             }
         };
+        if let Err(error) = verify_peer_uid(&stream, PeerUidPolicy::OwnerOrRoot) {
+            debug!(%error, "rejected unauthorized statistics socket peer");
+            continue;
+        }
         let current = active.fetch_add(1, Ordering::AcqRel) + 1;
         if current > MAX_STATS_CONNECTIONS {
             active.fetch_sub(1, Ordering::AcqRel);

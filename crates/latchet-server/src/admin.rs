@@ -17,7 +17,6 @@
 //! command sends the document bytes and the server validates them.
 
 use std::io;
-use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::UnixStream as StdUnixStream;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -97,21 +96,10 @@ pub fn socket_path(data_dir: &Path) -> PathBuf {
 /// the same data directory.
 pub fn bind_admin_socket(data_dir: &Path) -> io::Result<UnixListener> {
     let path = socket_path(data_dir);
-    if path.exists() {
-        // Connect first: a socket that answers belongs to a running server and
-        // must not be unlinked, while the file left by a crash is free to
-        // replace.
-        if StdUnixStream::connect(&path).is_ok() {
-            return Err(io::Error::new(
-                io::ErrorKind::AddrInUse,
-                "another server is already serving this data directory",
-            ));
-        }
-        std::fs::remove_file(&path)?;
-    }
-    let listener = UnixListener::bind(&path)?;
-    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))?;
-    Ok(listener)
+    latchet_core::sys::unix_socket::bind_owner_only(
+        &path,
+        latchet_core::sys::unix_socket::ExistingPolicy::ReplaceStaleSocket,
+    )
 }
 
 /// Serves admin requests until shutdown.
@@ -150,12 +138,12 @@ pub async fn serve(server: Arc<Server>, mut shutdown: watch::Receiver<bool>) -> 
 }
 
 async fn handle_connection(server: Arc<Server>, mut stream: UnixStream) -> io::Result<()> {
-    // The operator uid is taken from the socket peer credential, never from the
-    // request: the approval log records who actually ran the apply.
-    let operator_uid = stream
-        .peer_cred()
-        .map(|credentials| credentials.uid())
-        .unwrap_or(u32::MAX);
+    // Verify the peer UID before reading any frame and record the kernel-reported
+    // operator UID in the approval log rather than trusting the request.
+    let operator_uid = latchet_core::sys::unix_socket::verify_peer_uid(
+        &stream,
+        latchet_core::sys::unix_socket::PeerUidPolicy::OwnerOrRoot,
+    )?;
     loop {
         let request = match read_frame(&mut stream).await? {
             Some(request) => request,
@@ -1657,6 +1645,7 @@ fn io_error(error: io::Error) -> ErrorObject {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::os::unix::fs::PermissionsExt;
     use std::path::PathBuf;
     use tokio::sync::watch;
 
@@ -2756,6 +2745,33 @@ mod tests {
         assert!(path.exists(), "the test needs a leftover socket file");
         let _listener = bind_admin_socket(&directory).expect("a stale socket is replaced");
         std::os::unix::net::UnixStream::connect(&path).expect("the new socket accepts");
+        let _ = std::fs::remove_dir_all(&directory);
+    }
+
+    #[tokio::test]
+    async fn admin_socket_in_shared_dir_is_owner_only_and_cleans_staging_dir() {
+        let directory = test_directory("admin-shared");
+        std::fs::create_dir_all(&directory).expect("temp dir");
+        std::fs::set_permissions(&directory, std::fs::Permissions::from_mode(0o755))
+            .expect("shared mode");
+        let path = socket_path(&directory);
+
+        let listener = bind_admin_socket(&directory).expect("bind admin socket");
+        let mode = std::fs::metadata(&path)
+            .expect("metadata")
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o600);
+        let entries: Vec<_> = std::fs::read_dir(&directory)
+            .expect("read dir")
+            .map(|entry| entry.expect("entry").file_name())
+            .collect();
+        assert_eq!(
+            entries,
+            vec![std::ffi::OsString::from(naming::ADMIN_SOCKET_FILE)]
+        );
+        drop(listener);
         let _ = std::fs::remove_dir_all(&directory);
     }
 

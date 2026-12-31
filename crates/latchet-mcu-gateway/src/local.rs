@@ -200,6 +200,10 @@ pub async fn serve(gateway: Arc<Gateway>, listener: sys::LocalListener) {
             tokio::time::sleep(Duration::from_millis(100)).await;
             continue;
         };
+        if let Err(error) = sys::verify_local_peer(&stream) {
+            tracing::debug!(%error, "rejected unauthorized local control peer");
+            continue;
+        }
         let Ok(slot) = slots.clone().try_acquire_owned() else {
             continue;
         };

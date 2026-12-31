@@ -131,6 +131,13 @@ impl From<std::io::Error> for UdpError {
     }
 }
 
+/// Returns the effective user ID of the calling process.
+#[cfg(unix)]
+pub fn effective_uid() -> u32 {
+    // SAFETY: `geteuid` takes no pointers and always succeeds per POSIX.
+    unsafe { libc::geteuid() }
+}
+
 /// The machine's host name as the operating system reports it, if it is valid
 /// UTF-8.
 ///
@@ -167,5 +174,17 @@ mod host_name_tests {
         let name = super::host_name().expect("a host name");
         assert!(!name.is_empty());
         assert!(!name.contains('\0'));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn effective_uid_matches_created_file_owner() {
+        use std::os::unix::fs::MetadataExt;
+        let path = std::env::temp_dir().join(format!("latchet-sys-uid-{}", std::process::id()));
+        let file = std::fs::File::create(&path).expect("probe file");
+        let expected = file.metadata().expect("metadata").uid();
+        drop(file);
+        let _ = std::fs::remove_file(&path);
+        assert_eq!(super::effective_uid(), expected);
     }
 }

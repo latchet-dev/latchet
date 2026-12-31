@@ -1,18 +1,21 @@
-//! Unix implementation: a Unix domain stream socket with mode 0600.
+//! Unix implementation: an owner-only Unix domain stream socket.
 //!
-//! The socket file is the access control: every local user can connect to a
-//! loopback TCP port, while only the user that owns this file can connect to the
-//! Unix socket. It is created with the process umask, so the mode is set before
-//! the listener accepts anything.
+//! Only the owning user (or root) may connect to the forward socket. When the
+//! parent directory is shared or looser than `0700`, the socket is bound and
+//! restricted to mode `0600` inside an ephemeral `0700` staging directory
+//! before it is published to the target path, preventing other local users from
+//! queuing in the kernel listen backlog during startup. Every accepted stream
+//! also has its peer UID verified via `peer_cred` before any traffic is
+//! forwarded.
 
 use std::fs;
 use std::io;
 use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use crate::node::Target;
+use crate::sys::unix_socket::{bind_owner_only, verify_peer_uid, ExistingPolicy, PeerUidPolicy};
 use latchet_proto::errors::{ErrorCode, ErrorObject};
 use tokio::sync::{watch, Semaphore};
 use tokio::task::JoinHandle;
@@ -49,23 +52,10 @@ pub async fn forward_unix(
     )))
 }
 
-/// Creates the socket file with mode 0600.
+/// Creates the socket file with mode 0600 without overwriting an existing entry.
 fn bind_socket(path: &Path) -> Result<tokio::net::UnixListener, ErrorObject> {
     check_path(path)?;
-    let listener =
-        tokio::net::UnixListener::bind(path).map_err(|error| bind_error(path, &error))?;
-    if let Err(error) = fs::set_permissions(path, fs::Permissions::from_mode(0o600)) {
-        // Nothing is listening yet, so the file is ours to remove.
-        let _ = fs::remove_file(path);
-        return Err(ErrorObject::new(
-            ErrorCode::IoError,
-            format!(
-                "The Unix socket {} could not be made owner-only: {error}.",
-                path.display()
-            ),
-        ));
-    }
-    Ok(listener)
+    bind_owner_only(path, ExistingPolicy::RefuseExisting).map_err(|error| bind_error(path, &error))
 }
 
 fn check_path(path: &Path) -> Result<(), ErrorObject> {
@@ -128,6 +118,10 @@ async fn forward_loop(
                     Ok(accepted) => accepted,
                     Err(error) => { crate::services::accept_failed(error).await; continue }
                 };
+                if let Err(error) = verify_peer_uid(&local, PeerUidPolicy::OwnerOrRoot) {
+                    debug!(%error, "unix forward: rejected unauthorized peer");
+                    continue;
+                }
                 let Ok(permit) = permits.clone().try_acquire_owned() else {
                     debug!("unix forward connection limit reached");
                     continue;
@@ -156,6 +150,8 @@ pub fn remove_socket(path: &Path) {
 
 #[cfg(test)]
 mod tests {
+    use std::os::unix::fs::PermissionsExt;
+
     use super::*;
 
     fn scratch_dir(name: &str) -> PathBuf {
@@ -201,6 +197,24 @@ mod tests {
         assert_eq!(error.code, ErrorCode::InvalidArgument);
         assert!(!error.hint.is_empty());
         assert_eq!(fs::read(&path).expect("file kept"), b"not a socket");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn shared_parent_bind_sets_owner_only_and_leaves_no_staging_dir() {
+        let dir = scratch_dir("shared");
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o755)).expect("shared mode");
+        let path = dir.join("f.sock");
+        let listener = bind_socket(&path).expect("bound");
+        let mode = fs::metadata(&path).expect("metadata").permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+        let entries: Vec<_> = fs::read_dir(&dir)
+            .expect("read dir")
+            .map(|entry| entry.expect("entry").file_name())
+            .collect();
+        assert_eq!(entries, vec![std::ffi::OsString::from("f.sock")]);
+        drop(listener);
+        remove_socket(&path);
         let _ = fs::remove_dir_all(&dir);
     }
 

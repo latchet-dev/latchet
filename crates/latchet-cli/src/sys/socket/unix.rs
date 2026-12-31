@@ -4,9 +4,11 @@
 //! so only the user that owns the directory can talk to the daemon.
 
 use std::io;
-use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 
+use latchet_core::sys::unix_socket::{
+    bind_owner_only, verify_peer_uid, ExistingPolicy, PeerUidPolicy, SUN_PATH_LIMIT,
+};
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::net::{UnixListener, UnixStream};
 
@@ -18,34 +20,12 @@ pub fn socket_path(state_dir: &Path) -> PathBuf {
     state_dir.join(DAEMON_SOCKET_FILE)
 }
 
-/// Longest socket path the platform accepts, in bytes. `sun_path` is 104 bytes
-/// on macOS and the BSDs and 108 on Linux, and the kernel needs one for the
-/// terminating NUL.
-#[cfg(any(
-    target_os = "macos",
-    target_os = "ios",
-    target_os = "freebsd",
-    target_os = "netbsd",
-    target_os = "openbsd",
-    target_os = "dragonfly"
-))]
-const PATH_LIMIT: usize = 103;
-#[cfg(not(any(
-    target_os = "macos",
-    target_os = "ios",
-    target_os = "freebsd",
-    target_os = "netbsd",
-    target_os = "openbsd",
-    target_os = "dragonfly"
-)))]
-const PATH_LIMIT: usize = 107;
-
 /// The path limit when the socket of `state_dir` would exceed it. Such a
 /// daemon can never run there, and bind and connect would otherwise fail with
 /// an opaque error.
 pub fn path_over_limit(state_dir: &Path) -> Option<usize> {
     use std::os::unix::ffi::OsStrExt;
-    (socket_path(state_dir).as_os_str().as_bytes().len() > PATH_LIMIT).then_some(PATH_LIMIT)
+    (socket_path(state_dir).as_os_str().as_bytes().len() > SUN_PATH_LIMIT).then_some(SUN_PATH_LIMIT)
 }
 
 /// A listening socket bound by the daemon.
@@ -61,20 +41,7 @@ impl Listener {
     /// first whether a live daemon answers on it.
     pub fn bind(state_dir: &Path) -> io::Result<Self> {
         let path = socket_path(state_dir);
-        if path.exists() {
-            // A live daemon answers on the socket; a file it left behind does
-            // not. Only the second may be replaced, so starting a second daemon
-            // cannot unlink the socket the running one serves.
-            if std::os::unix::net::UnixStream::connect(&path).is_ok() {
-                return Err(io::Error::new(
-                    io::ErrorKind::AddrInUse,
-                    "another daemon is already listening in this state directory",
-                ));
-            }
-            std::fs::remove_file(&path)?;
-        }
-        let inner = UnixListener::bind(&path)?;
-        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))?;
+        let inner = bind_owner_only(&path, ExistingPolicy::ReplaceStaleSocket)?;
         Ok(Self { inner, path })
     }
 
@@ -85,10 +52,16 @@ impl Listener {
 }
 
 impl Listener {
-    /// Waits for the next client.
+    /// Waits for the next authorized client.
     pub async fn accept(&mut self) -> io::Result<Stream> {
-        let (stream, _address) = self.inner.accept().await?;
-        Ok(Stream { inner: stream })
+        loop {
+            let (stream, _address) = self.inner.accept().await?;
+            if let Err(error) = verify_peer_uid(&stream, PeerUidPolicy::OwnerOrRoot) {
+                tracing::debug!(%error, "daemon socket rejected unauthorized peer");
+                continue;
+            }
+            return Ok(Stream { inner: stream });
+        }
     }
 
     /// Removes the socket file. Called on a clean shutdown only.
@@ -103,10 +76,10 @@ pub struct Stream {
 }
 
 impl Stream {
-    /// Whether the client may choose the networks of this machine: only the
-    /// owner of the state directory can open the socket at all.
+    /// Whether the client may choose the networks of this machine: verified
+    /// from the kernel peer credentials of the Unix domain socket.
     pub fn may_add_networks(&self) -> bool {
-        true
+        verify_peer_uid(&self.inner, PeerUidPolicy::OwnerOrRoot).is_ok()
     }
 
     /// Splits the stream into owned read and write halves.
@@ -275,10 +248,31 @@ mod tests {
 
     #[tokio::test]
     async fn binding_a_missing_socket_creates_it() {
+        use std::os::unix::fs::PermissionsExt;
+
         let directory = test_directory("fresh");
-        let listener = Listener::bind(&directory).expect("a fresh socket");
+        std::fs::set_permissions(&directory, std::fs::Permissions::from_mode(0o755))
+            .expect("shared mode");
+        let mut listener = Listener::bind(&directory).expect("a fresh socket");
+        let path = socket_path(&directory);
         assert!(listener.address().ends_with("daemon.sock"));
-        std::os::unix::net::UnixStream::connect(socket_path(&directory)).expect("it accepts");
+        let mode = std::fs::metadata(&path)
+            .expect("metadata")
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o600);
+        let entries: Vec<_> = std::fs::read_dir(&directory)
+            .expect("read dir")
+            .map(|entry| entry.expect("entry").file_name())
+            .collect();
+        assert_eq!(entries, vec![std::ffi::OsString::from(DAEMON_SOCKET_FILE)]);
+
+        let (client, server) = tokio::join!(connect(&directory), listener.accept());
+        let _client = client.expect("connect");
+        let server_stream = server.expect("accept");
+        assert!(server_stream.may_add_networks());
+
         let _ = std::fs::remove_dir_all(&directory);
     }
 }

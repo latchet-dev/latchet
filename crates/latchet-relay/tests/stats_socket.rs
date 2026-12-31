@@ -185,6 +185,34 @@ async fn stats_socket_exports_exact_per_network_counts_with_owner_only_permissio
 }
 
 #[tokio::test]
+async fn stats_socket_replaces_stale_socket_and_cleans_staging_dir_in_shared_parent() {
+    let dir = unique_dir("stale-shared");
+    fs::set_permissions(&dir, fs::Permissions::from_mode(0o755)).expect("shared parent mode");
+    let sock = dir.join("stats.sock");
+
+    // Create a stale socket file left behind by a crashed process.
+    let stale = std::os::unix::net::UnixListener::bind(&sock).expect("bind stale");
+    drop(stale);
+    assert!(sock.exists());
+
+    let (relay, _server, _server_key, _relay_key, _clock) =
+        start_relay_with_stats(sock.clone(), None).await;
+
+    let mode = fs::metadata(&sock).expect("metadata").permissions().mode() & 0o777;
+    assert_eq!(mode, 0o600);
+    let entries: Vec<_> = fs::read_dir(&dir)
+        .expect("read dir")
+        .map(|entry| entry.expect("entry").file_name())
+        .collect();
+    assert_eq!(entries, vec![std::ffi::OsString::from("stats.sock")]);
+
+    let (_raw, _snap) = read_snapshot(&sock, false).await;
+    relay.shutdown().await;
+    assert!(!sock.exists());
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
 async fn stats_socket_refuses_non_socket_or_live_socket_and_exports_route_neighbors() {
     let dir = unique_dir("guard");
     let regular = dir.join("not-a-socket");

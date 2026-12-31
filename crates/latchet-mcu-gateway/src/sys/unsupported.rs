@@ -57,6 +57,9 @@ pub fn lock_state(_: &Path) -> io::Result<StateLock> {
 pub fn bind_local(_: &Path) -> io::Result<LocalListener> {
     unsupported()
 }
+pub fn verify_local_peer(_: &LocalStream) -> io::Result<u32> {
+    unsupported()
+}
 pub async fn connect_local(_: &Path) -> io::Result<LocalStream> {
     unsupported()
 }

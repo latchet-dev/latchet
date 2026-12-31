@@ -93,6 +93,8 @@ pub struct IcmpSupport {
 
 #[cfg(unix)]
 mod unix;
+#[cfg(unix)]
+pub mod unix_socket;
 #[cfg(all(unix, feature = "daemon"))]
 pub(crate) use unix::leads_to_guests;
 #[cfg(all(unix, feature = "daemon"))]
