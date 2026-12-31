@@ -237,10 +237,10 @@ fn print(answer: &Answer, json: bool) {
             node_key,
         } => {
             println!(
-                "Forgot {forgotten}. Its node is still in the network. To remove it, run this on the server:\n  {remove_node_command}"
+                "Forgot {forgotten}. Its node is still in the network. Remove it in the panel under Nodes, or on your own server with:\n  {remove_node_command}"
             );
             if let Some(key) = node_key {
-                println!("Its node key starts with {key}. `latchet-server admin node list` shows the same key next to the node name.");
+                println!("Its node ID starts with {key}. Compare it with the ID shown for the node before you remove it.");
             }
         }
     }

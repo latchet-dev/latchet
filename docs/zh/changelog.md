@@ -1,4 +1,4 @@
-<!-- source-sha256: bcd4accea58ba2da097522ee2f9810f96a9f1fbbe5a29bc286608dd2e509493d -->
+<!-- source-sha256: 7ef117182c42ec8911be451fe5c385d2ffbce453f91786764be3b3221dd02b94 -->
 # 更新记录
 
 每个版本对使用者有什么变化，新版本在前。升级可能改变哪些接口，见[哪些接口是稳定的](stability.md)。
@@ -8,6 +8,8 @@
 ### 新增
 
 - `latchet-mcu-gateway` 在没有给 `--state-dir` 时，从 `LATCHET_MCU_STATE_DIR` 读取状态目录。
+- [MCU 网关](operator/mcu-gateway.md)可以用在 <https://app.latchet.dev> 上的网络。加入密钥可以允许离线后仍保留的子节点。
+- `latchet exit-node list` 会列出这台机器加入的每个网络。
 
 ### 变化
 

@@ -8,6 +8,10 @@ What changed for users, newest release first. [What is stable](stability.md) say
 
 - `latchet-mcu-gateway` takes its state directory from
   `LATCHET_MCU_STATE_DIR` when `--state-dir` is not given.
+- The [MCU gateway](operator/mcu-gateway.md) works on networks at
+  <https://app.latchet.dev>. A join key can allow sub-nodes that stay in the
+  network while they are offline.
+- `latchet exit-node list` covers every network this machine is in.
 
 ### Changed
 
