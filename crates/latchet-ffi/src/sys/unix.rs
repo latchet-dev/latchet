@@ -2,40 +2,38 @@
 
 use std::os::fd::{AsRawFd, FromRawFd, IntoRawFd, RawFd};
 use std::pin::Pin;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::task::{ready, Context, Poll};
 
 use tokio::io::{AsyncRead, AsyncWrite, Interest, ReadBuf};
 use tokio::net::UnixStream;
 
+use super::Ending;
+
 /// The library's end of one bridged stream.
 ///
 /// The caller may close its end at any time. A plain write would then raise
 /// SIGPIPE, which ends a host process that does not ignore the signal, so data
-/// arriving from the network could stop the program. Writes here report the
-/// closed end as an error instead.
+/// arriving from the network could stop the program.
 pub(crate) struct RustEnd {
     stream: UnixStream,
     finished: bool,
-    broken: Arc<AtomicBool>,
+    ending: Arc<Ending>,
 }
 
 impl RustEnd {
-    /// Set when this end is dropped before its write side was shut down. A
-    /// socket pair cannot carry a reset: the caller only reads an end of file, so
-    /// the flag says which kind it was.
-    pub(crate) fn broken(&self) -> Arc<AtomicBool> {
-        self.broken.clone()
+    pub(crate) fn ending(&self) -> Arc<Ending> {
+        self.ending.clone()
     }
 }
 
 impl Drop for RustEnd {
     fn drop(&mut self) {
         // The descriptor closes after this, so a caller that reads the end of
-        // file sees the flag.
-        if !self.finished {
-            self.broken.store(true, Ordering::Release);
+        // file sees the mark.
+        if !self.finished && !self.ending.left.load(Ordering::Relaxed) {
+            self.ending.broken.store(true, Ordering::Release);
         }
     }
 }
@@ -52,11 +50,20 @@ impl AsyncRead for RustEnd {
         cx: &mut Context<'_>,
         buf: &mut ReadBuf<'_>,
     ) -> Poll<std::io::Result<()>> {
-        Pin::new(&mut self.stream).poll_read(cx, buf)
+        match ready!(Pin::new(&mut self.stream).poll_read(cx, buf)) {
+            // The caller closed without reading the whole answer. Everything it
+            // wrote was read before this error.
+            Err(error) if error.kind() == std::io::ErrorKind::ConnectionReset => {
+                Poll::Ready(Ok(()))
+            }
+            result => Poll::Ready(result),
+        }
     }
 }
 
 impl AsyncWrite for RustEnd {
+    /// When the caller takes no more, this only notes it and stays pending: an
+    /// error would end the copy with bytes of the caller still on their way.
     fn poll_write(
         self: Pin<&mut Self>,
         cx: &mut Context<'_>,
@@ -80,6 +87,15 @@ impl AsyncWrite for RustEnd {
             match sent {
                 Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => continue,
                 Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(error)
+                    if matches!(
+                        error.kind(),
+                        std::io::ErrorKind::BrokenPipe | std::io::ErrorKind::ConnectionReset
+                    ) =>
+                {
+                    self.ending.left.store(true, Ordering::Relaxed);
+                    return Poll::Pending;
+                }
                 result => return Poll::Ready(result),
             }
         }
@@ -173,7 +189,7 @@ pub(crate) fn pair() -> std::io::Result<(RawFd, RustEnd)> {
     let library = RustEnd {
         stream: UnixStream::from_std(library_stream)?,
         finished: false,
-        broken: Arc::default(),
+        ending: Arc::default(),
     };
     Ok((caller, library))
 }
@@ -182,7 +198,7 @@ pub(crate) fn pair() -> std::io::Result<(RawFd, RustEnd)> {
 mod tests {
     use std::os::fd::{AsRawFd, FromRawFd};
 
-    use super::pair;
+    use super::{pair, Ordering};
 
     /// Both ends of a new pair are close-on-exec, the property the Linux-only
     /// socket type flags used to provide.
@@ -205,12 +221,12 @@ mod tests {
     /// Runs in a child process, because the default action of SIGPIPE would end
     /// this one and Rust programs start with the signal ignored.
     #[tokio::test]
-    async fn writing_after_the_caller_closed_is_an_error_and_not_a_signal() {
+    async fn writing_after_the_caller_closed_is_noted_and_not_a_signal() {
         use tokio::io::AsyncWriteExt;
 
         const CHILD: &str = "LATCHET_TEST_SIGPIPE_CHILD";
         const NAME: &str =
-            "sys::unix::tests::writing_after_the_caller_closed_is_an_error_and_not_a_signal";
+            "sys::unix::tests::writing_after_the_caller_closed_is_noted_and_not_a_signal";
         if std::env::var_os(CHILD).is_none() {
             let status = std::process::Command::new(std::env::current_exe().expect("test binary"))
                 .args(["--exact", NAME])
@@ -226,7 +242,11 @@ mod tests {
         let (caller, mut library) = pair().expect("a socket pair");
         // SAFETY: the caller end is owned by this test from here on.
         drop(unsafe { std::os::unix::net::UnixStream::from_raw_fd(caller) });
-        let error = library.write_all(b"late").await.expect_err("no reader");
-        assert_eq!(error.kind(), std::io::ErrorKind::BrokenPipe);
+        let ending = library.ending();
+        let late = library.write_all(b"late");
+        tokio::time::timeout(std::time::Duration::from_millis(100), late)
+            .await
+            .expect_err("no reader");
+        assert!(ending.left.load(Ordering::Relaxed));
     }
 }

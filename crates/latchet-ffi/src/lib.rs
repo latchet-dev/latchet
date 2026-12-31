@@ -651,8 +651,8 @@ where
     })?;
     let state = wanted.then(|| {
         Arc::new(StreamState {
-            ack,
-            broken: local.broken(),
+            ack: ack.clone(),
+            ending: local.ending(),
             ..Default::default()
         })
     });
@@ -661,7 +661,12 @@ where
         .map_or(0, |s| registry().insert(Entry::Stream(s.clone())));
     runtime.spawn(async move {
         // Record failure before dropping the stream can finish a short send.
-        if bridge::run(&mut stream, local).await.is_err() {
+        let sent = async {
+            if let Some(ack) = ack {
+                let _ = ack.wait().await;
+            }
+        };
+        if bridge::run(&mut stream, local, sent).await.is_err() {
             if let Some(state) = state {
                 state.copy_failed.store(true, Ordering::Release);
             }
@@ -673,7 +678,7 @@ where
 /// Bridges an SDK stream, keeping its acknowledgement handle for the wait.
 fn bridge_stream(stream: latchet::TcpStream, wanted: bool) -> Result<Bridged, FfiError> {
     let ack = stream.send_ack();
-    spawn_bridge(stream, Some(ack), wanted)
+    spawn_bridge(stream.reset_unless_finished(), Some(ack), wanted)
 }
 
 /// Writes the two results of a bridged stream.
@@ -2267,7 +2272,7 @@ pub unsafe extern "C" fn latchet_stream_end(
 ) -> i32 {
     call(out_error, || {
         let state = stream_of(stream)?;
-        if !state.broken.load(Ordering::Acquire) {
+        if !state.ending.broken.load(Ordering::Acquire) {
             return Ok(());
         }
         // The two codes a caller can act on. Whatever else the transport saw

@@ -5,6 +5,11 @@
 //! propagated as a half-close on the other, which is what makes the descriptor
 //! behave like an ordinary socket.
 
+use std::future::{poll_fn, Future};
+use std::pin::pin;
+use std::sync::atomic::Ordering;
+use std::task::Poll;
+
 use latchet_core::cut;
 use tokio::io::{AsyncRead, AsyncWrite};
 
@@ -19,12 +24,17 @@ const MEMORY_FIRST_BRIDGE_BUFFER: usize = 4096;
 /// caller's socket pair. When one direction ends the other side's write half is
 /// shut down, so the caller sees end of file and its peer sees a FIN.
 ///
-/// The copy stops at the first error, so what the caller wrote goes first: it
-/// still leaves when the caller closed the descriptor before reading everything.
+/// A caller that closed the descriptor before reading everything still has its
+/// own bytes on their way. The copy then goes on until `sent`, which is ready when
+/// the network stream has delivered its end or never will.
 ///
 /// Unless the answer was passed on to its end, the library's end marks the
 /// stream as broken before its descriptor closes.
-pub(crate) async fn run<S>(mut stream: S, mut local: RustEnd) -> std::io::Result<()>
+pub(crate) async fn run<S>(
+    mut stream: S,
+    mut local: RustEnd,
+    sent: impl Future<Output = ()>,
+) -> std::io::Result<()>
 where
     S: AsyncRead + AsyncWrite + Unpin + Send,
 {
@@ -35,12 +45,24 @@ where
     } else {
         cut::COPY_BUFFER
     };
-    cut::copy(&mut local, &mut stream, buffer).await.map(drop)
+    let ending = local.ending();
+    let mut copy = pin!(cut::copy(&mut local, &mut stream, buffer));
+    let mut sent = pin!(sent);
+    poll_fn(|context| {
+        if let Poll::Ready(copied) = copy.as_mut().poll(context) {
+            return Poll::Ready(copied.map(drop));
+        }
+        if ending.left.load(Ordering::Relaxed) {
+            return sent.as_mut().poll(context).map(Ok);
+        }
+        Poll::Pending
+    })
+    .await
 }
 
 #[cfg(all(test, unix))]
 mod tests {
-    use std::future::Future;
+    use std::future::{pending, Future};
     use std::os::fd::FromRawFd;
     use std::pin::Pin;
     use std::sync::atomic::Ordering;
@@ -67,7 +89,7 @@ mod tests {
     async fn a_stream_crosses_the_descriptor_both_ways() {
         let (stream_side, mut app_side) = tokio::io::duplex(64);
         let (mut caller, local) = pair();
-        let pump = tokio::spawn(run(stream_side, local));
+        let pump = tokio::spawn(run(stream_side, local, pending()));
 
         caller.write_all(b"ping").await.expect("write to the pair");
         let mut buffer = [0u8; 4];
@@ -92,7 +114,7 @@ mod tests {
     async fn half_close_propagates_in_both_directions() {
         let (stream_side, mut app_side) = tokio::io::duplex(64);
         let (mut caller, local) = pair();
-        let pump = tokio::spawn(run(stream_side, local));
+        let pump = tokio::spawn(run(stream_side, local, pending()));
 
         app_side.write_all(b"last").await.expect("write");
         app_side.shutdown().await.expect("shut the stream down");
@@ -163,7 +185,7 @@ mod tests {
     async fn only_an_answer_that_broke_off_is_marked() {
         for breaks in [false, true] {
             let (mut caller, local) = pair();
-            let broken = local.broken();
+            let ending = local.ending();
             let (now, when) = oneshot::channel();
             let pump = tokio::spawn(run(
                 Answer {
@@ -171,6 +193,7 @@ mod tests {
                     breaks: breaks.then_some(when),
                 },
                 local,
+                pending(),
             ));
             let mut got = [0u8; 4];
             caller.read_exact(&mut got).await.expect("the bytes");
@@ -179,7 +202,7 @@ mod tests {
             let mut rest = Vec::new();
             caller.read_to_end(&mut rest).await.expect("end of file");
             assert!(rest.is_empty());
-            assert_eq!(broken.load(Ordering::Acquire), breaks);
+            assert_eq!(ending.broken.load(Ordering::Acquire), breaks);
             pump.abort();
         }
     }
@@ -189,18 +212,46 @@ mod tests {
     #[tokio::test]
     async fn a_later_failure_does_not_mark_a_finished_answer() {
         let (mut caller, local) = pair();
-        let broken = local.broken();
+        let ending = local.ending();
         let pump = tokio::spawn(run(
             Answer {
                 data: b"all",
                 breaks: None,
             },
             local,
+            pending(),
         ));
         let mut got = Vec::new();
         caller.read_to_end(&mut got).await.expect("end of file");
         caller.write_all(b"more").await.expect("write to the pair");
         pump.await.expect("the task").expect_err("nobody takes it");
-        assert!(!broken.load(Ordering::Acquire));
+        assert!(!ending.broken.load(Ordering::Acquire));
+    }
+
+    /// The peer is still answering when the caller closes. What the caller wrote
+    /// before arrives whole, whether or not it had read all of the answer.
+    #[tokio::test]
+    async fn a_caller_that_closes_early_still_sends_everything() {
+        for unread in [false, true] {
+            let (stream_side, mut peer) = tokio::io::duplex(64);
+            let (mut caller, local) = pair();
+            let pump = tokio::spawn(run(stream_side, local, pending()));
+            let sent = vec![7u8; 100_000];
+            caller.write_all(&sent).await.expect("write to the pair");
+            if unread {
+                peer.write_all(b"unread").await.expect("answer");
+                caller.readable().await.expect("the answer is here");
+            }
+            drop(caller);
+            let mut got = vec![0u8; 1000];
+            for _ in 0..3 {
+                peer.write_all(b"more").await.expect("answer");
+                peer.read_exact(&mut got[..100]).await.expect("read");
+            }
+            got.truncate(300);
+            peer.read_to_end(&mut got).await.expect("read to the end");
+            assert_eq!(got.len(), sent.len(), "unread {unread}");
+            pump.abort();
+        }
     }
 }

@@ -65,6 +65,15 @@ impl TcpStream {
         }
     }
 
+    /// Makes a drop reset the stream unless its write side was closed before, for
+    /// a stream that is copied from another connection.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn reset_unless_finished(mut self) -> Self {
+        self.inner = self.inner.reset_unless_finished();
+        self
+    }
+
     /// The error code the peer reported when it refused or reset the stream,
     /// when there is one.
     pub fn error_code(&self) -> Option<ErrorCode> {

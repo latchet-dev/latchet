@@ -6,18 +6,18 @@
 
 use std::io;
 use std::pin::Pin;
-use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
 use std::task::{Context, Poll};
 
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 
+use super::Ending;
+
 /// The library's end of one bridged stream.
-pub(crate) struct RustEnd(Arc<AtomicBool>);
+pub(crate) struct RustEnd(Arc<Ending>);
 
 impl RustEnd {
-    /// Set when the stream broke off.
-    pub(crate) fn broken(&self) -> Arc<AtomicBool> {
+    pub(crate) fn ending(&self) -> Arc<Ending> {
         self.0.clone()
     }
 }
