@@ -261,8 +261,8 @@ impl Services {
 
     /// Publishes a listener with explicit options.
     ///
-    /// Same contract as [Services::expose_tcp]; the options only change what the
-    /// helper writes to the local service before the forwarded bytes.
+    /// Same contract as [Services::expose_tcp], apart from what [`ExposeOptions`]
+    /// says.
     pub fn expose_tcp_options(
         self: &Arc<Self>,
         listener: session::TcpListener,
@@ -1127,9 +1127,14 @@ async fn forward_to_local(
         }
     };
     tokio::select! {
+        // First, so that nothing more is copied once the port is closed.
+        biased;
+        // Not a clean end: neither side may take what it has for the whole.
+        () = closed => {
+            stream.reset();
+            let _ = socket2::SockRef::from(&local_stream).set_linger(Some(Duration::ZERO));
+        }
         _ = tokio::io::copy_bidirectional(&mut stream, &mut local_stream) => {}
-        // Not a clean end: the peer must not take what it has for the whole.
-        () = closed => stream.reset(),
     }
     services.forget(source);
 }

@@ -261,14 +261,14 @@ PRINTER=$MOVED
 start_printer
 changed="$(gateway change printer-1 --address "$PRINTER")"
 check changed "$PRINTER [9100]" "$(printf '%s' "$changed" | json_field changed.address) $(printf '%s' "$changed" | json_field changed.publish)"
+check old-address-cut ended "$(ends 9100)"
+check moved-reached true "$(probe printer-1 9100 match true)"
 # Published again at once, not after a retry.
 if lab_compose exec -T node_a grep -q 'a port was not published' /tmp/gateway.log; then
     fail_step moved-at-once "$(lab_compose exec -T node_a grep 'a port was not published' /tmp/gateway.log | tail -1)"
 else
     pass_step moved-at-once
 fi
-check old-address-cut ended "$(ends 9100)"
-check moved-reached true "$(probe printer-1 9100 match true)"
 check moved-same-node "$node" "$(printer_node)"
 
 stop_gateway

@@ -632,7 +632,7 @@ async fn closing_an_expose_handle_ends_open_connections_only_when_asked() {
             let end = timeout(STEP, stream.read(&mut buffer)).await.unwrap();
             assert!(end.is_err(), "the peer sees a cut, not a clean end");
             let end = timeout(STEP, machine.read(&mut buffer)).await.unwrap();
-            assert!(!matches!(end, Ok(1..)));
+            assert!(end.is_err(), "the service sees a cut, not a clean end");
         } else {
             machine.write_all(b"after!").await.unwrap();
             let read = timeout(STEP, stream.read_exact(&mut buffer)).await.unwrap();

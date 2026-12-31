@@ -909,8 +909,8 @@ impl Gateway {
             .on_disk(device, |store, device| {
                 if store.node_dir(&device.id).exists() {
                     // The server may know this identity although the join
-                    // failed here; keeping it means a second child is never
-                    // made.
+                    // failed here; keeping it means a device with a key never
+                    // gets a second child.
                     store.unapprove(&device.id)
                 } else {
                     store.remove(&device.id)
@@ -1031,6 +1031,8 @@ impl Gateway {
             let mut record = lock(&device.record);
             record.lan = before.lan;
             record.ports = before.ports;
+            // The periodic check may have acted on the change meanwhile.
+            device.changed.notify_one();
             return Err(Failure::io(error));
         }
         device.changed.notify_one();
