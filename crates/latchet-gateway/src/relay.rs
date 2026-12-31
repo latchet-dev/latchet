@@ -100,8 +100,13 @@ impl<P: Reset + AsyncWrite + Unpin> AsyncWrite for PeerStream<P> {
 
 /// Carries bytes both ways until both directions end or one fails. A socket
 /// whose sending side the device closed is no longer read, so its failure, a
-/// keepalive probe included, is asked for.
-pub(crate) async fn relay<D, P>(mut device: D, mut peer: PeerStream<P>, socket: &socket2::Socket)
+/// keepalive probe included, is asked for. Returns whether both directions ended
+/// in order.
+pub(crate) async fn relay<D, P>(
+    mut device: D,
+    mut peer: PeerStream<P>,
+    socket: &socket2::Socket,
+) -> bool
 where
     D: AsyncRead + AsyncWrite + Unpin,
     P: Reset + AsyncRead + AsyncWrite + Unpin,
@@ -110,10 +115,10 @@ where
     tokio::pin!(copy);
     loop {
         tokio::select! {
-            _ = &mut copy => break,
+            result = &mut copy => return result.is_ok(),
             () = tokio::time::sleep(SOCKET_CHECK_INTERVAL) => {
                 if !matches!(socket.take_error(), Ok(None)) {
-                    break;
+                    return false;
                 }
             }
         }

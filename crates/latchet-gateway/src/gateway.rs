@@ -30,6 +30,7 @@ use crate::guard::{HandshakeSlot, Handshakes, Sessions};
 use crate::lan;
 use crate::limits::*;
 use crate::local::{Answer, ApprovedDevice, ClaimMode, Devices, Failure, PendingDevice};
+use crate::outbound::{check_forwards, Forward};
 use crate::relay::{relay, PeerStream};
 use crate::request::{is_name, parse, Parsed, Request};
 use crate::store::{device_id, lan_key, Record, Status, Store};
@@ -47,10 +48,10 @@ const CLOSE_TIMEOUT: Duration = Duration::from_secs(5);
 /// Bytes of a device still read while a session closes.
 const MAX_DRAIN: usize = 64 * 1024;
 /// How often a published port that could not be published is tried again.
-const PUBLISH_RETRY: Duration = Duration::from_secs(5);
+pub(crate) const PUBLISH_RETRY: Duration = Duration::from_secs(5);
 /// How often the address of a local machine is compared with the interfaces of
 /// this host, which can move to another network.
-const LAN_CHECK: Duration = Duration::from_secs(10);
+pub(crate) const LAN_CHECK: Duration = Duration::from_secs(10);
 
 // Stream status bytes of the peer session protocol.
 const STATUS_OK: u8 = 0x00;
@@ -100,8 +101,8 @@ fn hand_over<T>(waiters: &mut Vec<oneshot::Sender<T>>, mut inbound: T) {
 
 /// A node that is built again when it stops, and what is known about it.
 #[derive(Default)]
-struct Kept {
-    node: Mutex<Option<Node>>,
+pub(crate) struct Kept {
+    pub(crate) node: Mutex<Option<Node>>,
     /// Why the node is not running.
     fault: Mutex<Option<ErrorCode>>,
     cancel: watch::Sender<bool>,
@@ -109,7 +110,7 @@ struct Kept {
 }
 
 impl Kept {
-    async fn cancelled(&self) {
+    pub(crate) async fn cancelled(&self) {
         let mut cancel = self.cancel.subscribe();
         let _ = cancel.wait_for(|cancelled| *cancelled).await;
     }
@@ -131,23 +132,27 @@ impl Owner {
 }
 
 /// One approved device.
-struct Device {
+pub(crate) struct Device {
     id: String,
     spki: Vec<u8>,
-    record: Mutex<Record>,
+    pub(crate) record: Mutex<Record>,
     /// Held by whatever writes or removes this device's files.
     files: Mutex<()>,
-    kept: Kept,
+    pub(crate) kept: Kept,
     sessions: Sessions,
     waiters: Mutex<HashMap<u16, Vec<oneshot::Sender<Inbound>>>>,
     claimed_at: Mutex<Option<Instant>>,
-    /// Told when the address or the ports of a machine change.
-    changed: Notify,
+    /// Told when the address, the ports or the forwards of a machine change.
+    pub(crate) changed: watch::Sender<()>,
+    /// The connections a machine may still open through its forwards.
+    pub(crate) outgoing: Arc<Semaphore>,
+    /// Why the last connection through a forward failed.
+    forward_fault: Mutex<Option<&'static str>>,
     /// The address in the record on disk, and when this run wrote it.
     address_written: Mutex<(Option<IpAddr>, Option<Instant>)>,
 }
 
-fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+pub(crate) fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
@@ -161,13 +166,15 @@ impl Device {
             files: Mutex::default(),
             kept: Kept::default(),
             sessions: Sessions::default(),
-            changed: Notify::new(),
+            changed: watch::Sender::default(),
+            outgoing: Arc::new(Semaphore::new(MACHINE_CONNECTIONS)),
+            forward_fault: Mutex::default(),
             waiters: Mutex::default(),
             claimed_at: Mutex::new(None),
         })
     }
 
-    fn name(&self) -> String {
+    pub(crate) fn name(&self) -> String {
         lock(&self.record).name.clone()
     }
 
@@ -184,6 +191,28 @@ impl Device {
         lock(&self.record).lan
     }
 
+    /// The forward of this device that leads on from `port`, when it is the
+    /// machine at `source`.
+    pub(crate) fn forward(&self, source: IpAddr, port: u16) -> Option<Forward> {
+        let record = lock(&self.record);
+        if record.lan != Some(source) || record.status != Status::Active {
+            return None;
+        }
+        let mut forwards = record.forwards.iter();
+        forwards.find(|forward| forward.listen == port).cloned()
+    }
+
+    /// Whether the machine is still the one with this hardware address.
+    pub(crate) fn has_hardware(&self, address: &str) -> bool {
+        lock(&self.record).hardware.as_deref() == Some(address)
+    }
+
+    /// Returns whether `fault` is one, and another than before.
+    pub(crate) fn set_forward_fault(&self, fault: Option<&'static str>) -> bool {
+        let before = std::mem::replace(&mut *lock(&self.forward_fault), fault);
+        fault.is_some() && before != fault
+    }
+
     /// How the local commands show this device. `gateway` is the device link
     /// key, which is half of a claim code.
     fn shown(&self, gateway: &[u8], state: &str, error: Option<&str>) -> ApprovedDevice {
@@ -196,6 +225,9 @@ impl Device {
             address: record.lan,
             tags: record.tags,
             publish: record.ports,
+            forward_address: None,
+            forwards: record.forwards,
+            forward_error: None,
             state: state.to_owned(),
             error: error.map(str::to_owned),
         }
@@ -235,8 +267,8 @@ impl Device {
 }
 
 #[derive(Default)]
-struct Registry {
-    devices: HashMap<Vec<u8>, Arc<Device>>,
+pub(crate) struct Registry {
+    pub(crate) devices: HashMap<Vec<u8>, Arc<Device>>,
     claims: Claims,
     /// Devices whose directory is being deleted, by id. One whose deletion
     /// failed is kept here, not served, for `forget` to try again.
@@ -321,6 +353,10 @@ pub struct Gateway {
     abandoned_keys: Mutex<Vec<String>>,
     /// False when no device can connect, only machines added by address.
     device_link: AtomicBool,
+    /// The addresses machines with a forward connect to, and why one is not
+    /// open.
+    pub(crate) listening: Mutex<HashMap<SocketAddr, Option<&'static str>>>,
+    pub(crate) forwards_changed: Notify,
     _state_lock: sys::StateLock,
 }
 
@@ -357,6 +393,8 @@ impl Gateway {
             parent: Kept::default(),
             abandoned_keys: Mutex::new(found.abandoned_keys),
             device_link: AtomicBool::new(true),
+            listening: Mutex::default(),
+            forwards_changed: Notify::new(),
             _state_lock: state_lock,
         }))
     }
@@ -371,7 +409,7 @@ impl Gateway {
         }
     }
 
-    fn registry(&self) -> MutexGuard<'_, Registry> {
+    pub(crate) fn registry(&self) -> MutexGuard<'_, Registry> {
         lock(&self.shared.0)
     }
 
@@ -623,7 +661,7 @@ impl Gateway {
         }
     }
 
-    async fn save_kept(&self, device: &Arc<Device>) -> io::Result<()> {
+    pub(crate) async fn save_kept(&self, device: &Arc<Device>) -> io::Result<()> {
         self.on_disk(device, |store, device| {
             // Read under the lock: a removal that came first leaves nothing
             // to write.
@@ -673,6 +711,7 @@ impl Gateway {
         let device = registry.devices.remove(spki)?;
         registry.removing.insert(device.id.clone(), None);
         device.kept.cancel.send_replace(true);
+        self.forwards_changed.notify_one();
         Some(device)
     }
 
@@ -775,7 +814,25 @@ impl Gateway {
             (Status::Active, None, false) => ("starting", None),
             (Status::Active, None, true) => ("ready", None),
         };
-        device.shown(&self.spki, state, error)
+        let mut shown = device.shown(&self.spki, state, error);
+        self.show_forwards(device, &mut shown);
+        shown
+    }
+
+    /// Adds where the machine has to connect to, and what keeps it from there.
+    fn show_forwards(&self, device: &Device, shown: &mut ApprovedDevice) {
+        let (Some(machine), false) = (shown.address, shown.forwards.is_empty()) else {
+            return;
+        };
+        let interfaces = Interfaces::read().ok();
+        shown.forward_address = interfaces.and_then(|found| found.address_facing(machine));
+        let closed = shown.forward_address.and_then(|host| {
+            let listening = lock(&self.listening);
+            let mut ports = shown.forwards.iter().map(|forward| forward.listen);
+            ports.find_map(|port| *listening.get(&SocketAddr::new(host, port))?)
+        });
+        let fault = closed.or(*lock(&device.forward_fault));
+        shown.forward_error = fault.map(str::to_owned);
     }
 
     pub(crate) fn devices(&self) -> Answer {
@@ -860,6 +917,8 @@ impl Gateway {
                 key_id: None,
                 address: None,
                 lan: None,
+                forwards: Vec::new(),
+                hardware: None,
             };
             let device = Device::new(spki.clone(), record);
             registry.devices.insert(spki.clone(), device.clone());
@@ -953,16 +1012,19 @@ impl Gateway {
         name: &str,
         tags: &[String],
         ports: &[u16],
+        forwards: &[Forward],
     ) -> Result<Answer, Failure> {
         let parent = self.parent_node()?;
         check_request(name, tags, ports)?;
-        if ports.is_empty() {
+        if ports.is_empty() && forwards.is_empty() {
             return Err(Failure::invalid(
-                "Say which port of the machine peers may reach.",
-                "Pass --publish tcp:PORT, once for each port.",
+                "Say which port of the machine peers may reach, or where it may connect to.",
+                "Pass --publish tcp:PORT or --forward tcp:PORT=NODE:PORT, once for each.",
             ));
         }
         check_address(address)?;
+        check_forwards(address, forwards)?;
+        self.check_listen(address, forwards)?;
         let device = {
             let spki = lan_key(name);
             let mut registry = self.registry();
@@ -979,6 +1041,8 @@ impl Gateway {
                     key_id: None,
                     address: None,
                     lan: Some(address),
+                    forwards: forwards.to_vec(),
+                    hardware: None,
                 },
             );
             registry.devices.insert(spki, device.clone());
@@ -988,13 +1052,14 @@ impl Gateway {
         self.enrol(&parent, device).await
     }
 
-    /// Gives a machine another address or other ports. Its node stays, and so do
-    /// the access rules that name it.
+    /// Gives a machine another address, other ports or other forwards. Its node
+    /// stays, and so do the access rules that name it.
     pub(crate) async fn change(
         &self,
         name: &str,
         address: Option<IpAddr>,
         ports: &[u16],
+        forwards: Option<&[Forward]>,
     ) -> Result<Answer, Failure> {
         if let Some(address) = address {
             check_address(address)?;
@@ -1020,7 +1085,21 @@ impl Gateway {
                 return Err(busy());
             }
             before = record.clone();
-            record.lan = address.or(record.lan);
+            let machine = address.or(record.lan);
+            // A change of the published ports has nothing to do with them.
+            if let (Some(machine), true) = (machine, address.is_some() || forwards.is_some()) {
+                let forwards = forwards.unwrap_or(&record.forwards);
+                check_forwards(machine, forwards)?;
+                self.check_listen(machine, forwards)?;
+            }
+            record.lan = machine;
+            if address.is_some() {
+                // Said again for the same address, the machine was replaced.
+                record.hardware = None;
+            }
+            if let Some(forwards) = forwards {
+                record.forwards = forwards.to_vec();
+            }
             if !ports.is_empty() {
                 record.ports = ports.to_vec();
             }
@@ -1031,11 +1110,16 @@ impl Gateway {
             let mut record = lock(&device.record);
             record.lan = before.lan;
             record.ports = before.ports;
+            record.forwards = before.forwards;
+            record.hardware = before.hardware;
             // The periodic check may have acted on the change meanwhile.
-            device.changed.notify_one();
+            device.changed.send_replace(());
+            self.forwards_changed.notify_one();
             return Err(Failure::io(error));
         }
-        device.changed.notify_one();
+        device.set_forward_fault(None);
+        device.changed.send_replace(());
+        self.forwards_changed.notify_one();
         info!(device = %name, identity = %device.identity(), "machine changed");
         Ok(Answer::Changed {
             changed: self.listed(&device),
@@ -1069,8 +1153,11 @@ impl Gateway {
             true
         })
         .await;
+        self.forwards_changed.notify_one();
         info!(device = %device.name(), identity = %device.identity(), "device approved");
-        Ok(Answer::Approved(device.shown(&self.spki, state, None)))
+        let mut shown = device.shown(&self.spki, state, None);
+        self.show_forwards(&device, &mut shown);
+        Ok(Answer::Approved(shown))
     }
 
     /// Gives an admitted device its child node. `None` means the child is a
@@ -1258,6 +1345,7 @@ impl Gateway {
         socket2::Socket,
     )> {
         sys::keepalive(&stream).ok()?;
+        sys::user_timeout(&stream).ok()?;
         let socket = sys::watch_socket(&stream).ok()?;
         let accepted = tokio::time::timeout(HANDSHAKE_TIMEOUT, async {
             match self.acceptor.accept(stream).into_fallible().await {
@@ -1472,6 +1560,7 @@ async fn stand_in(device: &Device, node: &Node) {
         cut_on_close: true,
         ..ExposeOptions::default()
     };
+    let mut changed = device.changed.subscribe();
     let mut served = None;
     // Closing or dropping one withdraws its port and ends its connections.
     let mut exposed: Vec<ExposeHandle> = Vec::new();
@@ -1515,7 +1604,7 @@ async fn stand_in(device: &Device, node: &Node) {
             LAN_CHECK
         };
         tokio::select! {
-            () = device.changed.notified() => {}
+            _ = changed.changed() => {}
             () = tokio::time::sleep(wait) => {}
         }
     }
@@ -1631,6 +1720,8 @@ mod tests {
             key_id: None,
             address: None,
             lan: None,
+            forwards: Vec::new(),
+            hardware: None,
         };
         let device = Device::new(spki, record);
         let file = dir.join("devices").join(&device.id).join("device.json");
@@ -1683,6 +1774,8 @@ mod tests {
                 key_id: None,
                 address: None,
                 lan: None,
+                forwards: Vec::new(),
+                hardware: None,
             };
             let device = Device::new(spki.clone(), record);
             gateway.registry().devices.insert(spki, device);
@@ -1864,6 +1957,8 @@ mod tests {
             key_id: None,
             address: None,
             lan: None,
+            forwards: Vec::new(),
+            hardware: None,
         };
         let device = Device::new(spki.clone(), record);
         gateway

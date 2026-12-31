@@ -10,14 +10,15 @@ Runs after `astro build` (see `make site`):
      extensionless URLs. The home pages `/` and `/zh` stay directories.
   2. Copies the byte-for-byte files (page sources, llms.txt, llms-full-*.txt,
      cloud assets) from site/.generated/raw into the output.
-  3. Makes the root canonical URL end in a slash and drops pages that are only
+  3. Writes a page that leads on at the old address of each moved page.
+  4. Makes the root canonical URL end in a slash and drops pages that are only
      English copies from the sitemap. Writes robots.txt, which names the sitemap.
-  4. Fails on a production domain in a staging build, or a staging marker in a
+  5. Fails on a production domain in a staging build, or a staging marker in a
      formal one, in any output file.
-  5. Fails when any page asks for a script, stylesheet, preload, icon, image,
+  6. Fails when any page asks for a script, stylesheet, preload, icon, image,
      font, frame or media file from another host.
-  6. Fails when the JavaScript a content page loads up front is over the cap.
-  7. Fails on a link or in-page anchor that does not resolve, on every page.
+  7. Fails when the JavaScript a content page loads up front is over the cap.
+  8. Fails on a link or in-page anchor that does not resolve, on every page.
 
 The web server must send extensionless files as text/html and serve
 /zh (without the slash) as the home pages, without a redirect.
@@ -39,6 +40,8 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 JS_BUDGET_BYTES = 120 * 1024
 ROOT_DIRS = ("zh",)
 SKIP_DIRS = ("_astro", "pagefind")
+# Old address -> new one, in every language.
+MOVED = {"operator/lan-devices": "operator/gateway", "operator/mcu-gateway": "operator/gateway"}
 _PREVIEW_LABEL = "st" + "aging"
 PROD_DOMAIN_RE = re.compile(r"https?://(?:get|docs)\.latchet\.dev\b")
 STAGING_MARKER_RE = re.compile(r"(?i)\b" + _PREVIEW_LABEL + r"[.]")
@@ -110,6 +113,25 @@ def copy_raw(dist, raw_dir):
                 dst.write(src.read())
             copied += 1
     return copied
+
+
+def write_moved(dist, manifest):
+    for old, new in MOVED.items():
+        for prefix in ("", "zh/"):
+            url = manifest["siteUrl"] + "/" + prefix + new
+            if not os.path.isfile(os.path.join(dist, prefix + new)):
+                raise SystemExit(prefix + new + ": the page an old address leads to is missing")
+            for name, text in (
+                (prefix + old, '<!doctype html><html lang="' + ("zh-CN" if prefix else "en") + '"><head><meta charset="utf-8"><title>Moved</title>'
+                 '<link rel="canonical" href="' + url + '"><meta name="robots" content="noindex">'
+                 '<meta http-equiv="refresh" content="0; url=/' + prefix + new + '"></head>'
+                 '<body><a href="/' + prefix + new + '">' + url + "</a></body></html>\n"),
+                (prefix + old + ".md", "Moved to " + url + ".md\n"),
+            ):
+                target = os.path.join(dist, name)
+                if os.path.exists(target):
+                    raise SystemExit(name + ": the build still has a page at this old address")
+                write(target, text)
 
 
 def tidy_metadata(dist, manifest):
@@ -327,6 +349,7 @@ def main(argv):
     removed = remove_build_leftovers(dist)
     flattened = flatten(dist)
     copied = copy_raw(dist, os.path.join(site, ".generated", "raw"))
+    write_moved(dist, manifest)
     tidy_metadata(dist, manifest)
     problems, widest, pages = check(dist, manifest)
     print("site-postbuild: %d pages flattened, %d source files copied, %d build leftovers removed, %d pages checked" % (flattened, copied, removed, pages))

@@ -16,7 +16,8 @@ use latchet_gateway::gateway::{link_identity, Gateway};
 use latchet_gateway::lan::Refused;
 use latchet_gateway::limits::{MACHINE_CONNECTIONS, OPEN_FILES_NEEDED};
 use latchet_gateway::listen;
-use latchet_gateway::local::{self, Answer, Command, Failure};
+use latchet_gateway::local::{self, Answer, ApprovedDevice, Command, Failure};
+use latchet_gateway::outbound::{self, Forward};
 use latchet_gateway::sys;
 
 #[derive(Parser)]
@@ -78,6 +79,7 @@ enum Action {
         ports: Vec<u16>,
     },
     /// Add a machine that cannot run Latchet, such as a printer, by its address.
+    #[command(group(clap::ArgGroup::new("use").required(true).multiple(true)))]
     Add {
         /// Name of its node.
         name: String,
@@ -88,11 +90,15 @@ enum Action {
         #[arg(long = "tag", required = true)]
         tags: Vec<String>,
         /// A port of the machine peers may reach, as tcp:PORT; at most 4.
-        #[arg(long = "publish", required = true, value_parser = published)]
+        #[arg(long = "publish", value_parser = published, group = "use")]
         ports: Vec<u16>,
+        /// Lets the machine reach a port of a node: it connects to PORT of this
+        /// host. Written as tcp:PORT=NODE:PORT; at most 4.
+        #[arg(long = "forward", value_name = "tcp:PORT=NODE:PORT", group = "use")]
+        forwards: Vec<Forward>,
     },
-    /// Give an added machine another address or other ports. Its node and the
-    /// access rules that name it stay.
+    /// Give an added machine another address, other ports or other forwards. Its
+    /// node and the access rules that name it stay.
     #[command(group(clap::ArgGroup::new("what").required(true).multiple(true)))]
     Change {
         name: String,
@@ -103,6 +109,13 @@ enum Action {
         /// most 4.
         #[arg(long = "publish", value_parser = published, group = "what")]
         ports: Vec<u16>,
+        /// What the machine reaches through this host, as tcp:PORT=NODE:PORT, in
+        /// place of the ones before; at most 4.
+        #[arg(long = "forward", value_name = "tcp:PORT=NODE:PORT", group = "what")]
+        forwards: Vec<Forward>,
+        /// Take all its forwards away.
+        #[arg(long, group = "what", conflicts_with = "forwards")]
+        no_forward: bool,
     },
     /// Drop a device here. The administrator removes its node.
     Forget { name: String },
@@ -174,6 +187,22 @@ fn hint(error: ErrorCode) -> &'static str {
     }
 }
 
+/// Where a machine has to connect to for its forwards, one line for each.
+fn format_forwards(device: &ApprovedDevice) -> String {
+    let mut out = String::new();
+    for forward in &device.forwards {
+        let host = device
+            .forward_address
+            .map_or_else(|| "this host".to_owned(), |address| address.to_string());
+        let _ = writeln!(
+            out,
+            "{host}:{} leads to {}:{}",
+            forward.listen, forward.target, forward.port
+        );
+    }
+    out
+}
+
 fn format_devices(devices: &local::Devices) -> String {
     let mut out = String::new();
     match &devices.claim_mode {
@@ -232,6 +261,22 @@ fn format_devices(devices: &local::Devices) -> String {
                 let (message, hint) = refused.explain(address);
                 let _ = writeln!(out, "    {message} {hint}");
             }
+            for line in format_forwards(device).lines() {
+                let _ = writeln!(out, "    {line}");
+            }
+            if let (Some(code), Some(address)) = (&device.forward_error, device.address) {
+                let why = match (
+                    outbound::explain(code, &device.name, address),
+                    ErrorCode::parse(code),
+                ) {
+                    (Some(why), _) => why,
+                    (None, Some(error)) => {
+                        format!("{} {}", error.default_message(), hint(error))
+                    }
+                    (None, None) => String::new(),
+                };
+                let _ = writeln!(out, "    A connection failed ({code}). {why}");
+            }
         }
     }
     // Without a listener no device can ask to be approved.
@@ -281,19 +326,25 @@ fn print(answer: &Answer, json: bool) {
         }
         Answer::ClaimMode(_) => println!("Claim mode is closed."),
         Answer::Devices(devices) => print!("{}", format_devices(devices)),
-        Answer::Changed { changed } => println!(
-            "{} is now {} with {}.",
-            changed.name,
-            changed
-                .address
-                .map_or(String::new(), |address| address.to_string()),
-            format_ports(&changed.publish)
-        ),
+        Answer::Changed { changed } => {
+            println!(
+                "{} is now {} with {}.",
+                changed.name,
+                changed
+                    .address
+                    .map_or(String::new(), |address| address.to_string()),
+                format_ports(&changed.publish)
+            );
+            print_forwards(changed);
+        }
         Answer::Approved(device) => match (device.address, &device.fingerprint) {
-            (Some(address), _) => println!(
-                "Added {} ({address}). Nodes your access rules allow can reach it now.",
-                device.name
-            ),
+            (Some(address), _) => {
+                println!("Added {} ({address}).", device.name);
+                if !device.publish.is_empty() {
+                    println!("Nodes your access rules allow can reach it now.");
+                }
+                print_forwards(device);
+            }
             (None, Some(fingerprint)) => {
                 println!("Approved {} (fingerprint {fingerprint}).", device.name);
             }
@@ -311,6 +362,19 @@ fn print(answer: &Answer, json: bool) {
                 println!("Its node ID starts with {key}. Compare it with the ID shown for the node before you remove it.");
             }
         }
+    }
+}
+
+fn print_forwards(device: &ApprovedDevice) {
+    if device.forwards.is_empty() {
+        return;
+    }
+    println!(
+        "What {} connects to on this host, once an access rule allows it:",
+        device.name
+    );
+    for line in format_forwards(device).lines() {
+        println!("  {line}");
     }
 }
 
@@ -379,6 +443,7 @@ async fn run(
         None => println!("The gateway is running. Add a machine with `latchet-gateway add`."),
     }
     tokio::spawn(local::serve(gateway.clone(), socket));
+    tokio::spawn(gateway.clone().serve_machines());
     let serve_link = async {
         match link {
             Some((devices, sources, _)) => gateway.clone().serve_devices(devices, sources).await,
@@ -474,20 +539,25 @@ async fn main() -> ExitCode {
             address,
             tags,
             ports,
+            forwards,
         } => Command::Add {
             address,
             name,
             tags,
             ports,
+            forwards,
         },
         Action::Change {
             name,
             address,
             ports,
+            forwards,
+            no_forward,
         } => Command::Change {
             name,
             address,
             ports,
+            forwards: (no_forward || !forwards.is_empty()).then_some(forwards),
         },
         Action::Forget { name } => Command::Forget { name },
     };
@@ -558,6 +628,9 @@ mod tests {
             address: None,
             tags: vec!["device".to_owned()],
             publish,
+            forward_address: None,
+            forwards: Vec::new(),
+            forward_error: None,
             state: state.to_owned(),
             error: error.map(str::to_owned),
         }

@@ -2,6 +2,7 @@
 //! elsewhere and fail every operation.
 
 use std::io;
+use std::net::IpAddr;
 use std::path::Path;
 
 use tokio::net::TcpStream;
@@ -61,6 +62,12 @@ pub async fn connect_local(_: &Path) -> io::Result<LocalStream> {
     unsupported()
 }
 pub fn keepalive(_: &TcpStream) -> io::Result<()> {
+    unsupported()
+}
+pub fn user_timeout(_: &TcpStream) -> io::Result<()> {
+    unsupported()
+}
+pub fn hardware_address(_: IpAddr, _: &[&str]) -> io::Result<String> {
     unsupported()
 }
 pub fn watch_socket(_: &TcpStream) -> io::Result<socket2::Socket> {
