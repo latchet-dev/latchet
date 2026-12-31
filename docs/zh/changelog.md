@@ -1,4 +1,4 @@
-<!-- source-sha256: bcd4accea58ba2da097522ee2f9810f96a9f1fbbe5a29bc286608dd2e509493d -->
+<!-- source-sha256: b5dbfd6990de8e9c3f942b1920228ff65e904699bfab497648c2fb28b95eb329 -->
 # 更新记录
 
 每个版本对使用者有什么变化，新版本在前。升级可能改变哪些接口，见[哪些接口是稳定的](stability.md)。
@@ -7,12 +7,20 @@
 
 ### 新增
 
-- `latchet-mcu-gateway` 在没有给 `--state-dir` 时，从 `LATCHET_MCU_STATE_DIR` 读取状态目录。
+- 装不了 Latchet 的[打印机、摄像头等机器](operator/lan-devices.md)可以通过局域网里的 `latchet-gateway` 各自成为一个节点，有自己的名字和访问规则。
+- [MCU 网关](operator/mcu-gateway.md)可以用在 <https://app.latchet.dev> 上的网络。加入密钥可以允许离线后仍保留的子节点。
+- `latchet exit-node list` 会列出这台机器加入的每个网络。
 
 ### 变化
 
+- 程序 `latchet-mcu-gateway` 改名为 `latchet-gateway`。原来的状态目录继续可用，除了 `--state-dir`，也可以用 `LATCHET_GATEWAY_STATE_DIR` 指定。
 - `latchet update --dry-run` 现在会校验发布签名，在真正升级会失败的地方同样报错，并说明升级是否需要 root（Windows 上是管理员权限），`--json` 里是 `needs_elevation`。
 - Node.js：Windows x64 的插件拆成单独的包 `latchet-windows-x64`，只在 Windows x64 上安装，`latchet` 在各个平台的下载都变小了。
+- `latchet login --name` 现在只是预先填好确认页上的名字，节点使用在那里确认的名字。以前 `--name` 会盖过它。
+
+### 修复
+
+- 访问规则里还写着已移除的节点时，其他规则可以正常修改了。以前必须把这些名字一次全部去掉。规则写了从来没有过的节点，仍然会被拒绝。
 
 ## 0.2.8（2026-12-31）
 

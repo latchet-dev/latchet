@@ -644,6 +644,9 @@ func TestLayerNotifyPathChangesIncludesFallbackReason(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer l.Close()
+	// The layer reports from its own loop as well, which this test stands in for.
+	l.stop()
+	l.tasks.Wait()
 
 	l.Update(&wire.Netmap{
 		Peers: []wire.Peer{{Key: remote.id, HomeRelay: "r1"}},

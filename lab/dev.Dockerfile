@@ -8,7 +8,7 @@ RUN ln -s ../lib/node_modules/npm/bin/npm-cli.js /usr/local/bin/npm \
     && ln -s ../lib/node_modules/npm/bin/npx-cli.js /usr/local/bin/npx
 RUN apt-get update && apt-get install -y --no-install-recommends \
         clang cmake curl lld llvm musl-tools patchelf pkg-config python3 python3-dev python3-venv \
-        shellcheck \
+        shellcheck zopfli \
     && rm -rf /var/lib/apt/lists/*
 RUN set -eux; \
     version=8.24.3; \

@@ -522,7 +522,7 @@ jobs:
     needs: [plan, pick-mac]
     if: needs.plan.outputs.run_sdk_builds == 'true'
     # The two macOS CLI archives and macos-provenance.json, the same files the
-    # release build takes from the Mac builder. The archives are ad-hoc signed
+    # release build takes from here. The archives are ad-hoc signed
     # by the linker only; there is no Developer ID signing or notarization.
     name: macOS CLI archives
     runs-on: ${{ github.run_attempt == 1 && needs.pick-mac.outputs.first || needs.pick-mac.outputs.retry }}

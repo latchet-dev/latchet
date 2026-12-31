@@ -33,7 +33,8 @@ pub enum Status {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Record {
-    /// The pinned device key, SubjectPublicKeyInfo DER in hex.
+    /// The pinned device key, SubjectPublicKeyInfo DER in hex. For a machine
+    /// without a key, [`lan_key`] of the name it was added with.
     pub key: String,
     pub name: String,
     pub tags: Vec<String>,
@@ -45,6 +46,16 @@ pub struct Record {
     /// Where the device last connected from.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub address: Option<IpAddr>,
+    /// The local machine behind the node, which has no key of its own.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lan: Option<IpAddr>,
+}
+
+/// What stands for the key of a machine that has none. It is no
+/// SubjectPublicKeyInfo, so no device can present it. It is made from the name,
+/// so the node stays the same when the machine gets another address.
+pub fn lan_key(name: &str) -> Vec<u8> {
+    format!("lan:{name}").into_bytes()
 }
 
 /// The directory name of a device.
@@ -229,6 +240,7 @@ mod tests {
             status,
             key_id: Some(format!("k-{name}")),
             address: None,
+            lan: None,
         }
     }
 

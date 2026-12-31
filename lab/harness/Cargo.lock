@@ -270,22 +270,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "latchet-lab-harness"
-version = "0.1.0"
-dependencies = [
- "latchet",
- "latchet-mcu-gateway",
- "ring",
- "rustls",
- "serde_json",
- "tokio",
- "tokio-rustls",
- "tracing",
- "tracing-subscriber",
-]
-
-[[package]]
-name = "latchet-mcu-gateway"
+name = "latchet-gateway"
 version = "0.2.8"
 dependencies = [
  "clap",
@@ -304,6 +289,21 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
  "zeroize",
+]
+
+[[package]]
+name = "latchet-lab-harness"
+version = "0.1.0"
+dependencies = [
+ "latchet",
+ "latchet-gateway",
+ "ring",
+ "rustls",
+ "serde_json",
+ "tokio",
+ "tokio-rustls",
+ "tracing",
+ "tracing-subscriber",
 ]
 
 [[package]]

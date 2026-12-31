@@ -459,7 +459,7 @@ def check_binary(spec: str, budgets: dict) -> list[str]:
     path = pathlib.Path(raw)
     kind, section = (
         ("mcu-gateway", "mcu_gateway_binary_bytes")
-        if path.name == "latchet-mcu-gateway"
+        if path.name == "latchet-gateway"
         else ("cli", "cli_binary_bytes")
     )
     limit = budgets.get("release_artifacts", {}).get(section, {}).get(triple)
@@ -957,7 +957,7 @@ def run_self_test() -> int:
         probs = check_release_dir(rel_dir, budgets)
         assert probs and "size=2001" in probs[0], "over-budget CLI binary must fail"
 
-        gw = tmp / "latchet-mcu-gateway"
+        gw = tmp / "latchet-gateway"
         gw.write_bytes(b"g" * 1800)
         assert not check_binary(f"x86_64-unknown-linux-gnu={gw}", budgets), "gateway binary at its limit must pass"
         gw.write_bytes(b"g" * 1801)

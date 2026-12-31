@@ -745,21 +745,6 @@ unsafe fn validate_routed_dial_args(
     Ok((router, target))
 }
 
-/// Registers a UDP association in the handle table and writes its handle.
-///
-/// # Safety
-///
-/// `out_socket` must be writable for one handle; it was checked by the caller
-/// before the association existed.
-unsafe fn register_udp_socket(
-    socket: UdpSocket,
-    out_socket: *mut LatchetUdpSocket,
-) -> Result<(), FfiError> {
-    let identifier = registry().insert(Entry::UdpSocket(Arc::new(socket)));
-    // SAFETY: the out parameter is checked against null by write_out.
-    unsafe { write_out(out_socket, LatchetUdpSocket(identifier), "out_socket") }
-}
-
 /// Takes accepted connections off the network and hands them to the caller.
 async fn accept_loop(mut listener: TcpListener, sender: mpsc::Sender<Incoming>) {
     loop {
@@ -1594,8 +1579,9 @@ pub unsafe extern "C" fn latchet_dial_udp(
             "Opening the UDP association",
             node.dial_udp(Target::from(target.as_str()), port),
         )?;
+        let identifier = registry().insert(Entry::UdpSocket(Arc::new(socket)));
         // SAFETY: the out parameter was checked against null above.
-        unsafe { register_udp_socket(socket, out_socket)? };
+        unsafe { write_out(out_socket, LatchetUdpSocket(identifier), "out_socket")? };
         Ok(())
     })
 }
@@ -1635,8 +1621,9 @@ pub unsafe extern "C" fn latchet_dial_udp_via(
             "Opening the routed UDP association",
             node.dial_udp_via(Target::from(router.as_str()), &target, port),
         )?;
+        let identifier = registry().insert(Entry::UdpSocket(Arc::new(socket)));
         // SAFETY: the out parameter was checked against null above.
-        unsafe { register_udp_socket(socket, out_socket)? };
+        unsafe { write_out(out_socket, LatchetUdpSocket(identifier), "out_socket")? };
         Ok(())
     })
 }

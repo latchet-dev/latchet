@@ -356,6 +356,20 @@ Treat a gateway like the devices it serves: run it on a host you control,
 give its key only the tags the devices need, keep the child limit close to the
 number of devices, and remove the gateway as soon as you suspect it.
 
+A machine [added by its address](operator/lan-devices.md) has no key at all. Two
+things follow besides the above:
+
+- **Its address is its identity.** Whoever answers at the address on the local
+  network, by taking it over or by redirecting its traffic, receives what
+  peers send to that machine's node and can answer for it. Nobody gains access to
+  other nodes that way: the machine's node opens no connections of its own.
+- **The last part of the way is not encrypted by Latchet.** Traffic between the
+  gateway and the machine is as exposed as other traffic on that network.
+
+The gateway serves only addresses in its own subnets, never its own addresses,
+loopback or link-local ones. That guards against mistakes; a person with access
+to the gateway host can reach the local network anyway.
+
 ## 7. A compromised local process, SDK or host
 
 - **Same process as the SDK.** An attacker who can run code in the process

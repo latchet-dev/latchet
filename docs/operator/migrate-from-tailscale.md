@@ -72,8 +72,9 @@ Map Tailscale users, groups, and tags to `node:`, `tag:`, or `*`, keep
 If you also migrate subnet routes, add a `"routes"` entry naming an installed
 router node (see [Deploy a router node](../reference/recipe-router.md)). Check a
 draft locally with `sudo latchet policy draft-check latchet-policy.json` — it
-sees only what this node can see, so submit it in **Access** for a network-wide
-check. To inspect the **policy in force** (not a draft), run
+sees only what this node can see. For the whole network, open **Access**, edit
+the policy JSON and click **Check draft**: it also lists recent connections the
+draft would cut. To inspect the **policy in force** (not a draft), run
 `sudo latchet policy explain self api tcp:8000` on `web`. See the
 [Policy guide](../reference/policy-guide.md).
 

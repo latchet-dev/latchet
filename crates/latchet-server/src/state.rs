@@ -33,7 +33,7 @@ use latchet_proto::names::{node_ip6, NameDef, NameSource, MAX_NAMES, MAX_NAME_TA
 use latchet_proto::netmap::{
     Endpoint, Netmap, NetmapDelta, Network, Offers, Relay, RelayId, Service,
 };
-use latchet_proto::policy::{PolicyDocument, Selector};
+use latchet_proto::policy::PolicyDocument;
 use serde::{Deserialize, Serialize};
 use tokio::sync::{oneshot, watch};
 
@@ -5091,8 +5091,9 @@ impl Server {
                     return Err(name_taken_locked());
                 }
             }
-            let limits = policy_limits(&state.config)?;
             let nodes = node_infos(state);
+            let mut limits = policy_limits(&state.config)?;
+            limits.keep_removed(&state.policy_document, &nodes);
             policy::validate_apply(&proposal.document, &nodes, &limits, now)
                 .map_err(|error| error.to_error_object())?;
             policy::run_tests(&proposal.document, &nodes)
@@ -5342,7 +5343,8 @@ impl Server {
             .with_hint("Name one router in via for each route."));
         }
         let nodes = node_infos(state);
-        let limits = policy_limits(&state.config)?;
+        let mut limits = policy_limits(&state.config)?;
+        limits.keep_removed(&state.policy_document, &nodes);
         let validation = policy::validate_apply(&document, &nodes, &limits, now)
             .map_err(|error| error.to_error_object())?;
         policy::run_tests(&document, &nodes).map_err(|error| error.to_error_object())?;
@@ -7288,30 +7290,10 @@ fn policy_limits(config: &ServerConfig) -> Result<PolicyLimits, ErrorObject> {
 
 /// Every name a policy document references through a node: selector.
 fn policy_node_names(document: &PolicyDocument) -> BTreeSet<String> {
-    let rules = document
-        .rules
-        .iter()
-        .flat_map(|rule| rule.src.iter().chain(rule.dst.iter()));
-    let tests = document
-        .tests
-        .iter()
-        .flat_map(|test| [&test.src, &test.dst]);
-    let routes = document
-        .routes
-        .iter()
-        .flat_map(|route| route.src.iter().chain(route.via.as_slice()));
-    let endpoints = document
-        .endpoints
-        .iter()
-        .flat_map(|endpoint| [&endpoint.gateway, &endpoint.target]);
-    rules
-        .chain(tests)
-        .chain(routes)
-        .chain(endpoints)
-        .filter_map(|selector| match selector {
-            Selector::Node(name) => Some(name.as_str().to_owned()),
-            _ => None,
-        })
+    let names = policy::node_names(document);
+    names
+        .into_iter()
+        .map(|name| name.as_str().to_owned())
         .collect()
 }
 
@@ -7893,6 +7875,17 @@ mod tests {
         assert_eq!(newcomer.name.as_str(), "b-2");
         let map = server.netmap_for(key(1)).expect("map after the newcomer");
         assert!(map.peers.iter().all(|peer| peer.name.as_str() != "b-2"));
+        // Another rule can be added while the removed name is still there.
+        let draft = draft.replace("tcp:81", "tcp:82");
+        let kept = server.propose(draft.as_bytes()).expect("propose");
+        server
+            .apply_proposal(kept.id, &kept.policy_sha256, unix_now(), 0)
+            .expect("apply with the removed name");
+        // A name the policy never had is still a typo.
+        let error = server
+            .propose(draft.replace("node:c", "node:d").as_bytes())
+            .expect_err("a node that never was");
+        assert_eq!(error.code, ErrorCode::InvalidPolicy);
         // A corrected policy can still be proposed.
         let corrected = serde_json::json!({
             "rules": [{ "src": ["node:a"], "dst": ["node:c"], "ports": ["tcp:81"] }],

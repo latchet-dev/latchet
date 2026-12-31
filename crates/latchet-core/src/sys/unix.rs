@@ -344,6 +344,61 @@ fn is_icmp_unsupported(error: &io::Error) -> bool {
     matches!(error.raw_os_error(), Some(1 | 13 | 93 | 97))
 }
 
+#[cfg(feature = "daemon")]
+fn map_icmp_io_error(error: io::Error) -> IcmpEchoError {
+    if is_icmp_unsupported(&error) {
+        IcmpEchoError::Unsupported
+    } else {
+        IcmpEchoError::Unreachable
+    }
+}
+
+#[cfg(feature = "daemon")]
+fn open_icmp_dgram_socket() -> Result<Socket, IcmpEchoError> {
+    let socket = Socket::new(Domain::IPV4, Type::DGRAM, Some(Protocol::ICMPV4))
+        .map_err(map_icmp_io_error)?;
+    // Keep exit ICMP probes outside the host's tunnel when a bypass mark is active.
+    if crate::egress::mark_socket(&socket).is_err() {
+        return Err(IcmpEchoError::Unreachable);
+    }
+    Ok(socket)
+}
+
+#[cfg(feature = "daemon")]
+fn build_icmp_echo_request(id: u16, seq: u16, payload: &[u8]) -> Vec<u8> {
+    let mut request = Vec::with_capacity(8 + payload.len());
+    request.extend_from_slice(&[8, 0, 0, 0]);
+    request.extend_from_slice(&id.to_be_bytes());
+    request.extend_from_slice(&seq.to_be_bytes());
+    request.extend_from_slice(payload);
+    let checksum = icmp_checksum(&request);
+    request[2..4].copy_from_slice(&checksum.to_be_bytes());
+    request
+}
+
+#[cfg(feature = "daemon")]
+fn send_icmp_request(
+    udp: &UdpSocket,
+    target: Ipv4Addr,
+    request: &[u8],
+) -> Result<Instant, IcmpEchoError> {
+    let started = Instant::now();
+    udp.send_to(request, SocketAddr::V4(SocketAddrV4::new(target, 0)))
+        .map_err(map_icmp_io_error)?;
+    Ok(started)
+}
+
+#[cfg(feature = "daemon")]
+fn remaining_icmp_timeout(started: Instant, timeout: Duration) -> Result<Duration, IcmpEchoError> {
+    let Some(remaining) = timeout.checked_sub(started.elapsed()) else {
+        return Err(IcmpEchoError::Timeout);
+    };
+    if remaining.is_zero() {
+        return Err(IcmpEchoError::Timeout);
+    }
+    Ok(remaining)
+}
+
 /// Sends one ICMPv4 echo or TTL-limited traceroute probe using an unprivileged
 /// `SOCK_DGRAM` ICMP socket and waits up to `timeout` for either an echo reply
 /// or (when `ttl` is `Some`) an intermediate router's ICMP Time Exceeded.
@@ -376,16 +431,7 @@ pub fn send_icmp_probe(
         // to unprivileged SOCK_DGRAM ICMP sockets.
         return Err(IcmpEchoError::Unsupported);
     }
-    let socket = Socket::new(Domain::IPV4, Type::DGRAM, Some(Protocol::ICMPV4)).map_err(|err| {
-        if is_icmp_unsupported(&err) {
-            IcmpEchoError::Unsupported
-        } else {
-            IcmpEchoError::Unreachable
-        }
-    })?;
-    if crate::egress::mark_socket(&socket).is_err() {
-        return Err(IcmpEchoError::Unreachable);
-    }
+    let socket = open_icmp_dgram_socket()?;
     socket
         .set_ttl_v4(u32::from(ttl_val))
         .map_err(|_| IcmpEchoError::Unreachable)?;
@@ -399,33 +445,12 @@ pub fn send_icmp_probe(
         }
     })?;
 
-    let mut request = Vec::with_capacity(8 + payload.len());
-    request.extend_from_slice(&[8, 0, 0, 0]);
-    request.extend_from_slice(&id.to_be_bytes());
-    request.extend_from_slice(&seq.to_be_bytes());
-    request.extend_from_slice(payload);
-    let checksum = icmp_checksum(&request);
-    request[2..4].copy_from_slice(&checksum.to_be_bytes());
-
-    let started = Instant::now();
-    udp.send_to(&request, SocketAddr::V4(SocketAddrV4::new(target, 0)))
-        .map_err(|err| {
-            if is_icmp_unsupported(&err) {
-                IcmpEchoError::Unsupported
-            } else {
-                IcmpEchoError::Unreachable
-            }
-        })?;
+    let request = build_icmp_echo_request(id, seq, payload);
+    let started = send_icmp_request(&udp, target, &request)?;
 
     let mut buffer = [0u8; 2048];
     loop {
-        let elapsed = started.elapsed();
-        let Some(remaining) = timeout.checked_sub(elapsed) else {
-            return Err(IcmpEchoError::Timeout);
-        };
-        if remaining.is_zero() {
-            return Err(IcmpEchoError::Timeout);
-        }
+        let remaining = remaining_icmp_timeout(started, timeout)?;
         match latchet_sys::recv_icmp_dgram_or_errqueue(fd, &mut buffer, remaining) {
             Ok(Some(latchet_sys::IcmpRecvEvent::TimeExceeded { hop })) => {
                 return Ok(super::IcmpProbeOutcome::TimeExceeded {
@@ -467,46 +492,14 @@ pub fn send_icmp_echo(
     timeout: Duration,
 ) -> Result<IcmpEchoOutcome, IcmpEchoError> {
     validate_icmp_payload(payload)?;
-    let socket = Socket::new(Domain::IPV4, Type::DGRAM, Some(Protocol::ICMPV4)).map_err(|err| {
-        if is_icmp_unsupported(&err) {
-            IcmpEchoError::Unsupported
-        } else {
-            IcmpEchoError::Unreachable
-        }
-    })?;
-    // Keep exit ICMP probes outside the host's tunnel when a bypass mark is active.
-    if crate::egress::mark_socket(&socket).is_err() {
-        return Err(IcmpEchoError::Unreachable);
-    }
-    let udp: UdpSocket = socket.into();
+    let udp: UdpSocket = open_icmp_dgram_socket()?.into();
 
-    let mut request = Vec::with_capacity(8 + payload.len());
-    request.extend_from_slice(&[8, 0, 0, 0]);
-    request.extend_from_slice(&id.to_be_bytes());
-    request.extend_from_slice(&seq.to_be_bytes());
-    request.extend_from_slice(payload);
-    let checksum = icmp_checksum(&request);
-    request[2..4].copy_from_slice(&checksum.to_be_bytes());
-
-    let started = Instant::now();
-    udp.send_to(&request, SocketAddr::V4(SocketAddrV4::new(target, 0)))
-        .map_err(|err| {
-            if is_icmp_unsupported(&err) {
-                IcmpEchoError::Unsupported
-            } else {
-                IcmpEchoError::Unreachable
-            }
-        })?;
+    let request = build_icmp_echo_request(id, seq, payload);
+    let started = send_icmp_request(&udp, target, &request)?;
 
     let mut buffer = [0u8; 2048];
     loop {
-        let elapsed = started.elapsed();
-        let Some(remaining) = timeout.checked_sub(elapsed) else {
-            return Err(IcmpEchoError::Timeout);
-        };
-        if remaining.is_zero() {
-            return Err(IcmpEchoError::Timeout);
-        }
+        let remaining = remaining_icmp_timeout(started, timeout)?;
         udp.set_read_timeout(Some(remaining))
             .map_err(|_| IcmpEchoError::Unreachable)?;
         match udp.recv_from(&mut buffer) {
@@ -632,6 +625,75 @@ mod icmp_tests {
             ),
             Err(IcmpEchoError::Unreachable)
         );
+    }
+
+    #[cfg(feature = "daemon")]
+    #[test]
+    fn builds_icmp_echo_request_with_valid_checksum() {
+        for payload in [&b""[..], &b"abc"[..], &b"ping-payload"[..]] {
+            let packet = build_icmp_echo_request(0x1234, 0x0056, payload);
+            assert_eq!(packet.len(), 8 + payload.len());
+            assert_eq!(packet[0], 8);
+            assert_eq!(packet[1], 0);
+            assert_eq!(&packet[4..6], &0x1234u16.to_be_bytes());
+            assert_eq!(&packet[6..8], &0x0056u16.to_be_bytes());
+            assert_eq!(&packet[8..], payload);
+
+            let mut zeroed = packet.clone();
+            zeroed[2..4].fill(0);
+            assert_eq!(
+                u16::from_be_bytes([packet[2], packet[3]]),
+                icmp_checksum(&zeroed)
+            );
+            assert_eq!(icmp_checksum(&packet), 0);
+        }
+    }
+
+    #[cfg(feature = "daemon")]
+    #[test]
+    fn maps_icmp_io_errors_to_unsupported_or_unreachable() {
+        assert_eq!(
+            map_icmp_io_error(io::Error::from(io::ErrorKind::PermissionDenied)),
+            IcmpEchoError::Unsupported
+        );
+        assert_eq!(
+            map_icmp_io_error(io::Error::from(io::ErrorKind::Unsupported)),
+            IcmpEchoError::Unsupported
+        );
+        for errno in [1, 13, 93, 97] {
+            assert_eq!(
+                map_icmp_io_error(io::Error::from_raw_os_error(errno)),
+                IcmpEchoError::Unsupported
+            );
+        }
+        assert_eq!(
+            map_icmp_io_error(io::Error::from(io::ErrorKind::NetworkUnreachable)),
+            IcmpEchoError::Unreachable
+        );
+        assert_eq!(
+            map_icmp_io_error(io::Error::from(io::ErrorKind::ConnectionRefused)),
+            IcmpEchoError::Unreachable
+        );
+    }
+
+    #[cfg(feature = "daemon")]
+    #[test]
+    fn remaining_icmp_timeout_detects_expired_and_active_deadlines() {
+        let now = Instant::now();
+        assert_eq!(
+            remaining_icmp_timeout(now, Duration::ZERO),
+            Err(IcmpEchoError::Timeout)
+        );
+        if let Some(past) = now.checked_sub(Duration::from_secs(1)) {
+            assert_eq!(
+                remaining_icmp_timeout(past, Duration::from_millis(50)),
+                Err(IcmpEchoError::Timeout)
+            );
+        }
+        let remaining = remaining_icmp_timeout(now, Duration::from_secs(60))
+            .expect("future deadline should leave remaining time");
+        assert!(!remaining.is_zero());
+        assert!(remaining <= Duration::from_secs(60));
     }
 
     #[test]
