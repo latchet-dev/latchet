@@ -155,7 +155,7 @@ await check('wide tables are wrapped in a keyboard-focusable scroll region on mo
       }
       if (viewport.width === 390) {
         // Tab from the heading link directly preceding the first table so :focus-visible activates naturally.
-        const precedingLink = page.locator('.sl-markdown-content .sl-heading-wrapper a').nth(1);
+        const precedingLink = page.locator('.sl-markdown-content .sl-heading-wrapper a').first();
         await precedingLink.focus();
         await page.keyboard.press('Tab');
         const wrapper = page.locator('.sl-markdown-content .table-scroll').first();
