@@ -14,6 +14,7 @@
 use std::collections::{HashMap, VecDeque};
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
 use std::time::Instant;
 
 use latchet_proto::identity::NodeId;
@@ -229,6 +230,7 @@ pub struct LinkTable {
     local: NodeId,
     peers: HashMap<NodeId, PeerLinks>,
     by_addr: HashMap<SocketAddr, NodeId>,
+    health_snapshot: Arc<LinkHealthSnapshot>,
     rng: SystemRandom,
     origin: Instant,
 }
@@ -240,6 +242,7 @@ impl LinkTable {
             local,
             peers: HashMap::new(),
             by_addr: HashMap::new(),
+            health_snapshot: Arc::new(LinkHealthSnapshot::default()),
             rng: SystemRandom::new(),
             origin: Instant::now(),
         }
@@ -254,6 +257,7 @@ impl LinkTable {
         let Some(table) = table else {
             self.peers.clear();
             self.by_addr.clear();
+            self.refresh_health_snapshot();
             return;
         };
         let mut allowed: HashMap<NodeId, Vec<(SocketAddr, usize)>> =
@@ -302,6 +306,7 @@ impl LinkTable {
             group.sort_endpoints();
         }
         self.rebuild_addr_index();
+        self.refresh_health_snapshot();
     }
 
     fn rebuild_addr_index(&mut self) {
@@ -324,8 +329,12 @@ impl LinkTable {
         ep.is_inbound_trusted().then_some(peer)
     }
 
-    /// Produces a fast, lock-free snapshot of healthy outbound neighbor endpoints.
-    pub fn health_snapshot(&self) -> LinkHealthSnapshot {
+    /// Returns a cheap, lock-free snapshot of healthy outbound neighbor endpoints.
+    pub fn health_snapshot(&self) -> Arc<LinkHealthSnapshot> {
+        Arc::clone(&self.health_snapshot)
+    }
+
+    fn build_health_snapshot(&self) -> LinkHealthSnapshot {
         let mut endpoints = HashMap::with_capacity(self.peers.len());
         for (&peer, group) in &self.peers {
             let healthy: Vec<(SocketAddr, bool)> = group
@@ -339,6 +348,10 @@ impl LinkTable {
             }
         }
         LinkHealthSnapshot { endpoints }
+    }
+
+    fn refresh_health_snapshot(&mut self) {
+        self.health_snapshot = Arc::new(self.build_health_snapshot());
     }
 
     /// Records inbound authenticated `0x2C TRANSIT` volume for `peer`.
@@ -475,12 +488,18 @@ impl LinkTable {
             .verify(&input, &ok.signature)
             .ok()?;
 
+        let was_healthy = ep.is_healthy();
         ep.outbound = OutboundPhase::Authenticated;
         ep.consecutive_misses = 0;
-        if matches!(ep.mtu, MtuState::Unverified | MtuState::Insufficient) {
-            return ep.start_mtu_probe(now_ms, now_us);
+        let reply = if matches!(ep.mtu, MtuState::Unverified | MtuState::Insufficient) {
+            ep.start_mtu_probe(now_ms, now_us)
+        } else {
+            None
+        };
+        if ep.is_healthy() != was_healthy {
+            self.refresh_health_snapshot();
         }
-        None
+        reply
     }
 
     /// Verifies that `source` is an authenticated link and answers `LINK_PROBE` with equal length.
@@ -516,12 +535,16 @@ impl LinkTable {
             .elapsed()
             .as_micros()
             .min(u128::from(u64::MAX)) as u64;
+        let was_healthy = ep.is_healthy();
         ep.pending_probe = None;
         ep.probes_sent = ep.probes_sent.saturating_add(1);
         ep.consecutive_misses = 0;
         ep.record_rtt(rtt_us);
         if pending.is_mtu {
             ep.mtu = MtuState::Verified;
+        }
+        if ep.is_healthy() != was_healthy {
+            self.refresh_health_snapshot();
         }
     }
 
@@ -533,12 +556,14 @@ impl LinkTable {
     ) -> Vec<OutboundLinkDatagram> {
         let now_us = self.now_us();
         let mut out = Vec::new();
+        let mut health_changed = false;
         let rng = &self.rng;
         for (&peer, group) in &mut self.peers {
             for ep in &mut group.endpoints {
                 if !ep.configured {
                     continue;
                 }
+                let was_healthy = ep.is_healthy();
                 if let Some(msg) = advance_endpoint(
                     self.local,
                     peer,
@@ -553,7 +578,13 @@ impl LinkTable {
                         bytes: msg,
                     });
                 }
+                if ep.is_healthy() != was_healthy {
+                    health_changed = true;
+                }
             }
+        }
+        if health_changed {
+            self.refresh_health_snapshot();
         }
         out
     }
@@ -916,5 +947,242 @@ mod tests {
         assert!(!snap.is_healthy(peer, Some(peer_v4_ep)));
         assert!(snap.is_healthy(peer, Some(peer_v6_ep)));
         assert_eq!(snap.select_addr(peer, None), Some(peer_v6));
+    }
+
+    fn assert_snapshot_matches_fresh_scan(
+        links: &LinkTable,
+        peers: &[(NodeId, Vec<EndpointAddr>)],
+    ) {
+        let cached = links.health_snapshot();
+        let fresh = links.build_health_snapshot();
+        for (peer, addrs) in peers {
+            assert_eq!(
+                cached.is_healthy(*peer, None),
+                fresh.is_healthy(*peer, None)
+            );
+            assert_eq!(
+                cached.select_addr(*peer, None),
+                fresh.select_addr(*peer, None)
+            );
+            for &ep in addrs {
+                assert_eq!(
+                    cached.is_healthy(*peer, Some(ep)),
+                    fresh.is_healthy(*peer, Some(ep))
+                );
+                assert_eq!(
+                    cached.select_addr(*peer, Some(ep)),
+                    fresh.select_addr(*peer, Some(ep))
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn health_snapshot_reuses_arc_on_steady_state_and_rebuilds_on_transitions() {
+        let local_kp = kp(0x21);
+        let peer_kp = kp(0x22);
+        let server_kp = kp(0x23);
+        let local = nid(&local_kp);
+        let peer = nid(&peer_kp);
+        let peer_v4_a = SocketAddr::from((Ipv4Addr::LOCALHOST, 42001));
+        let peer_v4_b = SocketAddr::from((Ipv4Addr::LOCALHOST, 42002));
+        let peer_v4_a_ep = EndpointAddr::from_socket_addr(peer_v4_a).unwrap();
+        let peer_v4_b_ep = EndpointAddr::from_socket_addr(peer_v4_b).unwrap();
+        let local_src = SocketAddr::from((Ipv4Addr::LOCALHOST, 42000));
+        let local_src_ep = EndpointAddr::from_socket_addr(local_src).unwrap();
+        let tracked = vec![(peer, vec![peer_v4_a_ep, peer_v4_b_ep])];
+
+        let mut links_a = LinkTable::new(local);
+        let empty_1 = links_a.health_snapshot();
+        let empty_2 = links_a.health_snapshot();
+        assert!(Arc::ptr_eq(&empty_1, &empty_2));
+        assert_snapshot_matches_fresh_scan(&links_a, &tracked);
+
+        let mut table = RoutingTable::new(local, 1, 9_999_999, vec![peer]);
+        table.neighbor_links = vec![NeighborLink {
+            peer,
+            addrs: vec![peer_v4_a_ep, peer_v4_b_ep],
+        }];
+        links_a.sync_with_table(Some(&table));
+        let after_sync = links_a.health_snapshot();
+        assert!(!Arc::ptr_eq(&empty_1, &after_sync));
+        assert!(Arc::ptr_eq(&after_sync, &links_a.health_snapshot()));
+        assert_snapshot_matches_fresh_scan(&links_a, &tracked);
+
+        let mut links_b = LinkTable::new(peer);
+        let mut peer_table = RoutingTable::new(peer, 1, 9_999_999, vec![local]);
+        peer_table.neighbor_links = vec![NeighborLink {
+            peer: local,
+            addrs: vec![local_src_ep],
+        }];
+        links_b.sync_with_table(Some(&peer_table));
+        let auth_b = Authenticator::new(vec![nid(&server_kp)], peer).unwrap();
+        let drops = AtomicU64::new(0);
+
+        // Starting handshakes does not change health, so cached Arc is reused.
+        let outgoing = links_a.poll_outbound(0, &drops);
+        assert_eq!(outgoing.len(), 2);
+        assert!(Arc::ptr_eq(&after_sync, &links_a.health_snapshot()));
+
+        // Complete handshake + MTU probe on both addresses.
+        let mut prev = after_sync;
+        for pkt in outgoing {
+            let RelayLinkMessage::Hello(hello) = RelayLinkMessage::decode(&pkt.bytes).unwrap()
+            else {
+                panic!("expected LINK_HELLO");
+            };
+            let challenge = auth_b.link_challenge(local_src_ep, &hello, 100);
+            let auth_bytes = links_a
+                .handle_challenge(pkt.to, challenge.nonce, challenge.cookie, &local_kp)
+                .unwrap();
+            let RelayLinkMessage::Auth(auth) = RelayLinkMessage::decode(&auth_bytes).unwrap()
+            else {
+                panic!("expected LINK_AUTH");
+            };
+            let ok_bytes = links_b
+                .accept_inbound_auth(local_src, local_src_ep, &auth, &peer_kp)
+                .unwrap();
+            let RelayLinkMessage::AuthOk(ok) = RelayLinkMessage::decode(&ok_bytes).unwrap() else {
+                panic!("expected LINK_AUTH_OK");
+            };
+
+            // MTU is still Unverified during handle_auth_ok, so health remains false (Arc reused).
+            let mtu_bytes = links_a.handle_auth_ok(pkt.to, &ok, 20).unwrap();
+            assert!(Arc::ptr_eq(&prev, &links_a.health_snapshot()));
+
+            let RelayLinkMessage::Probe(mtu_probe) = RelayLinkMessage::decode(&mtu_bytes).unwrap()
+            else {
+                panic!("expected MTU probe");
+            };
+            let ack_bytes = links_b.handle_probe(local_src, &mtu_probe).unwrap();
+            let RelayLinkMessage::ProbeAck(ack) = RelayLinkMessage::decode(&ack_bytes).unwrap()
+            else {
+                panic!("expected MTU ack");
+            };
+
+            // handle_probe_ack verifies MTU -> transitions to healthy -> new Arc.
+            links_a.handle_probe_ack(pkt.to, &ack);
+            let next = links_a.health_snapshot();
+            assert!(!Arc::ptr_eq(&prev, &next));
+            assert_snapshot_matches_fresh_scan(&links_a, &tracked);
+            prev = next;
+        }
+        assert_eq!(prev.select_addr(peer, None), Some(peer_v4_a));
+
+        // Repeated steady-state health_snapshot and traffic counter updates reuse the same Arc.
+        assert!(Arc::ptr_eq(&prev, &links_a.health_snapshot()));
+        links_a.record_inbound_transit(peer, peer_v4_a, 1200);
+        links_a.record_outbound_transit(peer, peer_v4_a, 1200);
+        assert!(Arc::ptr_eq(&prev, &links_a.health_snapshot()));
+
+        // Routine 1/s probe send and ack on healthy endpoints reuse the same Arc.
+        let probes = links_a.poll_outbound(1_100, &drops);
+        assert_eq!(probes.len(), 2);
+        assert!(Arc::ptr_eq(&prev, &links_a.health_snapshot()));
+        for pkt in probes {
+            let RelayLinkMessage::Probe(probe) = RelayLinkMessage::decode(&pkt.bytes).unwrap()
+            else {
+                panic!("expected routine probe");
+            };
+            let ack_bytes = links_b.handle_probe(local_src, &probe).unwrap();
+            let RelayLinkMessage::ProbeAck(ack) = RelayLinkMessage::decode(&ack_bytes).unwrap()
+            else {
+                panic!("expected routine probe ack");
+            };
+            links_a.handle_probe_ack(pkt.to, &ack);
+        }
+        assert!(Arc::ptr_eq(&prev, &links_a.health_snapshot()));
+
+        // Reordering priority via sync_with_table rebuilds the snapshot and updates select_addr.
+        let mut reordered = RoutingTable::new(local, 2, 9_999_999, vec![peer]);
+        reordered.neighbor_links = vec![NeighborLink {
+            peer,
+            addrs: vec![peer_v4_b_ep, peer_v4_a_ep],
+        }];
+        links_a.sync_with_table(Some(&reordered));
+        let after_reorder = links_a.health_snapshot();
+        assert!(!Arc::ptr_eq(&prev, &after_reorder));
+        assert_eq!(after_reorder.select_addr(peer, None), Some(peer_v4_b));
+        assert_snapshot_matches_fresh_scan(&links_a, &tracked);
+        prev = after_reorder;
+
+        // Force LINK_PROBE_TIMEOUT_COUNT consecutive missed probes on peer_v4_b via poll_outbound
+        // while keeping peer_v4_a alive.
+        let mut t = 2_200u64;
+        let ack_a = |links_a: &mut LinkTable, sent: Vec<OutboundLinkDatagram>| {
+            for pkt in sent {
+                if pkt.to == peer_v4_a {
+                    let RelayLinkMessage::Probe(probe) =
+                        RelayLinkMessage::decode(&pkt.bytes).unwrap()
+                    else {
+                        panic!("expected probe");
+                    };
+                    let ack_bytes = links_b.handle_probe(local_src, &probe).unwrap();
+                    let RelayLinkMessage::ProbeAck(ack) =
+                        RelayLinkMessage::decode(&ack_bytes).unwrap()
+                    else {
+                        panic!("expected probe ack");
+                    };
+                    links_a.handle_probe_ack(pkt.to, &ack);
+                }
+            }
+        };
+        let initial_probes = links_a.poll_outbound(t, &drops);
+        assert_eq!(initial_probes.len(), 2);
+        ack_a(&mut links_a, initial_probes);
+        assert!(Arc::ptr_eq(&prev, &links_a.health_snapshot()));
+
+        for miss in 0..LINK_PROBE_TIMEOUT_COUNT {
+            t += PROBE_TIMEOUT_MS;
+            let sent = links_a.poll_outbound(t, &drops);
+            ack_a(&mut links_a, sent);
+            if miss + 1 < LINK_PROBE_TIMEOUT_COUNT {
+                // Below threshold: still healthy, Arc unchanged.
+                assert!(Arc::ptr_eq(&prev, &links_a.health_snapshot()));
+            }
+        }
+        let after_timeout = links_a.health_snapshot();
+        assert!(!Arc::ptr_eq(&prev, &after_timeout));
+        assert!(!after_timeout.is_healthy(peer, Some(peer_v4_b_ep)));
+        assert!(after_timeout.is_healthy(peer, Some(peer_v4_a_ep)));
+        assert_eq!(after_timeout.select_addr(peer, None), Some(peer_v4_a));
+        assert_snapshot_matches_fresh_scan(&links_a, &tracked);
+
+        // Verify handle_auth_ok rebuilds when transitioning an endpoint with Verified MTU to healthy.
+        {
+            let ep = links_a
+                .peers
+                .get_mut(&peer)
+                .unwrap()
+                .endpoints
+                .iter_mut()
+                .find(|ep| ep.addr == peer_v4_b)
+                .unwrap();
+            ep.mtu = MtuState::Verified;
+            ep.outbound = OutboundPhase::AuthSent {
+                nonce: [0x5A; 16],
+                sent_wall: Instant::now(),
+            };
+        }
+        let input = link_auth_ok_signing_input([0x5A; 16], local, peer, local_src_ep);
+        let mut sig = [0u8; 64];
+        sig.copy_from_slice(peer_kp.sign(&input).as_ref());
+        let ok = LinkAuthOk {
+            nonce: [0x5A; 16],
+            observed_addr: local_src_ep,
+            signature: sig,
+        };
+        assert!(links_a.handle_auth_ok(peer_v4_b, &ok, t).is_none());
+        let after_reauth = links_a.health_snapshot();
+        assert!(!Arc::ptr_eq(&after_timeout, &after_reauth));
+        assert!(after_reauth.is_healthy(peer, Some(peer_v4_b_ep)));
+        assert_snapshot_matches_fresh_scan(&links_a, &tracked);
+
+        // Clearing via sync_with_table(None) produces a new empty snapshot.
+        links_a.sync_with_table(None);
+        let after_clear = links_a.health_snapshot();
+        assert!(!Arc::ptr_eq(&after_reauth, &after_clear));
+        assert!(!after_clear.is_healthy(peer, None));
+        assert_snapshot_matches_fresh_scan(&links_a, &tracked);
     }
 }
