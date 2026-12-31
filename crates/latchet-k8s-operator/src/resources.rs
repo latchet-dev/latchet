@@ -1,7 +1,5 @@
 //! Pure Kubernetes resource builders for operator-managed Latchet proxies.
 
-use base64::engine::general_purpose::STANDARD as BASE64;
-use base64::Engine as _;
 use latchet_proto::policy::Proto;
 use serde_json::{json, Map, Value};
 
@@ -110,7 +108,7 @@ pub fn render_node_conf(plan: &ServicePlan) -> String {
     text
 }
 
-fn common_labels(plan: &ServicePlan, role: &str) -> Value {
+pub(crate) fn common_labels(plan: &ServicePlan, role: &str) -> Value {
     json!({
         LABEL_MANAGED_BY: MANAGED_BY_VALUE,
         "app.kubernetes.io/name": "latchet-proxy",
@@ -215,37 +213,6 @@ pub fn build_status_config_map(cfg: &OperatorConfig, plan: &ServicePlan) -> Valu
             "labels": common_labels(plan, "status"),
         },
         "data": {}
-    })
-}
-
-/// Builds a per-proxy join Secret when using hosted-cloud minted keys.
-pub fn build_minted_join_secret(
-    cfg: &OperatorConfig,
-    plan: &ServicePlan,
-    token: &str,
-    key_id: Option<&str>,
-) -> Value {
-    let names = ProxyResourceNames::for_proxy(&plan.proxy_name);
-    let mut annotations = Map::new();
-    if let Some(id) = key_id {
-        annotations.insert(
-            "latchet.dev/cloud-key-id".to_owned(),
-            Value::String(id.to_owned()),
-        );
-    }
-    json!({
-        "apiVersion": "v1",
-        "kind": "Secret",
-        "type": "Opaque",
-        "metadata": {
-            "name": names.minted_join_secret,
-            "namespace": cfg.proxy_namespace,
-            "labels": common_labels(plan, "join"),
-            "annotations": annotations,
-        },
-        "data": {
-            "LATCHET_JOIN": BASE64.encode(token.as_bytes()),
-        }
     })
 }
 

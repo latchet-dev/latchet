@@ -13,6 +13,8 @@ proxyImage:
   pullPolicy: IfNotPresent
 
 # Logical cluster name reported in proxy registration hostnames (k8s-svc:<cluster>/<ns>/<svc>).
+# Must be set to an explicit, unique value (not "default") when cloud.enabled is true
+# with sidecar injection or Connectors enabled.
 clusterName: default
 
 # Leave empty to watch Services in all namespaces, or set one namespace name to limit scope.
@@ -27,10 +29,10 @@ joinSecret:
   key: LATCHET_JOIN
 
 # Use an operator token instead of the join Secret. When enabled, the operator mounts a scoped token restricted to one network and
-# an allowed tag subset, and mints one ephemeral join key per managed Service.
+# an allowed tag subset, mints one ephemeral join key per managed Service or Connector, and auto-rotates latchet-sidecar-join.
 cloud:
   enabled: false
-  apiUrl: ""
+  apiUrl: https://app.latchet.dev/api
   tokenSecretName: latchet-operator-cloud-token
   tokenSecretKey: LATCHET_OPERATOR_TOKEN
 
@@ -83,9 +85,11 @@ securityContext:
     drop:
       - ALL
 
-# Needs the join Secret. Set one trusted application namespace to enable injection.
+# Set one trusted application namespace to enable sidecar injection.
 injection:
   namespace: ""
   rotateSeconds: 86400
+  # Tags requested for the auto-rotated sidecar join key in cloud mode (must be allowed by the operator token).
+  tags: []
 connectors:
   enabled: false

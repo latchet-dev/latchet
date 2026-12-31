@@ -70,7 +70,12 @@ impl Reporter {
         let message: String = message.chars().take(MAX_MESSAGE).collect();
         {
             let mut seen = self.seen();
-            let key = (subject.uid.to_owned(), reason.to_owned());
+            let id = if subject.uid.is_empty() {
+                format!("{}/{}/{}", subject.kind, subject.namespace, subject.name)
+            } else {
+                subject.uid.to_owned()
+            };
+            let key = (id, reason.to_owned());
             let problem = seen.problems.entry(key).or_default();
             problem.found = true;
             if problem
@@ -91,17 +96,20 @@ impl Reporter {
             .map_or(0, |d| d.as_nanos());
         // Event names only need to be unique; object names may use all 253 bytes.
         let prefix: String = subject.name.chars().take(200).collect();
+        let mut involved = json!({
+            "apiVersion": subject.api_version,
+            "kind": subject.kind,
+            "namespace": subject.namespace,
+            "name": subject.name,
+        });
+        if !subject.uid.is_empty() {
+            involved["uid"] = json!(subject.uid);
+        }
         let event = json!({
             "apiVersion": "v1",
             "kind": "Event",
             "metadata": {"name": format!("{prefix}.{nanos:x}"), "namespace": subject.namespace},
-            "involvedObject": {
-                "apiVersion": subject.api_version,
-                "kind": subject.kind,
-                "namespace": subject.namespace,
-                "name": subject.name,
-                "uid": subject.uid,
-            },
+            "involvedObject": involved,
             "reason": reason,
             "type": "Warning",
             "message": message,
@@ -204,7 +212,15 @@ fn join_secret(pod: &Value) -> (&str, &str) {
             secret["items"][0]["key"].as_str().unwrap_or_default(),
         );
     }
-    let env = spec["containers"][0]["env"]
+    let container = spec["containers"]
+        .as_array()
+        .and_then(|all| {
+            all.iter()
+                .find(|c| c["name"] == "latchet")
+                .or_else(|| all.first())
+        })
+        .unwrap_or(&Value::Null);
+    let env = container["env"]
         .as_array()
         .and_then(|all| all.iter().find(|e| e["name"] == "LATCHET_JOIN"));
     let reference = env.map(|e| &e["valueFrom"]["secretKeyRef"]);

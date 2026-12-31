@@ -109,6 +109,23 @@ impl OperatorConfig {
         }
         Ok(())
     }
+
+    /// Requires an explicit non-default cluster name in operator token mode when
+    /// sidecars or Connectors are enabled so two clusters on one network do not
+    /// share or renew each other's keys.
+    pub fn validate_workload_cluster_name(
+        &self,
+        cloud_mode: bool,
+        connectors_enabled: bool,
+        inject_enabled: bool,
+    ) -> Result<(), String> {
+        if cloud_mode && (connectors_enabled || inject_enabled) && self.cluster_name == "default" {
+            return Err(
+                "set an explicit --cluster-name (other than \"default\") in operator token mode when Connectors or sidecar injection are enabled, so two clusters on one network do not renew each other's keys".to_owned(),
+            );
+        }
+        Ok(())
+    }
 }
 
 /// Which workflow a managed Kubernetes Service uses.
@@ -1186,5 +1203,38 @@ mod tests {
         let (fqdn, port2) = parse_egress_target("db.latchet.internal:5432").unwrap();
         assert_eq!(fqdn, "db.latchet.internal");
         assert_eq!(port2, Some(5432));
+    }
+
+    #[test]
+    fn token_mode_requires_explicit_cluster_name_for_sidecars_and_connectors() {
+        let mut cfg = OperatorConfig {
+            cluster_name: "default".into(),
+            proxy_namespace: "latchet-system".into(),
+            watch_namespace: None,
+            proxy_image: "ghcr.io/latchet-dev/latchet:test".into(),
+            proxy_image_pull_policy: "IfNotPresent".into(),
+            proxy_cpu_request: "25m".into(),
+            proxy_memory_request: "32Mi".into(),
+            proxy_memory_limit: "256Mi".into(),
+            resync_seconds: 30,
+            manage_network_policies: true,
+        };
+        // Static mode or Service-only token mode still accepts "default".
+        assert!(cfg
+            .validate_workload_cluster_name(false, true, true)
+            .is_ok());
+        assert!(cfg
+            .validate_workload_cluster_name(true, false, false)
+            .is_ok());
+        // Token mode with sidecars or Connectors rejects "default".
+        assert!(cfg
+            .validate_workload_cluster_name(true, true, false)
+            .is_err());
+        assert!(cfg
+            .validate_workload_cluster_name(true, false, true)
+            .is_err());
+        // Explicit cluster name passes.
+        cfg.cluster_name = "prod-eu".into();
+        assert!(cfg.validate_workload_cluster_name(true, true, true).is_ok());
     }
 }
