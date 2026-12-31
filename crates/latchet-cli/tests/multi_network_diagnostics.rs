@@ -510,3 +510,162 @@ async fn single_network_outputs_stay_backward_compatible() {
     let _ = shutdown.send(true);
     let _ = task.await;
 }
+
+#[tokio::test]
+async fn multi_network_exit_node_list_and_pinned_empty_state() {
+    struct ExitNodeDaemon {
+        fail_first: bool,
+        empty_pinned_second: bool,
+    }
+
+    impl Handler for ExitNodeDaemon {
+        fn handle(&self, method: Method, params: Value) -> HandlerFuture {
+            let named = params.get("network").and_then(Value::as_str);
+            let result = match method {
+                Method::Networks => Ok(json!([
+                    { "id": "net-1", "suffix": "alpha-fox", "running": true },
+                    { "id": "net-2", "suffix": "beta-owl", "running": true, "exit": true }
+                ])),
+                Method::ExitNodes => match named {
+                    Some("net-1" | "alpha-fox") if self.fail_first => Err(ErrorObject::new(
+                        ErrorCode::ControlUnavailable,
+                        "alpha-fox is not connected.",
+                    )),
+                    Some("net-1" | "alpha-fox") => Ok(json!({
+                        "mode": "off",
+                        "exit_nodes": []
+                    })),
+                    Some("net-2" | "beta-owl") if self.empty_pinned_second => Ok(json!({
+                        "mode": "pinned",
+                        "pinned": "missing-gw",
+                        "exit_nodes": [],
+                        "routing_installed": true
+                    })),
+                    Some("net-2" | "beta-owl") => Ok(json!({
+                        "mode": "pinned",
+                        "pinned": "11".repeat(32),
+                        "exit_nodes": [{
+                            "name": "eu-gw",
+                            "key": "11".repeat(32),
+                            "online": true,
+                            "paused": false,
+                            "router_enabled": true,
+                            "active": true,
+                            "pinned": true,
+                            "path": "direct",
+                            "rtt_ms": 14
+                        }]
+                    })),
+                    other => Err(ErrorObject::new(
+                        ErrorCode::NotFound,
+                        format!("unknown network {other:?}"),
+                    )),
+                },
+                other => Err(ErrorObject::new(
+                    ErrorCode::UnknownMethod,
+                    format!("unexpected method {other:?}"),
+                )),
+            };
+            Box::pin(async move { result })
+        }
+    }
+
+    let dir = support::TempDir::new("multi-exit");
+    let (shutdown, task) = start_mock_daemon(
+        dir.path(),
+        Arc::new(ExitNodeDaemon {
+            fail_first: false,
+            empty_pinned_second: false,
+        }),
+    )
+    .await;
+
+    let out = run_cli(dir.path(), &["exit-node", "list"]).await;
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let text = String::from_utf8_lossy(&out.stdout);
+    let alpha_pos = text.find("network alpha-fox\n").expect("alpha header");
+    let beta_pos = text.find("network beta-owl\n").expect("beta header");
+    assert!(alpha_pos < beta_pos, "{text}");
+    assert!(text.contains("selection off\n"), "{text}");
+    assert!(text.contains("selection pinned (eu-gw)\n"), "{text}");
+    assert!(text.contains("yes*"), "{text}");
+
+    let out = run_cli(dir.path(), &["exit-node", "list", "--json"]).await;
+    assert!(out.status.success());
+    let body: Value = serde_json::from_slice(&out.stdout).expect("multi json");
+    assert_eq!(body["mode"], json!("off"));
+    assert_eq!(body["exit_nodes"], json!([]));
+    assert_eq!(body["networks"].as_array().map(Vec::len), Some(2));
+    assert_eq!(body["networks"][0]["network"]["suffix"], json!("alpha-fox"));
+    assert_eq!(body["networks"][1]["network"]["suffix"], json!("beta-owl"));
+    assert_eq!(body["networks"][1]["mode"], json!("pinned"));
+    assert_eq!(body["networks"][1]["exit_nodes"][0]["name"], json!("eu-gw"));
+
+    let out = run_cli(dir.path(), &["exit-node", "list", "--network", "beta-owl"]).await;
+    assert!(out.status.success());
+    let scoped = String::from_utf8_lossy(&out.stdout);
+    assert!(!scoped.contains("network "), "{scoped}");
+    assert!(scoped.starts_with("selection pinned (eu-gw)\n"), "{scoped}");
+
+    let out = run_cli(
+        dir.path(),
+        &["exit-node", "list", "--network", "beta-owl", "--json"],
+    )
+    .await;
+    assert!(out.status.success());
+    let scoped_json: Value = serde_json::from_slice(&out.stdout).expect("scoped json");
+    assert!(scoped_json.get("networks").is_none());
+    assert_eq!(scoped_json["mode"], json!("pinned"));
+
+    let _ = shutdown.send(true);
+    let _ = task.await;
+
+    let dir_err = support::TempDir::new("multi-exit-err");
+    let (shutdown, task) = start_mock_daemon(
+        dir_err.path(),
+        Arc::new(ExitNodeDaemon {
+            fail_first: true,
+            empty_pinned_second: true,
+        }),
+    )
+    .await;
+
+    let out = run_cli(dir_err.path(), &["exit-node", "list"]).await;
+    assert!(out.status.success());
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("alpha-fox is not connected."), "{stderr}");
+    assert!(!stdout.contains("alpha-fox is not connected."), "{stdout}");
+    assert!(stdout.contains("network alpha-fox\n"), "{stdout}");
+    assert!(stdout.contains("network beta-owl\n"), "{stdout}");
+    assert!(
+        stdout.contains("selection pinned (missing-gw)\n"),
+        "{stdout}"
+    );
+    assert!(stdout.contains("public traffic stays blocked"), "{stdout}");
+    assert!(stdout.contains("latchet set exit-node off"), "{stdout}");
+    assert!(
+        stdout.contains("latchet set exit-node auto --network beta-owl"),
+        "{stdout}"
+    );
+
+    let out = run_cli(dir_err.path(), &["exit-node", "list", "--json"]).await;
+    assert!(out.status.success());
+    let err_json: Value = serde_json::from_slice(&out.stdout).expect("err json");
+    assert_eq!(err_json["mode"], json!("off"));
+    assert_eq!(err_json["exit_nodes"], json!([]));
+    assert!(err_json.get("pinned").is_none());
+    assert_eq!(
+        err_json["networks"][0]["error"]["code"],
+        json!("control_unavailable")
+    );
+    assert_eq!(err_json["networks"][1]["mode"], json!("pinned"));
+    assert_eq!(err_json["networks"][1]["pinned"], json!("missing-gw"));
+
+    let _ = shutdown.send(true);
+    let _ = task.await;
+}

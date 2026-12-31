@@ -1,7 +1,17 @@
-<!-- source-sha256: 6d7c71e359eabb7f0b9e71926ee12f8e60cd9198c2e5da92734a7b0dd4d491d9 -->
+<!-- source-sha256: 9fb90334c997efe99339b4858adae15d0ced0d4b73a29f66262bb8bf240f2aac -->
 # 更新记录
 
 每个版本对使用者有什么变化，新版本在前。升级可能改变哪些接口，见[哪些接口是稳定的](stability.md)。
+
+## 未发布
+
+### 新增
+
+- `latchet-mcu-gateway` 在没有给 `--state-dir` 时，从 `LATCHET_MCU_STATE_DIR` 读取状态目录。
+
+### 变化
+
+- `latchet update --dry-run` 现在会校验发布签名，在真正升级会失败的地方同样报错，并说明升级是否需要 root（Windows 上是管理员权限），`--json` 里是 `needs_elevation`。
 
 ## 0.2.8（2026-12-31）
 

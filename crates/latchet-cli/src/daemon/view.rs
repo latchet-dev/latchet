@@ -397,6 +397,24 @@ pub struct ExitNodeListView {
     pub pinned: Option<String>,
     /// Approved `0.0.0.0/0` exit routers in policy preference order.
     pub exit_nodes: Vec<ExitRouterView>,
+    /// Whether the routing to an exit node is in place on this machine.
+    #[serde(default)]
+    pub routing_installed: bool,
+    /// The network to name in suggested commands, when there is a choice.
+    #[serde(skip)]
+    pub hint_network: Option<String>,
+}
+
+impl Default for ExitNodeListView {
+    fn default() -> Self {
+        Self {
+            mode: String::from("off"),
+            pinned: None,
+            exit_nodes: Vec::new(),
+            routing_installed: false,
+            hint_network: None,
+        }
+    }
 }
 
 /// Builds the list of approved `0.0.0.0/0` exit routers for `latchet exit-node list`.
@@ -485,6 +503,8 @@ pub fn exit_node_list_view(
         mode: mode.label().to_owned(),
         pinned,
         exit_nodes,
+        routing_installed: outcome.installed,
+        hint_network: None,
     }
 }
 

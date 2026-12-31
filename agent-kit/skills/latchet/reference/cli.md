@@ -163,8 +163,8 @@ latchet logout --all                                # leave every network and st
 ```
 
 `--network` takes the network's suffix, or its ID when two networks have the
-same suffix. `status`, `peers`, `services`, `routes`, `admin stats`, and
-`request --list` show one section per network without it (`--json` keeps the
+same suffix. `status`, `peers`, `services`, `routes`, `exit-node list`,
+`admin stats`, and `request --list` show one section per network without it (`--json` keeps the
 first network's fields at the top level and includes every network under
 `networks`). `events` prefixes each line with `[<suffix>]` on a multi-network
 host and accepts `--network` to filter by one network before `--count` is
@@ -991,8 +991,9 @@ latest release is already installed, nothing changes. The node keeps its
 identity, settings and published ports. A system install needs root, so `sudo`
 may prompt; in a script, run as root.
 
-`--dry-run` only says which release would be installed. It fails like the update
-where this machine cannot update; it does not check the release itself.
+`--dry-run` verifies the target release manifest and signature, fails like the
+update where this machine or release cannot update, and reports whether the
+update needs root (administrator rights on Windows) without changing anything.
 
 Connections end on restart. On Linux and macOS the update continues even over
 SSH; reconnect after a few seconds.
@@ -1012,8 +1013,8 @@ Output of `latchet update --json`:
 `updated` is `false` when the latest release already runs, or when the installer
 failed; the command then exits with a non-zero status. What the installer prints
 goes to standard error. With `--dry-run --json`, `updated` is `false` and the
-object adds `"dry_run": true`, `"would_update"`, and `"scope"` (`"system"` or
-`"user"`).
+object adds `"dry_run": true`, `"would_update"`, `"scope"` (`"system"` or
+`"user"`) and `"needs_elevation"`.
 
 ## Uninstall
 

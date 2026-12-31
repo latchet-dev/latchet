@@ -2,6 +2,19 @@
 
 What changed for users, newest release first. [What is stable](stability.md) says what an upgrade may change.
 
+## Unreleased
+
+### New
+
+- `latchet-mcu-gateway` takes its state directory from
+  `LATCHET_MCU_STATE_DIR` when `--state-dir` is not given.
+
+### Changed
+
+- `latchet update --dry-run` now checks the release signature, fails where the
+  update would, and says when the update needs root or, on Windows,
+  administrator rights (`needs_elevation` with `--json`).
+
 ## 0.2.8 (2026-12-31)
 
 Nodes, servers and relays of 0.2.7 and 0.2.8 work together, so you can upgrade
