@@ -76,3 +76,10 @@ regexes = [
   '^ed54a59fb1ac3a51239351362941b868e85a60e3d7b2485d828821dc7a69c279$',
   '^af4927db60a3b8ab01a0d15ad475699935982c49a3d19c13779574fa94bec985$',
 ]
+
+[[rules.allowlists]]
+description = "The Kubernetes webhook publish test uses a synthetic token."
+condition = "AND"
+paths = ['^crates/latchet-k8s-operator/src/webhook\.rs$']
+regexTarget = "secret"
+regexes = ['^0123456789abcdef$']
