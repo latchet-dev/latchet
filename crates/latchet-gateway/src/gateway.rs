@@ -801,10 +801,10 @@ impl Gateway {
             .collect();
         approved.sort_by(|a, b| a.name.cmp(&b.name));
         Answer::Devices(Devices {
-            claim_mode: ClaimMode {
+            claim_mode: self.device_link.load(Ordering::Relaxed).then(|| ClaimMode {
                 open: remaining.is_some(),
                 seconds_left: remaining.map_or(0, |left| left.as_secs()),
-            },
+            }),
             gateway_error: lock(&self.parent.fault).map(|code| code.as_str().to_owned()),
             approved,
             pending,

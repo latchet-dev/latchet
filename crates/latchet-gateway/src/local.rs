@@ -94,7 +94,9 @@ pub struct PendingDevice {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Devices {
-    pub claim_mode: ClaimMode,
+    /// Nothing without a listener for microcontrollers.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub claim_mode: Option<ClaimMode>,
     /// The error code of the gateway's own node, when it is not running because
     /// of it.
     #[serde(default, skip_serializing_if = "Option::is_none")]

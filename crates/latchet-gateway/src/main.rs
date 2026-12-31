@@ -176,14 +176,14 @@ fn hint(error: ErrorCode) -> &'static str {
 
 fn format_devices(devices: &local::Devices) -> String {
     let mut out = String::new();
-    if devices.claim_mode.open {
-        let _ = writeln!(
-            out,
-            "Claim mode is open for {} seconds.",
-            devices.claim_mode.seconds_left
-        );
-    } else {
-        let _ = writeln!(out, "Claim mode is closed.");
+    match &devices.claim_mode {
+        Some(mode) if mode.open => {
+            let _ = writeln!(out, "Claim mode is open for {} seconds.", mode.seconds_left);
+        }
+        Some(_) => {
+            let _ = writeln!(out, "Claim mode is closed.");
+        }
+        None => {}
     }
     if let Some(code) = &devices.gateway_error {
         match ErrorCode::parse(code) {
@@ -234,9 +234,13 @@ fn format_devices(devices: &local::Devices) -> String {
             }
         }
     }
+    // Without a listener no device can ask to be approved.
+    let Some(claim_mode) = &devices.claim_mode else {
+        return out;
+    };
     let _ = writeln!(out, "Waiting:");
     if devices.pending.is_empty() {
-        if devices.claim_mode.open {
+        if claim_mode.open {
             let _ = writeln!(
                 out,
                 "  No devices waiting. Power on a device so it can ask to be enrolled."
@@ -646,10 +650,10 @@ mod tests {
     #[test]
     fn format_devices_formats_ports_and_none() {
         let devices = Devices {
-            claim_mode: ClaimMode {
+            claim_mode: Some(ClaimMode {
                 open: false,
                 seconds_left: 0,
-            },
+            }),
             gateway_error: None,
             approved: vec![
                 sample_device("sensor-1", vec![80, 443], "ready", None),
@@ -691,16 +695,17 @@ mod tests {
         printer.address = Some(IpAddr::from([10, 0, 1, 23]));
         printer.error = Some(Refused::NotAttached.code().to_owned());
         let text = format_devices(&Devices {
-            claim_mode: ClaimMode {
-                open: false,
-                seconds_left: 0,
-            },
+            claim_mode: None,
             gateway_error: None,
             approved: vec![printer],
             pending: vec![],
         });
         assert!(
             text.contains("  printer-1  address 10.0.1.23  tags device  ports tcp:9100  failed"),
+            "{text}"
+        );
+        assert!(
+            !text.contains("laim") && !text.contains("Waiting"),
             "{text}"
         );
         assert!(
@@ -712,10 +717,10 @@ mod tests {
     #[test]
     fn format_devices_empty_states_follow_claim_mode() {
         let closed = Devices {
-            claim_mode: ClaimMode {
+            claim_mode: Some(ClaimMode {
                 open: false,
                 seconds_left: 0,
-            },
+            }),
             gateway_error: None,
             approved: vec![],
             pending: vec![],
@@ -732,10 +737,10 @@ mod tests {
         );
 
         let open = Devices {
-            claim_mode: ClaimMode {
+            claim_mode: Some(ClaimMode {
                 open: true,
                 seconds_left: 120,
-            },
+            }),
             gateway_error: None,
             approved: vec![],
             pending: vec![],
@@ -758,10 +763,10 @@ mod tests {
     #[test]
     fn format_devices_resolves_known_and_unknown_error_codes() {
         let known = Devices {
-            claim_mode: ClaimMode {
+            claim_mode: Some(ClaimMode {
                 open: false,
                 seconds_left: 0,
-            },
+            }),
             gateway_error: Some("control_unavailable".to_owned()),
             approved: vec![sample_device(
                 "sensor-1",
@@ -790,10 +795,10 @@ mod tests {
         );
 
         let unknown = Devices {
-            claim_mode: ClaimMode {
+            claim_mode: Some(ClaimMode {
                 open: false,
                 seconds_left: 0,
-            },
+            }),
             gateway_error: Some("future_gateway_err".to_owned()),
             approved: vec![sample_device(
                 "sensor-2",
