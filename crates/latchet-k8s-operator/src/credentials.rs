@@ -12,10 +12,11 @@
 //!    allowed tag set, with zero policy-mutation authority. The cloud backend
 //!    endpoint is implemented separately.
 
+use std::collections::VecDeque;
 use std::future::Future;
 use std::path::PathBuf;
 use std::pin::Pin;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use base64::{engine::general_purpose::STANDARD, Engine};
@@ -37,6 +38,34 @@ const MAX_CLOUD_RESPONSE_BYTES: usize = 64 * 1024;
 
 /// Default renewal lead time (5 minutes) when a Secret only records expiry.
 pub const FALLBACK_RENEW_LEAD_SECS: u64 = 300;
+
+const MAX_TRACKED_REVOKED_KEYS: usize = 1024;
+static REVOKED_KEYS: OnceLock<Mutex<VecDeque<(String, String)>>> = OnceLock::new();
+
+fn record_revoked_key(secret_path: &str, key_id: &str) {
+    let tracked = REVOKED_KEYS.get_or_init(|| Mutex::new(VecDeque::new()));
+    let mut guard = tracked.lock().unwrap_or_else(|e| e.into_inner());
+    if guard
+        .iter()
+        .any(|(path, existing)| path == secret_path && existing == key_id)
+    {
+        return;
+    }
+    if guard.len() >= MAX_TRACKED_REVOKED_KEYS {
+        guard.pop_front();
+    }
+    guard.push_back((secret_path.to_owned(), key_id.to_owned()));
+}
+
+fn is_recently_revoked(secret_path: &str, key_id: &str) -> bool {
+    REVOKED_KEYS.get().is_some_and(|tracked| {
+        tracked
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .any(|(path, existing)| path == secret_path && existing == key_id)
+    })
+}
 
 /// Computes the Unix timestamp at which a newly minted key should be renewed.
 ///
@@ -82,6 +111,10 @@ pub struct JoinSecretTarget<'a> {
     /// Optional Server-Side Apply field manager used if collection `POST` returns
     /// HTTP 403 (for example under `resourceNames`-scoped RBAC).
     pub ssa_field_manager: Option<&'a str>,
+    /// Optional fallback Kubernetes object path (such as a Connector Deployment)
+    /// queried only when the Secret is missing (HTTP 404) so a hand-deleted
+    /// Secret still revokes its superseded cloud key immediately.
+    pub fallback_previous_path: Option<&'a str>,
 }
 
 /// Result of [`ensure_join_secret`].
@@ -100,9 +133,32 @@ pub enum EnsuredJoinSecret {
         secret_name: String,
         /// Key inside the Secret holding the join token (`LATCHET_JOIN`).
         key: String,
+        /// Cloud join key ID currently stored in the Secret, if any.
+        key_id: Option<String>,
+        /// Issuer scope identifier recorded on the Secret.
+        issuer: String,
         /// Unix timestamp when this key should be renewed.
         renew_at: Option<u64>,
     },
+}
+
+enum WriteError {
+    /// Kubernetes API server explicitly rejected the write with an HTTP status.
+    Rejected(String),
+    /// Transport or timeout error where the write may still be in flight.
+    Transport(String),
+}
+
+impl WriteError {
+    fn into_message(self) -> String {
+        match self {
+            Self::Rejected(msg) | Self::Transport(msg) => msg,
+        }
+    }
+
+    fn is_transport(&self) -> bool {
+        matches!(self, Self::Transport(_))
+    }
 }
 
 /// Ensures a workload's join-key Secret exists and is up to date.
@@ -132,22 +188,35 @@ pub async fn ensure_join_secret(
     let secret_path = format!("{collection_path}/{}", target.secret_name);
     let mut previous = None;
     let mut existed = false;
+    let mut existing_rv = None;
 
     let existing = api.request("GET", &secret_path, None, None).await?;
     if existing.status == 200 {
         existed = true;
+        existing_rv = existing.body["metadata"]["resourceVersion"]
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
         let annotations = &existing.body["metadata"]["annotations"];
         revoke_previous_secret_key(api, creds, &secret_path, annotations).await?;
         let now = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map_err(|e| e.to_string())?
             .as_secs();
-        let token_valid = target.validate_encoded_token.is_none_or(|check| {
-            existing.body["data"]["LATCHET_JOIN"]
-                .as_str()
-                .is_some_and(check)
-        });
-        if token_valid {
+        let stored_key_id = annotations["latchet.dev/cloud-key-id"].as_str();
+        let key_revoked = stored_key_id.is_some_and(|id| is_recently_revoked(&secret_path, id));
+        let token_valid = existing.body["data"]["LATCHET_JOIN"]
+            .as_str()
+            .filter(|raw| !raw.trim().is_empty())
+            .is_some_and(|raw| match target.validate_encoded_token {
+                Some(check) => check(raw),
+                None => STANDARD
+                    .decode(raw)
+                    .ok()
+                    .and_then(|bytes| String::from_utf8(bytes).ok())
+                    .is_some_and(|s| !s.trim().is_empty()),
+            });
+        if !key_revoked && token_valid {
             let expiry = annotations["latchet.dev/join-expiry"]
                 .as_str()
                 .and_then(|s| s.parse::<u64>().ok());
@@ -159,14 +228,29 @@ pub async fn ensure_join_secret(
                 return Ok(EnsuredJoinSecret::Minted {
                     secret_name: target.secret_name.to_owned(),
                     key: "LATCHET_JOIN".to_owned(),
+                    key_id: stored_key_id.map(str::to_owned),
+                    issuer,
                     renew_at,
                 });
             }
         }
-        previous = annotations["latchet.dev/cloud-key-id"]
-            .as_str()
-            .map(|id| (id.to_owned(), annotations["latchet.dev/issuer"].clone()));
-    } else if existing.status != 404 {
+        if !key_revoked {
+            previous =
+                stored_key_id.map(|id| (id.to_owned(), annotations["latchet.dev/issuer"].clone()));
+        }
+    } else if existing.status == 404 {
+        if let Some(fallback_path) = target.fallback_previous_path {
+            if let Ok(fallback) = api.request("GET", fallback_path, None, None).await {
+                if fallback.status == 200 {
+                    let annotations = &fallback.body["metadata"]["annotations"];
+                    previous = annotations["latchet.dev/cloud-key-id"]
+                        .as_str()
+                        .filter(|id| !is_recently_revoked(&secret_path, id))
+                        .map(|id| (id.to_owned(), annotations["latchet.dev/issuer"].clone()));
+                }
+            }
+        }
+    } else {
         return Err(format!(
             "GET {secret_path} returned HTTP {}",
             existing.status
@@ -208,16 +292,22 @@ pub async fn ensure_join_secret(
                     json!(deadline.to_string()),
                 );
             }
+            let mut metadata = json!({
+                "name": target.secret_name,
+                "namespace": target.namespace,
+                "labels": target.labels,
+                "annotations": annotations,
+            });
+            if existed {
+                if let Some(rv) = existing_rv.as_deref() {
+                    metadata["resourceVersion"] = json!(rv);
+                }
+            }
             let secret = json!({
                 "apiVersion": "v1",
                 "kind": "Secret",
                 "type": "Opaque",
-                "metadata": {
-                    "name": target.secret_name,
-                    "namespace": target.namespace,
-                    "labels": target.labels,
-                    "annotations": annotations,
-                },
+                "metadata": metadata,
                 "data": {
                     "LATCHET_JOIN": STANDARD.encode(token.as_bytes()),
                 }
@@ -233,9 +323,17 @@ pub async fn ensure_join_secret(
             .await
             {
                 if let Some(id) = key_id.as_deref() {
-                    revoke_if_unwritten(api, creds, &secret_path, id).await;
+                    revoke_if_unwritten(
+                        api,
+                        creds,
+                        &secret_path,
+                        id,
+                        err.is_transport(),
+                        existing_rv.as_deref(),
+                    )
+                    .await;
                 }
-                return Err(err);
+                return Err(err.into_message());
             }
             // A replacement token may own the old key. Mint and write first so the
             // control plane can transfer the existing replica name before revocation.
@@ -249,6 +347,8 @@ pub async fn ensure_join_secret(
             Ok(EnsuredJoinSecret::Minted {
                 secret_name: target.secret_name.to_owned(),
                 key: "LATCHET_JOIN".to_owned(),
+                key_id,
+                issuer,
                 renew_at,
             })
         }
@@ -260,12 +360,18 @@ pub async fn ensure_join_secret(
 ///
 /// A write whose HTTP reply was lost is still stored in Kubernetes; revoking it
 /// unconditionally would leave a revoked key in the Secret until the next
-/// renewal deadline.
+/// renewal deadline. When a transport error occurs on an update with a known
+/// `resourceVersion`, we also bump the Secret's `resourceVersion` before
+/// revoking so an in-flight write cannot land afterward; any revoked key ID is
+/// also recorded so a late write arriving after read-back is repaired on the
+/// next pass instead of being reused.
 async fn revoke_if_unwritten(
     api: &impl K8sApi,
     creds: &dyn CredentialProvider,
     secret_path: &str,
     minted_key_id: &str,
+    transport_error: bool,
+    expected_rv: Option<&str>,
 ) {
     match api.request("GET", secret_path, None, None).await {
         Ok(resp) if resp.status == 200 => {
@@ -279,6 +385,60 @@ async fn revoke_if_unwritten(
                 );
                 return;
             }
+            if transport_error {
+                if let (Some(want_rv), Some(got_rv)) = (
+                    expected_rv,
+                    resp.body["metadata"]["resourceVersion"]
+                        .as_str()
+                        .filter(|s| !s.is_empty()),
+                ) {
+                    if want_rv == got_rv {
+                        let bump = json!({
+                            "metadata": {
+                                "resourceVersion": got_rv,
+                                "annotations": {
+                                    "latchet.dev/last-failed-key-id": minted_key_id,
+                                }
+                            }
+                        });
+                        match api
+                            .request(
+                                "PATCH",
+                                secret_path,
+                                Some("application/merge-patch+json"),
+                                Some(&bump),
+                            )
+                            .await
+                        {
+                            Ok(r) if (200..300).contains(&r.status) => {}
+                            Ok(r) if r.status == 409 => {
+                                // Secret changed between read-back and bump; re-read before revoking.
+                                let Ok(reread) = api.request("GET", secret_path, None, None).await
+                                else {
+                                    return;
+                                };
+                                if reread.status != 200
+                                    || reread.body["metadata"]["annotations"]
+                                        ["latchet.dev/cloud-key-id"]
+                                        .as_str()
+                                        == Some(minted_key_id)
+                                {
+                                    return;
+                                }
+                            }
+                            _ => {
+                                tracing::warn!(
+                                    key_id = minted_key_id,
+                                    path = secret_path,
+                                    "could not fence in-flight Secret write; skipping revocation"
+                                );
+                                return;
+                            }
+                        }
+                    }
+                }
+            }
+            record_revoked_key(secret_path, minted_key_id);
             if let Err(revoke_err) = creds.revoke(minted_key_id, false).await {
                 tracing::warn!(
                     key_id = minted_key_id,
@@ -288,6 +448,7 @@ async fn revoke_if_unwritten(
             }
         }
         Ok(resp) if resp.status == 404 => {
+            record_revoked_key(secret_path, minted_key_id);
             if let Err(revoke_err) = creds.revoke(minted_key_id, false).await {
                 tracing::warn!(
                     key_id = minted_key_id,
@@ -322,7 +483,7 @@ async fn write_join_secret(
     body: &Value,
     existed: bool,
     ssa_field_manager: Option<&str>,
-) -> Result<(), String> {
+) -> Result<(), WriteError> {
     if !existed {
         let resp = api
             .request(
@@ -331,7 +492,8 @@ async fn write_join_secret(
                 Some("application/json"),
                 Some(body),
             )
-            .await?;
+            .await
+            .map_err(WriteError::Transport)?;
         if (200..300).contains(&resp.status) {
             return Ok(());
         }
@@ -347,18 +509,22 @@ async fn write_join_secret(
                         Some("application/apply-patch+yaml"),
                         Some(body),
                     )
-                    .await?;
+                    .await
+                    .map_err(WriteError::Transport)?;
                 if (200..300).contains(&resp.status) {
                     return Ok(());
                 }
-                return Err(format!("PATCH {ssa} returned HTTP {}", resp.status));
+                return Err(WriteError::Rejected(format!(
+                    "PATCH {ssa} returned HTTP {}",
+                    resp.status
+                )));
             }
         }
         if resp.status != 409 {
-            return Err(format!(
+            return Err(WriteError::Rejected(format!(
                 "POST {collection_path} returned HTTP {}",
                 resp.status
-            ));
+            )));
         }
     }
     let resp = api
@@ -368,11 +534,15 @@ async fn write_join_secret(
             Some("application/merge-patch+json"),
             Some(body),
         )
-        .await?;
+        .await
+        .map_err(WriteError::Transport)?;
     if (200..300).contains(&resp.status) {
         Ok(())
     } else {
-        Err(format!("PATCH {item_path} returned HTTP {}", resp.status))
+        Err(WriteError::Rejected(format!(
+            "PATCH {item_path} returned HTTP {}",
+            resp.status
+        )))
     }
 }
 
@@ -394,6 +564,7 @@ pub async fn revoke_previous_secret_key(
             annotations["latchet.dev/previous-issuer"].as_str() != Some(issuer.as_str()),
         )
         .await?;
+    record_revoked_key(path, id);
     let patch = json!({"metadata":{"annotations":{"latchet.dev/previous-key-id":null,"latchet.dev/previous-issuer":null}}});
     let resp = api
         .request(
@@ -1204,12 +1375,16 @@ mod tests {
         StoreThenFail,
         /// Write fails AND the subsequent read-back GET also fails.
         RejectAndFailRead,
+        /// Write returns a transport timeout and lands in Kubernetes right AFTER
+        /// the subsequent read-back GET completes.
+        StoreAfterReadBack,
     }
 
     struct SecretTestK8s {
         secrets: std::sync::Mutex<std::collections::BTreeMap<String, Value>>,
         mode: std::sync::Mutex<WriteFailureMode>,
         fail_next_get: std::sync::Mutex<bool>,
+        delayed_write: std::sync::Mutex<Option<(String, Value)>>,
     }
 
     impl SecretTestK8s {
@@ -1218,6 +1393,7 @@ mod tests {
                 secrets: std::sync::Mutex::new(std::collections::BTreeMap::new()),
                 mode: std::sync::Mutex::new(WriteFailureMode::None),
                 fail_next_get: std::sync::Mutex::new(false),
+                delayed_write: std::sync::Mutex::new(None),
             }
         }
     }
@@ -1258,7 +1434,7 @@ mod tests {
                                 body: json!({}),
                             });
                         }
-                        Ok(match secrets.get(base) {
+                        let resp = match secrets.get(base) {
                             Some(v) => crate::k8s::ApiResponse {
                                 status: 200,
                                 body: v.clone(),
@@ -1267,7 +1443,17 @@ mod tests {
                                 status: 404,
                                 body: json!({}),
                             },
-                        })
+                        };
+                        // Simulate a delayed write arriving right after read-back.
+                        if let Some((target_path, patch)) =
+                            self.delayed_write.lock().unwrap().take()
+                        {
+                            let entry = secrets
+                                .entry(target_path)
+                                .or_insert_with(|| json!({"metadata":{"annotations":{}}}));
+                            merge_test_json(entry, &patch);
+                        }
+                        Ok(resp)
                     }
                     "POST" => {
                         let mode = *self.mode.lock().unwrap();
@@ -1309,6 +1495,11 @@ mod tests {
                             });
                         }
                         let patch = body.unwrap();
+                        if matches!(mode, WriteFailureMode::StoreAfterReadBack) {
+                            *self.delayed_write.lock().unwrap() =
+                                Some((base.to_owned(), patch.clone()));
+                            return Err("timed out waiting for PATCH reply".to_owned());
+                        }
                         let entry = secrets
                             .entry(base.to_owned())
                             .or_insert_with(|| json!({"metadata":{"annotations":{}}}));
@@ -1331,6 +1522,7 @@ mod tests {
     }
 
     struct SecretTestCreds {
+        prefix: &'static str,
         next_expiry: std::sync::Mutex<u64>,
         minted: std::sync::Mutex<Vec<String>>,
         revoked: std::sync::Mutex<Vec<String>>,
@@ -1352,7 +1544,7 @@ mod tests {
             Box::pin(async move {
                 let mut minted = self.minted.lock().unwrap();
                 let idx = minted.len() + 1;
-                let key_id = format!("jk-{idx}");
+                let key_id = format!("{}-{idx}", self.prefix);
                 minted.push(key_id.clone());
                 let exp = *self.next_expiry.lock().unwrap();
                 Ok(ProxyJoinSource::MintedKey {
@@ -1384,6 +1576,7 @@ mod tests {
             .as_secs();
         let api = SecretTestK8s::new();
         let creds = SecretTestCreds {
+            prefix: "jk",
             next_expiry: std::sync::Mutex::new(now + 3600),
             minted: std::sync::Mutex::new(vec![]),
             revoked: std::sync::Mutex::new(vec![]),
@@ -1397,6 +1590,7 @@ mod tests {
             scope: "scope-v1",
             validate_encoded_token: None,
             ssa_field_manager: Some("latchet-sidecar"),
+            fallback_previous_path: None,
         };
 
         // Initial write succeeds: mints jk-1.
@@ -1454,5 +1648,106 @@ mod tests {
             &["jk-1", "jk-2", "jk-3", "jk-4"]
         );
         assert_eq!(creds.revoked.lock().unwrap().as_slice(), &["jk-1", "jk-3"]);
+    }
+
+    #[tokio::test]
+    async fn ensure_join_secret_repairs_empty_token_and_late_write_after_readback() {
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        let api = SecretTestK8s::new();
+        let creds = SecretTestCreds {
+            prefix: "jk-repair",
+            next_expiry: std::sync::Mutex::new(now + 3600),
+            minted: std::sync::Mutex::new(vec![]),
+            revoked: std::sync::Mutex::new(vec![]),
+        };
+        let req = ProxyIdentityRequest::for_connector(
+            "prod",
+            "latchet-system",
+            "cluster-router",
+            "550e8400-e29b-41d4-a716-446655440000",
+        );
+        let secret_path = "/api/v1/namespaces/latchet-system/secrets/router-1-join";
+        let target = || JoinSecretTarget {
+            namespace: "latchet-system",
+            secret_name: "router-1-join",
+            labels: json!({"app.kubernetes.io/managed-by": "latchet-operator"}),
+            scope: "scope-repair",
+            validate_encoded_token: None,
+            ssa_field_manager: None,
+            fallback_previous_path: None,
+        };
+
+        // Initial mint stores jk-repair-1.
+        ensure_join_secret(&api, &creds, &req, target())
+            .await
+            .unwrap();
+        assert_eq!(creds.minted.lock().unwrap().as_slice(), &["jk-repair-1"]);
+
+        // 1. Hand-emptying LATCHET_JOIN must mint a fresh key instead of leaving it empty.
+        api.secrets.lock().unwrap().get_mut(secret_path).unwrap()["data"]["LATCHET_JOIN"] =
+            json!("");
+        ensure_join_secret(&api, &creds, &req, target())
+            .await
+            .unwrap();
+        assert_eq!(
+            creds.minted.lock().unwrap().as_slice(),
+            &["jk-repair-1", "jk-repair-2"]
+        );
+        assert_eq!(creds.revoked.lock().unwrap().as_slice(), &["jk-repair-1"]);
+        assert!(
+            !api.secrets.lock().unwrap()[secret_path]["data"]["LATCHET_JOIN"]
+                .as_str()
+                .unwrap()
+                .is_empty(),
+            "LATCHET_JOIN must be repopulated after being emptied by hand"
+        );
+
+        // 2. A delayed write that arrives AFTER the read-back must not leave a revoked
+        // key in the Secret: the next pass detects it was revoked and replaces it.
+        api.secrets.lock().unwrap().get_mut(secret_path).unwrap()["metadata"]["annotations"]
+            ["latchet.dev/join-renew-at"] = json!(now.to_string());
+        *api.mode.lock().unwrap() = WriteFailureMode::StoreAfterReadBack;
+        let err = ensure_join_secret(&api, &creds, &req, target())
+            .await
+            .unwrap_err();
+        assert!(err.contains("timed out"));
+        // Read-back saw jk-repair-2, so jk-repair-3 was revoked, and then the
+        // delayed PATCH landed with jk-repair-3 in the Secret.
+        assert_eq!(
+            creds.revoked.lock().unwrap().as_slice(),
+            &["jk-repair-1", "jk-repair-3"]
+        );
+        assert_eq!(
+            api.secrets.lock().unwrap()[secret_path]["metadata"]["annotations"]
+                ["latchet.dev/cloud-key-id"],
+            json!("jk-repair-3")
+        );
+
+        // Next pass must NOT reuse the revoked jk-repair-3: it mints jk-repair-4
+        // and overwrites the Secret so no revoked key remains stored.
+        *api.mode.lock().unwrap() = WriteFailureMode::None;
+        ensure_join_secret(&api, &creds, &req, target())
+            .await
+            .unwrap();
+        assert_eq!(
+            creds.minted.lock().unwrap().as_slice(),
+            &["jk-repair-1", "jk-repair-2", "jk-repair-3", "jk-repair-4"]
+        );
+        assert_eq!(
+            api.secrets.lock().unwrap()[secret_path]["metadata"]["annotations"]
+                ["latchet.dev/cloud-key-id"],
+            json!("jk-repair-4")
+        );
+        assert!(
+            creds
+                .revoked
+                .lock()
+                .unwrap()
+                .contains(&"jk-repair-2".to_owned()),
+            "superseded jk-repair-2 should also be revoked"
+        );
     }
 }

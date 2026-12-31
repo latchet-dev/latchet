@@ -9,7 +9,7 @@ use crate::{
         ensure_join_secret, CredentialProvider, EnsuredJoinSecret, JoinSecretTarget,
         ProxyIdentityRequest,
     },
-    events::timestamp,
+    events::{timestamp, Reporter, Subject},
     k8s::{encode_query_value, K8sApi, K8sClient},
     workloads,
 };
@@ -137,7 +137,8 @@ pub fn start(
     let path =
         format!("/apis/admissionregistration.k8s.io/v1/mutatingwebhookconfigurations/{name}");
     let cred_error: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
-    if creds.kind() != "static-join-secret" {
+    let cloud_mode = creds.kind() != "static-join-secret";
+    if cloud_mode {
         tokio::spawn(maintain_sidecar_secret(
             api.clone(),
             cfg.clone(),
@@ -147,7 +148,13 @@ pub fn start(
             cred_error.clone(),
         ));
     }
-    tokio::spawn(observe(api.clone(), cfg.clone(), ns.clone(), cred_error));
+    tokio::spawn(observe(
+        api.clone(),
+        cfg.clone(),
+        ns.clone(),
+        cloud_mode,
+        cred_error,
+    ));
     tokio::spawn(async move {
         let Ok(listener) = TcpListener::bind("0.0.0.0:8443").await else {
             tracing::error!("Cannot listen for Pod admission. Check port 8443.");
@@ -586,6 +593,9 @@ fn inject(pod: &Value, cfg: &OperatorConfig, ns: &str, uid: &str) -> Result<Valu
         }
     }
     let mut sidecar = workloads::container(cfg, "latchet-sidecar-join", "LATCHET_JOIN", args);
+    // Puts a failed sidecar's last error in the Pod status so observe() can
+    // report refused join keys without needing log access.
+    sidecar["terminationMessagePolicy"] = json!("FallbackToLogsOnError");
     // Proxy Deployment overrides never enter admission patches: an invalid
     // quantity or request above the limit would reject the application Pod.
     sidecar["resources"] = json!({
@@ -603,23 +613,42 @@ async fn maintain_sidecar_secret(
     tags: Vec<Tag>,
     cred_error: Arc<Mutex<Option<String>>>,
 ) {
+    let events = Reporter::default();
     loop {
+        events.begin_pass();
         match sync_sidecar_secret(&*api, &cfg, creds.as_ref(), &ns, &tags).await {
             Ok(wait) => {
                 if let Ok(mut guard) = cred_error.lock() {
                     *guard = None;
                 }
+                events.end_pass();
                 sleep(wait).await;
             }
             Err(err) => {
                 tracing::warn!(namespace = %ns, error = %err, "Cannot rotate sidecar join Secret.");
                 if let Ok(mut guard) = cred_error.lock() {
-                    *guard = Some(err);
+                    *guard = Some(err.clone());
                 }
+                report_sidecar_cred_error(&*api, &events, &ns, &err).await;
+                events.end_pass();
                 sleep(Duration::from_secs(10)).await;
             }
         }
     }
+}
+
+async fn report_sidecar_cred_error(api: &impl K8sApi, events: &Reporter, ns: &str, err: &str) {
+    let subject = Subject {
+        api_version: "v1",
+        kind: "Namespace",
+        namespace: ns,
+        name: ns,
+        uid: "",
+    };
+    let message = format!(
+        "Cannot mint or rotate Secret {ns}/{SIDECAR_SECRET_NAME}: {err} Update the operator token in latchet-operator-cloud-token (with operator_allow_sidecars enabled), then recreate affected Pods."
+    );
+    events.warn(api, subject, "SidecarKeyError", &message).await;
 }
 
 async fn sync_sidecar_secret(
@@ -654,6 +683,7 @@ async fn sync_sidecar_secret(
             scope: &scope,
             validate_encoded_token: Some(valid_join_key),
             ssa_field_manager: Some("latchet-sidecar"),
+            fallback_previous_path: None,
         },
     )
     .await?
@@ -700,6 +730,99 @@ async fn skip_reason(
     "The admission webhook was not called or did not answer when the Pod was created, for example while the operator was starting.".into()
 }
 
+/// Reports when an injected `latchet` sidecar container fails to join or start
+/// (for example because the join key in `latchet-sidecar-join` was revoked or
+/// its operator token was replaced).
+async fn check_injected_pod(
+    api: &impl K8sApi,
+    events: &Reporter,
+    ns: &str,
+    pod: &Value,
+    cloud_mode: bool,
+    cred_error: &Mutex<Option<String>>,
+) {
+    let meta = &pod["metadata"];
+    if !meta["deletionTimestamp"].is_null() {
+        return;
+    }
+    let Some(uid) = meta["uid"]
+        .as_str()
+        .filter(|s| s.len() == 36 && s.bytes().all(|b| b.is_ascii_hexdigit() || b == b'-'))
+    else {
+        return;
+    };
+    let Some(name) = meta["name"].as_str().filter(|s| s.len() <= 253) else {
+        return;
+    };
+    let Some(status) = pod["status"]["containerStatuses"]
+        .as_array()
+        .and_then(|all| all.iter().find(|c| c["name"] == "latchet"))
+        .filter(|c| c["ready"] != true)
+    else {
+        return;
+    };
+    let subject = Subject {
+        api_version: "v1",
+        kind: "Pod",
+        namespace: ns,
+        name,
+        uid,
+    };
+    let action = if cloud_mode {
+        format!(
+            "Check the operator token in latchet-operator-cloud-token (or delete Secret {ns}/{SIDECAR_SECRET_NAME} so the operator mints a fresh key), then recreate the Pod."
+        )
+    } else {
+        format!(
+            "Replace LATCHET_JOIN in Secret {ns}/{SIDECAR_SECRET_NAME} with a valid join key, then recreate the Pod."
+        )
+    };
+    let failure = ["state", "lastState"]
+        .iter()
+        .filter_map(|s| status[s]["terminated"]["message"].as_str())
+        .find_map(|log| {
+            let line = |prefix| log.lines().rev().find_map(|l| l.strip_prefix(prefix));
+            Some((line("error: ")?, line("code: ")?))
+        });
+    if let Some((error, code)) = failure {
+        let key_refused = code.contains("join")
+            || code.contains("token")
+            || code.contains("revoked")
+            || code.contains("expired");
+        if key_refused {
+            let extra = cred_error
+                .lock()
+                .ok()
+                .and_then(|g| g.clone())
+                .map(|err| {
+                    format!(" Operator also could not rotate {ns}/{SIDECAR_SECRET_NAME}: {err}")
+                })
+                .unwrap_or_default();
+            let message = format!(
+                "The Latchet sidecar in Pod {ns}/{name} could not join: {error} ({code}). The join key in Secret {ns}/{SIDECAR_SECRET_NAME} was refused.{extra} {action}"
+            );
+            events
+                .warn(api, subject, "SidecarKeyRefused", &message)
+                .await;
+        } else {
+            let message = format!(
+                "The Latchet sidecar in Pod {ns}/{name} stopped: {error} ({code}). Run kubectl -n {ns} logs {name} -c latchet --previous for details."
+            );
+            events.warn(api, subject, "SidecarFailed", &message).await;
+        }
+        return;
+    }
+    let waiting = &status["state"]["waiting"];
+    if waiting["reason"].as_str() == Some("CreateContainerConfigError") {
+        let why = waiting["message"].as_str().unwrap_or("configuration error");
+        let message =
+            format!("The Latchet sidecar in Pod {ns}/{name} cannot start: {why}. {action}");
+        events
+            .warn(api, subject, "SidecarNotStarting", &message)
+            .await;
+    }
+}
+
 /// How long a Pod without its sidecar counts as reported.
 const REPORT_AGAIN: Duration = Duration::from_secs(30 * 60);
 
@@ -707,6 +830,7 @@ async fn observe(
     api: Arc<K8sClient>,
     cfg: OperatorConfig,
     ns: String,
+    cloud_mode: bool,
     cred_error: Arc<Mutex<Option<String>>>,
 ) {
     let base = format!("/api/v1/namespaces/{ns}");
@@ -715,7 +839,13 @@ async fn observe(
     // The reason is worked out once per Pod, then again now and then: the
     // cluster drops an Event after a while, one hour by default.
     let mut reported = std::collections::BTreeMap::<String, Instant>::new();
+    let sidecar_events = Reporter::default();
+    let mut pass_open = false;
     loop {
+        if cursor.is_empty() && !pass_open {
+            sidecar_events.begin_pass();
+            pass_open = true;
+        }
         let path = format!(
             "{base}/pods?limit=2&continue={}",
             encode_query_value(&cursor)
@@ -723,19 +853,22 @@ async fn observe(
         cursor.clear();
         if let Ok(resp) = api.request("GET", &path, None, None).await {
             for pod in resp.body["items"].as_array().into_iter().flatten().take(2) {
-                if pod.pointer(INJECT) != Some(&json!("true"))
-                    || pod["spec"]["containers"].as_array().is_some_and(|cs| {
-                        cs.iter().any(|c| {
-                            c["name"] == "latchet"
-                                && c["env"].as_array().is_some_and(|env| {
-                                    env.iter().any(|e| {
-                                        e["valueFrom"]["secretKeyRef"]["name"]
-                                            == "latchet-sidecar-join"
-                                    })
+                if pod.pointer(INJECT) != Some(&json!("true")) {
+                    continue;
+                }
+                let has_sidecar = pod["spec"]["containers"].as_array().is_some_and(|cs| {
+                    cs.iter().any(|c| {
+                        c["name"] == "latchet"
+                            && c["env"].as_array().is_some_and(|env| {
+                                env.iter().any(|e| {
+                                    e["valueFrom"]["secretKeyRef"]["name"] == SIDECAR_SECRET_NAME
                                 })
-                        })
+                            })
                     })
-                {
+                });
+                if has_sidecar {
+                    check_injected_pod(&*api, &sidecar_events, &ns, pod, cloud_mode, &cred_error)
+                        .await;
                     continue;
                 }
                 let meta = &pod["metadata"];
@@ -781,6 +914,9 @@ async fn observe(
                 .filter(|s| s.len() <= 4096)
             {
                 cursor = next.into();
+            } else if pass_open {
+                sidecar_events.end_pass();
+                pass_open = false;
             }
         }
         sleep(if cursor.is_empty() {
@@ -1127,5 +1263,113 @@ mod tests {
             creds.revoked.lock().unwrap().as_slice(),
             &["jk-sidecar-1", "jk-sidecar-2", "jk-sidecar-4"]
         );
+    }
+
+    #[tokio::test]
+    async fn refused_sidecar_key_and_rotation_failure_record_warning_events() {
+        use crate::credentials::BoxFuture;
+        use crate::k8s::ApiResponse as K8sResponse;
+
+        #[derive(Default)]
+        struct EventMockK8s(Mutex<Vec<Value>>);
+
+        impl K8sApi for EventMockK8s {
+            fn request<'a>(
+                &'a self,
+                method: &'a str,
+                path: &'a str,
+                _content_type: Option<&'a str>,
+                body: Option<&'a Value>,
+            ) -> BoxFuture<'a, Result<K8sResponse, String>> {
+                Box::pin(async move {
+                    if method == "POST" && path.ends_with("/events") {
+                        if let Some(ev) = body {
+                            self.0.lock().unwrap().push(ev.clone());
+                        }
+                    }
+                    Ok(K8sResponse {
+                        status: 201,
+                        body: json!({}),
+                    })
+                })
+            }
+        }
+
+        // Verify injected sidecar sets FallbackToLogsOnError so refused join key errors surface.
+        let cfg = OperatorConfig {
+            cluster_name: "prod".into(),
+            proxy_namespace: "latchet-system".into(),
+            watch_namespace: None,
+            proxy_image: "proxy".into(),
+            proxy_image_pull_policy: "IfNotPresent".into(),
+            proxy_cpu_request: "25m".into(),
+            proxy_memory_request: "32Mi".into(),
+            proxy_memory_limit: "256Mi".into(),
+            resync_seconds: 30,
+            manage_network_policies: true,
+        };
+        let pod_in = json!({
+            "metadata": {"name": "web", "annotations": {"latchet.dev/inject": "true"}},
+            "spec": {"containers": [{"name": "app"}]}
+        });
+        let patch = inject(&pod_in, &cfg, "apps", "uid-1").unwrap();
+        assert_eq!(
+            patch[1]["value"]["terminationMessagePolicy"],
+            json!("FallbackToLogsOnError")
+        );
+
+        // When a sidecar container terminates because its join key was refused,
+        // check_injected_pod records a SidecarKeyRefused Warning Event on the Pod.
+        let api = EventMockK8s::default();
+        let events = Reporter::default();
+        let cred_error = Mutex::new(Some(
+            "cloud API returned HTTP 401: operator token revoked".to_owned(),
+        ));
+        let failing_pod = json!({
+            "metadata": {
+                "name": "web-0",
+                "namespace": "apps",
+                "uid": "550e8400-e29b-41d4-a716-446655440099",
+                "annotations": {"latchet.dev/inject": "true"}
+            },
+            "status": {
+                "containerStatuses": [{
+                    "name": "latchet",
+                    "ready": false,
+                    "state": {"waiting": {"reason": "CrashLoopBackOff"}},
+                    "lastState": {"terminated": {
+                        "message": "error: The join key is not valid.\nhint: create a new key\ncode: invalid_join_token\n"
+                    }}
+                }]
+            }
+        });
+        check_injected_pod(&api, &events, "apps", &failing_pod, true, &cred_error).await;
+
+        // When sidecar Secret rotation fails, report_sidecar_cred_error records a
+        // SidecarKeyError Warning Event on the namespace.
+        report_sidecar_cred_error(
+            &api,
+            &events,
+            "apps",
+            "cloud API returned HTTP 401: operator token revoked",
+        )
+        .await;
+
+        let recorded = api.0.lock().unwrap();
+        assert_eq!(recorded.len(), 2);
+        assert_eq!(recorded[0]["reason"], "SidecarKeyRefused");
+        assert_eq!(recorded[0]["involvedObject"]["kind"], "Pod");
+        assert_eq!(recorded[0]["involvedObject"]["name"], "web-0");
+        let pod_msg = recorded[0]["message"].as_str().unwrap();
+        assert!(pod_msg.contains("invalid_join_token"), "{pod_msg}");
+        assert!(pod_msg.contains("apps/latchet-sidecar-join"), "{pod_msg}");
+        assert!(pod_msg.contains("recreate the Pod"), "{pod_msg}");
+
+        assert_eq!(recorded[1]["reason"], "SidecarKeyError");
+        assert_eq!(recorded[1]["involvedObject"]["kind"], "Namespace");
+        assert_eq!(recorded[1]["involvedObject"]["name"], "apps");
+        let ns_msg = recorded[1]["message"].as_str().unwrap();
+        assert!(ns_msg.contains("apps/latchet-sidecar-join"), "{ns_msg}");
+        assert!(ns_msg.contains("latchet-operator-cloud-token"), "{ns_msg}");
     }
 }

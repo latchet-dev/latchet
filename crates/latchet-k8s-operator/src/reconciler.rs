@@ -643,6 +643,7 @@ impl<A: K8sApi> Reconciler<A> {
                 scope: &scope,
                 validate_encoded_token: None,
                 ssa_field_manager: None,
+                fallback_previous_path: None,
             },
         )
         .await?
@@ -652,6 +653,7 @@ impl<A: K8sApi> Reconciler<A> {
                 secret_name,
                 key,
                 renew_at,
+                ..
             } => {
                 if let Some(deadline) = renew_at {
                     summary.schedule_renewal(deadline);

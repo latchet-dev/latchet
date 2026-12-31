@@ -200,15 +200,20 @@ async fn reconcile(
         parsed.push(text);
     }
     let mut outcome = ReconcileOutcome::default();
-    let (secret, key) = match ensure_connector_secret(api, cfg, creds, name, uid).await {
-        Ok(pair) => pair,
+    let (secret, key, cloud_meta) = match ensure_connector_secret(api, cfg, creds, name, uid).await
+    {
+        Ok(ensured) => ensured,
         Err(err) => {
             outcome.cred_error = Some(err);
             if creds.kind() == "static-join-secret" {
                 return outcome;
             }
             // Narrowing or withdrawing access must never wait for a credential.
-            (format!("router-{uid}-join"), "LATCHET_JOIN".to_owned())
+            (
+                format!("router-{uid}-join"),
+                "LATCHET_JOIN".to_owned(),
+                None,
+            )
         }
     };
     // UID names keep a replacement separate while the old owner's children exit.
@@ -216,6 +221,13 @@ async fn reconcile(
     let labels = json!({"latchet.dev/connector":uid});
     let metadata = json!({"name":id,"namespace":ns,"labels":labels,
         "ownerReferences":[{"apiVersion":"latchet.dev/v1alpha1","kind":"Connector","name":name,"uid":uid,"controller":true}]});
+    let mut deploy_metadata = metadata.clone();
+    if let Some((key_id, issuer)) = cloud_meta {
+        deploy_metadata["annotations"] = json!({
+            "latchet.dev/cloud-key-id": key_id,
+            "latchet.dev/issuer": issuer,
+        });
+    }
     let mut router = container(
         cfg,
         &secret,
@@ -251,7 +263,7 @@ async fn reconcile(
     if !policy_ready {
         replicas = 0;
     }
-    let deployment = json!({"apiVersion":"apps/v1","kind":"Deployment","metadata":metadata,
+    let deployment = json!({"apiVersion":"apps/v1","kind":"Deployment","metadata":deploy_metadata,
         "spec":{"replicas":replicas,"strategy":{"type":"Recreate"},"selector":{"matchLabels":labels},
         "template":{"metadata":{"labels":labels},"spec":{"automountServiceAccountToken":false,
         "containers":[router],"volumes":[state()]}}}});
@@ -271,7 +283,7 @@ async fn ensure_connector_secret(
     creds: &dyn CredentialProvider,
     name: &str,
     uid: &str,
-) -> Result<(String, String), String> {
+) -> Result<(String, String, Option<(String, String)>), String> {
     let req =
         ProxyIdentityRequest::for_connector(&cfg.cluster_name, &cfg.proxy_namespace, name, uid);
     let issuer = creds.scope_id()?;
@@ -287,6 +299,10 @@ async fn ensure_connector_secret(
     ])
     .to_string();
     let secret_name = format!("router-{uid}-join");
+    let deploy_path = format!(
+        "/apis/apps/v1/namespaces/{}/deployments/router-{uid}",
+        cfg.proxy_namespace
+    );
     match ensure_join_secret(
         api,
         creds,
@@ -302,14 +318,19 @@ async fn ensure_connector_secret(
             scope: &scope,
             validate_encoded_token: None,
             ssa_field_manager: None,
+            fallback_previous_path: Some(&deploy_path),
         },
     )
     .await?
     {
-        EnsuredJoinSecret::Shared { secret_name, key }
-        | EnsuredJoinSecret::Minted {
-            secret_name, key, ..
-        } => Ok((secret_name, key)),
+        EnsuredJoinSecret::Shared { secret_name, key } => Ok((secret_name, key, None)),
+        EnsuredJoinSecret::Minted {
+            secret_name,
+            key,
+            key_id,
+            issuer,
+            ..
+        } => Ok((secret_name, key, key_id.map(|id| (id, issuer)))),
     }
 }
 
@@ -471,6 +492,18 @@ mod tests {
                             body: json!({}),
                         });
                     }
+                }
+                if base_path.contains("/deployments/") && method == "GET" {
+                    return Ok(match self.deployments.lock().unwrap().get(base_path) {
+                        Some(v) => K8sResponse {
+                            status: 200,
+                            body: v.clone(),
+                        },
+                        None => K8sResponse {
+                            status: 404,
+                            body: json!({}),
+                        },
+                    });
                 }
                 if base_path.contains("/deployments/") && method == "PATCH" {
                     self.deployments
@@ -803,5 +836,58 @@ mod tests {
         assert!(!outcome.apply_failed);
         assert_eq!(creds.minted.lock().unwrap().as_slice(), &["jk-conn-1"]);
         assert_eq!(creds.revoked.lock().unwrap().as_slice(), &["jk-conn-1"]);
+    }
+
+    #[tokio::test]
+    async fn deleted_connector_secret_revokes_old_key_and_recovers_immediately() {
+        let api = MockK8s::default();
+        let cfg = test_cfg();
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        let creds = FakeCloudCreds {
+            next_expiry: Mutex::new(now + 7 * 24 * 3600),
+            minted: Mutex::new(vec![]),
+            revoked: Mutex::new(vec![]),
+            fail_with: None,
+        };
+        let uid = "550e8400-e29b-41d4-a716-446655440001";
+        let connector = json!({
+            "metadata": {"name": "cluster-router", "uid": uid},
+            "spec": {"cidrs": ["10.43.0.0/16"]}
+        });
+        let secret_path = format!("/api/v1/namespaces/latchet-system/secrets/router-{uid}-join");
+        let deploy_path =
+            format!("/apis/apps/v1/namespaces/latchet-system/deployments/router-{uid}");
+
+        // Initial reconcile mints jk-conn-1 and records it on both Secret and Deployment.
+        assert!(reconcile(&api, &cfg, &creds, &connector).await.is_ok());
+        assert_eq!(creds.minted.lock().unwrap().as_slice(), &["jk-conn-1"]);
+        assert!(api.secrets.lock().unwrap().contains_key(&secret_path));
+        assert_eq!(
+            api.deployments.lock().unwrap()[&deploy_path]["metadata"]["annotations"]
+                ["latchet.dev/cloud-key-id"],
+            json!("jk-conn-1")
+        );
+
+        // Delete the Connector Secret by hand.
+        api.secrets.lock().unwrap().remove(&secret_path);
+
+        // Next reconcile recreates the Secret with jk-conn-2 and immediately revokes
+        // jk-conn-1 (using the Deployment annotation) so the Connector recovers right away
+        // instead of failing until jk-conn-1 expires.
+        assert!(reconcile(&api, &cfg, &creds, &connector).await.is_ok());
+        assert_eq!(
+            creds.minted.lock().unwrap().as_slice(),
+            &["jk-conn-1", "jk-conn-2"]
+        );
+        assert_eq!(creds.revoked.lock().unwrap().as_slice(), &["jk-conn-1"]);
+        assert!(api.secrets.lock().unwrap().contains_key(&secret_path));
+        assert_eq!(
+            api.deployments.lock().unwrap()[&deploy_path]["metadata"]["annotations"]
+                ["latchet.dev/cloud-key-id"],
+            json!("jk-conn-2")
+        );
     }
 }

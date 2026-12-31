@@ -13,6 +13,8 @@ proxyImage:
   pullPolicy: IfNotPresent
 
 # Logical cluster name reported in proxy registration hostnames (k8s-svc:<cluster>/<ns>/<svc>).
+# Must be set to an explicit, unique value (not "default") when cloud.enabled is true
+# with sidecar injection or Connectors enabled.
 clusterName: default
 
 # Leave empty to watch Services in all namespaces, or set one namespace name to limit scope.

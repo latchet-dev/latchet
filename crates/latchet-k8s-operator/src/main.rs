@@ -234,15 +234,23 @@ async fn run_operator(cli: Cli) -> Result<(), String> {
         )?),
     };
 
+    let connectors_enabled = std::env::var_os("LATCHET_CONNECTORS").is_some();
+    let inject_namespace = std::env::var("LATCHET_INJECT_NAMESPACE").ok();
+    cfg.validate_workload_cluster_name(
+        creds.kind() != "static-join-secret",
+        connectors_enabled,
+        inject_namespace.is_some(),
+    )?;
+
     let client = Arc::new(K8sClient::from_env()?);
-    if std::env::var_os("LATCHET_CONNECTORS").is_some() {
+    if connectors_enabled {
         tokio::spawn(workloads::connectors(
             client.clone(),
             cfg.clone(),
             creds.clone(),
         ));
     }
-    if let Ok(namespace) = std::env::var("LATCHET_INJECT_NAMESPACE") {
+    if let Some(namespace) = inject_namespace {
         webhook::start(client.clone(), cfg.clone(), creds.clone(), namespace)?;
     }
     let reconciler = Arc::new(Reconciler::new(

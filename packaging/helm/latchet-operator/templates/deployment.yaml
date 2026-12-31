@@ -1,4 +1,10 @@
 {{- $fullname := include "latchet-operator.fullname" . -}}
+{{- $hasInjection := not (empty (.Values.injection | default dict).namespace) -}}
+{{- $hasConnectors := (.Values.connectors | default dict).enabled | default false -}}
+{{- $cluster := (.Values.clusterName | default "" | trim) -}}
+{{- if and .Values.cloud.enabled (or $hasInjection $hasConnectors) (or (empty $cluster) (eq $cluster "default")) }}
+{{- fail "Set an explicit clusterName (other than \"default\") when cloud.enabled is true with sidecar injection or Connectors enabled, so two clusters on one network do not renew each other's keys." }}
+{{- end }}
 apiVersion: apps/v1
 kind: Deployment
 metadata:

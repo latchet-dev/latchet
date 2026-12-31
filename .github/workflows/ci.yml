@@ -89,7 +89,15 @@ jobs:
           run_helm template latchet-operator packaging/helm/latchet-operator --namespace latchet-system >/dev/null
           run_helm template latchet-operator packaging/helm/latchet-operator --namespace latchet-system --set cloud.enabled=true --set cloud.apiUrl=https://api.example.invalid >/dev/null
           run_helm template latchet-operator packaging/helm/latchet-operator --namespace latchet-system --set injection.namespace=apps --set connectors.enabled=true >/dev/null
-          run_helm template latchet-operator packaging/helm/latchet-operator --namespace latchet-system --set cloud.enabled=true --set cloud.apiUrl=https://api.example.invalid --set injection.namespace=apps --set 'injection.tags={k8s-sidecar}' --set connectors.enabled=true >/dev/null
+          run_helm template latchet-operator packaging/helm/latchet-operator --namespace latchet-system --set clusterName=prod --set cloud.enabled=true --set cloud.apiUrl=https://api.example.invalid --set injection.namespace=apps --set 'injection.tags={k8s-sidecar}' --set connectors.enabled=true >/dev/null
+          if run_helm template latchet-operator packaging/helm/latchet-operator --namespace latchet-system --set cloud.enabled=true --set cloud.apiUrl=https://api.example.invalid --set injection.namespace=apps >/dev/null 2>&1; then
+            echo "error: helm template should fail when cloud.enabled=true and injection.namespace is set with default clusterName" >&2
+            exit 1
+          fi
+          if run_helm template latchet-operator packaging/helm/latchet-operator --namespace latchet-system --set cloud.enabled=true --set cloud.apiUrl=https://api.example.invalid --set connectors.enabled=true >/dev/null 2>&1; then
+            echo "error: helm template should fail when cloud.enabled=true and connectors.enabled=true with default clusterName" >&2
+            exit 1
+          fi
           bash scripts/render-k8s-manifest.sh --check
       - name: Guard against unapproved SDK budget increases
         env:
