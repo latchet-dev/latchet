@@ -24,6 +24,14 @@ What changed for users, newest release first. [What is stable](stability.md) say
   administrator rights (`needs_elevation` with `--json`).
 - Node.js: the addon for Windows x64 is now the package `latchet-windows-x64`,
   installed only there, so `latchet` is a smaller download everywhere.
+- `latchet login --name` now fills in the name on the confirmation page, and the
+  node gets the name confirmed there. Before, `--name` replaced it.
+
+### Fixed
+
+- Access rules that name a removed node no longer keep other rules from being
+  changed. Before, such names had to go all at once. A rule for a node that was
+  never there is still refused.
 
 ## 0.2.8 (2026-12-31)
 
