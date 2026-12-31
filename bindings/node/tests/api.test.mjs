@@ -5,9 +5,11 @@
 import { spawnSync } from 'node:child_process'
 import {
   copyFileSync,
+  mkdirSync,
   mkdtempSync,
   readFileSync,
   rmSync,
+  writeFileSync,
 } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -547,6 +549,19 @@ test('the loader explains a package without an addon', () => {
     )
     assert.notEqual(winArm.status, 0)
     assert.match(winArm.stderr, /native addon for win32-arm64-msvc was not found/)
+
+    const addon = join(directory, 'node_modules', 'latchet-windows-x64')
+    mkdirSync(addon, { recursive: true })
+    writeFileSync(join(addon, 'index.js'), "module.exports = 'windows x64'")
+    const win = spawnSync(
+      process.execPath,
+      [
+        '-e',
+        `Object.defineProperty(process, 'platform', { value: 'win32' }); Object.defineProperty(process, 'arch', { value: 'x64' }); console.log(require(${JSON.stringify(join(directory, 'native.js'))}))`,
+      ],
+      { encoding: 'utf8', env: { ...process.env, LATCHET_NODE_ADDON: '' } },
+    )
+    assert.equal(win.stdout.trim(), 'windows x64', win.stderr)
   } finally {
     rmSync(directory, { recursive: true, force: true })
   }

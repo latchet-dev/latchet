@@ -370,6 +370,9 @@ jobs:
           - os: windows-latest
             target: x86_64-pc-windows-msvc
             pkg_suffix: win32-x64-msvc
+            # npm's name filter refuses latchet-win32-x64-msvc. native.js
+            # knows this name too.
+            pkg_name: latchet-windows-x64
             npm_os: win32
             npm_cpu: x64
             npm_libc: ""
@@ -413,17 +416,19 @@ jobs:
           fi
       - name: Pack platform prebuild package
         shell: bash
+        env:
+          PKG_NAME: ${{ matrix.pkg_name || format('latchet-{0}', matrix.pkg_suffix) }}
         run: |
           set -euo pipefail
           version="$(node -p "require('./bindings/node/package.json').version")"
-          stage="dist/node-platform/latchet-${{ matrix.pkg_suffix }}"
+          stage="dist/node-platform/$PKG_NAME"
           mkdir -p "$stage"
           cp "bindings/node/latchet-node.${{ matrix.pkg_suffix }}.node" "$stage/"
           cp LICENSE-APACHE NOTICE "$stage/"
           node -e '
             const fs = require("fs");
             const pkg = {
-              name: "latchet-" + process.argv[1],
+              name: process.env.PKG_NAME,
               version: process.argv[2],
               description: "Prebuilt native addon for latchet (" + process.argv[1] + ")",
               license: "Apache-2.0",
@@ -898,7 +903,7 @@ jobs:
             exit 1
           fi
           version="$(node -p "require('./bindings/node/package.json').version")"
-          for suffix in linux-x64-gnu linux-arm64-gnu linux-riscv64-gnu linux-x64-musl darwin-x64 darwin-arm64 win32-x64-msvc win32-arm64-msvc; do
+          for suffix in linux-x64-gnu linux-arm64-gnu linux-riscv64-gnu linux-x64-musl darwin-x64 darwin-arm64 windows-x64 win32-arm64-msvc; do
             tgz="dist/node-platform/latchet-${suffix}-${version}.tgz"
             if [ ! -f "$tgz" ] || [ ! -s "$tgz" ]; then
               echo "missing or empty platform tarball: $tgz"
@@ -913,13 +918,10 @@ jobs:
               }
             ' "latchet-${suffix}" "$version" "$tgz"
           done
-      # npm's name filter refuses latchet-win32-x64-msvc, so that addon ships
-      # inside the main package instead; native.js loads it from beside itself.
       - name: Publish platform prebuild packages with OIDC provenance
         run: |
           set -euo pipefail
           for tgz in dist/node-platform/*.tgz; do
-            case "$tgz" in *latchet-win32-x64-msvc-*) continue ;; esac
             # A rerun after a partial publish must not stop at the packages
             # that already went out: npm refuses to publish a version twice.
             spec="$(tar -xOzf "$tgz" package/package.json | node -p 'const p=JSON.parse(require("fs").readFileSync(0,"utf8")); p.name+"@"+p.version')"
@@ -933,12 +935,11 @@ jobs:
           stage="dist/node-main"
           mkdir -p "$stage"
           cp bindings/node/index.js bindings/node/index.d.ts bindings/node/native.js bindings/node/README.md LICENSE-APACHE NOTICE "$stage/"
-          tar -xzf dist/node-platform/latchet-win32-x64-msvc-"$version".tgz -C "$stage" --strip-components=1 package/latchet-node.win32-x64-msvc.node
           node -e '
             const fs = require("fs");
             const pkg = JSON.parse(fs.readFileSync("bindings/node/package.json", "utf8"));
             const v = pkg.version;
-            pkg.files = ["index.js", "index.d.ts", "native.js", "latchet-node.win32-x64-msvc.node", "README.md", "LICENSE-APACHE", "NOTICE"];
+            pkg.files = ["index.js", "index.d.ts", "native.js", "README.md", "LICENSE-APACHE", "NOTICE"];
             pkg.optionalDependencies = {
               "latchet-linux-x64-gnu": v,
               "latchet-linux-arm64-gnu": v,
@@ -946,6 +947,7 @@ jobs:
               "latchet-linux-riscv64-gnu": v,
               "latchet-darwin-x64": v,
               "latchet-darwin-arm64": v,
+              "latchet-windows-x64": v,
               "latchet-win32-arm64-msvc": v
             };
             fs.writeFileSync(process.argv[1] + "/package.json", JSON.stringify(pkg, null, 2) + "\n");

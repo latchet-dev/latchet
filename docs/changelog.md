@@ -14,6 +14,8 @@ What changed for users, newest release first. [What is stable](stability.md) say
 - `latchet update --dry-run` now checks the release signature, fails where the
   update would, and says when the update needs root or, on Windows,
   administrator rights (`needs_elevation` with `--json`).
+- Node.js: the addon for Windows x64 is now the package `latchet-windows-x64`,
+  installed only there, so `latchet` is a smaller download everywhere.
 
 ## 0.2.8 (2026-12-31)
 
