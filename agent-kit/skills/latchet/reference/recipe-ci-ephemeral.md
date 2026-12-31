@@ -5,9 +5,8 @@ join key, and a node that disappears when the job ends.
 
 ## The join key
 
-Provide `LATCHET_JOIN` either from a stored ephemeral-only join key (works on
-both Latchet Cloud and self-hosted servers) or through keyless OIDC exchange
-(Latchet Cloud).
+Provide `LATCHET_JOIN` either from a stored ephemeral-only join key or through
+keyless OIDC exchange.
 
 ### Stored ephemeral join key
 
@@ -34,7 +33,7 @@ The `response` variable contains the key once:
 }
 ```
 
-Every node an ephemeral-only key admits disappears shortly after it disconnects. The lifetime (`ttl_seconds`) and use limit (`max_uses`) bound the damage if the key leaks. Ask the administrator to put the returned `key` in the CI secret store as `LATCHET_JOIN` and mark it secret, so CI logs do not echo it. On a self-hosted server, create the key with `latchet-server admin key create` as shown under [Self-hosted](#self-hosted).
+Every node an ephemeral-only key admits disappears shortly after it disconnects. The lifetime (`ttl_seconds`) and use limit (`max_uses`) bound the damage if the key leaks. Ask the administrator to put the returned `key` in the CI secret store as `LATCHET_JOIN` and mark it secret, so CI logs do not echo it.
 
 ### Keyless OIDC exchange (Latchet Cloud)
 
@@ -142,8 +141,8 @@ latchet doctor --json --connect db:5432
 - Do not print or upload the join key, the node key or the state.
 - Do not create join keys, apply policies or create public ingress from CI.
   There is no SDK or node-side capability for that, so do not put an
-  administrative API token (`policy:write`, `keys:create`) in CI secrets or
-  reach for a self-hosted administration socket.
+  administrative API token (`policy:write`, `keys:create`) in CI
+  secrets.
 - Do not reuse one permanent key for every job: it is a credential that outlives
   the job.
 

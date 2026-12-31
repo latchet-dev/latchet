@@ -1,4 +1,4 @@
-<!-- source-sha256: 3fd0f5ede994100eeb7dafe886fba34d64e7c9ae7a441af0ab04b1dc555f042b -->
+<!-- source-sha256: f2f7d42a95b9834b1644eb9ad2818eecdded7ea13283ef42c55125197ffa00b0 -->
 # 从 WireGuard 迁移
 
 你可以在同一台主机上并行运行 Latchet 和 `wg0`，按服务逐个切换，全部验证通过后再下线 `wg0.conf`。修改应用连接地址会重新建立连接，所以在每个服务验证通过前请保留 `wg0`。
@@ -9,26 +9,25 @@
 
 | WireGuard（`wg` / `wg-quick`） | Latchet | 说明 |
 |---|---|---|
-| `wg genkey` / `wg pubkey` 与 `[Peer]` 配置 | 加入密钥（`LATCHET_JOIN`）+ 自动 network map | 每个节点自动生成 `node.key`。加入密钥默认只允许接入一台节点（多台共用需加 `--reusable`）。 |
+| `wg genkey` / `wg pubkey` 与 `[Peer]` 配置 | 加入密钥（`LATCHET_JOIN`）+ 自动 network map | 每个节点自动生成 `node.key`。一把加入密钥默认只接入一台节点，多台共用时在创建时改**使用次数**。 |
 | 手工轮换密钥 | 移除节点或重新加入 | 移除节点后，下一次 network map 更新即撤销其访问权限。 |
 | `AllowedIPs = 10.0.0.2/32` | `latchet-policy.json` + `sudo latchet expose add` | 访问同时需要目标发布端口和策略允许。 |
 | `AllowedIPs = 10.20.0.0/24` + 网关 `ip_forward`/NAT | `sudo latchet set router on` + 策略 `routes` | 路由节点在用户态转发，网关无需配置 `ip_forward` 或 NAT（WireGuard 客户端本来就不需要这些，只有网关需要）。 |
-| `Endpoint`、`ListenPort`、`PersistentKeepalive` | 直连 QUIC + 中继回退 | 节点只发起出站连接。自建 `latchet-server` 仍需开放 TCP 7300 和 UDP/TCP 7301（见[服务端指南](server.md)）。 |
+| `Endpoint`、`ListenPort`、`PersistentKeepalive` | 直连 QUIC + 中继回退 | 节点只发起出站连接，不用开放端口。 |
 | `wg-quick up wg0` / `down wg0` | `sudo latchet up` / `sudo latchet down` | 不带参数运行 `sudo latchet up` 会启动已停止的已安装服务（`--user` 安装运行 `latchet up`）；如需运行独立的前台守护进程，请显式指定 `--state-dir`。 |
 | `wg show` | `sudo latchet status`、`sudo latchet peers` | `peers` 显示 `NAME`、`ONLINE`、`PATH`、`RTT`、`PORTS`；`ip6`、`tun_addr`、`kx` 等字段仅在 `--json` 中输出。 |
-| 静态 IP（`Address = 10.x.x.x/24`） | 私有域名（`<node>.<suffix>`、**Names**） | TUN 会把域名映射到本机专用 IPv4 地址段（[节点网络配置](node-networking.md)）。 |
+| 静态 IP（`Address = 10.x.x.x/24`） | 私有域名（`<node>.<suffix>`、**DNS**） | TUN 会把域名映射到本机专用 IPv4 地址段（[节点网络配置](node-networking.md)）。 |
 | 内核 `wg0` 或用户态 WireGuard | TUN、`--user --local-proxy`、`latchet forward` 或 [SDK](../reference/install-sdk.md) | WireGuard 同样可以在用户态无 root 运行；Latchet 在 TUN 之外内置了无 root 代理、端口转发和 SDK 模式。 |
 
 完整参数见 [CLI 参考](../reference/cli.md)。
 
 ## 迁移前需要了解的差异
 
-- **一开始什么都不通。** 托管的网络没有任何规则，需要什么访问就允许什么；批准自己的电脑加入时，可以勾选**可以访问所有节点**。用 `latchet-server init` 创建的网络自带一条允许所有流量的规则（`*` 到 `*` 的 `*` 端口），发布端口前先替换掉它。
+- **一开始什么都不通。** 新网络没有任何规则，需要什么访问就允许什么；批准自己的电脑加入时，可以勾选**可以访问所有节点**。
 - **策略选择器只有 `*`、`tag:` 和 `node:`。** 没有用户或分组。
 - **已发布服务默认转发到 `127.0.0.1`，且看到的来源地址也是 `127.0.0.1`。** `latchet expose add <port>` 未指定 `--target <host:port>` 时会转发到 `127.0.0.1:<port>`，因此仅监听 `wg0` 地址的服务在 `expose add` 后无法访问，需让服务同时监听 `127.0.0.1` 或传入 `--target`。如果 `--target` 指向 `wg0` 地址，停用 `wg0` 后会失效：停用前需先让服务监听 `127.0.0.1`，再运行 `sudo latchet expose del <port>` 和 `sudo latchet expose add <port>`。此外，服务看到的来源地址是 `127.0.0.1`，会影响 `pg_hba.conf`、IP 白名单和访问日志；如果服务支持 PROXY protocol v2，可加上 `--proxy-protocol`（见 [PROXY protocol 示例](../reference/recipe-proxy-protocol.md)）。
 - **只转发 TCP、UDP 和 ping。** 不支持完整的 site-to-site。要让路由节点后面的机器访问某一个服务，在路由节点上开一个转发：`latchet forward add 10.0.1.10:5432 db:5432`，其中 `10.0.1.10` 是路由节点在那个局域网里的地址。
 - **出口节点仅承载 IPv4，支持 Linux、macOS 和 Windows。**
-- **自建服务端需要开放 TCP 7300 和 UDP/TCP 7301。**
 
 ## 策略
 
@@ -45,7 +44,7 @@
 }
 ```
 
-如果还需要迁移子网路由，请在 `"routes"` 中指定已安装的路由节点（见[部署路由节点](../reference/recipe-router.md)）。运行 `sudo latchet policy draft-check latchet-policy.json` 可在本地检查草案——它只能看到当前节点可见的对端和路由，完整检查请在面板 **Access** 提交提案（或运行 `latchet-server --data /var/lib/latchet admin policy propose latchet-policy.json`，再运行 `latchet-server --data /var/lib/latchet admin policy apply <id>`）。查看**当前生效策略**（而非草案）请在 `app` 上运行 `sudo latchet policy explain self db tcp:5432`。详见[策略指南](../reference/policy-guide.md)。
+如果还需要迁移子网路由，请在 `"routes"` 中指定已安装的路由节点（见[部署路由节点](../reference/recipe-router.md)）。运行 `sudo latchet policy draft-check latchet-policy.json` 可在本地检查草案——它只能看到当前节点可见的对端和路由，完整检查请在面板 **访问** 提交提案。查看**当前生效策略**（而非草案）请在 `app` 上运行 `sudo latchet policy explain self db tcp:5432`。详见[策略指南](../reference/policy-guide.md)。
 
 ## 安装方式
 
@@ -58,7 +57,7 @@
 
 1. **检查网段和路由重叠。** TUN 默认选用 `100.127.0.0/16`，并自动跳过已被占用的网段（[本地地址段](node-networking.md#the-local-address-block)）。若 `wg0` 路由了准备迁移的子网，正式切换前请先保留在 `wg0` 上。
 
-2. **为每台主机创建各自的加入密钥：** 在 `https://app.latchet.dev` 或自建服务端运行 `latchet-server --data /var/lib/latchet admin key create`（客户端可加 `--tags app`，多台同标签主机共用时加 `--reusable`）。
+2. **为每台主机创建各自的加入密钥：** 在 <https://app.latchet.dev> 的 **加入密钥**页创建。客户端密钥加上标签 `app`。同标签的多台主机共用一把时，调大**使用次数**。
 
 3. **分别在 `db` 和 `app` 上安装**，各自使用对应的密钥和节点名：
 
@@ -74,7 +73,7 @@
    unset LATCHET_JOIN
    ```
 
-4. **应用上面的策略。** 它会替换当前的整份策略。在发布端口前完成：在面板 **Access** 提交，或运行 `latchet-server --data /var/lib/latchet admin policy propose latchet-policy.json`，再运行 `latchet-server --data /var/lib/latchet admin policy apply <id>`。
+4. **应用上面的策略。** 它会替换当前的整份策略。在发布端口前完成：在面板 **访问** 提交，检查后选**批准并应用**。
 5. **在 `db` 上发布端口：** `sudo latchet expose add 5432`。
 6. **在 `app` 上验证：**
 
@@ -85,7 +84,7 @@
    sudo latchet doctor --connect db:5432
    ```
 
-7. **切换客户端：** 把 WireGuard IP 改为 `db.<suffix>:5432`、面板 **Names** 自定义域名或 `sudo latchet forward add 15432 db:5432`。若需在切换重叠子网前经路由节点测试目标主机，可运行 `sudo latchet forward add 15432 <host>:5432 --via <router>`。
+7. **切换客户端：** 把 WireGuard IP 改为 `db.<suffix>:5432`、面板 **DNS** 自定义域名或 `sudo latchet forward add 15432 db:5432`。若需在切换重叠子网前经路由节点测试目标主机，可运行 `sudo latchet forward add 15432 <host>:5432 --via <router>`。
 8. **经 `wg0` SSH 登录时：** 如果平时经旧网络 SSH 登录，先在策略里允许你的节点访问 `tcp:22`（替换对应的 deny 测试），运行 `sudo latchet expose add 22`，再经 Latchet 登录。确认能登录后，在这个会话里停用旧网络。
 9. **下线 `wg0.conf`：** 运行 `sudo wg-quick down wg0 && sudo systemctl disable wg-quick@wg0`，不再需要时关闭原 UDP `ListenPort` 防火墙规则。
 
@@ -95,3 +94,17 @@
 - **单个服务：** 把客户端改回原来的 WireGuard IP。
 - **停止与重启 Latchet：** `sudo latchet down` 保留状态（`sudo latchet logout` 删除状态）。重新启动已停止的系统安装服务：Linux 和 macOS 运行 `sudo latchet up`，Windows 在管理员 PowerShell 中运行 `latchet up`。使用 `--user` 安装时：Linux 和 macOS 运行 `latchet up`；Windows 上使用 `-User` 安装时不会创建计划任务，请带 `-User` 重新运行安装器。
 - **如果已停掉 `wg0`：** 运行 `sudo systemctl enable --now wg-quick@wg0`，如果关闭过原 UDP `ListenPort` 防火墙规则则重新放行，并用 `sudo wg show` 确认恢复，再执行 `sudo latchet down`。
+
+## 自建服务器
+
+在你自己的[服务器](server.md)上步骤相同，区别是：
+
+- 服务器要开放 TCP 7300 和 UDP/TCP 7301。
+- 新网络自带一条允许所有流量的规则，发布端口前先应用你的策略。
+- 没有登录页。用 `latchet-server --data /var/lib/latchet admin key create` 为每台主机创建加入密钥（`--tags app` 指定标签，`--reusable` 允许多台共用）。
+- 在服务器上提交并应用策略：
+
+  ```sh
+  latchet-server --data /var/lib/latchet admin policy propose latchet-policy.json
+  latchet-server --data /var/lib/latchet admin policy apply <id>
+  ```

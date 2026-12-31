@@ -117,11 +117,11 @@ REFERENCES = [
 # (source path, page path, title, description, index section).
 EXTRA_PAGES = [
     ("docs/quickstart.md", "quickstart.md", "Quick start",
-     "Join two Python processes to a hosted network and reach one from the other; the self-hosted server walkthrough follows.",
+     "Join two Python processes to a hosted network and reach one from the other.",
      "Start here"),
     ("docs/audit.md", "audit.md", "Verify an approval log",
      "How an auditor verifies a policy approval log offline: the export, the log key, the checkpoint and the append-only consistency check.",
-     "Background"),
+     "Self-hosted"),
     ("docs/verify.md", "verify.md", "Verify a release package",
      "Verifying a release download: the SHA256SUMS check and the ssh signature over it, with the release keys.",
      "Background"),
@@ -152,15 +152,15 @@ EXTRA_PAGES = [
     ("docs/operator/aws-vpc.md", "operator/aws-vpc.md", "Connect an AWS VPC",
      "Run a small router node in a VPC with Terraform, so other nodes reach private addresses there under policy.",
      "Operate"),
-    ("docs/operator/mcu-gateway.md", "operator/mcu-gateway.md", "MCU gateway",
-     "Give each microcontroller on your local network its own node: build, start, approve and remove devices.",
-     "Operate"),
     ("docs/operator/server.md", "operator/server.md", "Operate a Latchet server",
      "Run a server; data layout, backups, file descriptor limits and event export.",
-     "Operate"),
+     "Self-hosted"),
     ("docs/operator/relay.md", "operator/relay.md", "Operate a Latchet relay",
      "Deploying relays, rotating relay keys, Docker host networking, limits and statistics.",
-     "Operate"),
+     "Self-hosted"),
+    ("docs/operator/mcu-gateway.md", "operator/mcu-gateway.md", "MCU gateway",
+     "Give each microcontroller on your local network its own node: build, start, approve and remove devices.",
+     "Self-hosted"),
     ("docs/operator/local-proxy.md", "operator/local-proxy.md", "Open private DNS names from a browser, curl and git",
      "Reach private services by their own names from a browser, curl, git, Clash, Mihomo, sing-box or Surge, without TUN and without changing the system DNS.",
      "Operate"),
@@ -168,8 +168,8 @@ EXTRA_PAGES = [
      "Put a private TCP or UDP service behind your own public reverse proxy: a Latchet node and nginx stream on a machine you control.",
      "Operate"),
     ("docs/reference/cold-standby.md", "reference/cold-standby.md", "Running a standby control plane",
-     "Running a standby self-hosted control plane: periodic backup, manual switch, and the one-server-at-a-time rule.",
-     "Operate"),
+     "Running a standby control plane: periodic backup, manual switch, and the one-server-at-a-time rule.",
+     "Self-hosted"),
     ("docs/operator/node-networking.md", "operator/node-networking.md", "TUN, DNS and declarative node config",
      "Host DNS integration, TUN diagnostics, declarative configuration and container health checks.",
      "Operate"),
@@ -189,7 +189,7 @@ EXTRA_PAGES = [
      "What each error code means, the command that confirms it and the fix, plus every check latchet doctor runs.",
      "Reference"),
     ("docs/reference/firewall-ports.md", "reference/firewall-ports.md", "Firewall ports and NAT traversal",
-     "Required outbound and self-hosted inbound ports, NAT traversal, TLS inspection exclusions and latchet doctor checks.",
+     "Outbound ports a node needs, NAT traversal, TLS inspection exclusions and latchet doctor checks.",
      "Reference"),
 ]
 
@@ -574,13 +574,10 @@ def profiles_page(*, for_agents=False):
             "service, with `endpoints` empty. To merge several services into one draft, "
             "concatenate their `rules` and their `tests` and keep one `endpoints` list; "
             "add `routes` only when the deployment has a router. Keep every deny test.\n",
-            "4. Submit the draft as a proposal on the hosted service "
-            "(`https://app.latchet.dev`, see "
+            "4. Submit the draft as a proposal (see "
             "[Add Latchet to a project](workflow.md#5-hand-the-draft-to-the-human)) "
             "or hand `latchet-policy.json` to the human to review and approve in "
-            "the panel's **Access** tab. On a self-hosted server, see the "
-            "[Self-hosted](policy-guide.md#self-hosted) section of the policy guide "
-            "to check and propose the draft with `latchet-server`.\n\n",
+            "the panel's **Access** tab.\n\n",
             "## Profiles\n\n",
             "| Service | Profile | Ports it publishes | Ports that must not be published |\n",
             "| --- | --- | --- | --- |\n",
@@ -606,10 +603,8 @@ def profiles_page(*, for_agents=False):
             "`endpoints` list; add `routes` only when the deployment has a router. "
             "Keep every deny test.\n",
             "4. Submit `latchet-policy.json` as a proposal under **Access** in the "
-            "hosted panel (`https://app.latchet.dev`), review the reachability diff, "
-            "and select **Approve and apply**. On a self-hosted server, see the "
-            "[Self-hosted](policy-guide.md#self-hosted) section of the policy guide "
-            "to check, propose, and apply the document with `latchet-server`.\n\n",
+            "panel (`https://app.latchet.dev`), review the reachability diff, "
+            "and select **Approve and apply**.\n\n",
             "## Profiles\n\n",
             "| Service | Profile | Ports it publishes | Ports that must not be published |\n",
             "| --- | --- | --- | --- |\n",
@@ -881,7 +876,7 @@ def build_llms_txt(full_files, data, ref_texts=None):
     for section, path, title, description in index_entries(ref_texts):
         sections.setdefault(section, []).append((path, title, description))
     parts = [intro]
-    for section in ("Start here", "Reference", "Operate", "Protocol specification", "Background"):
+    for section in ("Start here", "Reference", "Operate", "Protocol specification", "Background", "Self-hosted"):
         if section not in sections:
             continue
         parts.append("\n## " + section + "\n\n")

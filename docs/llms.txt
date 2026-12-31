@@ -10,7 +10,7 @@ Measured SDK footprint on `v0.2.0` (memory on `v0.2.7`; minimal host integration
 
 - [Add Latchet to a project](AGENT.md): The short page for an agent without skill support: the rules, the five commands that matter and an index of the reference pages.
 - [Latchet agent skill](skill/SKILL.md): The integration workflow as an Agent Skill, with references and tools.
-- [Quick start](quickstart.md): Join two Python processes to a hosted network and reach one from the other; the self-hosted server walkthrough follows.
+- [Quick start](quickstart.md): Join two Python processes to a hosted network and reach one from the other.
 
 ## Reference
 
@@ -50,7 +50,7 @@ Measured SDK footprint on `v0.2.0` (memory on `v0.2.7`; minimal host integration
 - [SDK size and memory](resource-usage.md): Measured binary size increment and memory use of each SDK across desktop and mobile platforms, plus per-peer and per-stream cost.
 - [C ABI](c-abi.md): The C library other languages build on: its two builds and the symbols each one exports.
 - [Troubleshooting](troubleshooting.md): What each error code means, the command that confirms it and the fix, plus every check latchet doctor runs.
-- [Firewall ports and NAT traversal](reference/firewall-ports.md): Required outbound and self-hosted inbound ports, NAT traversal, TLS inspection exclusions and latchet doctor checks.
+- [Firewall ports and NAT traversal](reference/firewall-ports.md): Outbound ports a node needs, NAT traversal, TLS inspection exclusions and latchet doctor checks.
 
 ## Operate
 
@@ -59,12 +59,8 @@ Measured SDK footprint on `v0.2.0` (memory on `v0.2.7`; minimal host integration
 - [Run a Latchet node in Kubernetes](operator/kubernetes.md): One manifest runs one node in a cluster.
 - [Kubernetes operator](operator/kubernetes-operator.md): Publish Kubernetes Services, inject sidecars, reach private nodes and offer routes through Connectors.
 - [Connect an AWS VPC](operator/aws-vpc.md): Run a small router node in a VPC with Terraform, so other nodes reach private addresses there under policy.
-- [MCU gateway](operator/mcu-gateway.md): Give each microcontroller on your local network its own node: build, start, approve and remove devices.
-- [Operate a Latchet server](operator/server.md): Run a server; data layout, backups, file descriptor limits and event export.
-- [Operate a Latchet relay](operator/relay.md): Deploying relays, rotating relay keys, Docker host networking, limits and statistics.
 - [Open private DNS names from a browser, curl and git](operator/local-proxy.md): Reach private services by their own names from a browser, curl, git, Clash, Mihomo, sing-box or Surge, without TUN and without changing the system DNS.
 - [Recipe: publish a private TCP or UDP service with your own nginx](reference/recipe-public-tcp-udp.md): Put a private TCP or UDP service behind your own public reverse proxy: a Latchet node and nginx stream on a machine you control.
-- [Running a standby control plane](reference/cold-standby.md): Running a standby self-hosted control plane: periodic backup, manual switch, and the one-server-at-a-time rule.
 - [TUN, DNS and declarative node config](operator/node-networking.md): Host DNS integration, TUN diagnostics, declarative configuration and container health checks.
 - [Migrate from Tailscale](operator/migrate-from-tailscale.md): Map Tailscale commands, MagicDNS, ACLs, subnet routers, exit nodes and tsnet to Latchet, running side by side during cutover.
 - [Migrate from WireGuard](operator/migrate-from-wireguard.md): Replace static wg0.conf peer files, AllowedIPs and keepalives with Latchet join keys, policies and QUIC traversal.
@@ -92,12 +88,19 @@ Measured SDK footprint on `v0.2.0` (memory on `v0.2.7`; minimal host integration
 
 ## Background
 
-- [Verify an approval log](audit.md): How an auditor verifies a policy approval log offline: the export, the log key, the checkpoint and the append-only consistency check.
 - [Verify a release package](verify.md): Verifying a release download: the SHA256SUMS check and the ssh signature over it, with the release keys.
 - [Threat model](threat-model.md): Assets, trust boundaries and what a compromised control plane or relay can do.
 - [SDK and CLI features](api-parity.md): Choose an SDK or the CLI by the features it supports.
 - [What is stable](stability.md): Which SDK, C ABI and CLI interfaces are stable, which are experimental and what the promise means.
 - [Changelog](changelog.md): What changed for users in each release, and what to do before you upgrade.
+
+## Self-hosted
+
+- [Verify an approval log](audit.md): How an auditor verifies a policy approval log offline: the export, the log key, the checkpoint and the append-only consistency check.
+- [Operate a Latchet server](operator/server.md): Run a server; data layout, backups, file descriptor limits and event export.
+- [Operate a Latchet relay](operator/relay.md): Deploying relays, rotating relay keys, Docker host networking, limits and statistics.
+- [MCU gateway](operator/mcu-gateway.md): Give each microcontroller on your local network its own node: build, start, approve and remove devices.
+- [Running a standby control plane](reference/cold-standby.md): Running a standby control plane: periodic backup, manual switch, and the one-server-at-a-time rule.
 
 ## Full text
 
@@ -109,8 +112,8 @@ Each file below holds several pages with their sources marked, for a reader that
 - [llms-full-recipes-1.txt](llms-full-recipes-1.txt): Recipes (part 1): reference/recipe-fastapi.md to reference/recipe-customer-connector.md
 - [llms-full-recipes-2.txt](llms-full-recipes-2.txt): Recipes (part 2): reference/recipe-delegation.md to reference/recipe-public-tcp-udp.md
 - [llms-full-operations-1.txt](llms-full-operations-1.txt): Operations, policy and security (part 1): reference/browser-access.md to changelog.md
-- [llms-full-operations-2.txt](llms-full-operations-2.txt): Operations, policy and security (part 2): operator/install.md to operator/local-proxy.md
-- [llms-full-operations-3.txt](llms-full-operations-3.txt): Operations, policy and security (part 3): reference/cold-standby.md to resource-usage.md
+- [llms-full-operations-2.txt](llms-full-operations-2.txt): Operations, policy and security (part 2): operator/install.md to operator/mcu-gateway.md
+- [llms-full-operations-3.txt](llms-full-operations-3.txt): Operations, policy and security (part 3): operator/local-proxy.md to resource-usage.md
 - [llms-full-operations-4.txt](llms-full-operations-4.txt): Operations, policy and security (part 4): troubleshooting.md to reference/firewall-ports.md
 - [llms-full-spec-1.txt](llms-full-spec-1.txt): Protocol specification (part 1): spec/README.md to spec/policy.md
 - [llms-full-spec-2.txt](llms-full-spec-2.txt): Protocol specification (part 2): spec/session.md to spec/peer-relay.md

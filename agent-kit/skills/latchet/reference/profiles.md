@@ -16,7 +16,7 @@ In the Latchet Agent Skill, the profile tool replaces the placeholders {client} 
 
    Selectors must be `node:<name>` or `tag:<tag>`; wildcards are refused.
 3. A fragment is already a complete `latchet-policy.json` for that one service, with `endpoints` empty. To merge several services into one draft, concatenate their `rules` and their `tests` and keep one `endpoints` list; add `routes` only when the deployment has a router. Keep every deny test.
-4. Submit the draft as a proposal on the hosted service (`https://app.latchet.dev`, see [Add Latchet to a project](workflow.md#5-hand-the-draft-to-the-human)) or hand `latchet-policy.json` to the human to review and approve in the panel's **Access** tab. On a self-hosted server, see the [Self-hosted](policy-guide.md#self-hosted) section of the policy guide to check and propose the draft with `latchet-server`.
+4. Submit the draft as a proposal (see [Add Latchet to a project](workflow.md#5-hand-the-draft-to-the-human)) or hand `latchet-policy.json` to the human to review and approve in the panel's **Access** tab.
 
 ## Profiles
 
@@ -96,7 +96,7 @@ Node-graph UI and API for image generation.
 
 ## Gitea
 
-Self-hosted Git service with an HTTP web UI and API, plus an optional SSH server.
+Git service with an HTTP web UI and API, plus an optional SSH server.
 
 **Ports it listens on**
 
@@ -202,7 +202,7 @@ Serves local language models over an HTTP API.
 
 ## Open WebUI
 
-Self-hosted chat UI and OpenAI-compatible API in front of one or more model servers.
+Chat UI and OpenAI-compatible API in front of one or more model servers.
 
 **Ports it listens on**
 

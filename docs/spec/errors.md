@@ -75,7 +75,7 @@ or client, **R** relay error mapping, **A** administration service.
 | `invalid_name` | The name does not follow the naming rules. | Use 1 to 63 lowercase letters, digits, or hyphens with no leading or trailing hyphen. | C S |
 | `permission_denied` | The operation is not permitted on the local system. | Check filesystem ownership and permissions on the state directory. | C A |
 | `state_corrupt` | Saved local state is unreadable or inconsistent. | Restore local state from backup or rejoin with a fresh join key. | C |
-| `state_old` | Saved node state was written by an older release of Latchet, which this one cannot read. | Remove this node in the panel or with `latchet-server admin node remove`, move the state directory away, then join again with `latchet login` or a new join key. | C |
+| `state_old` | Saved node state was written by an older release of Latchet, which this one cannot read. | Remove this node from the network, move the state directory away, then join again with `latchet login` or a new join key. | C |
 | `delegation_denied` | This node may not mint join keys. | Obtain a delegable join key or create join keys on the administration side. | S C |
 | `delegation_tag_denied` | The requested tags are outside the delegation scope. | Have the orchestrator request a non-empty subset of the tags permitted by the parent delegation scope. | S |
 | `delegation_ttl_denied` | The requested lifetime exceeds the delegation limit. | Request a lifetime within the maximum allowed by the parent delegation scope. | S |

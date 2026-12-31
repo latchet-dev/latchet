@@ -1,39 +1,20 @@
 # Firewall ports and NAT traversal
 
-Regular Latchet nodes initiate outbound connections only and require no inbound firewall rules. Inbound rules are required on self-hosted control servers, relays, and `--gateway` nodes serving public ingress.
+Latchet nodes only make outbound connections. They need no inbound firewall rule and no port forwarding.
 
-By default, each component uses dedicated ports (TCP 7300 for control, UDP and TCP 7301 for relays). On a self-hosted server, `latchet-server run --single-port 0.0.0.0:443` serves the control channel and the built-in relay's TCP fallback on one port (clients select the protocol with ALPN; initialize the network with `latchet-server init --listen` on the same port so join keys point to it). Relay UDP stays on a separate port.
-
-## Port matrix
-
-### Hosted service (`app.latchet.dev`)
+## Outbound ports
 
 | Direction | Protocol and port | Destination | Purpose | Required |
 |---|---|---|---|---|
 | Outbound | TCP 443 (HTTPS) | `app.latchet.dev` | Browser sign-in (`latchet login`), short join key discovery, and web panel | Required for sign-in and panel |
 | Outbound | TCP 443 (HTTPS) | `get.latchet.dev` | Installer script, CLI updates, and release downloads | Required for install and updates |
-| Outbound | TCP 443 (HTTPS) | `status.latchet.dev` | Hosted service status page | Optional |
+| Outbound | TCP 443 (HTTPS) | `status.latchet.dev` | Service status page | Optional |
 | Outbound | TCP (control port from join key; default 7300) | Control endpoint in join key | Control channel (mTLS 1.3, ALPN `latchet-ctl/1`) | Required |
 | Outbound | UDP (relay ports from network map; default 7301) | Managed relays from network map | Primary relay path when direct UDP fails | Required for relay over UDP |
 | Outbound | TCP (relay ports from network map; default 7301) | Managed relays from network map | Relay TLS 1.3 fallback (ALPN `latchet-relay/1`) when UDP is blocked | Required if UDP is blocked |
 | Outbound | UDP ephemeral ports | Peer addresses from network map | Direct peer-to-peer QUIC sessions and path probing (`PING`/`PONG`/`CALLME`) | Recommended for direct paths |
 
-For hosted networks, the join key carries the exact control server host and port in its `u` field, while managed relay addresses and ports are delivered dynamically in the network map.
-
-### Self-hosted deployments
-
-| Component | Direction | Protocol and port | Purpose | Required |
-|---|---|---|---|---|
-| Nodes | Outbound | TCP 7300 (or custom `--advertise` port) | Control channel to `latchet-server` (mTLS 1.3, ALPN `latchet-ctl/1`) | Required |
-| Nodes | Outbound | UDP 7301 (or custom `--relay-advertise` port) | Primary relay traffic to embedded or standalone relays | Required for relay over UDP |
-| Nodes | Outbound | TCP 7301 (or custom `--relay-advertise` port) | Relay TLS 1.3 fallback (ALPN `latchet-relay/1`) when UDP is blocked | Required if UDP is blocked |
-| Nodes | Outbound | UDP ephemeral ports | Direct peer-to-peer QUIC sessions and path probing | Recommended for direct paths |
-| Gateway node (`--gateway`) | Inbound | Configured TCP ports (`endpoints[].listen`) | Public ingress listeners defined in policy | Required when serving public ingress |
-| `latchet-server` | Inbound | TCP 7300 (or `--single-port`, e.g. TCP 443) | Control channel listener (`latchet-server init --listen`, default `:7300`), or shared with relay TCP fallback via `latchet-server run --single-port` | Required |
-| `latchet-server` (built-in relay) | Inbound | UDP 7301 and TCP 7301 | Embedded relay listener (`latchet-server init --relay`, default `:7301`; with `--single-port`, relay TCP shares the control port while relay UDP stays separate) | Required unless using standalone relays only |
-| `latchet-relay` (standalone) | Inbound | UDP 7301 and TCP 7301 | Standalone relay listener (`latchet-relay run --listen`, default `:7301`) | Required on each standalone relay host |
-
-For self-hosted server setup and firewall ports, see [Operating the control server](../operator/server.md#run-a-server). For standalone relays, 1:1 cloud NAT, and multi-homed bind/advertise configuration, see [Operating a relay](../operator/relay.md#running-a-relay-behind-cloud-nat).
+The join key carries the host and port of the control endpoint in its `u` field. Relay addresses and ports arrive in the network map.
 
 ## Outbound-only node behavior
 
@@ -42,7 +23,6 @@ A regular Latchet node (CLI daemon or SDK process) requires no inbound firewall 
 - Stateful firewalls allow return packets for outbound TCP control connections, outbound relay flows, and outbound UDP hole-punching probes.
 - Services published with `latchet expose` or an SDK `serve` call are reachable only over encrypted peer sessions inside the network, never through host inbound ports.
 - Eligible daemon nodes that act as peer relays reuse their existing data-plane UDP socket and open no extra listening port (see [Peer relay](../spec/peer-relay.md)).
-- The exception is a self-hosted `--gateway` node, which opens the inbound TCP ports declared in the policy's `endpoints` array for public ingress (see [Policy guide](policy-guide.md#self-hosted)).
 
 ## NAT traversal and relay fallback
 
@@ -51,7 +31,7 @@ Latchet prefers direct peer-to-peer QUIC connections over ephemeral UDP ports:
 1. Nodes discover their observed public UDP addresses through relays and exchange candidate endpoints via the network map and `CALLME` messages.
 2. Peers probe each other with signed UDP `PING`/`PONG` messages to punch through stateful firewalls and cone NATs.
 3. If a firewall blocks outbound UDP or a peer sits behind symmetric NAT or double NAT, traffic falls back automatically to a relay over UDP (port 7301 by default).
-4. If outbound UDP to the relay is also blocked, the node falls back to the relay's TLS 1.3 TCP listener (port 7301 by default, or the `--single-port` address on a self-hosted server).
+4. If outbound UDP to the relay is also blocked, the node falls back to the relay's TLS 1.3 TCP listener (port 7301 by default).
 
 Relayed connections stay end-to-end encrypted between peers. Relays forward opaque ciphertext only and cannot read application payloads.
 
@@ -101,3 +81,20 @@ For full error code explanations and remediation steps, see [Troubleshooting](..
 - [Control channel](../spec/control.md): mTLS 1.3 transport, Ed25519 pinning, and ALPN `latchet-ctl/1`.
 - [Relay](../spec/relay.md): UDP relay protocol and TLS 1.3 TCP fallback (`latchet-relay/1`).
 - [Path layer](../spec/path.md): UDP demultiplexing, `PING`/`PONG`/`CALLME`, and relay encapsulation.
+
+## Self-hosted
+
+| Component | Direction | Protocol and port | Purpose | Required |
+|---|---|---|---|---|
+| Nodes | Outbound | TCP 7300 (or custom `--advertise` port) | Control channel to `latchet-server` (mTLS 1.3, ALPN `latchet-ctl/1`) | Required |
+| Nodes | Outbound | UDP 7301 (or custom `--relay-advertise` port) | Primary relay traffic to embedded or standalone relays | Required for relay over UDP |
+| Nodes | Outbound | TCP 7301 (or custom `--relay-advertise` port) | Relay TLS 1.3 fallback (ALPN `latchet-relay/1`) when UDP is blocked | Required if UDP is blocked |
+| Nodes | Outbound | UDP ephemeral ports | Direct peer-to-peer QUIC sessions and path probing | Recommended for direct paths |
+| Gateway node (`--gateway`) | Inbound | Configured TCP ports (`endpoints[].listen`) | Public ingress listeners defined in policy | Required when serving public ingress |
+| `latchet-server` | Inbound | TCP 7300 (or `--single-port`, e.g. TCP 443) | Control channel listener (`latchet-server init --listen`, default `:7300`), or shared with relay TCP fallback via `latchet-server run --single-port` | Required |
+| `latchet-server` (built-in relay) | Inbound | UDP 7301 and TCP 7301 | Embedded relay listener (`latchet-server init --relay`, default `:7301`; with `--single-port`, relay TCP shares the control port while relay UDP stays separate) | Required unless using standalone relays only |
+| `latchet-relay` (standalone) | Inbound | UDP 7301 and TCP 7301 | Standalone relay listener (`latchet-relay run --listen`, default `:7301`) | Required on each standalone relay host |
+
+For self-hosted server setup and firewall ports, see [Operating the control server](../operator/server.md#run-a-server). For standalone relays, 1:1 cloud NAT, and multi-homed bind/advertise configuration, see [Operating a relay](../operator/relay.md#running-a-relay-behind-cloud-nat).
+
+`latchet-server run --single-port 0.0.0.0:443` serves the control channel and the built-in relay's TCP fallback on one port (clients select the protocol with ALPN; initialize the network with `latchet-server init --listen` on the same port so join keys point to it). Relay UDP stays on a separate port.

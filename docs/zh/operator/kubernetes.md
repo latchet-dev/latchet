@@ -1,11 +1,11 @@
-<!-- source-sha256: c0cfaf7f5134d81fee1b388f3e653a7c1a0ce173e4f5862a17ff42d791286695 -->
+<!-- source-sha256: 7d338ffc5ebe1c4996c5c49b56dc1662a5c6a92c650c25f60c461492948d855e -->
 # 在 Kubernetes 里运行 Latchet 节点
 
 在集群里以非 root 身份运行 Latchet 节点，不需要虚拟网卡或 `NET_ADMIN` 权限。通过 Helm values 或 `ConfigMap` 声明配置。
 
 如果需要按注解或 `LoadBalancer`（`loadBalancerClass: latchet.dev/lb`）自动发布多个 Kubernetes `Service`，或者让集群里的 Pod 访问私网节点，看 [Kubernetes operator](kubernetes-operator.md)。
 
-开始前先在 <https://app.latchet.dev> 对应网络的 **Join keys** 页创建加入密钥，并导出为 `LATCHET_JOIN`。自建服务端改用 `latchet-server` 创建加入密钥。
+开始前先在 <https://app.latchet.dev> 对应网络的 **加入密钥**页创建加入密钥，并导出为 `LATCHET_JOIN`。
 
 ## 选哪种做法
 
@@ -122,4 +122,14 @@ kubectl delete namespace latchet
 kubectl delete -f https://get.latchet.dev/k8s.yaml
 ```
 
-服务端上的节点记录还在。到 **Nodes** 页删除，自建服务端用 `latchet-server --data /var/lib/latchet admin node remove <node-name>`。可重复使用的加入密钥到 **Join keys** 页撤销，或者运行 `latchet-server --data /var/lib/latchet admin key revoke <id>`。
+服务端上的节点记录还在。到 **节点**页删除它。可重复使用的加入密钥到 **加入密钥**页撤销。
+
+## 自建服务器
+
+在你自己的服务器上，用这些命令创建和撤销密钥、删除节点：
+
+```sh
+latchet-server --data /var/lib/latchet admin key create
+latchet-server --data /var/lib/latchet admin key revoke <id>
+latchet-server --data /var/lib/latchet admin node remove <node-name>
+```

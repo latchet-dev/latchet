@@ -1,5 +1,9 @@
 # Put microcontrollers on your network
 
+**Availability:** support on networks at <https://app.latchet.dev> is being
+added. The steps below are for a gateway on your own [server](server.md). A
+locked network cannot use a gateway yet.
+
 A microcontroller cannot run a Latchet node. `latchet-mcu-gateway` runs on a
 Linux host on the same local network and gives each device a node of
 its own, with its own name, tags, published ports and access rules. The device
@@ -11,8 +15,6 @@ The gateway holds the keys of every device's node and sees their traffic. Run
 it on a host you control. See the
 [threat model](../threat-model.md#64-a-compromised-mcu-gateway).
 
-You need your own [server](server.md); hosted networks do not support a gateway
-yet. Neither does a locked network.
 
 ## Build
 

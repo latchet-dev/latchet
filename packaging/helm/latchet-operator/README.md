@@ -4,13 +4,12 @@ Installs `latchet-k8s-operator` as a non-root `Deployment` that turns annotated
 and `LoadBalancer` Kubernetes `Service` resources into isolated Latchet proxy
 nodes.
 
-## Install (self-hosted server)
+## Install
 
-Create a reusable ephemeral join key on the control server:
-
-```sh
-latchet-server admin key create --reusable --ephemeral --tags k8s-svc
-```
+Create a join key for your network at <https://app.latchet.dev>: on the
+**Join keys** tab, turn on **Ephemeral nodes only**, set **Uses** to
+**Unlimited** and **Tags** to `k8s-svc`. The operator guide also covers operator
+tokens.
 
 Store that key in a Secret in the operator namespace and install the chart:
 
@@ -35,12 +34,12 @@ helm install latchet-operator oci://ghcr.io/latchet-dev/charts/latchet-operator 
 | `joinSecret.name` | `latchet-operator-join` | Pre-created Secret holding the reusable ephemeral join key |
 | `joinSecret.key` | `LATCHET_JOIN` | Secret key name holding the join token |
 | `manageNetworkPolicies` | `true` | Create a per-proxy `NetworkPolicy` |
-| `cloud.enabled` | `false` | Use hosted-cloud scoped operator token mode (cloud endpoint implemented separately) |
+| `cloud.enabled` | `false` | Use an operator token instead of the join Secret. Services only. |
 | `injection.namespace` | `""` | Enable Pod admission in one trusted application namespace (Kubernetes 1.30+). Pre-create `latchet-sidecar-join` there. |
 | `injection.rotateSeconds` | `86400` | Replace the in-memory serving key and certificate every 30 to 604800 seconds. |
 | `connectors.enabled` | `false` | Reconcile Connectors in the release namespace using the static join Secret. |
 
-Both features require self-hosted credentials. Injection grants get on ServiceAccounts and the named sidecar Secret, list on Pods, ResourceQuotas and LimitRanges, and
+Both features need the join Secret, not an operator token. Injection grants get on ServiceAccounts and the named sidecar Secret, list on Pods, ResourceQuotas and LimitRanges, and
 Event create in the application namespace and patch on the release's named
 MutatingWebhookConfiguration. Kubernetes cannot restrict patch to the CA field.
 The Pod ServiceAccount must permit the sidecar Secret. Admission skips namespaces with ResourceQuotas or LimitRanges. Connectors add only list on Connectors in the release namespace. Restrict

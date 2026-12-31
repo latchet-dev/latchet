@@ -1,4 +1,4 @@
-<!-- source-sha256: d7bb07b400b95aa77d2cb30357022c8859cde91f503ecf4153a16070a4e7c38c -->
+<!-- source-sha256: f51d168a66703c6bf83bd1d9264e9fbc3ec01fa891c61598278022f92f0a4aa0 -->
 # 安装 Latchet 节点
 
 把 Linux、macOS 或 Windows 机器接入你的网络。CI、容器和没人守着的机器，用[加入密钥](#用加入密钥无人值守安装)代替浏览器确认。
@@ -333,7 +333,7 @@ Docker 重启容器时会重建它的网络命名空间，所以重启 `latchet`
 
 ## 只装命令行工具
 
-只要 `latchet` 这个程序，不要后台服务，也不走浏览器登录（例如接入你自己的服务器），就自己下载压缩包：
+只要 `latchet` 这个程序，不要后台服务，也不走浏览器登录，就自己下载压缩包：
 
 ~~~sh
 curl -fsSLO https://get.latchet.dev/<version>/latchet-linux-amd64.tar.gz
@@ -381,7 +381,7 @@ latchet uninstall --purge --yes --json
 
 * **默认会删**：`latchet` 二进制和后台自启服务（systemd unit 及 drop-in、launchd plist、或 Windows 计划任务和启动脚本）。同时恢复被改过的系统代理并清理 TUN 残留的 DNS/路由改动。符号链接和非 Latchet 安装的文件一律不动。
 * **默认保留（仅 `--purge` 删除）**：状态目录（`/var/lib/latchet`、`~/.latchet`、`%ProgramData%\Latchet\state` 或 `%LOCALAPPDATA%\Latchet\state`）和 `/etc/latchet`。
-* **始终不动**：应用代码和数据、其他服务、非 Latchet 文件，以及服务器上的节点记录（在 <https://app.latchet.dev> 面板的 **Nodes** 标签页删除；自建服务端用 `latchet-server --data /var/lib/latchet admin node remove <node-name>` 删除）。
+* **始终不动**：应用代码和数据、其他服务、非 Latchet 文件，以及服务器上的节点记录（在 <https://app.latchet.dev> 面板的 **节点**页删除）。
 
 ### 手动卸载（兜底）
 
@@ -393,3 +393,12 @@ latchet uninstall --purge --yes --json
 * **macOS（`--user`）**：运行 `launchctl bootout "gui/$(id -u)/com.latchet.agent" 2>/dev/null || true`，删掉 `~/Library/LaunchAgents/com.latchet.agent.plist`、`~/.local/bin/latchet`，需要彻底清理时再删 `~/.latchet`。
 * **Windows（系统安装，管理员 PowerShell）**：运行 `Stop-ScheduledTask -TaskName Latchet -ErrorAction SilentlyContinue; Unregister-ScheduledTask -TaskName Latchet -Confirm:$false -ErrorAction SilentlyContinue`，停掉运行中的 `latchet` 进程，清理备注匹配 `latchet*: managed rule*` 的 NRPT 规则和 `%SystemRoot%\System32\drivers\etc\hosts` 里的 `# latchet*: managed host names` 标记块，再删掉 `%ProgramFiles%\Latchet`；要连节点身份一起清除，再删掉 `%ProgramData%\Latchet`。
 * **Windows（`-User`）**：停掉运行中的 `%LOCALAPPDATA%\Latchet\latchet.exe` 进程，如浏览器自动代理仍指向 `http://127.0.0.1:7378/latchet/proxy.pac` 则将其恢复，再删掉 `%LOCALAPPDATA%\Latchet`（若要保留节点身份则留下其中的 `state` 子目录）。
+
+## 自建服务器
+
+你自己的服务器没有登录页。先在服务器上创建加入密钥，再按[无人值守安装](#用加入密钥无人值守安装)来装。卸载节点后，在服务器上删除它的记录：
+
+```sh
+latchet-server --data /var/lib/latchet admin key create
+latchet-server --data /var/lib/latchet admin node remove <node-name>
+```

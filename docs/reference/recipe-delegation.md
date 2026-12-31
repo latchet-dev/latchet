@@ -22,35 +22,18 @@ worker keys. An agent receives its own key through `LATCHET_JOIN`.
 
 ## 1. Create a delegable join key
 
-Both Latchet Cloud and self-hosted servers enforce the same delegation scope
-bounds on the orchestrator's join key:
+The orchestrator's join key sets the bounds of what it may hand out:
 
 - `delegable_tags`: non-empty list of tags a child key may carry;
-- `delegable_max_ttl_seconds` (`--delegable-max-ttl`): maximum child lifetime;
-- `delegable_max_children` (`--delegable-max-children`): maximum combined live
+- `delegable_max_ttl_seconds`: maximum child lifetime;
+- `delegable_max_children`: maximum combined live
   children and unused child join keys.
-
-### Latchet Cloud
 
 Open **Join keys** in the panel and create a new join key for the orchestrator.
 Under **Advanced: node lifetime and options**, enable **Allow sub-credentials**
 and set **Sub-credential tags** (for example `agent`), **Maximum sub-credential
 lifetime**, and **Maximum sub-nodes**. The panel asks the administrator to
 confirm their identity before issuing the key.
-
-### Self-hosted
-
-The administrator creates the delegable key on the administration machine (see
-[Operate a Latchet server](../operator/server.md)):
-
-```sh
-latchet-server --data /var/lib/latchet admin key create --tags orchestrator --reusable --ttl 1h \
-    --delegable-tags agent --delegable-max-ttl 10m --delegable-max-children 4 \
-    --yes-delegable
-```
-
-The administrator reviews the scope before passing `--yes-delegable`. Without
-that flag the command prompts on a terminal and rejects non-interactive runs.
 
 ## 2. Mint worker keys in-process
 
@@ -164,8 +147,7 @@ A person approves it under **Access** in the panel; no token can.
 
 ## Verify
 
-Check **Join keys** and **Nodes** in the panel (or `latchet-server --data
-/var/lib/latchet admin node list` on self-hosted). In orchestrator tests, verify
+Check **Join keys** and **Nodes** in the panel. In orchestrator tests, verify
 that a tag outside `delegable_tags` fails with `delegation_tag_denied`, a
 lifetime above `delegable_max_ttl_seconds` fails with `delegation_ttl_denied`,
 exceeding `delegable_max_children` fails with `delegation_limit`, and a child
@@ -184,3 +166,19 @@ attempting second-hop delegation fails with `delegation_denied`.
 | `delegation_limit` | the orchestrator holds the maximum number of live children and unused child keys | wait for children or unused child keys to expire, or raise the child limit |
 | the child disappears while the task is still running | the child TTL expired, or the orchestrator was removed or logged out | set the child TTL long enough for the task and avoid removing or logging out the orchestrator while children are running |
 | the key appeared in a log or a commit | it was passed as an argument or printed | remove the orchestrator to cascade-revoke its children and unused child keys, then issue a replacement key |
+
+## Self-hosted
+
+On your own server, the administrator creates the delegable key on the
+administration machine (see
+[Operate a Latchet server](../operator/server.md)):
+
+```sh
+latchet-server --data /var/lib/latchet admin key create --tags orchestrator --reusable --ttl 1h \
+    --delegable-tags agent --delegable-max-ttl 10m --delegable-max-children 4 \
+    --yes-delegable
+```
+
+Review the scope before passing `--yes-delegable`. Without that flag the command
+prompts on a terminal and rejects non-interactive runs. `admin node list` shows
+the child nodes.

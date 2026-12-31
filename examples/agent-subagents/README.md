@@ -7,8 +7,8 @@ access, and a worker inside the scope keeps working.
 
 ```text
 admin (human, once)
-   |  key create --tags orchestrator --delegable-tags subagent \
-   |      --delegable-max-ttl 10m --delegable-max-children 10 --yes-delegable
+   |  a join key with the tag orchestrator that may delegate: tag subagent,
+   |  at most 10 minutes, at most 10 sub-nodes
    v
 orchestrator (tags: orchestrator)
    |-- mint(["db"], 60s)        -> refused: delegation_tag_denied
@@ -33,22 +33,19 @@ plane.
 
 ## Run
 
-You need Rust 1.91 or newer and a control server you run yourself (see
-[Operating the control server](../../docs/operator/server.md)). From a clone of
-the repository, build the two programs:
+You need Rust 1.91 or newer and a network at <https://app.latchet.dev>. From a
+clone of the repository, build the two programs:
 
 ```sh
 cd examples/agent-subagents
 cargo build --release
 ```
 
-On the server host, create the delegable key:
-
-```sh
-latchet-server --data /var/lib/latchet admin key create --tags orchestrator \
-    --delegable-tags subagent --delegable-max-ttl 10m \
-    --delegable-max-children 10 --yes-delegable
-```
+In the panel, on the **Access** tab, allow `tag:subagent` to reach
+`tag:orchestrator` on TCP port 9500. Then, on the **Join keys** tab, create a
+key with the tag `orchestrator`. Under **Advanced: node lifetime and options**,
+turn on **Allow sub-credentials** and set the sub-credential tag to `subagent`,
+the maximum lifetime to 10 minutes and the maximum sub-nodes to 10.
 
 Start the orchestrator with that key. It writes the two worker tokens into
 `./tokens` and keeps running:
@@ -78,4 +75,14 @@ The same sequence runs as an automated check, in Docker on a Linux x86_64 host:
 ```sh
 lab/build-image.sh
 lab/run-all.sh subagent-delegation
+```
+
+## Self-hosted
+
+On your own server, create the delegable key with:
+
+```sh
+latchet-server --data /var/lib/latchet admin key create --tags orchestrator \
+    --delegable-tags subagent --delegable-max-ttl 10m \
+    --delegable-max-children 10 --yes-delegable
 ```

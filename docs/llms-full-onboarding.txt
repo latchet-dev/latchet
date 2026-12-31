@@ -41,10 +41,9 @@ latchet request db:5432 --reason "Read metrics" --json   # ask an admin for acce
 
 Write the policy draft to `latchet-policy.json` (rules, tests with at least one
 `deny`, `endpoints: []`). Validate it offline with `latchet policy draft-check --offline latchet-policy.json --json`
-(add `--nodes <file>` to run self tests against fixture nodes) before handing it off. On the hosted service (`https://app.latchet.dev`),
+(add `--nodes <file>` to run self tests against fixture nodes) before handing it off. Then
 submit the draft as a proposal via the REST API or hand it to the human to
-review in the panel's **Access** tab (see [Add Latchet to a project](reference/workflow.md#5-hand-the-draft-to-the-human);
-self-hosted commands are in its [Self-hosted](reference/workflow.md#self-hosted) section).
+review in the panel's **Access** tab (see [Add Latchet to a project](reference/workflow.md#5-hand-the-draft-to-the-human)).
 Any command accepts `--help`; every command has `--json`.
 
 ## Choose the setup
@@ -124,8 +123,7 @@ latchet request --list --json                      # check request status and ad
 Write the policy draft to `latchet-policy.json` (rules, tests with at least one
 `deny`, `endpoints: []`). On the hosted service (`https://app.latchet.dev`),
 submit it as a proposal via the REST API or hand it to the human to review in
-the panel's **Access** tab (see [Add Latchet to a project](reference/workflow.md#5-hand-the-draft-to-the-human);
-self-hosted commands are in its [Self-hosted](reference/workflow.md#self-hosted) section).
+the panel's **Access** tab (see [Add Latchet to a project](reference/workflow.md#5-hand-the-draft-to-the-human)).
 Any command accepts `--help`; every command has `--json`.
 
 ## Choose the setup
@@ -167,8 +165,8 @@ task below.
 | Put a private TCP or UDP service behind your own public reverse proxy | [Recipe: publish a private TCP or UDP service with your own nginx](reference/recipe-public-tcp-udp.md) |
 | Open a private service in the user's browser or proxy app | [Use private DNS in the user's browser or proxy app](reference/browser-access.md) |
 | Handle an error code | [Handling errors](reference/error-codes.md) |
-| Standby control plane (self-hosted server) | [Running a standby control plane](reference/cold-standby.md) |
 | All safety limits | [Guardrails](reference/guardrails.md) |
+| A self-hosted control server | [Commands on your own server](reference/workflow.md#self-hosted), [Running a standby control plane](reference/cold-standby.md) |
 
 ## Safety
 
@@ -378,7 +376,7 @@ The [guardrails](reference/guardrails.md) apply to every step.
    copy one from a file. Do not continue with a key that looks truncated, and do
    not repeat a key the human pasted into the conversation.
 
-   On the hosted service (`https://app.latchet.dev`) use this wording:
+   Use this wording (the panel is `https://app.latchet.dev`):
 
    > I need a Latchet join key for this project. In the panel, open the
    > network, select **Join keys**, then **New key**, and put the key it shows
@@ -387,7 +385,7 @@ The [guardrails](reference/guardrails.md) apply to every step.
 
    For a daemon on a machine the human is sitting at, `latchet login` prints a
    link and a code to confirm in the browser. The SDK still reads
-   `LATCHET_JOIN`. For self-hosted servers, see [Self-hosted](reference/workflow.md#self-hosted).
+   `LATCHET_JOIN`.
 3. Read the project's own entry point and dependency files before editing.
 4. Establish what was asked for. "Add Latchet to this project" means: join,
    publish what the project serves, dial what it uses, draft a policy. Routing, a
@@ -491,7 +489,7 @@ Pass `-` (or omit the file path) to read the draft from standard input. The chec
 latchet policy explain <src> <dst> tcp:<port> --json
 ```
 
-Both CLI commands are advisory and scoped to this node's local network map (the peers and routes visible to this node). On the hosted service, submitting the draft as a proposal (see section 5) validates it against the current policy and shows the human the authoritative network-wide reachability diff and whether the change widens access. For self-hosted servers, see [Self-hosted](reference/workflow.md#self-hosted).
+Both CLI commands are advisory and scoped to this node's local network map (the peers and routes visible to this node). On the hosted service, submitting the draft as a proposal (see section 5) validates it against the current policy and shows the human the authoritative network-wide reachability diff and whether the change widens access.
 
 ### Routes, only when the task needs them
 
@@ -551,8 +549,7 @@ version; rejection leaves the current one in place.
 
 Any widening change, any route and any public ingress needs the human's explicit
 approval; wait for it. If they approve a different draft, rewrite the file rather
-than working around their decision. For self-hosted servers, see
-[Self-hosted](reference/workflow.md#self-hosted).
+than working around their decision.
 
 ## 6. Verify
 
@@ -578,7 +575,7 @@ permissive starting policy; the draft and its deny test do.
 Give the human:
 
 - the files you changed and the dependency you added, and how to run the project;
-- the draft policy and, for the hosted service, the proposal you submitted or, for a self-hosted server, the exact commands to check, propose and apply it;
+- the draft policy and the proposal you submitted;
 - the checks you ran with their output, and what you could not verify;
 - the draft's `widening` status as far as you could determine it, never a claim
   that a policy is applied;
@@ -593,7 +590,7 @@ Give the human:
   `latchet doctor --json --connect <node>:<port>`, report the failing check, and give
   the human the access you need in words and as a test case. In the hosted panel,
   the human can inspect recent denied connections under the network's
-  **Activity** tab and active rules under **Access**. Do not widen anything.
+  **Connections** tab and active rules under **Access**. Do not widen anything.
 - A routed target is denied: `latchet routes --json` shows no route that covers
   it, the source is outside the route's `src`, or the connector has its router
   role off (`latchet routes` says "router not enabled on the node"). Report which
@@ -809,115 +806,6 @@ time you start it, the node comes back as `web`.
 The SDK calls are in the [Python reference](reference/api-python.md). Other
 languages are in [Installing an SDK](reference/install-sdk.md). To put real
 hosts on the network, see [Install a Latchet node](operator/install.md).
-
-## Run the server yourself
-
-This walkthrough runs its own control server on your machine, joins two nodes
-to it, and reaches a service published by one from the other. It uses a join
-key from that server, not from the hosted service.
-
-Run it in one Bash shell. You need the `latchet` CLI (see
-[Install a Latchet node](operator/install.md)), `latchet-server` (from the
-`ghcr.io/latchet-dev/latchet-server` container image or built with Rust; see
-[Operating the control server](operator/server.md#run-a-server) — the one-line
-installer only installs `latchet`), Python 3, and `curl`.
-
-### 1. Prepare a temporary workspace
-
-Create a temporary directory and a cleanup handler for the demo processes.
-
-```sh
-DEMO="$(mktemp -d)"
-pids=()
-cleanup() {
-    if (( ${#pids[@]} )); then
-        kill "${pids[@]}" 2>/dev/null || true
-        wait "${pids[@]}" 2>/dev/null || true
-    fi
-}
-trap cleanup EXIT
-```
-
-### 2. Create a network
-
-Initialize the network and start the control server. The join key goes in
-`LATCHET_JOIN`, not in a file. Unlike a hosted network, a newly initialized
-network starts with one allow-all rule for published ports; tighten it with `admin policy propose` / `admin policy apply` before production use.
-
-```sh
-LATCHET_JOIN="$(latchet-server --json --data "$DEMO/server" init \
-    --listen 127.0.0.1:17300 --relay 127.0.0.1:17301 --advertise 127.0.0.1 \
-    | python3 -c 'import json, sys; print(json.load(sys.stdin)["join_key"])')"
-latchet-server --data "$DEMO/server" run > "$DEMO/server.log" 2>&1 &
-pids+=("$!")
-```
-
-Server logs go to `$DEMO/server.log`.
-
-### 3. Join two nodes
-
-Start `alice` and `bob`, wait until both are online, and ping `bob` from `alice`.
-
-```sh
-LATCHET_JOIN="$LATCHET_JOIN" latchet up --state-dir "$DEMO/alice" --name alice > "$DEMO/alice.log" 2>&1 &
-pids+=("$!")
-LATCHET_JOIN="$LATCHET_JOIN" latchet up --state-dir "$DEMO/bob" --name bob > "$DEMO/bob.log" 2>&1 &
-pids+=("$!")
-wait_for() {
-    local deadline=$((SECONDS + 30))
-    until "$@"; do
-        if (( SECONDS >= deadline )); then
-            printf 'Timed out. Check the logs in %s.\n' "$DEMO" >&2
-            return 1
-        fi
-        sleep 0.2
-    done
-}
-registered() {
-    latchet status --json --state-dir "$1" 2>/dev/null | grep '"registered"' >/dev/null
-}
-wait_for registered "$DEMO/alice"
-wait_for registered "$DEMO/bob"
-latchet ping bob --json --state-dir "$DEMO/alice"
-```
-
-Sample output from `latchet ping bob --json`:
-
-```json
-{"node":"<64-hex>","name":"bob","path":"direct","rtt_ms":1,"elapsed_ms":2}
-```
-
-### 4. Publish and reach a service
-
-Serve HTTP on `alice` port 18080 and publish it. On `bob`, forward local port 18081 to it, then fetch it.
-
-```sh
-mkdir "$DEMO/www"
-printf 'hello from Latchet\n' > "$DEMO/www/index.html"
-python3 -m http.server 18080 --bind 127.0.0.1 --directory "$DEMO/www" > "$DEMO/web.log" 2>&1 &
-pids+=("$!")
-wait_for curl -fs -o /dev/null http://127.0.0.1:18080/
-latchet expose add 18080 --target 127.0.0.1:18080 --state-dir "$DEMO/alice"
-latchet forward add 18081 alice:18080 --state-dir "$DEMO/bob"
-curl -fsS http://127.0.0.1:18081/
-```
-
-Sample output:
-
-```text
-hello from Latchet
-```
-
-### 5. Stop and clean up
-
-```sh
-latchet down --state-dir "$DEMO/alice"
-latchet down --state-dir "$DEMO/bob"
-cleanup
-trap - EXIT
-unset LATCHET_JOIN
-rm -r -- "${DEMO:?}"
-```
 
 ## Next steps
 

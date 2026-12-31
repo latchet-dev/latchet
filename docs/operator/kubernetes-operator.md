@@ -8,49 +8,36 @@ its own Latchet IP.
 Access rules still control every connection: the operator cannot edit network
 policy or approve access. On a tightened or empty-policy network, an
 administrator allows traffic to or from each service node with `node:<name>`
-rules on the control plane.
+rules on the **Access** tab.
 
 ## How credentials work
 
-* **Self-hosted server:** create one reusable ephemeral join key on the control
-  server and store it in a Kubernetes `Secret` inside the operator namespace:
+The operator joins its nodes with a credential from your network at
+<https://app.latchet.dev>. Choose one:
 
-  ```sh
-  latchet-server --data /var/lib/latchet admin key create --reusable --ephemeral --tags k8s-svc
-  ```
+| | Join key | Operator token |
+|---|---|---|
+| Create it | **Join keys** tab, **New key** | An owner creates it under **API tokens** |
+| Works for | Services, [sidecars](#add-latchet-to-a-pod-as-a-sidecar) and [Connectors](#offer-cluster-networks-with-a-connector) | Services |
+| Tags | The same tags for every node | Each Service requests its own with `latchet.dev/tags` |
+| Lifetime | Up to 90 days. Put a new key in the Secret before then, or restarted Pods cannot join. | Mints a separate key for each replica |
 
-  Every proxy pod mounts that `Secret` read-only and joins with the fixed tags
-  of that key. Distinguish services in policy by `node:<name>`. Join-key
-  creation stays on the server's local admin socket.
+For a join key, open **Advanced: node lifetime and options** and turn on
+**Ephemeral nodes only**. Set **Uses** to **Unlimited**, **Key expiry** to
+**90 days** and **Tags** to `k8s-svc`. Tell services apart in access rules by
+`node:<name>`.
 
-* **Hosted cloud:** set the API base URL to `https://<host>/api`. An owner
-  issues a `keys:create` token for one network with `key_ephemeral_only: true`,
-  `operator_namespace` set to the Service namespace and `operator_services`
-  listing the shared labels. Set `key_allowed_tags` to the tags that Services
-  can request with `latchet.dev/tags`. The operator mints a separate join key
-  for each replica.
+An operator token is a `keys:create` token for one network with
+`key_ephemeral_only: true`. Set `operator_namespace` to the namespace of the
+Services, `operator_services` to the names that replicas share, and
+`key_allowed_tags` to the tags that Services can request.
 
 ## Install with Helm
 
-### Hosted cloud
+### With a join key
 
-Run the first line in Bash or zsh. Paste the owner's operator token and press
-Enter. Then run the remaining commands.
-
-```sh
-read -rs LATCHET_OPERATOR_TOKEN
-kubectl create namespace latchet-system
-printf '%s' "$LATCHET_OPERATOR_TOKEN" | kubectl -n latchet-system create secret generic latchet-operator-cloud-token \
-  --from-file=LATCHET_OPERATOR_TOKEN=/dev/stdin
-helm install latchet-operator oci://ghcr.io/latchet-dev/charts/latchet-operator \
-  --namespace latchet-system --set clusterName=prod \
-  --set cloud.enabled=true --set cloud.apiUrl=https://app.latchet.dev/api
-```
-
-### Self-hosted server
-
-After the first line, paste the reusable join key from above and press Enter.
-Then run the remaining commands.
+Run the first line in Bash or zsh. Paste the join key and press Enter. Then run
+the remaining commands.
 
 ```sh
 read -rs LATCHET_JOIN
@@ -60,6 +47,21 @@ printf '%s' "$LATCHET_JOIN" | kubectl -n latchet-system create secret generic la
 helm install latchet-operator oci://ghcr.io/latchet-dev/charts/latchet-operator \
   --namespace latchet-system \
   --set clusterName=prod
+```
+
+### With an operator token
+
+After the first line, paste the operator token and press Enter. Then run the
+remaining commands.
+
+```sh
+read -rs LATCHET_OPERATOR_TOKEN
+kubectl create namespace latchet-system
+printf '%s' "$LATCHET_OPERATOR_TOKEN" | kubectl -n latchet-system create secret generic latchet-operator-cloud-token \
+  --from-file=LATCHET_OPERATOR_TOKEN=/dev/stdin
+helm install latchet-operator oci://ghcr.io/latchet-dev/charts/latchet-operator \
+  --namespace latchet-system --set clusterName=prod \
+  --set cloud.enabled=true --set cloud.apiUrl=https://app.latchet.dev/api
 ```
 
 Pin a release with `--version <version>`. Set `--set watchNamespace=<ns>` to
@@ -210,7 +212,7 @@ kubectl -n latchet-system describe connector cluster-router
 | `latchet.dev/node-name` | All modes | Override the default `<service>-<namespace>` Latchet node name |
 | `latchet.dev/proxy-protocol` | Expose, LoadBalancer | Set `"true"` to prepend PROXY protocol v2 headers on TCP targets |
 | `latchet.dev/allow-from` | Egress (`target`) | Comma-separated `key=value` pod labels allowed by the egress `NetworkPolicy` |
-| `latchet.dev/tags` | Hosted cloud mode | Comma-separated tags requested within the operator token's allowed scope (ignored in static join-secret mode) |
+| `latchet.dev/tags` | With an operator token | Comma-separated tags, within the scope of the token. Ignored with a join key. |
 | `latchet.dev/replicas` | All modes | Set `"1"` to `"8"`. Each pod uses its own key. Keep the annotation at "1" to retain the shared name and replica zero when scaling down. Omit it for a standalone node. |
 
 ## Security model
@@ -219,7 +221,7 @@ kubectl -n latchet-system describe connector cluster-router
   own ephemeral in-memory Ed25519 key (never written to disk or Secrets), its
   own `ServiceAccount`, and a `Role` restricted by `resourceNames` to its own
   non-secret status `ConfigMap`.
-* **Least-privilege operator RBAC:** self-hosted Service and Connector management
+* **Least-privilege operator RBAC:** with a join key, Service and Connector management
   needs no Secret access. Admission can get only `latchet-sidecar-join` in
   the application namespace. The operator never holds `pods/exec`.
 * **Default-deny ingress on expose proxies:** expose and LoadBalancer proxies
@@ -251,19 +253,13 @@ connections. `latchet status --json` on the caller shows the last choice under
 
 The name `web` must point at the replicas:
 
-* **Hosted cloud:** list `web` in the operator token's `operator_services`.
-  New replicas take the name automatically.
-* **Self-hosted server:** If only these replicas use the `svc-web` tag,
-  bind the name to that tag. New pods keep the binding after a restart.
-
-  ```sh
-  latchet-server --data /var/lib/latchet admin name add web.latchet.internal --tag svc-web
-  ```
-
-  If other services share the key, replace `--tag svc-web` with
-  `--node web-0 --node web-1 --node web-2`. After a pod restarts, run
-  `latchet-server --data /var/lib/latchet admin name remove web.latchet.internal`
-  before adding the node binding again. In a locked network, a signed policy
+* **With an operator token:** list `web` in its `operator_services`. New replicas
+  take the name automatically.
+* **With a join key:** open the **DNS** tab and add the custom name
+  `web.<suffix>`. If only these replicas carry the tag `svc-web`, set it under
+  **Target tags**, and new Pods keep the name after a restart. If other services
+  share the key, set **Target nodes** to `web-0, web-1, web-2` instead, and set
+  them again after a Pod restarts. In a locked network, a signed policy
   destination `tag:svc-web` does the binding.
 
 If a single node already uses the name `web`, the operator leaves it alone.
@@ -273,13 +269,10 @@ the annotation, so the name stays.
 
 ## Add Latchet to a Pod as a sidecar
 
-This needs Kubernetes 1.30 or later and a self-hosted server. Choose one
-application namespace. Anyone who can create Pods in it can use its join key,
-so create a separate key with only the tags these Pods need:
-
-```sh
-latchet-server --data /var/lib/latchet admin key create --reusable --ephemeral --tags k8s-sidecar
-```
+This needs Kubernetes 1.30 or later and an operator installed
+[with a join key](#with-a-join-key). Choose one application namespace. Anyone
+who can create Pods in it can use its join key, so create a separate key, made
+like the first one, with only the tags these Pods need, such as `k8s-sidecar`.
 
 Run the next line, paste the new key and press Enter. Then run the remaining commands.
 
@@ -312,7 +305,7 @@ New Pods with `latchet.dev/inject: "true"` get a `latchet` container:
 * `latchet.dev/forward: "15432=k8s-a:15432"` lets the app reach `k8s-a:15432`
   at `127.0.0.1:15432`.
 
-Each connection still needs an allow rule in admin policy.
+Each connection still needs an access rule.
 
 If the operator is down, Pods are still created, without the sidecar. When it
 comes back it adds an `InjectionSkipped` event to those Pods; recreate them to
@@ -324,8 +317,8 @@ starting. Use a Service with `latchet.dev/expose` there instead.
 ## Offer cluster networks with a Connector
 
 A Connector runs a router node that offers IPv4 ranges the cluster can reach,
-such as the Service range, to the private network. It joins with the
-operator's join key, so it needs a self-hosted server:
+such as the Service range, to the private network. It needs an
+operator installed [with a join key](#with-a-join-key):
 
 ```sh
 helm upgrade latchet-operator oci://ghcr.io/latchet-dev/charts/latchet-operator -n latchet-system --reuse-values --set connectors.enabled=true
@@ -342,7 +335,7 @@ EOF
 ```
 
 The example offers `10.43.0.0/16` as the node `cluster-router`. Nothing is
-reachable until an administrator approves a route. This entry in the server
+reachable until an administrator approves a route. This entry in the
 policy's `routes` lets `k8s-a` reach one Service on port 80:
 
 ```json
@@ -412,13 +405,24 @@ kubectl delete namespace latchet-system
 ```
 
 Deleting a Secret does not revoke the key in it, and the join keys are
-reusable. Revoke them on the **Join keys** tab, or on a self-hosted server:
-
-```sh
-latchet-server --data /var/lib/latchet admin key list
-latchet-server --data /var/lib/latchet admin key revoke <id>
-```
+reusable. Revoke them on the **Join keys** tab.
 
 Proxy nodes leave the network when their Pods stop. If one is still listed,
-remove it on the **Nodes** tab, or with
-`latchet-server --data /var/lib/latchet admin node remove <node-name>`.
+remove it on the **Nodes** tab.
+
+## Self-hosted
+
+On your own server, install the operator [with a join key](#with-a-join-key).
+Create the keys on the server, and use these commands in place of the panel:
+
+```sh
+latchet-server --data /var/lib/latchet admin key create --reusable --ephemeral --tags k8s-svc
+latchet-server --data /var/lib/latchet admin name add web.latchet.internal --tag svc-web
+latchet-server --data /var/lib/latchet admin key list
+latchet-server --data /var/lib/latchet admin key revoke <id>
+latchet-server --data /var/lib/latchet admin node remove <node-name>
+```
+
+Use `--node web-0 --node web-1 --node web-2` in place of `--tag svc-web` to bind
+a name to nodes. To bind it again after a Pod restarts, first run
+`admin name remove web.latchet.internal`.

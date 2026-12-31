@@ -21,32 +21,12 @@ with sync.up(name="app", state_dir="./latchet-state") as node:  # reads LATCHET_
 - **No code change:** the `latchet` command publishes and reaches existing
   services.
 - **Access:** a port that is not published cannot be reached. Access rules
-  decide who reaches a published one. A hosted network starts with no rule, so
-  nothing gets through until you allow it. `latchet-server init` starts your own
-  with one rule that lets every node reach every other node.
+  decide who reaches a published one. A new network starts with no rule, so
+  nothing gets through until you allow it.
 - **Hosted or your own:** use [app.latchet.dev](https://app.latchet.dev), or run
   the control server and relay from this repository.
 
 The SDK and CLI use Apache-2.0. The server and relay use AGPL-3.0.
-
-## Try it without an account
-
-With Docker, this starts a control server, a Postgres that listens only on
-`127.0.0.1` in its container, and an app that queries it through Latchet:
-
-```sh
-git clone --depth 1 https://github.com/latchet-dev/latchet
-cd latchet/examples/private-database
-docker compose run --rm app
-```
-
-```text
-plain TCP to the database: Connection refused
-through Latchet: PostgreSQL 17.12
-a port nobody published: port_not_published
-```
-
-[What it runs and how to remove it](examples/private-database/README.md).
 
 ## Install
 
@@ -77,19 +57,24 @@ From a release archive, [verify the download](docs/verify.md) before unpacking,
 then put `latchet` (or `latchet.exe` on Windows) on `PATH`. Service units for
 systemd and launchd are included in the archive.
 
-## Run your own server
+## Try it without an account
+
+With Docker, this starts a control server, a Postgres that listens only on
+`127.0.0.1` in its container, and an app that queries it through Latchet:
 
 ```sh
-cargo build --release -p latchet-server -p latchet-relay
-latchet-server --data /var/lib/latchet init --advertise net.example.com
-latchet-server --data /var/lib/latchet run
+git clone --depth 1 https://github.com/latchet-dev/latchet
+cd latchet/examples/private-database
+docker compose run --rm app
 ```
 
-The container images are `ghcr.io/latchet-dev/latchet-server` and
-`ghcr.io/latchet-dev/latchet-relay`, for amd64, arm64 and riscv64;
-`packaging/docker/compose.yml` runs both. The ports to open and the
-administration commands are in [Operating the control server](docs/operator/server.md)
-and [Operating a relay](docs/operator/relay.md).
+```text
+plain TCP to the database: Connection refused
+through Latchet: PostgreSQL 17.12
+a port nobody published: port_not_published
+```
+
+[What it runs and how to remove it](examples/private-database/README.md).
 
 ## Documentation
 
@@ -129,3 +114,17 @@ generated from this repository by `scripts/sync-mirrors.sh`.
 Run `make check` before you send a change. [CONTRIBUTING.md](CONTRIBUTING.md)
 explains the process, and [AGENTS.md](AGENTS.md) the rules for people and
 agents.
+
+## Run your own server
+
+```sh
+cargo build --release -p latchet-server -p latchet-relay
+latchet-server --data /var/lib/latchet init --advertise net.example.com
+latchet-server --data /var/lib/latchet run
+```
+
+The container images are `ghcr.io/latchet-dev/latchet-server` and
+`ghcr.io/latchet-dev/latchet-relay`, for amd64, arm64 and riscv64;
+`packaging/docker/compose.yml` runs both. The ports to open and the
+administration commands are in [Operating the control server](docs/operator/server.md)
+and [Operating a relay](docs/operator/relay.md).
