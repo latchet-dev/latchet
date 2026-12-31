@@ -1,0 +1,51 @@
+{{- $inject := .Values.injection | default dict -}}
+{{- $injectNs := $inject.namespace | default "" -}}
+{{- $netpol := $inject.networkPolicy | default dict -}}
+{{- $netpolEnabled := true -}}
+{{- if hasKey $netpol "enabled" -}}
+{{- $netpolEnabled = $netpol.enabled -}}
+{{- end -}}
+{{- if and .Values.manageNetworkPolicies (or (not $injectNs) $netpolEnabled) }}
+{{- $fullname := include "latchet-operator.fullname" . -}}
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: {{ $fullname }}
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "latchet-operator.labels" . | nindent 4 }}
+spec:
+  podSelector:
+    matchLabels:
+      {{- include "latchet-operator.selectorLabels" . | nindent 6 }}
+  policyTypes:
+    - Ingress
+  {{- if not $injectNs }}
+  ingress: []
+  {{- else }}
+  {{- $cidrs := $netpol.cidrs | default list }}
+  {{- $nsSelector := $netpol.namespaceSelector | default dict }}
+  {{- $podSelector := $netpol.podSelector | default dict }}
+  ingress:
+    - ports:
+        - protocol: TCP
+          port: 8443
+      {{- if or (gt (len $cidrs) 0) (gt (len $nsSelector) 0) (gt (len $podSelector) 0) }}
+      from:
+        {{- range $cidrs }}
+        - ipBlock:
+            cidr: {{ . | quote }}
+        {{- end }}
+        {{- if or (gt (len $nsSelector) 0) (gt (len $podSelector) 0) }}
+        {{- $peer := dict }}
+        {{- if gt (len $nsSelector) 0 }}
+        {{- $_ := set $peer "namespaceSelector" $nsSelector }}
+        {{- end }}
+        {{- if gt (len $podSelector) 0 }}
+        {{- $_ := set $peer "podSelector" $podSelector }}
+        {{- end }}
+        {{- list $peer | toYaml | nindent 8 }}
+        {{- end }}
+      {{- end }}
+  {{- end }}
+{{- end }}

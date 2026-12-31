@@ -4,7 +4,10 @@ use latchet_k8s_operator::{config::OperatorConfig, webhook};
 use libfuzzer_sys::fuzz_target;
 
 fuzz_target!(|data: &[u8]| {
-    let _ = webhook::framing(data);
+    let _ = webhook::framing(
+        data,
+        &["0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"],
+    );
     let cfg = OperatorConfig {
         cluster_name: "lab".into(),
         proxy_namespace: "system".into(),

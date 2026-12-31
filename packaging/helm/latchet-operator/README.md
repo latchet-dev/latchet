@@ -33,15 +33,22 @@ helm install latchet-operator oci://ghcr.io/latchet-dev/charts/latchet-operator 
 | `watchNamespace` | `""` | Empty watches all namespaces; set one namespace to restrict RBAC to a `Role` |
 | `joinSecret.name` | `latchet-operator-join` | Pre-created Secret holding the reusable ephemeral join key |
 | `joinSecret.key` | `LATCHET_JOIN` | Secret key name holding the join token |
-| `manageNetworkPolicies` | `true` | Create a per-proxy `NetworkPolicy` |
+| `manageNetworkPolicies` | `true` | Create a per-proxy `NetworkPolicy` and an operator pod `NetworkPolicy` |
 | `cloud.enabled` | `false` | Use an operator token instead of the join Secret. Services only. |
 | `injection.namespace` | `""` | Enable Pod admission in one trusted application namespace (Kubernetes 1.30+). Pre-create `latchet-sidecar-join` there. |
-| `injection.rotateSeconds` | `86400` | Replace the in-memory serving key and certificate every 30 to 604800 seconds. |
+| `injection.rotateSeconds` | `86400` | Replace the in-memory serving key, certificate, and webhook path token every 30 to 604800 seconds. |
+| `injection.clientCaSecret.name` | `""` | Optional Secret in the operator namespace holding a PEM CA bundle to require `kube-apiserver` client certificates (mTLS). |
+| `injection.clientCaSecret.key` | `ca.crt` | Secret key holding the client CA PEM bundle. |
+| `injection.networkPolicy.enabled` | `true` | Render the operator pod `NetworkPolicy` allowing TCP port 8443 ingress when injection is enabled. |
+| `injection.networkPolicy.cidrs` | `[]` | Optional control-plane CIDRs allowed to reach port 8443 on the operator pod. |
+| `injection.networkPolicy.namespaceSelector` | `{}` | Optional namespace selector for peers allowed to reach port 8443 on the operator pod. |
+| `injection.networkPolicy.podSelector` | `{}` | Optional pod selector for peers allowed to reach port 8443 on the operator pod. |
 | `connectors.enabled` | `false` | Reconcile Connectors in the release namespace using the static join Secret. |
 
 Both features need the join Secret, not an operator token. Injection grants get on ServiceAccounts and the named sidecar Secret, list on Pods, ResourceQuotas and LimitRanges, and
 Event create in the application namespace and patch on the release's named
 MutatingWebhookConfiguration. Kubernetes cannot restrict patch to the CA field.
+On each rotation the operator patches both `caBundle` and the webhook path to `/inject/<token>`. When optional mTLS (`injection.clientCaSecret.name`) is off, any principal that already holds cluster-wide read RBAC on `MutatingWebhookConfiguration` can read the active path token. For hardened clusters, configure `injection.clientCaSecret.name` to enforce mTLS and set `injection.networkPolicy.cidrs` or selectors to restrict port 8443 ingress to the control plane.
 The Pod ServiceAccount must permit the sidecar Secret. Admission skips namespaces with ResourceQuotas or LimitRanges. Connectors add only list on Connectors in the release namespace. Restrict
 Connector writes to network operators. Helm installs the CRD on first install.
 For upgrades apply `crds/connectors.yaml` first. Before uninstalling, delete

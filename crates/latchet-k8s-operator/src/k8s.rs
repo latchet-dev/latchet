@@ -533,7 +533,7 @@ fn server_name_for_host(host: &str) -> Result<ServerName<'static>, String> {
         .map_err(|_| format!("Kubernetes API host `{host}` is not a valid DNS name or IP"))
 }
 
-fn parse_pem_roots(pem: &str, path: &Path) -> Result<RootCertStore, String> {
+pub(crate) fn parse_pem_roots(pem: &str, path: &Path) -> Result<RootCertStore, String> {
     let mut roots = RootCertStore::empty();
     let mut in_cert = false;
     let mut b64 = String::new();

@@ -1,4 +1,11 @@
 {{- $fullname := include "latchet-operator.fullname" . -}}
+{{- $inject := .Values.injection | default dict -}}
+{{- $clientCa := $inject.clientCaSecret | default dict -}}
+{{- $clientCaName := $clientCa.name | default "" -}}
+{{- $clientCaKey := $clientCa.key | default "ca.crt" -}}
+{{- if and $inject.namespace $clientCaName (or (contains "/" $clientCaKey) (contains ".." $clientCaKey)) -}}
+{{- fail "injection.clientCaSecret.key must be a single Secret key name." -}}
+{{- end -}}
 apiVersion: apps/v1
 kind: Deployment
 metadata:
@@ -36,13 +43,17 @@ spec:
             - name: LATCHET_CONNECTORS
               value: "true"
             {{- end }}
-            {{- if (.Values.injection | default dict).namespace }}
+            {{- if $inject.namespace }}
             - name: LATCHET_INJECT_NAMESPACE
-              value: {{ (.Values.injection | default dict).namespace | quote }}
+              value: {{ $inject.namespace | quote }}
             - name: LATCHET_WEBHOOK_SERVICE
               value: {{ $fullname }}
             - name: LATCHET_ROTATE_SECONDS
-              value: {{ .Values.injection.rotateSeconds | default 86400 | quote }}
+              value: {{ $inject.rotateSeconds | default 86400 | quote }}
+            {{- if $clientCaName }}
+            - name: LATCHET_WEBHOOK_CLIENT_CA_FILE
+              value: {{ printf "/etc/latchet-webhook-client-ca/%s" $clientCaKey | quote }}
+            {{- end }}
             {{- end }}
           {{- end }}
           args:
@@ -127,6 +138,11 @@ spec:
               mountPath: /etc/latchet-cloud
               readOnly: true
             {{- end }}
+            {{- if and $inject.namespace $clientCaName }}
+            - name: webhook-client-ca
+              mountPath: /etc/latchet-webhook-client-ca
+              readOnly: true
+            {{- end }}
       volumes:
         - name: runtime
           emptyDir:
@@ -135,4 +151,9 @@ spec:
         - name: cloud-token
           secret:
             secretName: {{ .Values.cloud.tokenSecretName }}
+        {{- end }}
+        {{- if and $inject.namespace $clientCaName }}
+        - name: webhook-client-ca
+          secret:
+            secretName: {{ $clientCaName }}
         {{- end }}

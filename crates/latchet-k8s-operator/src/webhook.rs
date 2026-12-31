@@ -3,24 +3,34 @@
 //! Choose failurePolicy Ignore: losing a requested sidecar is preferable to
 //! preventing workload recovery during an outage. Never rely on injection to
 //! enforce isolation. Admission is limited to opted-in creates in one namespace.
+//!
+//! Each certificate rotation also rotates a 256-bit path token patched into
+//! `MutatingWebhookConfiguration`. Principals with cluster-wide read RBAC on
+//! `MutatingWebhookConfiguration` can read that path when optional mTLS
+//! (`LATCHET_WEBHOOK_CLIENT_CA_FILE`) is off; hardened clusters should enable
+//! mTLS and restrict port 8443 ingress via `NetworkPolicy`.
 use crate::{
     config::OperatorConfig,
     events::timestamp,
-    k8s::{encode_query_value, K8sApi, K8sClient},
+    k8s::{encode_query_value, parse_pem_roots, K8sApi, K8sClient},
     workloads,
 };
 use base64::{engine::general_purpose::STANDARD, Engine};
 use latchet_proto::{discovery::JoinCredential, identity::NodeName, limits::MAX_JOIN_TOKEN_LEN};
-use rustls::{pki_types::PrivatePkcs8KeyDer, ServerConfig};
+use ring::rand::{SecureRandom, SystemRandom};
+use rustls::{pki_types::PrivatePkcs8KeyDer, server::WebPkiClientVerifier, ServerConfig};
 use serde_json::{json, Value};
 use std::{
-    sync::Arc,
+    collections::HashMap,
+    net::IpAddr,
+    path::{Path, PathBuf},
+    sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::TcpListener,
-    sync::{mpsc, oneshot, Semaphore},
+    sync::{mpsc, oneshot, watch, OwnedSemaphorePermit, Semaphore},
     time::{sleep, timeout},
 };
 use tokio_rustls::TlsAcceptor;
@@ -30,6 +40,84 @@ type AdmissionCheck = (String, oneshot::Sender<bool>);
 const LIMIT: usize = 256 * 1024;
 const HEADER: usize = 8192;
 const INJECT: &str = "/metadata/annotations/latchet.dev~1inject";
+const MAX_CONCURRENT_CONNECTIONS: usize = 64;
+const MAX_CONNECTIONS_PER_IP: usize = 8;
+const CONN_TIMEOUT: Duration = Duration::from_secs(2);
+const HANDSHAKE_HEADER_TIMEOUT: Duration = Duration::from_millis(500);
+const TOKEN_BYTES: usize = 32;
+
+#[derive(Clone)]
+struct TokenSet {
+    current: Arc<Zeroizing<String>>,
+    previous: Option<Arc<Zeroizing<String>>>,
+}
+
+#[derive(Clone)]
+struct WebhookState {
+    tls: TlsAcceptor,
+    tokens: TokenSet,
+}
+
+#[derive(Clone)]
+struct PeerLimiter {
+    total: Arc<Semaphore>,
+    per_ip: Arc<Mutex<HashMap<IpAddr, usize>>>,
+    max_per_ip: usize,
+}
+
+struct PeerPermit {
+    _total: OwnedSemaphorePermit,
+    per_ip: Arc<Mutex<HashMap<IpAddr, usize>>>,
+    ip: IpAddr,
+}
+
+impl PeerLimiter {
+    fn new(max_total: usize, max_per_ip: usize) -> Self {
+        Self {
+            total: Arc::new(Semaphore::new(max_total)),
+            per_ip: Arc::new(Mutex::new(HashMap::new())),
+            max_per_ip,
+        }
+    }
+
+    fn try_acquire(&self, ip: IpAddr) -> Option<PeerPermit> {
+        let ip = ip.to_canonical();
+        let total = self.total.clone().try_acquire_owned().ok()?;
+        let mut map = self.per_ip.lock().ok()?;
+        let count = map.entry(ip).or_insert(0);
+        if *count >= self.max_per_ip {
+            if *count == 0 {
+                map.remove(&ip);
+            }
+            return None;
+        }
+        *count += 1;
+        Some(PeerPermit {
+            _total: total,
+            per_ip: Arc::clone(&self.per_ip),
+            ip,
+        })
+    }
+}
+
+impl Drop for PeerPermit {
+    fn drop(&mut self) {
+        if let Ok(mut map) = self.per_ip.lock() {
+            if let Some(count) = map.get_mut(&self.ip) {
+                *count = count.saturating_sub(1);
+                if *count == 0 {
+                    map.remove(&self.ip);
+                }
+            }
+        }
+    }
+}
+
+fn generate_token(rng: &SystemRandom) -> Result<Zeroizing<String>, ring::error::Unspecified> {
+    let mut raw = Zeroizing::new([0u8; TOKEN_BYTES]);
+    rng.fill(raw.as_mut())?;
+    Ok(Zeroizing::new(hex::encode(raw.as_ref())))
+}
 
 pub fn start(api: Arc<K8sClient>, cfg: OperatorConfig, ns: String) -> Result<(), String> {
     let service =
@@ -39,6 +127,9 @@ pub fn start(api: Arc<K8sClient>, cfg: OperatorConfig, ns: String) -> Result<(),
         .and_then(|s| s.parse::<u64>().ok())
         .filter(|n| (30..=604800).contains(n))
         .ok_or("Set the rotation interval to 30 through 604800 seconds.")?;
+    let client_ca_file = std::env::var_os("LATCHET_WEBHOOK_CLIENT_CA_FILE")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from);
     let name = format!("{service}.{}", cfg.proxy_namespace);
     let dns = format!("{name}.svc");
     let path =
@@ -49,80 +140,143 @@ pub fn start(api: Arc<K8sClient>, cfg: OperatorConfig, ns: String) -> Result<(),
             tracing::error!("Cannot listen for Pod admission. Check port 8443.");
             return;
         };
-        let slots = Arc::new(Semaphore::new(4));
+        let limiter = PeerLimiter::new(MAX_CONCURRENT_CONNECTIONS, MAX_CONNECTIONS_PER_IP);
         let cfg = Arc::new((cfg, ns));
-        let (checks, pending) = mpsc::channel(4);
+        let (checks, pending) = mpsc::channel(MAX_CONCURRENT_CONNECTIONS);
         tokio::spawn(check_namespace(api.clone(), cfg.1.clone(), pending));
-        let (tx, mut rx) = tokio::sync::watch::channel(None::<TlsAcceptor>);
+        let (tx, rx) = watch::channel(None::<WebhookState>);
         tokio::spawn(async move {
-            let mut previous = String::new();
+            let rng = SystemRandom::new();
+            let mut previous_pem = String::new();
+            let mut current_state: Option<WebhookState> = None;
             loop {
-                if let Ok((tls, pem)) = issue(&dns) {
-                    // Keep both trust anchors during API server cache propagation.
-                    if publish(&api, &path, &format!("{previous}{pem}")).await {
-                        if !previous.is_empty() {
-                            sleep(Duration::from_secs(5)).await;
-                        }
-                        if tx.send(Some(tls)).is_err() {
+                if let (Ok(new_token), Ok((new_tls, new_pem))) =
+                    (generate_token(&rng), issue(&dns, client_ca_file.as_deref()))
+                {
+                    let new_token = Arc::new(new_token);
+                    // Keep both the current and previous tokens valid while the API
+                    // server propagates the updated caBundle and webhook path.
+                    if let Some(prev) = current_state.as_ref() {
+                        let overlap = WebhookState {
+                            tls: prev.tls.clone(),
+                            tokens: TokenSet {
+                                current: Arc::clone(&new_token),
+                                previous: Some(Arc::clone(&prev.tokens.current)),
+                            },
+                        };
+                        if tx.send(Some(overlap)).is_err() {
                             return;
                         }
-                        previous = pem;
+                    }
+                    // Keep both trust anchors during API server cache propagation.
+                    if publish(
+                        api.as_ref(),
+                        &path,
+                        &format!("{previous_pem}{new_pem}"),
+                        new_token.as_str(),
+                    )
+                    .await
+                    {
+                        if !previous_pem.is_empty() {
+                            sleep(Duration::from_secs(5)).await;
+                        }
+                        let next_state = WebhookState {
+                            tls: new_tls,
+                            tokens: TokenSet {
+                                current: new_token,
+                                previous: None,
+                            },
+                        };
+                        if tx.send(Some(next_state.clone())).is_err() {
+                            return;
+                        }
+                        current_state = Some(next_state);
+                        previous_pem = new_pem;
                         sleep(Duration::from_secs(period)).await;
                         continue;
                     }
+                    if let Some(prev) = current_state.as_ref() {
+                        if tx.send(Some(prev.clone())).is_err() {
+                            return;
+                        }
+                    }
                 }
                 tracing::warn!(
-                    "Cannot rotate the admission certificate. Check webhook permissions."
+                    "Cannot rotate the admission certificate. Check webhook permissions and client CA."
                 );
                 sleep(Duration::from_secs(5)).await;
             }
         });
-        loop {
-            let Ok((stream, _)) = listener.accept().await else {
-                sleep(Duration::from_secs(1)).await;
-                continue;
-            };
-            let Some(tls) = rx.borrow_and_update().clone() else {
-                continue;
-            };
-            let Ok(permit) = slots.clone().try_acquire_owned() else {
-                continue;
-            };
-            let cfg = cfg.clone();
-            let checks = checks.clone();
-            tokio::spawn(async move {
-                let _permit = permit;
-                let request = serve(tls, stream, &cfg.0, &cfg.1, checks);
-                let _ = timeout(Duration::from_secs(2), request).await;
-            });
-        }
+        run_listener(listener, rx, cfg, checks, limiter).await;
     });
     Ok(())
 }
 
+async fn run_listener(
+    listener: TcpListener,
+    mut rx: watch::Receiver<Option<WebhookState>>,
+    cfg: Arc<(OperatorConfig, String)>,
+    checks: mpsc::Sender<AdmissionCheck>,
+    limiter: PeerLimiter,
+) {
+    loop {
+        let Ok((stream, peer)) = listener.accept().await else {
+            sleep(Duration::from_secs(1)).await;
+            continue;
+        };
+        let Some(state) = rx.borrow_and_update().clone() else {
+            continue;
+        };
+        let Some(permit) = limiter.try_acquire(peer.ip()) else {
+            continue;
+        };
+        let cfg = cfg.clone();
+        let checks = checks.clone();
+        tokio::spawn(async move {
+            let _permit = permit;
+            let request = serve(state, stream, &cfg.0, &cfg.1, checks);
+            let _ = timeout(CONN_TIMEOUT, request).await;
+        });
+    }
+}
+
 async fn serve(
-    tls: TlsAcceptor,
+    state: WebhookState,
     stream: tokio::net::TcpStream,
     cfg: &OperatorConfig,
     ns: &str,
     checks: mpsc::Sender<AdmissionCheck>,
 ) -> Option<()> {
-    let mut conn = tls.accept(stream).await.ok()?;
-    let mut raw = Vec::new();
-    let mut buf = [0; 4096];
-    let (offset, size) = loop {
-        let n = conn.read(&mut buf).await.ok()?;
-        if n == 0 {
-            return None;
-        }
-        raw.extend_from_slice(&buf[..n]);
-        if raw.windows(4).any(|v| v == b"\r\n\r\n") {
-            break framing(&raw)?;
-        }
-        if raw.len() >= HEADER {
-            return None;
-        }
-    };
+    let (mut conn, mut raw, offset, size) = timeout(HANDSHAKE_HEADER_TIMEOUT, async {
+        let mut conn = state.tls.accept(stream).await.ok()?;
+        let mut raw = Vec::new();
+        let mut buf = [0; 4096];
+        let (offset, size) = loop {
+            let n = conn.read(&mut buf).await.ok()?;
+            if n == 0 {
+                return None;
+            }
+            raw.extend_from_slice(&buf[..n]);
+            if raw.windows(4).any(|v| v == b"\r\n\r\n") {
+                let tokens: [&str; 2] = match state.tokens.previous.as_deref() {
+                    Some(prev) => [state.tokens.current.as_str(), prev.as_str()],
+                    None => [state.tokens.current.as_str(), ""],
+                };
+                let slice = if state.tokens.previous.is_some() {
+                    &tokens[..]
+                } else {
+                    &tokens[..1]
+                };
+                break framing(&raw, slice)?;
+            }
+            if raw.len() >= HEADER {
+                return None;
+            }
+        };
+        Some((conn, raw, offset, size))
+    })
+    .await
+    .ok()??;
     let have = raw.len();
     if have > offset + size {
         return None;
@@ -160,7 +314,7 @@ async fn check_namespace(
     loop {
         sleep(Duration::from_millis(500)).await;
         let mut batch = Vec::new();
-        while batch.len() < 4 {
+        while batch.len() < MAX_CONCURRENT_CONNECTIONS {
             let Ok(check) = pending.try_recv() else {
                 break;
             };
@@ -172,8 +326,19 @@ async fn check_namespace(
             continue;
         }
         let ready = namespace_blocker(&api, &ns).await.is_none();
+        let mut account_cache = HashMap::<String, bool>::new();
         for (account, tx) in batch {
-            let permitted = ready && account_permits_secret(&api, &ns, &account).await;
+            let permitted = if ready {
+                if let Some(&cached) = account_cache.get(&account) {
+                    cached
+                } else {
+                    let allowed = account_permits_secret(&api, &ns, &account).await;
+                    account_cache.insert(account, allowed);
+                    allowed
+                }
+            } else {
+                false
+            };
             let _ = tx.send(permitted);
         }
     }
@@ -257,26 +422,41 @@ async fn permits_extra_container(api: &K8sClient, ns: &str) -> bool {
     true
 }
 
-fn issue(dns: &str) -> Result<(TlsAcceptor, String), Box<dyn std::error::Error + Send + Sync>> {
+fn issue(
+    dns: &str,
+    client_ca_file: Option<&Path>,
+) -> Result<(TlsAcceptor, String), Box<dyn std::error::Error + Send + Sync>> {
     let mut params = rcgen::CertificateParams::new(vec![dns.to_owned()])?;
     let now = time::OffsetDateTime::now_utc();
     params.not_before = now - time::Duration::minutes(5);
     params.not_after = now + time::Duration::days(14);
     let key = rcgen::KeyPair::generate()?;
     let cert = params.self_signed(&key)?;
-    let config =
-        ServerConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
-            .with_protocol_versions(&[&rustls::version::TLS13])?
-            .with_no_client_auth()
-            .with_single_cert(
-                vec![cert.der().clone()],
-                PrivatePkcs8KeyDer::from(key.serialize_der()).into(),
-            )?;
+    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let builder = ServerConfig::builder_with_provider(Arc::clone(&provider))
+        .with_protocol_versions(&[&rustls::version::TLS13])?;
+    let builder = match client_ca_file {
+        Some(ca_path) => {
+            let ca_pem = std::fs::read_to_string(ca_path)?;
+            let roots = parse_pem_roots(&ca_pem, ca_path)?;
+            let verifier =
+                WebPkiClientVerifier::builder_with_provider(Arc::new(roots), provider).build()?;
+            builder.with_client_cert_verifier(verifier)
+        }
+        None => builder.with_no_client_auth(),
+    };
+    let config = builder.with_single_cert(
+        vec![cert.der().clone()],
+        PrivatePkcs8KeyDer::from(key.serialize_der()).into(),
+    )?;
     Ok((TlsAcceptor::from(Arc::new(config)), cert.pem()))
 }
 
-async fn publish(api: &K8sClient, path: &str, pem: &str) -> bool {
-    let patch = json!([{"op":"add","path":"/webhooks/0/clientConfig/caBundle","value":STANDARD.encode(pem)}]);
+async fn publish<A: K8sApi + ?Sized>(api: &A, path: &str, pem: &str, token: &str) -> bool {
+    let patch = json!([
+        {"op": "add", "path": "/webhooks/0/clientConfig/caBundle", "value": STANDARD.encode(pem)},
+        {"op": "add", "path": "/webhooks/0/clientConfig/service/path", "value": format!("/inject/{token}")}
+    ]);
     api.request(
         "PATCH",
         path,
@@ -287,8 +467,14 @@ async fn publish(api: &K8sClient, path: &str, pem: &str) -> bool {
     .is_ok_and(|r| r.status == 200)
 }
 
+#[allow(deprecated)]
+fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    ring::constant_time::verify_slices_are_equal(a, b).is_ok()
+}
+
 /// One HTTP/1.1 request per connection, no chunking or pipelining.
-pub fn framing(raw: &[u8]) -> Option<(usize, usize)> {
+/// Requires a valid rotating path token in `/inject/<token>`.
+pub fn framing(raw: &[u8], tokens: &[&str]) -> Option<(usize, usize)> {
     let end = raw
         .get(..raw.len().min(HEADER))?
         .windows(4)
@@ -298,7 +484,17 @@ pub fn framing(raw: &[u8]) -> Option<(usize, usize)> {
         .next()?
         .strip_prefix("POST ")?
         .strip_suffix(" HTTP/1.1")?;
-    if request.split('?').next()? != "/inject" {
+    let path = request.split('?').next()?;
+    let token = path.strip_prefix("/inject/")?;
+    if token.is_empty() || token.contains('/') {
+        return None;
+    }
+    let valid = tokens.iter().fold(false, |acc, expected| {
+        let matched =
+            !expected.is_empty() && constant_time_eq(token.as_bytes(), expected.as_bytes());
+        acc | matched
+    });
+    if !valid {
         return None;
     }
     let mut size = None;
@@ -595,20 +791,17 @@ async fn observe(api: Arc<K8sClient>, cfg: OperatorConfig, ns: String) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::{credentials::BoxFuture, k8s::ApiResponse};
+    use rustls::{
+        pki_types::{CertificateDer, ServerName},
+        ClientConfig,
+    };
+    use std::net::{Ipv4Addr, SocketAddr};
+    use tokio::net::{TcpSocket, TcpStream};
+    use tokio_rustls::TlsConnector;
 
-    #[test]
-    fn accepts_api_server_timeout_but_not_ambiguous_body_lengths() {
-        let headers = b"POST /inject?timeout=2s HTTP/1.1\r\nContent-Length: 2\r\n\r\n";
-        assert_eq!(framing(headers), Some((headers.len(), 2)));
-        assert!(framing(
-            b"POST /inject HTTP/1.1\r\nContent-Length: 2\r\nContent-Length: 3\r\n\r\n"
-        )
-        .is_none());
-    }
-
-    #[test]
-    fn invalid_or_conflicting_injection_never_denies_the_pod() {
-        let cfg = OperatorConfig {
+    fn test_cfg() -> OperatorConfig {
+        OperatorConfig {
             cluster_name: "lab".into(),
             proxy_namespace: "system".into(),
             watch_namespace: None,
@@ -619,7 +812,431 @@ mod tests {
             proxy_memory_limit: "256Mi".into(),
             resync_seconds: 30,
             manage_network_policies: true,
+        }
+    }
+
+    fn tls_connector_for_pem(
+        server_pem: &str,
+        client_auth: Option<(Vec<CertificateDer<'static>>, PrivatePkcs8KeyDer<'static>)>,
+    ) -> TlsConnector {
+        let roots = parse_pem_roots(server_pem, Path::new("test-server-ca.pem")).unwrap();
+        let builder =
+            ClientConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
+                .with_protocol_versions(&[&rustls::version::TLS13])
+                .unwrap()
+                .with_root_certificates(roots);
+        let config = match client_auth {
+            Some((chain, key)) => builder.with_client_auth_cert(chain, key.into()).unwrap(),
+            None => builder.with_no_client_auth(),
         };
+        TlsConnector::from(Arc::new(config))
+    }
+
+    fn sample_admission_review() -> Vec<u8> {
+        let pod = json!({
+            "metadata": {
+                "name": "demo",
+                "annotations": {
+                    "latchet.dev/inject": "true",
+                    "latchet.dev/publish": "80"
+                }
+            },
+            "spec": {
+                "containers": [{"name": "web"}]
+            }
+        });
+        let request = json!({
+            "apiVersion": "admission.k8s.io/v1",
+            "kind": "AdmissionReview",
+            "request": {
+                "resource": {"resource": "pods", "version": "v1"},
+                "uid": "review-1",
+                "operation": "CREATE",
+                "namespace": "apps",
+                "kind": {"kind": "Pod"},
+                "object": pod
+            }
+        });
+        serde_json::to_vec(&request).unwrap()
+    }
+
+    #[test]
+    fn accepts_api_server_timeout_and_rotation_tokens_but_rejects_invalid() {
+        let active = "a".repeat(64);
+        let previous = "b".repeat(64);
+        let wrong = "c".repeat(64);
+
+        let with_query =
+            format!("POST /inject/{active}?timeout=2s HTTP/1.1\r\nContent-Length: 2\r\n\r\n");
+        assert_eq!(
+            framing(with_query.as_bytes(), &[active.as_str(), previous.as_str()]),
+            Some((with_query.len(), 2))
+        );
+
+        let with_prev = format!("POST /inject/{previous} HTTP/1.1\r\nContent-Length: 2\r\n\r\n");
+        assert_eq!(
+            framing(with_prev.as_bytes(), &[active.as_str(), previous.as_str()]),
+            Some((with_prev.len(), 2))
+        );
+
+        // Bare /inject, empty token, wrong token, extra path segment, ambiguous lengths, oversized headers.
+        assert!(framing(
+            b"POST /inject?timeout=2s HTTP/1.1\r\nContent-Length: 2\r\n\r\n",
+            &[active.as_str()]
+        )
+        .is_none());
+        assert!(framing(
+            b"POST /inject/ HTTP/1.1\r\nContent-Length: 2\r\n\r\n",
+            &[active.as_str()]
+        )
+        .is_none());
+        let bad_token = format!("POST /inject/{wrong} HTTP/1.1\r\nContent-Length: 2\r\n\r\n");
+        assert!(framing(bad_token.as_bytes(), &[active.as_str(), previous.as_str()]).is_none());
+        let extra_segment =
+            format!("POST /inject/{active}/extra HTTP/1.1\r\nContent-Length: 2\r\n\r\n");
+        assert!(framing(extra_segment.as_bytes(), &[active.as_str()]).is_none());
+        let dup_len = format!(
+            "POST /inject/{active} HTTP/1.1\r\nContent-Length: 2\r\nContent-Length: 3\r\n\r\n"
+        );
+        assert!(framing(dup_len.as_bytes(), &[active.as_str()]).is_none());
+        let oversized = format!(
+            "POST /inject/{active} HTTP/1.1\r\nX-Pad: {}\r\nContent-Length: 2\r\n\r\n",
+            "x".repeat(HEADER)
+        );
+        assert!(framing(oversized.as_bytes(), &[active.as_str()]).is_none());
+    }
+
+    #[test]
+    fn generated_tokens_are_256_bit_hex() {
+        let rng = SystemRandom::new();
+        let t1 = generate_token(&rng).unwrap();
+        let t2 = generate_token(&rng).unwrap();
+        assert_eq!(t1.len(), 64);
+        assert!(t1.bytes().all(|b| b.is_ascii_hexdigit()));
+        assert_ne!(t1.as_str(), t2.as_str());
+    }
+
+    #[tokio::test]
+    async fn publish_patches_ca_bundle_and_webhook_path_atomically() {
+        struct CapturedRequest {
+            method: String,
+            path: String,
+            content_type: Option<String>,
+            body: Option<Value>,
+        }
+        struct CaptureApi {
+            captured: Mutex<Option<CapturedRequest>>,
+        }
+        impl K8sApi for CaptureApi {
+            fn request<'a>(
+                &'a self,
+                method: &'a str,
+                path: &'a str,
+                content_type: Option<&'a str>,
+                body: Option<&'a Value>,
+            ) -> BoxFuture<'a, Result<ApiResponse, String>> {
+                *self.captured.lock().unwrap() = Some(CapturedRequest {
+                    method: method.to_owned(),
+                    path: path.to_owned(),
+                    content_type: content_type.map(str::to_owned),
+                    body: body.cloned(),
+                });
+                Box::pin(async {
+                    Ok(ApiResponse {
+                        status: 200,
+                        body: json!({}),
+                    })
+                })
+            }
+        }
+
+        let api = CaptureApi {
+            captured: Mutex::new(None),
+        };
+        let token = "0123456789abcdef".repeat(4);
+        assert!(publish(&api, "/apis/admission/test", "PEMDATA", &token).await);
+        let req = api.captured.lock().unwrap().take().unwrap();
+        assert_eq!(req.method, "PATCH");
+        assert_eq!(req.path, "/apis/admission/test");
+        assert_eq!(
+            req.content_type.as_deref(),
+            Some("application/json-patch+json")
+        );
+        let ops = req.body.unwrap();
+        assert_eq!(ops[0]["op"], "add");
+        assert_eq!(ops[0]["path"], "/webhooks/0/clientConfig/caBundle");
+        assert_eq!(ops[0]["value"], STANDARD.encode("PEMDATA"));
+        assert_eq!(ops[1]["op"], "add");
+        assert_eq!(ops[1]["path"], "/webhooks/0/clientConfig/service/path");
+        assert_eq!(ops[1]["value"], format!("/inject/{token}"));
+    }
+
+    #[tokio::test]
+    async fn unauthenticated_requests_never_enqueue_namespace_checks() {
+        let (tls, pem) = issue("webhook.test.svc", None).unwrap();
+        let active = Arc::new(Zeroizing::new("a".repeat(64)));
+        let previous = Arc::new(Zeroizing::new("b".repeat(64)));
+        let state = WebhookState {
+            tls,
+            tokens: TokenSet {
+                current: active,
+                previous: Some(Arc::clone(&previous)),
+            },
+        };
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (checks_tx, mut checks_rx) = mpsc::channel(4);
+        let cfg = test_cfg();
+
+        for bad_path in ["/inject", "/inject/deadbeef"] {
+            let accept_fut = listener.accept();
+            let connector = tls_connector_for_pem(&pem, None);
+            let client_task = tokio::spawn(async move {
+                let tcp = TcpStream::connect(addr).await.unwrap();
+                let mut client = connector
+                    .connect(ServerName::try_from("webhook.test.svc").unwrap(), tcp)
+                    .await
+                    .unwrap();
+                let body = sample_admission_review();
+                let req = format!(
+                    "POST {bad_path}?timeout=2s HTTP/1.1\r\nContent-Length: {}\r\n\r\n",
+                    body.len()
+                );
+                let _ = client.write_all(req.as_bytes()).await;
+                let _ = client.write_all(&body).await;
+                let _ = client.flush().await;
+                let mut resp = Vec::new();
+                let _ = client.read_to_end(&mut resp).await;
+                resp
+            });
+
+            let (stream, _) = accept_fut.await.unwrap();
+            let res = serve(state.clone(), stream, &cfg, "apps", checks_tx.clone()).await;
+            let resp = client_task.await.unwrap();
+            assert!(res.is_none());
+            assert!(resp.is_empty());
+            assert!(
+                checks_rx.try_recv().is_err(),
+                "unauthenticated request must never enqueue namespace/SA checks"
+            );
+        }
+
+        // Previous token during rotation overlap is accepted and triggers admission.
+        let accept_fut = listener.accept();
+        let connector = tls_connector_for_pem(&pem, None);
+        let prev_token = previous.as_str().to_owned();
+        let client_task = tokio::spawn(async move {
+            let tcp = TcpStream::connect(addr).await.unwrap();
+            let mut client = connector
+                .connect(ServerName::try_from("webhook.test.svc").unwrap(), tcp)
+                .await
+                .unwrap();
+            let body = sample_admission_review();
+            let req = format!(
+                "POST /inject/{prev_token}?timeout=2s HTTP/1.1\r\nContent-Length: {}\r\n\r\n",
+                body.len()
+            );
+            client.write_all(req.as_bytes()).await.unwrap();
+            client.write_all(&body).await.unwrap();
+            client.flush().await.unwrap();
+            let mut resp = Vec::new();
+            client.read_to_end(&mut resp).await.unwrap();
+            String::from_utf8(resp).unwrap()
+        });
+        let (stream, _) = accept_fut.await.unwrap();
+        let server_task =
+            tokio::spawn(async move { serve(state, stream, &cfg, "apps", checks_tx).await });
+        let (_account, reply) = checks_rx.recv().await.unwrap();
+        let _ = reply.send(true);
+        assert!(server_task.await.unwrap().is_some());
+        let resp = client_task.await.unwrap();
+        assert!(resp.starts_with("HTTP/1.1 200 OK\r\n"));
+        assert!(resp.contains("\"patchType\":\"JSONPatch\""));
+    }
+
+    #[tokio::test]
+    async fn idle_connections_from_one_peer_do_not_block_valid_admission_from_another() {
+        let (tls, pem) = issue("webhook.test.svc", None).unwrap();
+        let active = Arc::new(Zeroizing::new("f".repeat(64)));
+        let state = WebhookState {
+            tls,
+            tokens: TokenSet {
+                current: Arc::clone(&active),
+                previous: None,
+            },
+        };
+        let listener = TcpListener::bind("0.0.0.0:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let (tx, rx) = watch::channel(Some(state));
+        let (checks_tx, mut checks_rx) = mpsc::channel(MAX_CONCURRENT_CONNECTIONS);
+        let cfg = Arc::new((test_cfg(), "apps".to_owned()));
+        let limiter = PeerLimiter::new(MAX_CONCURRENT_CONNECTIONS, MAX_CONNECTIONS_PER_IP);
+
+        let listener_task = tokio::spawn(run_listener(listener, rx, cfg, checks_tx, limiter));
+        let checker_task = tokio::spawn(async move {
+            while let Some((_account, reply)) = checks_rx.recv().await {
+                let _ = reply.send(true);
+            }
+        });
+
+        // Hold 10 idle TCP connections from 127.0.0.1 (exceeding the per-IP cap of 8).
+        let mut idle_sockets = Vec::new();
+        for _ in 0..10 {
+            let sock = TcpSocket::new_v4().unwrap();
+            sock.bind(SocketAddr::from((Ipv4Addr::new(127, 0, 0, 1), 0)))
+                .unwrap();
+            let stream = sock
+                .connect(SocketAddr::from((Ipv4Addr::new(127, 0, 0, 1), port)))
+                .await
+                .unwrap();
+            idle_sockets.push(stream);
+        }
+
+        // Concurrently send a valid TLS admission request from 127.0.0.2.
+        let sock = TcpSocket::new_v4().unwrap();
+        sock.bind(SocketAddr::from((Ipv4Addr::new(127, 0, 0, 2), 0)))
+            .unwrap();
+        let tcp = sock
+            .connect(SocketAddr::from((Ipv4Addr::new(127, 0, 0, 2), port)))
+            .await
+            .unwrap();
+        let connector = tls_connector_for_pem(&pem, None);
+        let mut client = connector
+            .connect(ServerName::try_from("webhook.test.svc").unwrap(), tcp)
+            .await
+            .unwrap();
+        let body = sample_admission_review();
+        let req = format!(
+            "POST /inject/{}?timeout=2s HTTP/1.1\r\nContent-Length: {}\r\n\r\n",
+            active.as_str(),
+            body.len()
+        );
+        client.write_all(req.as_bytes()).await.unwrap();
+        client.write_all(&body).await.unwrap();
+        client.flush().await.unwrap();
+
+        let mut resp = Vec::new();
+        timeout(Duration::from_secs(2), client.read_to_end(&mut resp))
+            .await
+            .expect("valid peer must not be starved by idle connections from another IP")
+            .unwrap();
+        let resp_text = String::from_utf8(resp).unwrap();
+        assert!(resp_text.starts_with("HTTP/1.1 200 OK\r\n"));
+        assert!(resp_text.contains("\"patchType\":\"JSONPatch\""));
+
+        drop(idle_sockets);
+        drop(tx);
+        listener_task.abort();
+        checker_task.abort();
+    }
+
+    #[tokio::test]
+    async fn issue_with_client_ca_enforces_mtls() {
+        // Generate a trusted client CA and a client cert signed by it.
+        let mut ca_params = rcgen::CertificateParams::new(Vec::<String>::new()).unwrap();
+        ca_params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
+        let ca_key = rcgen::KeyPair::generate().unwrap();
+        let ca_cert = ca_params.self_signed(&ca_key).unwrap();
+
+        let mut client_params =
+            rcgen::CertificateParams::new(vec!["kube-apiserver".into()]).unwrap();
+        client_params.extended_key_usages = vec![rcgen::ExtendedKeyUsagePurpose::ClientAuth];
+        let client_key = rcgen::KeyPair::generate().unwrap();
+        let client_cert = client_params
+            .signed_by(&client_key, &ca_cert, &ca_key)
+            .unwrap();
+
+        // Generate an untrusted client cert signed by a separate CA.
+        let mut other_ca_params = rcgen::CertificateParams::new(Vec::<String>::new()).unwrap();
+        other_ca_params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
+        let other_ca_key = rcgen::KeyPair::generate().unwrap();
+        let other_ca_cert = other_ca_params.self_signed(&other_ca_key).unwrap();
+        let mut bad_client_params =
+            rcgen::CertificateParams::new(vec!["untrusted".into()]).unwrap();
+        bad_client_params.extended_key_usages = vec![rcgen::ExtendedKeyUsagePurpose::ClientAuth];
+        let bad_client_key = rcgen::KeyPair::generate().unwrap();
+        let bad_client_cert = bad_client_params
+            .signed_by(&bad_client_key, &other_ca_cert, &other_ca_key)
+            .unwrap();
+
+        let ca_path = std::env::temp_dir().join(format!(
+            "latchet-webhook-test-ca-{}.pem",
+            std::process::id()
+        ));
+        std::fs::write(&ca_path, ca_cert.pem()).unwrap();
+
+        let (tls, server_pem) = issue("webhook.test.svc", Some(&ca_path)).unwrap();
+        let _ = std::fs::remove_file(&ca_path);
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        // 1. Client without a certificate must be rejected.
+        let no_cert = tls_connector_for_pem(&server_pem, None);
+        let c1 = tokio::spawn(async move {
+            let tcp = TcpStream::connect(addr).await.unwrap();
+            let mut stream = match no_cert
+                .connect(ServerName::try_from("webhook.test.svc").unwrap(), tcp)
+                .await
+            {
+                Ok(s) => s,
+                Err(_) => return false,
+            };
+            // TLS 1.3 delivers certificate alerts post-handshake on first read.
+            let mut buf = [0u8; 16];
+            stream.read(&mut buf).await.is_ok_and(|n| n > 0)
+        });
+        let (s1, _) = listener.accept().await.unwrap();
+        assert!(tls.accept(s1).await.is_err());
+        assert!(!c1.await.unwrap());
+
+        // 2. Client with an untrusted certificate must be rejected.
+        let bad_cert = tls_connector_for_pem(
+            &server_pem,
+            Some((
+                vec![bad_client_cert.der().clone()],
+                PrivatePkcs8KeyDer::from(bad_client_key.serialize_der()),
+            )),
+        );
+        let c2 = tokio::spawn(async move {
+            let tcp = TcpStream::connect(addr).await.unwrap();
+            let mut stream = match bad_cert
+                .connect(ServerName::try_from("webhook.test.svc").unwrap(), tcp)
+                .await
+            {
+                Ok(s) => s,
+                Err(_) => return false,
+            };
+            let mut buf = [0u8; 16];
+            stream.read(&mut buf).await.is_ok_and(|n| n > 0)
+        });
+        let (s2, _) = listener.accept().await.unwrap();
+        assert!(tls.accept(s2).await.is_err());
+        assert!(!c2.await.unwrap());
+
+        // 3. Client with a certificate signed by the configured CA must succeed.
+        let good_cert = tls_connector_for_pem(
+            &server_pem,
+            Some((
+                vec![client_cert.der().clone()],
+                PrivatePkcs8KeyDer::from(client_key.serialize_der()),
+            )),
+        );
+        let c3 = tokio::spawn(async move {
+            let tcp = TcpStream::connect(addr).await.unwrap();
+            good_cert
+                .connect(ServerName::try_from("webhook.test.svc").unwrap(), tcp)
+                .await
+                .is_ok()
+        });
+        let (s3, _) = listener.accept().await.unwrap();
+        assert!(tls.accept(s3).await.is_ok());
+        assert!(c3.await.unwrap());
+    }
+
+    #[test]
+    fn invalid_or_conflicting_injection_never_denies_the_pod() {
+        let cfg = test_cfg();
         let mut pod = json!({"metadata":{"name":"demo","annotations":{"latchet.dev/inject":"true","latchet.dev/publish":"80"}},"spec":{"containers":[{"name":"web"}]}});
         let admit = |pod: &Value| {
             let request = json!({"apiVersion":"admission.k8s.io/v1","kind":"AdmissionReview","request":{"resource":{"resource":"pods","version":"v1"},"uid":"review","operation":"CREATE","namespace":"apps","kind":{"kind":"Pod"},"object":pod}});

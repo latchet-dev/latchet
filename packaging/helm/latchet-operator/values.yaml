@@ -37,7 +37,7 @@ cloud:
 # Full reconciliation interval in seconds.
 resyncSeconds: 30
 
-# Manage a NetworkPolicy per proxy pod (deny-all ingress for expose/LB, source-restricted for egress).
+# Manage NetworkPolicies for proxy pods and the operator pod.
 manageNetworkPolicies: true
 
 proxyResources:
@@ -87,5 +87,16 @@ securityContext:
 injection:
   namespace: ""
   rotateSeconds: 86400
+  # Optional Secret in the operator namespace holding a PEM CA bundle for kube-apiserver mTLS.
+  clientCaSecret:
+    name: ""
+    key: ca.crt
+  # Controls ingress to port 8443 on the operator pod when manageNetworkPolicies is true.
+  # Leave cidrs and selectors empty to allow any source on port 8443 (suitable for managed clusters).
+  networkPolicy:
+    enabled: true
+    cidrs: []
+    namespaceSelector: {}
+    podSelector: {}
 connectors:
   enabled: false
