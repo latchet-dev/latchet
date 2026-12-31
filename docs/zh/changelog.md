@@ -1,4 +1,4 @@
-<!-- source-sha256: bcd4accea58ba2da097522ee2f9810f96a9f1fbbe5a29bc286608dd2e509493d -->
+<!-- source-sha256: f696500a010d80558b0940626a27d4b4fb591e14562bffd3d80bb7531dfa5335 -->
 # 更新记录
 
 每个版本对使用者有什么变化，新版本在前。升级可能改变哪些接口，见[哪些接口是稳定的](stability.md)。
@@ -7,10 +7,12 @@
 
 ### 新增
 
-- `latchet-mcu-gateway` 在没有给 `--state-dir` 时，从 `LATCHET_MCU_STATE_DIR` 读取状态目录。
+- [MCU 网关](operator/mcu-gateway.md)可以用在 <https://app.latchet.dev> 上的网络。加入密钥可以允许离线后仍保留的子节点。
+- `latchet exit-node list` 会列出这台机器加入的每个网络。
 
 ### 变化
 
+- 程序 `latchet-mcu-gateway` 改名为 `latchet-gateway`。原来的状态目录继续可用，除了 `--state-dir`，也可以用 `LATCHET_GATEWAY_STATE_DIR` 指定。
 - `latchet update --dry-run` 现在会校验发布签名，在真正升级会失败的地方同样报错，并说明升级是否需要 root（Windows 上是管理员权限），`--json` 里是 `needs_elevation`。
 - Node.js：Windows x64 的插件拆成单独的包 `latchet-windows-x64`，只在 Windows x64 上安装，`latchet` 在各个平台的下载都变小了。
 

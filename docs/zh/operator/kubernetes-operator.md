@@ -1,4 +1,4 @@
-<!-- source-sha256: 3a523263eb6289ad18300ef6941be66ef2265ce1e8cfff8fae9e2d6306839c1c -->
+<!-- source-sha256: 0d3bb0e72aef34a6aab84229c1f441428585398a0134d522d4c8127f45f01f3a -->
 # Kubernetes operator
 
 `latchet-k8s-operator` 把标准的 Kubernetes `Service` 映射为相互隔离的 Latchet 代理节点。每个副本对应一个非 root 的代理 `Deployment`，各自拥有独立的内存 Ed25519 身份、节点名和 Latchet IP。
@@ -11,14 +11,14 @@ Operator 用你在 <https://app.latchet.dev> 的网络凭据接入节点，两�
 
 | | 加入密钥 | Operator 令牌 |
 |---|---|---|
-| 在哪里创建 | **加入密钥**页，**新建密钥** | 组织所有者在 **API 令牌** 创建 |
+| 在哪里创建 | **加入密钥**页，**新建密钥** | **API 令牌**页，**新建令牌**（要组织所有者） |
 | 能用在 | Service、[sidecar](#给-pod-加-latchet-sidecar) 和 [Connector](#用-connector-提供集群网段) | Service |
 | 标签 | 所有节点的标签相同 | 每个 Service 用 `latchet.dev/tags` 各自申请 |
 | 有效期 | 最长 90 天。到期前把 Secret 换成新密钥，否则重启的 Pod 无法加入。 | 为每个副本单独签发一把密钥 |
 
 创建加入密钥时，展开**高级：节点有效期与选项**，打开**仅限临时节点**，**使用次数**选**不限次数**，**密钥有效期**选 **90 天**，**标签**填 `k8s-svc`。规则里按 `node:<名字>` 区分不同服务。
 
-Operator 令牌是只有 `keys:create` 权限、只限一个网络、并设了 `key_ephemeral_only: true` 的令牌。`operator_namespace` 填 Service 所在的命名空间，`operator_services` 填多个副本共用的名字，`key_allowed_tags` 填 Service 可以申请的标签。
+创建 Operator 令牌时，点**新建令牌**，预设选 **Kubernetes Operator**，再填 Service 所在的命名空间、可以申请的标签和多个副本共用的名称。创建后，面板会给出填好令牌的安装命令。用 API 创建时，它是只有 `keys:create` 权限、只限一个网络的令牌，要设置 `key_ephemeral_only: true`、`operator_namespace`、`key_allowed_tags` 和 `operator_services`。
 
 ## 用 Helm 安装
 

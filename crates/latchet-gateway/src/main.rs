@@ -1,4 +1,4 @@
-//! `latchet-mcu-gateway`: runs the gateway and the commands of the person who
+//! `latchet-gateway`: runs the gateway and the commands of the person who
 //! approves devices.
 
 use std::fmt::Write as _;
@@ -11,22 +11,27 @@ use latchet_core::lan::Sources;
 use latchet_proto::errors::ErrorCode;
 use serde_json::json;
 
-use latchet_mcu_gateway::code::fingerprint;
-use latchet_mcu_gateway::gateway::{link_identity, Gateway};
-use latchet_mcu_gateway::limits::OPEN_FILES_NEEDED;
-use latchet_mcu_gateway::listen;
-use latchet_mcu_gateway::local::{self, Answer, Command, Failure};
-use latchet_mcu_gateway::sys;
+use latchet_gateway::code::fingerprint;
+use latchet_gateway::gateway::{link_identity, Gateway};
+use latchet_gateway::limits::OPEN_FILES_NEEDED;
+use latchet_gateway::listen;
+use latchet_gateway::local::{self, Answer, Command, Failure};
+use latchet_gateway::sys;
 
 #[derive(Parser)]
 #[command(
-    name = "latchet-mcu-gateway",
+    name = "latchet-gateway",
     version,
     about = "Gives microcontrollers on your local network their own nodes"
 )]
 struct Cli {
     /// Directory with the gateway's keys and devices (required).
-    #[arg(long, global = true, env = "LATCHET_MCU_STATE_DIR", value_name = "DIR")]
+    #[arg(
+        long,
+        global = true,
+        env = "LATCHET_GATEWAY_STATE_DIR",
+        value_name = "DIR"
+    )]
     state_dir: Option<PathBuf>,
     /// Print JSON.
     #[arg(long, global = true)]
@@ -201,7 +206,7 @@ fn format_devices(devices: &local::Devices) -> String {
         } else {
             let _ = writeln!(
                 out,
-                "  No devices waiting. Run `latchet-mcu-gateway claim open` to accept new devices."
+                "  No devices waiting. Run `latchet-gateway claim open` to accept new devices."
             );
         }
     } else {
@@ -237,10 +242,10 @@ fn print(answer: &Answer, json: bool) {
             node_key,
         } => {
             println!(
-                "Forgot {forgotten}. Its node is still in the network. To remove it, run this on the server:\n  {remove_node_command}"
+                "Forgot {forgotten}. Its node is still in the network. Remove it in the panel under Nodes, or on your own server with:\n  {remove_node_command}"
             );
             if let Some(key) = node_key {
-                println!("Its node key starts with {key}. `latchet-server admin node list` shows the same key next to the node name.");
+                println!("Its node ID starts with {key}. Compare it with the ID shown for the node before you remove it.");
             }
         }
     }
@@ -315,7 +320,7 @@ async fn main() -> ExitCode {
             &Failure::new(
                 "invalid_argument",
                 "No state directory was given.",
-                "Pass --state-dir DIR or set LATCHET_MCU_STATE_DIR.",
+                "Pass --state-dir DIR or set LATCHET_GATEWAY_STATE_DIR.",
             ),
             json,
         );
@@ -396,7 +401,7 @@ mod tests {
     use std::ffi::OsString;
     use std::sync::Mutex;
 
-    use latchet_mcu_gateway::local::{ApprovedDevice, ClaimMode, Devices};
+    use latchet_gateway::local::{ApprovedDevice, ClaimMode, Devices};
 
     use super::*;
 
@@ -447,7 +452,7 @@ mod tests {
     #[test]
     fn run_parses_repeatable_from_flags() {
         let cli = Cli::try_parse_from([
-            "latchet-mcu-gateway",
+            "latchet-gateway",
             "--state-dir",
             "/tmp/mcu",
             "run",
@@ -474,42 +479,48 @@ mod tests {
         let _lock = ENV_LOCK.lock().unwrap();
 
         {
-            let _env = EnvGuard::set("LATCHET_MCU_STATE_DIR", None);
-            let missing = Cli::try_parse_from(["latchet-mcu-gateway", "devices"]).unwrap();
+            let _env = EnvGuard::set("LATCHET_GATEWAY_STATE_DIR", None);
+            let missing = Cli::try_parse_from(["latchet-gateway", "devices"]).unwrap();
             assert_eq!(missing.state_dir, None);
 
             let after = Cli::try_parse_from([
-                "latchet-mcu-gateway",
+                "latchet-gateway",
                 "devices",
                 "--state-dir",
-                "/var/lib/latchet-mcu",
+                "/var/lib/latchet-gateway",
             ])
             .unwrap();
-            assert_eq!(after.state_dir, Some(PathBuf::from("/var/lib/latchet-mcu")));
+            assert_eq!(
+                after.state_dir,
+                Some(PathBuf::from("/var/lib/latchet-gateway"))
+            );
 
             let nested = Cli::try_parse_from([
-                "latchet-mcu-gateway",
+                "latchet-gateway",
                 "claim",
                 "open",
                 "--for",
                 "5m",
                 "--state-dir",
-                "/var/lib/latchet-mcu",
+                "/var/lib/latchet-gateway",
             ])
             .unwrap();
             assert_eq!(
                 nested.state_dir,
-                Some(PathBuf::from("/var/lib/latchet-mcu"))
+                Some(PathBuf::from("/var/lib/latchet-gateway"))
             );
         }
 
         {
-            let _env = EnvGuard::set("LATCHET_MCU_STATE_DIR", Some("/var/lib/env-mcu"));
-            let from_env = Cli::try_parse_from(["latchet-mcu-gateway", "devices"]).unwrap();
-            assert_eq!(from_env.state_dir, Some(PathBuf::from("/var/lib/env-mcu")));
+            let _env = EnvGuard::set("LATCHET_GATEWAY_STATE_DIR", Some("/var/lib/env-gateway"));
+            let from_env = Cli::try_parse_from(["latchet-gateway", "devices"]).unwrap();
+            assert_eq!(
+                from_env.state_dir,
+                Some(PathBuf::from("/var/lib/env-gateway"))
+            );
 
             let flag_wins = Cli::try_parse_from([
-                "latchet-mcu-gateway",
+                "latchet-gateway",
                 "devices",
                 "--state-dir",
                 "/var/lib/flag-mcu",
@@ -561,7 +572,7 @@ mod tests {
         );
         assert!(
             closed_text
-                .contains("Waiting:\n  No devices waiting. Run `latchet-mcu-gateway claim open`"),
+                .contains("Waiting:\n  No devices waiting. Run `latchet-gateway claim open`"),
             "{closed_text}"
         );
 

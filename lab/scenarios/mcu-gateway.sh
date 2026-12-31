@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # mcu-gateway: the MCU gateway against a real control server and real peers.
 #
-# latchet-mcu-gateway runs on node_a with a key whose delegation allows
+# latchet-gateway runs on node_a with a key whose delegation allows
 # persistent children. mcu-device on node_a2 stands in for microcontrollers on
 # the same network. node_b holds the other peers. The scenario checks that:
 #   - a claim while claim mode is closed fails;
@@ -25,7 +25,7 @@ source "$(dirname "$0")/../lib.sh"
 
 SCENARIO="mcu-gateway"
 SERVER="$(lab_binary latchet-server)"
-GATEWAY="$(lab_binary latchet-mcu-gateway)"
+GATEWAY="$(lab_binary latchet-gateway)"
 DEVICE="$(lab_binary mcu-device)"
 DIAL="$(lab_binary node-dial)"
 LISTEN="${LAB_NET_LAN_A:-172.31.0}.20:7443"
@@ -84,7 +84,7 @@ start_gateway() { # [join]
 }
 
 stop_gateway() {
-    lab_compose exec -T node_a sh -c "pkill -9 -f '[l]atchet-mcu-gateway'; while pgrep -f '[l]atchet-mcu-gateway' >/dev/null; do sleep 0.1; done"
+    lab_compose exec -T node_a sh -c "pkill -9 -f '[l]atchet-gateway'; while pgrep -f '[l]atchet-gateway' >/dev/null; do sleep 0.1; done"
 }
 
 # One session of the device named $1; prints its result line.

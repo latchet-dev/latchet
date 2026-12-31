@@ -49,7 +49,7 @@ for libc in "${libcs[@]}"; do
     if [[ ${LAB_PHASE:-} == programs ]]; then packages=(); fi
     bash "$release" --build-linux "$triple" "${packages[@]}" -p latchet-k8s-operator -p latchet-server -p latchet-relay
     # On its own: built together with the CLI, its features would reach the CLI.
-    bash "$release" --build-linux "$triple" -p latchet-mcu-gateway
+    bash "$release" --build-linux "$triple" -p latchet-gateway
     bash "$release" --build-linux "$triple" --manifest-path lab/harness/Cargo.toml
     bash "$release" --build-linux "$triple" --manifest-path lab/harness/Cargo.toml --bin node-memory --bin node-fleet --features track-alloc --config lab/memory-profile.toml
     bash "$release" --build-linux "$triple" --manifest-path lab/helpers/rust-control/Cargo.toml --config lab/memory-profile.toml
