@@ -562,11 +562,20 @@ if [ -z "$join_key" ] && [ "$registered" = false ]; then
     configured=false
 fi
 
+# Every process as its id and command line. Small images have no ps and the one
+# in BusyBox refuses these options, so /proc answers there.
+list_processes() {
+    ps -axo pid=,args= 2>/dev/null && return 0
+    for proc in /proc/[0-9]*; do
+        args=$(tr '\0' ' ' 2>/dev/null <"$proc/cmdline") || continue
+        [ -z "$args" ] || printf '%s %s\n' "${proc##*/}" "$args"
+    done
+}
 # The process ids of the node daemons that run in this state directory,
 # whoever started them: found by their command line, because an older release
 # may speak another version of the local protocol and cannot be asked to stop.
 daemon_pids() {
-    ps -axo pid=,args= 2>/dev/null | LATCHET_STATE_DIR="${1:-$state_dir}" awk '
+    list_processes | LATCHET_STATE_DIR="${1:-$state_dir}" awk '
         BEGIN { dir = ENVIRON["LATCHET_STATE_DIR"] }
         {
             pid = $1
