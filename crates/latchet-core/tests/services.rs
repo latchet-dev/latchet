@@ -22,9 +22,9 @@ use base64::Engine as _;
 #[cfg(feature = "daemon")]
 use latchet_core::local_proxy::{Destination, Endpoint, LocalProxyHost};
 use latchet_core::node::Target;
-use latchet_core::services::{
-    parse_endpoint, parse_target, ExposeOptions, LocalTarget, ServiceHost, Services,
-};
+#[cfg(feature = "daemon")]
+use latchet_core::services::ExposeOptions;
+use latchet_core::services::{parse_endpoint, parse_target, LocalTarget, ServiceHost, Services};
 use latchet_core::session::{PeerInfo, SessionLayer};
 #[cfg(feature = "daemon")]
 use latchet_core::sys::{connect_local_forward, file_mode};
@@ -597,6 +597,7 @@ async fn dropping_an_expose_handle_unpublishes_the_port() {
     assert!(!host.is_published(Proto::Tcp, 81));
 }
 
+#[cfg(feature = "daemon")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn closing_an_expose_handle_ends_open_connections_only_when_asked() {
     let pair = start_pair(

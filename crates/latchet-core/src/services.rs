@@ -170,12 +170,14 @@ pub struct ExposeOptions {
     /// [`SERVICE_PROBE_INTERVAL`]. A printer or a controller that serves one or
     /// two connections at a time cannot spare one for that. Peers then learn
     /// that it is unreachable from the dial, not from the network map.
+    #[cfg(feature = "daemon")]
     pub on_demand: bool,
     /// End the open connections as well when the handle closes or is dropped.
     ///
     /// By default they go on until either side closes them. When the target may
     /// become another machine, or one that must not be reached any more, they
     /// have to end with the publication.
+    #[cfg(feature = "daemon")]
     pub cut_on_close: bool,
 }
 
@@ -282,7 +284,11 @@ impl Services {
         ));
         // A service that is unreachable when it is published is reported at
         // once; afterwards one probe every interval keeps the map current.
-        let probe = (!options.on_demand).then(|| {
+        #[cfg(feature = "daemon")]
+        let probed = !options.on_demand;
+        #[cfg(not(feature = "daemon"))]
+        let probed = true;
+        let probe = probed.then(|| {
             tokio::spawn(probe_loop(
                 self.host.clone(),
                 Proto::Tcp,
@@ -726,6 +732,7 @@ impl ExposeHandle {
 
     /// Like [`close`](Self::close), and returns when the listener is gone, so
     /// that the port can be published again at once.
+    #[cfg(feature = "daemon")]
     pub async fn closed(mut self) {
         self.shutdown.send_replace(true);
         let _ = (&mut self.task).await;
@@ -1068,11 +1075,22 @@ async fn expose_loop(
                     Err(_) => return,
                 };
                 let services = services.clone();
+                #[cfg(feature = "daemon")]
                 let shutdown = shutdown.clone();
 
                 tokio::spawn(async move {
                     let _permit = permit;
-                    forward_to_local(services, stream, peer, port, backend, options, shutdown).await;
+                    forward_to_local(
+                        services,
+                        stream,
+                        peer,
+                        port,
+                        backend,
+                        options,
+                        #[cfg(feature = "daemon")]
+                        shutdown,
+                    )
+                    .await;
                 });
             }
         }
@@ -1086,7 +1104,7 @@ async fn forward_to_local(
     port: u16,
     mut local_stream: tokio::net::TcpStream,
     options: ExposeOptions,
-    mut shutdown: watch::Receiver<bool>,
+    #[cfg(feature = "daemon")] mut shutdown: watch::Receiver<bool>,
 ) {
     // The local service sees this address as its peer; it is the key whois uses.
     let (source, target) = match local_stream
@@ -1109,7 +1127,7 @@ async fn forward_to_local(
         proxy_v2_header(&peer, destination, port)
     });
     #[cfg(not(feature = "daemon"))]
-    let _ = port;
+    let _ = (&options, port);
     services.remember(source, target, peer);
     #[cfg(feature = "daemon")]
     if let Some(header) = header {
@@ -1119,22 +1137,27 @@ async fn forward_to_local(
             return;
         }
     }
-    let closed = async {
-        if options.cut_on_close {
-            let _ = shutdown.wait_for(|closed| *closed).await;
-        } else {
-            std::future::pending::<()>().await;
+    #[cfg(not(feature = "daemon"))]
+    let _ = tokio::io::copy_bidirectional(&mut stream, &mut local_stream).await;
+    #[cfg(feature = "daemon")]
+    {
+        let closed = async {
+            if options.cut_on_close {
+                let _ = shutdown.wait_for(|closed| *closed).await;
+            } else {
+                std::future::pending::<()>().await;
+            }
+        };
+        tokio::select! {
+            // First, so that nothing more is copied once the port is closed.
+            biased;
+            // Not a clean end: neither side may take what it has for the whole.
+            () = closed => {
+                stream.reset();
+                let _ = socket2::SockRef::from(&local_stream).set_linger(Some(Duration::ZERO));
+            }
+            _ = tokio::io::copy_bidirectional(&mut stream, &mut local_stream) => {}
         }
-    };
-    tokio::select! {
-        // First, so that nothing more is copied once the port is closed.
-        biased;
-        // Not a clean end: neither side may take what it has for the whole.
-        () = closed => {
-            stream.reset();
-            let _ = socket2::SockRef::from(&local_stream).set_linger(Some(Duration::ZERO));
-        }
-        _ = tokio::io::copy_bidirectional(&mut stream, &mut local_stream) => {}
     }
     services.forget(source);
 }
