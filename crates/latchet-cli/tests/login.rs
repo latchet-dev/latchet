@@ -242,7 +242,7 @@ fn a_network_hint_reaches_the_authorize_call_and_a_bad_one_is_refused() {
 }
 
 #[test]
-fn a_chosen_name_wins_over_the_suggested_one() {
+fn a_name_hint_reaches_authorize_and_browser_approval_wins() {
     let mock = start(
         authorize_ok(),
         Box::leak(vec![granted()].into_boxed_slice()),
@@ -260,9 +260,13 @@ fn a_chosen_name_wins_over_the_suggested_one() {
         ],
     );
     assert!(output.status.success(), "{}", text(&output.stderr));
+    let request: Value =
+        serde_json::from_str(&mock.bodies.lock().expect("bodies")[0]).expect("authorize body");
+    assert_eq!(request["name"], "my-box");
+    assert!(!request["hostname"].as_str().unwrap_or("").is_empty());
     let saved = std::fs::read_to_string(&env_file).expect("env file");
     assert!(
-        saved.contains("LATCHET_NAME=my-box\n") && saved.ends_with("LATCHET_NETWORK=acme net\n"),
+        saved.contains("LATCHET_NAME=laptop\n") && saved.ends_with("LATCHET_NETWORK=acme net\n"),
         "{saved}"
     );
 }
