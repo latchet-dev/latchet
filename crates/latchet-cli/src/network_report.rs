@@ -122,18 +122,12 @@ pub(crate) async fn ask<T: DeserializeOwned + Send + 'static>(
     Ok(Asked::Several(answers))
 }
 
-/// Prints the answers. For a program the fields are those of the first
-/// network, as they always were, and `networks` has every network.
-pub(crate) fn print<T: Default>(
-    asked: Asked<T>,
-    as_json: bool,
-    to_json: impl Fn(&T) -> Value,
-    print: impl Fn(&T),
-) {
+/// Formats the answers as JSON: the first network's fields at top level, and
+/// `networks` with every network when the device is in several.
+pub(crate) fn json_value<T: Default>(asked: &Asked<T>, to_json: impl Fn(&T) -> Value) -> Value {
     match asked {
-        Asked::One(view) if as_json => crate::cli::print_json(&to_json(&view)),
-        Asked::One(view) => print(&view),
-        Asked::Several(answers) if as_json => {
+        Asked::One(view) => to_json(view),
+        Asked::Several(answers) => {
             let mut value = match answers.first().map(|first| &first.answer) {
                 Some(Ok(view)) => to_json(view),
                 _ => to_json(&T::default()),
@@ -150,8 +144,25 @@ pub(crate) fn print<T: Default>(
                 })
                 .collect();
             value["networks"] = json!(networks);
-            crate::cli::print_json(&value);
+            value
         }
+    }
+}
+
+/// Prints the answers. For a program the fields are those of the first
+/// network, as they always were, and `networks` has every network.
+pub(crate) fn print<T: Default>(
+    asked: Asked<T>,
+    as_json: bool,
+    to_json: impl Fn(&T) -> Value,
+    print: impl Fn(&T),
+) {
+    if as_json {
+        crate::cli::print_json(&json_value(&asked, to_json));
+        return;
+    }
+    match asked {
+        Asked::One(view) => print(&view),
         Asked::Several(answers) => {
             for (index, one) in answers.iter().enumerate() {
                 if index > 0 {

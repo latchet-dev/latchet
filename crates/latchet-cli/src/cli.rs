@@ -2487,13 +2487,10 @@ async fn run(cli: Cli) -> Result<ExitCode, ErrorObject> {
         }
         Command::ExitNode { action, network } => match action.unwrap_or(ExitNodeCommand::List) {
             ExitNodeCommand::List => {
-                let list: ExitNodeListView = protocol::call_typed_once(
-                    &state_dir,
-                    Method::ExitNodes,
-                    for_network(json!({}), network.network.as_deref()),
-                )
-                .await?;
-                print_exit_nodes(json, &list);
+                let lists: Asked<ExitNodeListView> =
+                    network_report::ask(&state_dir, Method::ExitNodes, network.network.as_deref())
+                        .await?;
+                network_report::print(lists, json, |list| json!(list), print_exit_nodes);
                 Ok(ExitCode::SUCCESS)
             }
         },
@@ -6972,16 +6969,6 @@ fn print_forward(json: bool, added: &Added<ForwardView>) {
 }
 
 fn format_exit_nodes_text(list: &ExitNodeListView) -> String {
-    if list.exit_nodes.is_empty() {
-        return String::from("no approved exit nodes available to this node");
-    }
-    let name_width = list
-        .exit_nodes
-        .iter()
-        .map(|router| router.name.len())
-        .max()
-        .unwrap_or(4)
-        .max(4);
     let mut out = String::new();
     let selection = match (list.mode.as_str(), list.pinned.as_deref()) {
         ("pinned", Some(target)) => {
@@ -6996,6 +6983,24 @@ fn format_exit_nodes_text(list: &ExitNodeListView) -> String {
         (mode, _) => mode.to_owned(),
     };
     out.push_str(&format!("selection {selection}\n"));
+    if list.exit_nodes.is_empty() {
+        if list.mode == "pinned" {
+            out.push_str(
+                "no approved exit nodes available to this node; public traffic stays blocked.\n\
+                 Run latchet set exit-node off or latchet set exit-node auto to clear the pin.",
+            );
+        } else {
+            out.push_str("no approved exit nodes available to this node");
+        }
+        return out;
+    }
+    let name_width = list
+        .exit_nodes
+        .iter()
+        .map(|router| router.name.len())
+        .max()
+        .unwrap_or(4)
+        .max(4);
     out.push_str(&format!(
         "{:<name_width$}  {:<8}  {:<8}  {:<12}  {:>6}  KEY",
         "NAME", "ONLINE", "ACTIVE", "PATH", "RTT"
@@ -7032,11 +7037,7 @@ fn format_exit_nodes_text(list: &ExitNodeListView) -> String {
     out
 }
 
-fn print_exit_nodes(json: bool, list: &ExitNodeListView) {
-    if json {
-        print_json(list);
-        return;
-    }
+fn print_exit_nodes(list: &ExitNodeListView) {
     println!("{}", format_exit_nodes_text(list));
 }
 
@@ -11983,14 +11984,54 @@ mod tests {
 
     #[test]
     fn exit_node_list_and_settings_text_render_selection_modes() {
-        let empty = ExitNodeListView {
-            mode: String::from("off"),
+        let empty_off = ExitNodeListView::default();
+        assert_eq!(empty_off.mode, "off");
+        assert_eq!(empty_off.pinned, None);
+        assert!(empty_off.exit_nodes.is_empty());
+        let rendered_off = format_exit_nodes_text(&empty_off);
+        assert_eq!(
+            rendered_off,
+            "selection off\nno approved exit nodes available to this node"
+        );
+        assert!(!rendered_off.contains("latchet set exit-node"));
+
+        let empty_auto = ExitNodeListView {
+            mode: String::from("auto"),
             pinned: None,
             exit_nodes: Vec::new(),
         };
+        let rendered_auto = format_exit_nodes_text(&empty_auto);
         assert_eq!(
-            format_exit_nodes_text(&empty),
-            "no approved exit nodes available to this node"
+            rendered_auto,
+            "selection auto\nno approved exit nodes available to this node"
+        );
+        assert!(!rendered_auto.contains("latchet set exit-node"));
+
+        let empty_pinned = ExitNodeListView {
+            mode: String::from("pinned"),
+            pinned: Some(String::from("eu-gw")),
+            exit_nodes: Vec::new(),
+        };
+        let rendered_pinned = format_exit_nodes_text(&empty_pinned);
+        assert!(
+            rendered_pinned.starts_with("selection pinned (eu-gw)\n"),
+            "{rendered_pinned}"
+        );
+        assert!(
+            rendered_pinned.contains("no approved exit nodes available to this node"),
+            "{rendered_pinned}"
+        );
+        assert!(
+            rendered_pinned.contains("public traffic stays blocked"),
+            "{rendered_pinned}"
+        );
+        assert!(
+            rendered_pinned.contains("latchet set exit-node off"),
+            "{rendered_pinned}"
+        );
+        assert!(
+            rendered_pinned.contains("latchet set exit-node auto"),
+            "{rendered_pinned}"
         );
 
         let populated = ExitNodeListView {
@@ -12042,6 +12083,220 @@ mod tests {
             ..Default::default()
         };
         assert!(settings_text(&auto_settings).contains("exit-node auto"));
+    }
+
+    #[test]
+    fn exit_node_list_json_preserves_single_multi_and_error_fallback_shapes() {
+        let network = |id: &str, suffix: &str| crate::daemon::view::NetworkView {
+            id: id.to_owned(),
+            suffix: suffix.to_owned(),
+        };
+        let beta_list = ExitNodeListView {
+            mode: String::from("pinned"),
+            pinned: Some("11".repeat(32)),
+            exit_nodes: vec![crate::daemon::view::ExitRouterView {
+                name: String::from("eu-gw"),
+                key: "11".repeat(32),
+                online: true,
+                paused: false,
+                router_enabled: true,
+                active: true,
+                pinned: true,
+                path: Some(String::from("direct")),
+                rtt_ms: Some(12),
+            }],
+        };
+
+        let single = network_report::json_value(&Asked::One(beta_list.clone()), |list| json!(list));
+        assert_eq!(single["mode"], "pinned");
+        assert_eq!(single["exit_nodes"][0]["name"], "eu-gw");
+        assert!(single.get("networks").is_none());
+
+        let multi = network_report::json_value(
+            &Asked::Several(vec![
+                network_report::Answer {
+                    network: network("net-a", "alpha-cat"),
+                    answer: Ok(ExitNodeListView::default()),
+                },
+                network_report::Answer {
+                    network: network("net-b", "beta-owl"),
+                    answer: Ok(beta_list.clone()),
+                },
+            ]),
+            |list| json!(list),
+        );
+        assert_eq!(multi["mode"], "off");
+        assert_eq!(multi["exit_nodes"], json!([]));
+        assert_eq!(multi["networks"][0]["network"]["suffix"], "alpha-cat");
+        assert_eq!(multi["networks"][0]["mode"], "off");
+        assert_eq!(multi["networks"][1]["network"]["suffix"], "beta-owl");
+        assert_eq!(multi["networks"][1]["mode"], "pinned");
+        assert_eq!(multi["networks"][1]["exit_nodes"][0]["name"], "eu-gw");
+
+        let first_errored = network_report::json_value(
+            &Asked::Several(vec![
+                network_report::Answer {
+                    network: network("net-a", "alpha-cat"),
+                    answer: Err(ErrorObject::new(
+                        ErrorCode::ControlUnavailable,
+                        "alpha-cat is offline",
+                    )),
+                },
+                network_report::Answer {
+                    network: network("net-b", "beta-owl"),
+                    answer: Ok(beta_list),
+                },
+            ]),
+            |list| json!(list),
+        );
+        assert_eq!(first_errored["mode"], "off");
+        assert!(first_errored.get("pinned").is_none());
+        assert_eq!(first_errored["exit_nodes"], json!([]));
+        assert_eq!(
+            first_errored["networks"][0]["error"]["code"],
+            "control_unavailable"
+        );
+        assert_eq!(
+            first_errored["networks"][0]["network"]["suffix"],
+            "alpha-cat"
+        );
+        assert_eq!(first_errored["networks"][1]["mode"], "pinned");
+        assert_eq!(
+            first_errored["networks"][1]["network"]["suffix"],
+            "beta-owl"
+        );
+    }
+
+    #[tokio::test]
+    async fn exit_node_list_fans_out_across_networks_and_handles_partial_errors() {
+        use std::sync::Arc;
+        use tokio::sync::watch;
+
+        use crate::daemon::server::{serve, Handler, HandlerFuture};
+        use crate::sys::socket::Listener;
+
+        struct ExitNodesHandler {
+            fail_first: bool,
+        }
+
+        impl Handler for ExitNodesHandler {
+            fn handle(&self, method: Method, params: Value) -> HandlerFuture {
+                let fail_first = self.fail_first;
+                let result = match method {
+                    Method::Networks => Ok(json!([
+                        { "id": "net-a", "suffix": "alpha-cat", "running": true },
+                        { "id": "net-b", "suffix": "beta-owl", "running": true, "exit": true }
+                    ])),
+                    Method::ExitNodes => {
+                        let network = params
+                            .get("network")
+                            .and_then(Value::as_str)
+                            .unwrap_or_default();
+                        match network {
+                            "net-a" | "alpha-cat" if fail_first => Err(ErrorObject::new(
+                                ErrorCode::ControlUnavailable,
+                                "alpha-cat is disconnected",
+                            )),
+                            "net-a" | "alpha-cat" => Ok(json!(ExitNodeListView::default())),
+                            "net-b" | "beta-owl" => Ok(json!(ExitNodeListView {
+                                mode: String::from("pinned"),
+                                pinned: Some("11".repeat(32)),
+                                exit_nodes: vec![crate::daemon::view::ExitRouterView {
+                                    name: String::from("eu-gw"),
+                                    key: "11".repeat(32),
+                                    online: true,
+                                    paused: false,
+                                    router_enabled: true,
+                                    active: true,
+                                    pinned: true,
+                                    path: Some(String::from("direct")),
+                                    rtt_ms: Some(15),
+                                }],
+                            })),
+                            other => Err(ErrorObject::new(
+                                ErrorCode::NotFound,
+                                format!("unknown network {other}"),
+                            )),
+                        }
+                    }
+                    other => Err(ErrorObject::new(
+                        ErrorCode::Unsupported,
+                        format!("unexpected method {other:?}"),
+                    )),
+                };
+                Box::pin(async move { result })
+            }
+        }
+
+        let dir_ok = std::env::temp_dir().join(format!("l-ex-ok-{}", std::process::id()));
+        std::fs::create_dir_all(&dir_ok).expect("create temp socket dir");
+        let listener = Listener::bind(&dir_ok).expect("bind socket");
+        let (shutdown, rx) = watch::channel(false);
+        let server = tokio::spawn(serve(
+            listener,
+            Arc::new(ExitNodesHandler { fail_first: false }),
+            rx,
+        ));
+
+        let all: Asked<ExitNodeListView> = network_report::ask(&dir_ok, Method::ExitNodes, None)
+            .await
+            .expect("multi-network exit-node ask succeeds");
+        let Asked::Several(answers) = all else {
+            panic!("expected Asked::Several for two networks");
+        };
+        assert_eq!(answers.len(), 2);
+        assert_eq!(answers[0].network.suffix, "alpha-cat");
+        assert_eq!(answers[0].answer.as_ref().unwrap().mode, "off");
+        assert_eq!(answers[1].network.suffix, "beta-owl");
+        let beta = answers[1].answer.as_ref().unwrap();
+        assert_eq!(beta.mode, "pinned");
+        assert_eq!(beta.exit_nodes.len(), 1);
+        assert!(beta.exit_nodes[0].active);
+
+        let named: Asked<ExitNodeListView> =
+            network_report::ask(&dir_ok, Method::ExitNodes, Some("beta-owl"))
+                .await
+                .expect("named network exit-node ask succeeds");
+        let Asked::One(only_beta) = named else {
+            panic!("expected Asked::One when --network is specified");
+        };
+        assert_eq!(only_beta.mode, "pinned");
+        assert_eq!(only_beta.exit_nodes[0].name, "eu-gw");
+
+        let _ = shutdown.send(true);
+        let _ = server.await;
+        let _ = std::fs::remove_dir_all(&dir_ok);
+
+        let dir_err = std::env::temp_dir().join(format!("l-ex-err-{}", std::process::id()));
+        std::fs::create_dir_all(&dir_err).expect("create temp socket dir");
+        let listener = Listener::bind(&dir_err).expect("bind socket");
+        let (shutdown, rx) = watch::channel(false);
+        let server = tokio::spawn(serve(
+            listener,
+            Arc::new(ExitNodesHandler { fail_first: true }),
+            rx,
+        ));
+
+        let partial: Asked<ExitNodeListView> =
+            network_report::ask(&dir_err, Method::ExitNodes, None)
+                .await
+                .expect("partial-error exit-node ask succeeds");
+        let Asked::Several(answers) = partial else {
+            panic!("expected Asked::Several on partial error");
+        };
+        assert_eq!(answers.len(), 2);
+        assert_eq!(answers[0].network.suffix, "alpha-cat");
+        let err = answers[0]
+            .answer
+            .as_ref()
+            .expect_err("disconnected network should return error");
+        assert_eq!(err.code, ErrorCode::ControlUnavailable);
+        assert_eq!(answers[1].network.suffix, "beta-owl");
+        assert_eq!(answers[1].answer.as_ref().unwrap().mode, "pinned");
+
+        let _ = shutdown.send(true);
+        let _ = server.await;
+        let _ = std::fs::remove_dir_all(&dir_err);
     }
 
     #[test]

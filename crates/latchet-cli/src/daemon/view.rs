@@ -399,6 +399,16 @@ pub struct ExitNodeListView {
     pub exit_nodes: Vec<ExitRouterView>,
 }
 
+impl Default for ExitNodeListView {
+    fn default() -> Self {
+        Self {
+            mode: String::from("off"),
+            pinned: None,
+            exit_nodes: Vec::new(),
+        }
+    }
+}
+
 /// Builds the list of approved `0.0.0.0/0` exit routers for `latchet exit-node list`.
 pub fn exit_node_list_view(
     node: &Node,
