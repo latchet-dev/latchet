@@ -1,4 +1,4 @@
-<!-- source-sha256: dbadf8e8c84c4b07913030089ed3a348bb088a42a9643e8508b9dcd2632e94b5 -->
+<!-- source-sha256: b410278221790d056a8e05d0256c99608e73ff649ab148e99bf4c1434c7ac68a -->
 # 更新记录
 
 每个版本对使用者有什么变化，新版本在前。升级可能改变哪些接口，见[哪些接口是稳定的](stability.md)。
@@ -10,6 +10,7 @@
 - 装不了 Latchet 的[打印机、摄像头等机器](operator/gateway.md)可以通过局域网里的 `latchet-gateway` 各自成为一个节点，有自己的名字和访问规则，也可以访问你放行的节点端口。
 - `latchet-gateway` 可以直接下载，支持 x64 和 ARM64 的 Linux，不用再从源码构建。
 - [MCU 网关](operator/gateway.md#单片机)可以用在 <https://app.latchet.dev> 上的网络。加入密钥可以允许离线后仍保留的子节点。
+- 用 Operator 令牌安装时，[Kubernetes Operator](operator/kubernetes-operator.md) 会自动为 Connector 和 Pod sidecar 创建并续期加入密钥。
 - `latchet exit-node list` 会列出这台机器加入的每个网络。
 
 ### 变化

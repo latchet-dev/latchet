@@ -20,6 +20,9 @@ What changed for users, newest release first. [What is stable](stability.md) say
 - The [MCU gateway](operator/gateway.md#microcontrollers) works on networks at
   <https://app.latchet.dev>. A join key can allow sub-nodes that stay in the
   network while they are offline.
+- The [Kubernetes operator](operator/kubernetes-operator.md#with-an-operator-token)
+  makes and renews the join keys of Connectors and Pod sidecars when you install
+  it with an operator token.
 - `latchet exit-node list` covers every network this machine is in.
 
 ### Changed
@@ -1118,9 +1121,9 @@ The operator joins its nodes with a credential from your network at
 | | Join key | Operator token |
 |---|---|---|
 | Create it | **Join keys** tab, **New key** | **API tokens**, **New token** (organization owner) |
-| Works for | Services, [sidecars](operator/kubernetes-operator.md#add-latchet-to-a-pod-as-a-sidecar) and [Connectors](operator/kubernetes-operator.md#offer-cluster-networks-with-a-connector) | Services |
-| Tags | The same tags for every node | Each Service requests its own with `latchet.dev/tags` |
-| Lifetime | Up to 90 days. Put a new key in the Secret before then, or restarted Pods cannot join. | Mints a separate key for each replica |
+| Works for | Services, [sidecars](operator/kubernetes-operator.md#add-latchet-to-a-pod-as-a-sidecar) and [Connectors](operator/kubernetes-operator.md#offer-cluster-networks-with-a-connector) | Services, [sidecars](operator/kubernetes-operator.md#add-latchet-to-a-pod-as-a-sidecar) and [Connectors](operator/kubernetes-operator.md#offer-cluster-networks-with-a-connector) |
+| Tags | The same tags for every node | Each Service requests its own with `latchet.dev/tags`; sidecars request `injection.tags` |
+| Lifetime | Up to 90 days. Put a new key in the Secret before then, or restarted Pods cannot join. | Mints and renews short-lived keys per Service replica, Connector, and sidecar namespace. The operator token itself expires and must be rotated in its Secret before expiry, or the operator cannot mint or renew keys. |
 
 For a join key, open **Advanced: node lifetime and options** and turn on
 **Ephemeral nodes only**. Set **Uses** to **Unlimited**, **Key expiry** to
@@ -1128,11 +1131,23 @@ For a join key, open **Advanced: node lifetime and options** and turn on
 `node:<name>`.
 
 For an operator token, choose **New token**, then the **Kubernetes Operator**
-preset. Enter the namespace of the Services, the tags they can request, and the
-names that replicas share. The panel then shows the install commands with the
-token filled in. Through the API, it is a `keys:create` token for one network
-with `key_ephemeral_only: true`, `operator_namespace`, `key_allowed_tags` and
-`operator_services`.
+preset. Enter the namespace of the Services (and sidecar-injected Pods), the
+tags they can request, and the names that replicas share. The panel then shows
+the install commands with the token filled in. Through the API, it is a
+`keys:create` token for one network with `key_ephemeral_only: true`,
+`operator_namespace`, `key_allowed_tags`, and `operator_services`. To use the
+same operator token for Connectors or Pod sidecars, explicitly opt in by setting
+`operator_connectors: ["cluster-router"]` (listing the approved Connector names)
+or `operator_allow_sidecars: true` when creating or rotating the token;
+Service-only tokens deny Connector and sidecar minting by default. The operator
+token itself expires: rotate it and update
+`latchet-operator-cloud-token` before it expires. The operator re-reads the
+mounted token file on each request, so updating the Secret does not require
+restarting the operator. Rotating the token in the panel or API transfers its
+active keys, so already-running Services, Connectors, and app Pods stay
+connected. If the old token was revoked or replaced instead of rotated (or a
+sidecar join key was revoked), recreate running app Pods after
+`latchet-sidecar-join` is updated so they pick up the new key.
 
 ## Install with Helm
 
@@ -1324,8 +1339,10 @@ kubectl -n latchet-system describe connector cluster-router
   own `ServiceAccount`, and a `Role` restricted by `resourceNames` to its own
   non-secret status `ConfigMap`.
 * **Least-privilege operator RBAC:** with a join key, Service and Connector management
-  needs no Secret access. Admission can get only `latchet-sidecar-join` in
-  the application namespace. The operator never holds `pods/exec`.
+  needs no Secret access and admission can only `get` `latchet-sidecar-join` in
+  the application namespace. With an operator token, Secret writes in the
+  application namespace remain restricted by `resourceNames` to
+  `latchet-sidecar-join`. The operator never holds `pods/exec`.
 * **Default-deny ingress on expose proxies:** expose and LoadBalancer proxies
   receive a deny-all ingress `NetworkPolicy` because they only dial outbound.
 * **Who can publish:** anyone who can create or annotate a Service in a watched
@@ -1371,10 +1388,24 @@ the annotation, so the name stays.
 
 ## Add Latchet to a Pod as a sidecar
 
-This needs Kubernetes 1.30 or later and an operator installed
-[with a join key](operator/kubernetes-operator.md#with-a-join-key). Choose one application namespace. Anyone
-who can create Pods in it can use its join key, so create a separate key, made
-like the first one, with only the tags these Pods need, such as `k8s-sidecar`.
+This needs Kubernetes 1.30 or later. Choose one application namespace. Anyone
+who can create Pods in it can use its join key.
+
+* **With an operator token:** create the token with `operator_namespace` set to
+  the application namespace, `operator_allow_sidecars: true`, and the sidecar
+  tags listed in `key_allowed_tags`. Set an explicit, unique `clusterName`
+  (other than `default`) and upgrade the chart with
+  `--set clusterName=<cluster-name> --set injection.namespace=<ns> --set 'injection.tags={k8s-sidecar}'`
+  so two clusters on one network do not renew each other's sidecar key and
+  access rules can target injected sidecars by tag. The operator automatically
+  mints and rotates `latchet-sidecar-join` in that namespace and revokes
+  superseded keys; rotate the operator token itself in
+  `latchet-operator-cloud-token` before it expires. If the key leaks, revoke it
+  on the **Join keys** tab and then delete `latchet-sidecar-join`: the operator
+  makes a new one. Deleting the Secret alone leaves the old key valid.
+* **With a join key:** create a separate key, made like the first one, with only
+  the tags these Pods need, such as `k8s-sidecar`, and store it in
+  `latchet-sidecar-join` before enabling `injection.namespace`:
 
 Run the next line, paste the new key and press Enter. Then run the remaining commands.
 
@@ -1407,11 +1438,24 @@ New Pods with `latchet.dev/inject: "true"` get a `latchet` container:
 * `latchet.dev/forward: "15432=k8s-a:15432"` lets the app reach `k8s-a:15432`
   at `127.0.0.1:15432`.
 
-Each connection still needs an access rule.
+Each connection still needs an access rule. Access rules for injected sidecars
+must select tags (such as `tag:k8s-sidecar`), not node names: a sidecar Pod
+gets a new identity on every restart, so a rule tied to its node name does not
+follow it.
+
+To take a Pod off the network, delete the Pod. If you only remove its node in the
+panel, the sidecar joins again within seconds. To keep every Pod in the namespace
+from joining, revoke the sidecar key on the **Join keys** tab. With an operator
+token, turn off injection first, or the operator makes a new key at the next
+renewal.
 
 If the operator is down, Pods are still created, without the sidecar. When it
 comes back it adds an `InjectionSkipped` event to those Pods; recreate them to
-add the sidecar. Pods are also created without the sidecar, with the same
+add the sidecar. If the join key in `latchet-sidecar-join` is refused (for
+example because it was revoked or the operator token was replaced), the
+operator records a `SidecarKeyRefused` Warning event on the Pod (and a
+`SidecarKeyError` event on the namespace if rotation fails) explaining what
+happened and how to fix it. Pods are also created without the sidecar, with the same
 event, when the namespace has a ResourceQuota or LimitRange or the Pod sets
 Pod-level resources, because the extra container could stop the Pod from
 starting. Use a Service with `latchet.dev/expose` there instead.
@@ -1419,8 +1463,11 @@ starting. Use a Service with `latchet.dev/expose` there instead.
 ## Offer cluster networks with a Connector
 
 A Connector runs a router node that offers IPv4 ranges the cluster can reach,
-such as the Service range, to the private network. It needs an
-operator installed [with a join key](operator/kubernetes-operator.md#with-a-join-key):
+such as the Service range, to the private network. It works with either a
+[join key](operator/kubernetes-operator.md#with-a-join-key) or an [operator token](operator/kubernetes-operator.md#with-an-operator-token)
+created with `operator_connectors: ["cluster-router"]` (which mints, renews, and
+revokes a dedicated ephemeral Secret per approved Connector; set an explicit
+`clusterName` other than `default` when installing in token mode):
 
 ```sh
 helm upgrade latchet-operator oci://ghcr.io/latchet-dev/charts/latchet-operator -n latchet-system --reuse-values --set connectors.enabled=true

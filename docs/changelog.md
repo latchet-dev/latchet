@@ -15,6 +15,9 @@ What changed for users, newest release first. [What is stable](stability.md) say
 - The [MCU gateway](operator/gateway.md#microcontrollers) works on networks at
   <https://app.latchet.dev>. A join key can allow sub-nodes that stay in the
   network while they are offline.
+- The [Kubernetes operator](operator/kubernetes-operator.md#with-an-operator-token)
+  makes and renews the join keys of Connectors and Pod sidecars when you install
+  it with an operator token.
 - `latchet exit-node list` covers every network this machine is in.
 
 ### Changed
