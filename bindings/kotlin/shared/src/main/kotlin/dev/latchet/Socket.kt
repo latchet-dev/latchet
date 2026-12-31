@@ -38,8 +38,26 @@ class LatchetSocket internal constructor(
     private val lock = Any()
     private var closed = false
 
-    /** Reads what the peer sends; end of stream when it half-closes or the connection ends. */
-    val inputStream: InputStream get() = streams.input
+    /**
+     * Reads what the peer sends; end of stream when it half-closes. A read
+     * throws [LatchetException] when the connection broke off first.
+     */
+    val inputStream: InputStream = object : InputStream() {
+        override fun read(): Int = streams.input.read().also { if (it < 0) checkEnd() }
+
+        override fun read(buffer: ByteArray, offset: Int, length: Int): Int =
+            streams.input.read(buffer, offset, length).also { if (it < 0) checkEnd() }
+
+        override fun available(): Int = streams.input.available()
+
+        override fun close() = streams.input.close()
+    }
+
+    /** The descriptor reads end of file also when the connection broke off. */
+    private fun checkEnd() {
+        // Under the lock, and not after close, which releases the handle.
+        synchronized(lock) { if (!closed) Native.streamEnd(native.stream) }
+    }
 
     /** Writes to the peer. */
     val outputStream: OutputStream get() = streams.output

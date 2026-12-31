@@ -274,6 +274,10 @@ func ffiStreamWaitClosed(id uint64, timeoutMS int32) *Error {
 	return nil
 }
 
+// ffiStreamEnd has nothing to add here: a read of this node's own stream
+// already fails when the connection broke off.
+func ffiStreamEnd(uint64) *Error { return nil }
+
 func ffiStreamClose(id uint64) *Error {
 	takeHandle[*session.Stream](id)
 	return nil

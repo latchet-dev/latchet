@@ -2,6 +2,8 @@
 
 use std::os::fd::{AsRawFd, FromRawFd, IntoRawFd, RawFd};
 use std::pin::Pin;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 use std::task::{ready, Context, Poll};
 
 use tokio::io::{AsyncRead, AsyncWrite, Interest, ReadBuf};
@@ -13,7 +15,30 @@ use tokio::net::UnixStream;
 /// SIGPIPE, which ends a host process that does not ignore the signal, so data
 /// arriving from the network could stop the program. Writes here report the
 /// closed end as an error instead.
-pub(crate) struct RustEnd(UnixStream);
+pub(crate) struct RustEnd {
+    stream: UnixStream,
+    finished: bool,
+    broken: Arc<AtomicBool>,
+}
+
+impl RustEnd {
+    /// Set when this end is dropped before its write side was shut down. A
+    /// socket pair cannot carry a reset: the caller only reads an end of file, so
+    /// the flag says which kind it was.
+    pub(crate) fn broken(&self) -> Arc<AtomicBool> {
+        self.broken.clone()
+    }
+}
+
+impl Drop for RustEnd {
+    fn drop(&mut self) {
+        // The descriptor closes after this, so a caller that reads the end of
+        // file sees the flag.
+        if !self.finished {
+            self.broken.store(true, Ordering::Release);
+        }
+    }
+}
 
 /// Apple platforms have no such flag; the socket option in [`pair`] covers them.
 #[cfg(not(target_vendor = "apple"))]
@@ -27,7 +52,7 @@ impl AsyncRead for RustEnd {
         cx: &mut Context<'_>,
         buf: &mut ReadBuf<'_>,
     ) -> Poll<std::io::Result<()>> {
-        Pin::new(&mut self.0).poll_read(cx, buf)
+        Pin::new(&mut self.stream).poll_read(cx, buf)
     }
 }
 
@@ -38,13 +63,13 @@ impl AsyncWrite for RustEnd {
         buf: &[u8],
     ) -> Poll<std::io::Result<usize>> {
         loop {
-            ready!(self.0.poll_write_ready(cx))?;
-            let sent = self.0.try_io(Interest::WRITABLE, || {
+            ready!(self.stream.poll_write_ready(cx))?;
+            let sent = self.stream.try_io(Interest::WRITABLE, || {
                 // SAFETY: the descriptor is live while self is borrowed, and the
                 // pointer and length describe buf, which send only reads.
                 let sent = unsafe {
                     libc::send(
-                        self.0.as_raw_fd(),
+                        self.stream.as_raw_fd(),
                         buf.as_ptr().cast(),
                         buf.len(),
                         SEND_FLAGS,
@@ -65,7 +90,11 @@ impl AsyncWrite for RustEnd {
     }
 
     fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
-        Pin::new(&mut self.0).poll_shutdown(cx)
+        let result = Pin::new(&mut self.stream).poll_shutdown(cx);
+        if matches!(result, Poll::Ready(Ok(()))) {
+            self.finished = true;
+        }
+        result
     }
 }
 
@@ -141,7 +170,11 @@ pub(crate) fn pair() -> std::io::Result<(RawFd, RustEnd)> {
     set_nosigpipe(library_stream.as_raw_fd())?;
     library_stream.set_nonblocking(true)?;
     let caller = caller_stream.into_raw_fd();
-    let library = RustEnd(UnixStream::from_std(library_stream)?);
+    let library = RustEnd {
+        stream: UnixStream::from_std(library_stream)?,
+        finished: false,
+        broken: Arc::default(),
+    };
     Ok((caller, library))
 }
 
@@ -164,7 +197,7 @@ mod tests {
         // SAFETY: fcntl only reads the flag word of live descriptors.
         let caller_flags = unsafe { libc::fcntl(caller.as_raw_fd(), libc::F_GETFD) };
         // SAFETY: the library end is a live descriptor owned by this test.
-        let library_flags = unsafe { libc::fcntl(library.0.as_raw_fd(), libc::F_GETFD) };
+        let library_flags = unsafe { libc::fcntl(library.stream.as_raw_fd(), libc::F_GETFD) };
         assert!(caller_flags >= 0 && caller_flags & libc::FD_CLOEXEC != 0);
         assert!(library_flags >= 0 && library_flags & libc::FD_CLOEXEC != 0);
     }

@@ -605,6 +605,15 @@ fn peer_id_in(pointer: *const c_char, what: &str) -> Result<latchet::NodeId, Ffi
     })
 }
 
+fn stream_of(stream: LatchetStream) -> Result<Arc<StreamState>, FfiError> {
+    registry().stream(stream.raw()).ok_or_else(|| {
+        FfiError::argument(
+            "The stream handle is not valid.",
+            "Use the handle latchet_dial or latchet_accept returned, and release it only once with latchet_stream_free.",
+        )
+    })
+}
+
 /// The caller's end of one bridged stream: the handle and the descriptor.
 struct Bridged {
     handle: u64,
@@ -643,6 +652,7 @@ where
     let state = wanted.then(|| {
         Arc::new(StreamState {
             ack,
+            broken: local.broken(),
             ..Default::default()
         })
     });
@@ -2216,12 +2226,7 @@ pub unsafe extern "C" fn latchet_stream_wait_closed(
     out_error: *mut *mut c_char,
 ) -> i32 {
     call(out_error, || {
-        let state = registry().stream(stream.raw()).ok_or_else(|| {
-            FfiError::argument(
-                "The stream handle is not valid.",
-                "Use the handle latchet_dial or latchet_accept returned, and release it only once with latchet_stream_free.",
-            )
-        })?;
+        let state = stream_of(stream)?;
         let Some(ack) = &state.ack else {
             return Ok(());
         };
@@ -2238,6 +2243,53 @@ pub unsafe extern "C" fn latchet_stream_wait_closed(
             ));
         }
         Ok(())
+    })
+}
+
+/// Says how a stream ended, for a caller that just read end of file.
+///
+/// The descriptor is one end of a local socket pair, which cannot carry a reset:
+/// a connection that broke off reads the same as one the peer finished. This
+/// call tells them apart and never blocks. It succeeds when the peer ended the
+/// stream in order, and otherwise returns an error with the code
+/// `peer_unreachable`, or `policy_denied` when the permission was withdrawn.
+/// `stream` is the handle `latchet_dial`, `latchet_dial_via` or
+/// `latchet_accept` returned next to the descriptor.
+///
+/// # Safety
+///
+/// The handle must be a value this library returned or zero, and `out_error`
+/// must be null or writable for one string pointer.
+#[no_mangle]
+pub unsafe extern "C" fn latchet_stream_end(
+    stream: LatchetStream,
+    out_error: *mut *mut c_char,
+) -> i32 {
+    call(out_error, || {
+        let state = stream_of(stream)?;
+        if !state.broken.load(Ordering::Acquire) {
+            return Ok(());
+        }
+        // The two codes a caller can act on. Whatever else the transport saw
+        // means the same to it: the rest of the answer is not coming.
+        let denied = state.ack.as_ref().and_then(latchet::SendAck::error_code)
+            == Some(latchet::ErrorCode::PolicyDenied);
+        let (code, message, hint) = if denied {
+            (
+                latchet::ErrorCode::PolicyDenied,
+                "The permission for this connection was withdrawn.",
+                "Ask an administrator to allow this access in the network policy.",
+            )
+        } else {
+            (
+                latchet::ErrorCode::PeerUnreachable,
+                "The connection broke off before the peer finished sending.",
+                "Treat what arrived as incomplete and connect again.",
+            )
+        };
+        Err(FfiError::protocol(
+            latchet::Error::new(code, message).with_hint(hint),
+        ))
     })
 }
 

@@ -5545,6 +5545,11 @@ impl SendAck {
             _ => Err(SessionError::Closed),
         }
     }
+
+    /// Why the stream broke off, as [TcpStream::error_code] reports it.
+    pub fn error_code(&self) -> Option<ErrorCode> {
+        self.shared.failure().map(|failure| failure.error().code())
+    }
 }
 
 impl fmt::Debug for TcpStream {

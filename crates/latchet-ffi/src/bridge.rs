@@ -21,6 +21,9 @@ const MEMORY_FIRST_BRIDGE_BUFFER: usize = 4096;
 ///
 /// The copy stops at the first error, so what the caller wrote goes first: it
 /// still leaves when the caller closed the descriptor before reading everything.
+///
+/// Unless the answer was passed on to its end, the library's end marks the
+/// stream as broken before its descriptor closes.
 pub(crate) async fn run<S>(mut stream: S, mut local: RustEnd) -> std::io::Result<()>
 where
     S: AsyncRead + AsyncWrite + Unpin + Send,
@@ -37,9 +40,14 @@ where
 
 #[cfg(all(test, unix))]
 mod tests {
+    use std::future::Future;
     use std::os::fd::FromRawFd;
+    use std::pin::Pin;
+    use std::sync::atomic::Ordering;
+    use std::task::{Context, Poll};
 
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
+    use tokio::sync::oneshot;
 
     use super::run;
 
@@ -104,5 +112,95 @@ mod tests {
             .expect("read the network side to end of file");
         assert_eq!(rest, b"final");
         pump.abort();
+    }
+
+    /// A network side that gives `data`, then ends or, when told to, breaks
+    /// off, and that refuses whatever is written to it.
+    struct Answer {
+        data: &'static [u8],
+        breaks: Option<oneshot::Receiver<()>>,
+    }
+
+    impl AsyncRead for Answer {
+        fn poll_read(
+            mut self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+            buffer: &mut ReadBuf<'_>,
+        ) -> Poll<std::io::Result<()>> {
+            if self.data.is_empty() {
+                if let Some(breaks) = &mut self.breaks {
+                    let _ = std::task::ready!(Pin::new(breaks).poll(cx));
+                    return Poll::Ready(Err(std::io::ErrorKind::ConnectionAborted.into()));
+                }
+            }
+            buffer.put_slice(std::mem::take(&mut self.data));
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    impl AsyncWrite for Answer {
+        fn poll_write(
+            self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+            _buffer: &[u8],
+        ) -> Poll<std::io::Result<usize>> {
+            Poll::Ready(Err(std::io::ErrorKind::BrokenPipe.into()))
+        }
+
+        fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+
+        fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    /// What the caller reads is followed by an end of file either way; the flag
+    /// tells a broken answer from a finished one, and is set by the time the end
+    /// of file arrives.
+    #[tokio::test]
+    async fn only_an_answer_that_broke_off_is_marked() {
+        for breaks in [false, true] {
+            let (mut caller, local) = pair();
+            let broken = local.broken();
+            let (now, when) = oneshot::channel();
+            let pump = tokio::spawn(run(
+                Answer {
+                    data: b"part",
+                    breaks: breaks.then_some(when),
+                },
+                local,
+            ));
+            let mut got = [0u8; 4];
+            caller.read_exact(&mut got).await.expect("the bytes");
+            assert_eq!(&got, b"part");
+            let _ = now.send(());
+            let mut rest = Vec::new();
+            caller.read_to_end(&mut rest).await.expect("end of file");
+            assert!(rest.is_empty());
+            assert_eq!(broken.load(Ordering::Acquire), breaks);
+            pump.abort();
+        }
+    }
+
+    /// The other direction failing afterwards does not take back an end that
+    /// was passed on in order.
+    #[tokio::test]
+    async fn a_later_failure_does_not_mark_a_finished_answer() {
+        let (mut caller, local) = pair();
+        let broken = local.broken();
+        let pump = tokio::spawn(run(
+            Answer {
+                data: b"all",
+                breaks: None,
+            },
+            local,
+        ));
+        let mut got = Vec::new();
+        caller.read_to_end(&mut got).await.expect("end of file");
+        caller.write_all(b"more").await.expect("write to the pair");
+        pump.await.expect("the task").expect_err("nobody takes it");
+        assert!(!broken.load(Ordering::Acquire));
     }
 }

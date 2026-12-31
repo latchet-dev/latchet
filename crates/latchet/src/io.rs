@@ -172,6 +172,11 @@ impl SendAck {
     pub async fn wait(&self) -> Result<(), Error> {
         self.inner.wait().await.map_err(Error::from_session)
     }
+
+    /// Why the stream broke off, as [TcpStream::error_code] reports it.
+    pub fn error_code(&self) -> Option<ErrorCode> {
+        self.inner.error_code()
+    }
 }
 
 impl fmt::Debug for SendAck {

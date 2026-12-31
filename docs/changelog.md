@@ -41,7 +41,9 @@ What changed for users, newest release first. [What is stable](stability.md) say
 - A connection that breaks off now ends with an error on the other side too.
   Before, the other side saw a normal end and could take half a transfer for
   the whole. This covers published ports, forwards, the proxy, router and exit
-  nodes, and Latchet as a system network.
+  nodes, Latchet as a system network, and connections of the Go, Swift and
+  Kotlin SDKs. A C program calls `latchet_stream_end()` after reading end of
+  file.
 
 ## 0.2.8 (2026-12-31)
 
