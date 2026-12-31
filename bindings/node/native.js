@@ -74,8 +74,10 @@ function load() {
     }
   }
   // When installed from npm with optional platform packages, each platform
-  // prebuild ships as `latchet-<target>` beside this main package.
-  const platformPkg = `latchet-${tag}`
+  // prebuild ships as `latchet-<target>` beside this main package. npm refuses
+  // that name for Windows x64.
+  const platformPkg =
+    tag === 'win32-x64-msvc' ? 'latchet-windows-x64' : `latchet-${tag}`
   try {
     return require(platformPkg)
   } catch (err) {

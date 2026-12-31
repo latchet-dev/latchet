@@ -73,7 +73,7 @@ for tag in musllinux_1_2_x86_64 musllinux_1_2_aarch64; do
     [ "$has_tag" = True ] && ok "PyPI $VERSION has $tag wheel" || bad "PyPI $VERSION has $tag wheel"
 done
 for pkg in latchet latchet-linux-x64-gnu latchet-linux-x64-musl latchet-linux-arm64-gnu latchet-linux-riscv64-gnu \
-    latchet-darwin-x64 latchet-darwin-arm64 latchet-win32-arm64-msvc; do
+    latchet-darwin-x64 latchet-darwin-arm64 latchet-windows-x64 latchet-win32-arm64-msvc; do
     check "npm $pkg@$VERSION" has "https://registry.npmjs.org/$pkg/$VERSION"
 done
 
