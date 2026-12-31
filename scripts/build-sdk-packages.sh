@@ -165,6 +165,10 @@ if want node; then
             echo "build-sdk-packages: expected $SDK_DIST/latchet-$VERSION.tgz" >&2
             exit 1
         }
+        # As the published packages for Linux.
+        if command -v zopfli >/dev/null; then
+            bash "$ROOT/scripts/repack-gzip.sh" "$SDK_DIST/latchet-$VERSION.tgz"
+        fi
     fi
 fi
 
