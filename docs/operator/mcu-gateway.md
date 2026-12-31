@@ -12,16 +12,24 @@ The gateway holds the keys of every device's node and sees their traffic. Run
 it on a host you control. See the
 [threat model](../threat-model.md#64-a-compromised-mcu-gateway).
 
-## 1. Build the gateway
+## 1. Install the gateway
 
-There is no release package yet. Build it from the source repository:
+On an x64 or ARM64 Linux host, download the gateway and unpack it. The third
+command must print `OK`. To check the signature as well, see
+[Verify a release package](../verify.md).
 
 ```sh
-git clone https://github.com/latchet-dev/latchet
-cd latchet
-cargo build --release -p latchet-gateway
-sudo install target/release/latchet-gateway /usr/local/bin/
+arch=$(uname -m | sed 's/x86_64/amd64/; s/aarch64/arm64/')
+curl -fsSLO "https://get.latchet.dev/latchet-gateway-linux-$arch.tar.gz"
+curl -fsSL https://get.latchet.dev/SHA256SUMS | grep "gateway-linux-$arch" | sha256sum -c
+sudo tar -xzf "latchet-gateway-linux-$arch.tar.gz" -C /usr/local/bin
 ```
+
+To upgrade later, run the same commands and restart the gateway.
+
+On other architectures, build it from the
+[source repository](https://github.com/latchet-dev/latchet) with
+`cargo build --release -p latchet-gateway`.
 
 ## 2. Create the gateway's join key
 

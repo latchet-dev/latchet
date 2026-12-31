@@ -9,6 +9,8 @@ What changed for users, newest release first. [What is stable](stability.md) say
 - [Printers, cameras and other machines](operator/lan-devices.md) that cannot run
   Latchet can have a node of their own, with its own name and access rules,
   through `latchet-gateway` on their local network.
+- `latchet-gateway` is a download for Linux on x64 and ARM64. It no longer has to
+  be built from source.
 - The [MCU gateway](operator/mcu-gateway.md) works on networks at
   <https://app.latchet.dev>. A join key can allow sub-nodes that stay in the
   network while they are offline.

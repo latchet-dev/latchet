@@ -1,20 +1,24 @@
-<!-- source-sha256: 5d51a562583fa4a03ecd6286ae082000be048f88ad7d08c0237a5caffac93f16 -->
+<!-- source-sha256: cef408c0f97e6252099268a95e8b31a70db2c5e40f117dbbb1800697e7728dfa -->
 # 把单片机接入网络
 
 单片机跑不了 Latchet 节点。`latchet-gateway` 运行在同一局域网的一台 Linux 主机上，给每个设备一个自己的节点，有自己的名字、标签、发布的端口和访问规则。设备和网关之间用一个很小的 TLS 1.3 协议通信，见 [MCU 网关规格](../spec/mcu-gateway.md)。固件要支持这个协议，可以从 C 语言的示例 [`examples/mcu-device`](https://github.com/latchet-dev/latchet/tree/main/examples/mcu-device) 开始。
 
 网关保存着每个设备的节点密钥，也看得到它们的流量，所以要放在你自己管理的主机上。见[威胁模型](../threat-model.md#64-a-compromised-mcu-gateway)。
 
-## 1. 构建网关
+## 1. 安装网关
 
-目前没有安装包，需要从源码构建：
+在 x64 或 ARM64 的 Linux 主机上下载网关并解压。第三条命令必须输出 `OK`。要连签名一起校验，见[校验发布包](../verify.md)。
 
 ```sh
-git clone https://github.com/latchet-dev/latchet
-cd latchet
-cargo build --release -p latchet-gateway
-sudo install target/release/latchet-gateway /usr/local/bin/
+arch=$(uname -m | sed 's/x86_64/amd64/; s/aarch64/arm64/')
+curl -fsSLO "https://get.latchet.dev/latchet-gateway-linux-$arch.tar.gz"
+curl -fsSL https://get.latchet.dev/SHA256SUMS | grep "gateway-linux-$arch" | sha256sum -c
+sudo tar -xzf "latchet-gateway-linux-$arch.tar.gz" -C /usr/local/bin
 ```
+
+以后升级时，再运行一遍这些命令，然后重启网关。
+
+其他架构从[源码仓库](https://github.com/latchet-dev/latchet)构建：`cargo build --release -p latchet-gateway`。
 
 ## 2. 创建网关的加入密钥
 
