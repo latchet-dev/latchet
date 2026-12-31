@@ -627,7 +627,7 @@ impl<A: K8sApi> Reconciler<A> {
             req.service_uid,
             req.node_name,
             req.service_group,
-            req.mode.as_str(),
+            req.workload.mode_str(),
             req.requested_tags
         ])
         .to_string();

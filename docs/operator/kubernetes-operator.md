@@ -18,9 +18,9 @@ The operator joins its nodes with a credential from your network at
 | | Join key | Operator token |
 |---|---|---|
 | Create it | **Join keys** tab, **New key** | An owner creates it under **API tokens** |
-| Works for | Services, [sidecars](#add-latchet-to-a-pod-as-a-sidecar) and [Connectors](#offer-cluster-networks-with-a-connector) | Services |
+| Works for | Services, [sidecars](#add-latchet-to-a-pod-as-a-sidecar) and [Connectors](#offer-cluster-networks-with-a-connector) | Services, [sidecars](#add-latchet-to-a-pod-as-a-sidecar) and [Connectors](#offer-cluster-networks-with-a-connector) |
 | Tags | The same tags for every node | Each Service requests its own with `latchet.dev/tags` |
-| Lifetime | Up to 90 days. Put a new key in the Secret before then, or restarted Pods cannot join. | Mints a separate key for each replica |
+| Lifetime | Up to 90 days. Put a new key in the Secret before then, or restarted Pods cannot join. | Mints a separate key for each Service replica and Connector, and auto-rotates `latchet-sidecar-join` |
 
 For a join key, open **Advanced: node lifetime and options** and turn on
 **Ephemeral nodes only**. Set **Uses** to **Unlimited**, **Key expiry** to
@@ -29,8 +29,12 @@ For a join key, open **Advanced: node lifetime and options** and turn on
 
 An operator token is a `keys:create` token for one network with
 `key_ephemeral_only: true`. Set `operator_namespace` to the namespace of the
-Services, `operator_services` to the names that replicas share, and
-`key_allowed_tags` to the tags that Services can request.
+Services (and sidecar-injected Pods), `operator_services` to the names that
+replicas share, and `key_allowed_tags` to the tags that Services can request.
+To use the same operator token for Connectors or Pod sidecars, explicitly opt in
+by setting `operator_allow_connectors: true` or `operator_allow_sidecars: true`
+when creating the token; Service-only tokens deny Connector and sidecar minting
+by default.
 
 ## Install with Helm
 
@@ -222,8 +226,10 @@ kubectl -n latchet-system describe connector cluster-router
   own `ServiceAccount`, and a `Role` restricted by `resourceNames` to its own
   non-secret status `ConfigMap`.
 * **Least-privilege operator RBAC:** with a join key, Service and Connector management
-  needs no Secret access. Admission can get only `latchet-sidecar-join` in
-  the application namespace. The operator never holds `pods/exec`.
+  needs no Secret access and admission can only `get` `latchet-sidecar-join` in
+  the application namespace. With an operator token, Secret writes in the
+  application namespace remain restricted by `resourceNames` to
+  `latchet-sidecar-join`. The operator never holds `pods/exec`.
 * **Default-deny ingress on expose proxies:** expose and LoadBalancer proxies
   receive a deny-all ingress `NetworkPolicy` because they only dial outbound.
 * **Who can publish:** anyone who can create or annotate a Service in a watched
@@ -269,10 +275,17 @@ the annotation, so the name stays.
 
 ## Add Latchet to a Pod as a sidecar
 
-This needs Kubernetes 1.30 or later and an operator installed
-[with a join key](#with-a-join-key). Choose one application namespace. Anyone
-who can create Pods in it can use its join key, so create a separate key, made
-like the first one, with only the tags these Pods need, such as `k8s-sidecar`.
+This needs Kubernetes 1.30 or later. Choose one application namespace. Anyone
+who can create Pods in it can use its join key.
+
+* **With an operator token:** create the token with `operator_namespace` set to
+  the application namespace and `operator_allow_sidecars: true`, then upgrade
+  the chart with `--set injection.namespace=<ns>`. The operator automatically
+  mints and rotates `latchet-sidecar-join` in that namespace and revokes
+  superseded keys without manual rotation.
+* **With a join key:** create a separate key, made like the first one, with only
+  the tags these Pods need, such as `k8s-sidecar`, and store it in
+  `latchet-sidecar-join` before enabling `injection.namespace`:
 
 Run the next line, paste the new key and press Enter. Then run the remaining commands.
 
@@ -317,8 +330,10 @@ starting. Use a Service with `latchet.dev/expose` there instead.
 ## Offer cluster networks with a Connector
 
 A Connector runs a router node that offers IPv4 ranges the cluster can reach,
-such as the Service range, to the private network. It needs an
-operator installed [with a join key](#with-a-join-key):
+such as the Service range, to the private network. It works with either a
+[join key](#with-a-join-key) or an [operator token](#with-an-operator-token)
+created with `operator_allow_connectors: true` (which mints, renews, and
+revokes a dedicated ephemeral Secret per Connector):
 
 ```sh
 helm upgrade latchet-operator oci://ghcr.io/latchet-dev/charts/latchet-operator -n latchet-system --reuse-values --set connectors.enabled=true

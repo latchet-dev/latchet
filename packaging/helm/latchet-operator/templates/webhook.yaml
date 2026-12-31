@@ -80,7 +80,11 @@ rules:
   - apiGroups: [""]
     resources: ["secrets"]
     resourceNames: ["latchet-sidecar-join"]
+    {{- if .Values.cloud.enabled }}
+    verbs: ["get", "create", "update", "patch"]
+    {{- else }}
     verbs: ["get"]
+    {{- end }}
   - apiGroups: [""]
     resources: ["pods", "resourcequotas", "limitranges"]
     verbs: ["list"]

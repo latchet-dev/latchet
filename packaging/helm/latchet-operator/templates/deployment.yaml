@@ -28,9 +28,6 @@ spec:
           image: {{ include "latchet-operator.image" . }}
           imagePullPolicy: {{ .Values.image.pullPolicy }}
           {{- if or (.Values.injection | default dict).namespace (.Values.connectors | default dict).enabled }}
-          {{- if .Values.cloud.enabled }}
-          {{- fail "Use a static join Secret for injection and Connectors." }}
-          {{- end }}
           env:
             {{- if (.Values.connectors | default dict).enabled }}
             - name: LATCHET_CONNECTORS

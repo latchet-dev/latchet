@@ -1,4 +1,4 @@
-<!-- source-sha256: 3a523263eb6289ad18300ef6941be66ef2265ce1e8cfff8fae9e2d6306839c1c -->
+<!-- source-sha256: 3593d67e7e6ce6ce74c565c75039e2b2ea38389edb814605312b45bc37c6ffb7 -->
 # Kubernetes operator
 
 `latchet-k8s-operator` 把标准的 Kubernetes `Service` 映射为相互隔离的 Latchet 代理节点。每个副本对应一个非 root 的代理 `Deployment`，各自拥有独立的内存 Ed25519 身份、节点名和 Latchet IP。
@@ -12,13 +12,13 @@ Operator 用你在 <https://app.latchet.dev> 的网络凭据接入节点，两�
 | | 加入密钥 | Operator 令牌 |
 |---|---|---|
 | 在哪里创建 | **加入密钥**页，**新建密钥** | 组织所有者在 **API 令牌** 创建 |
-| 能用在 | Service、[sidecar](#给-pod-加-latchet-sidecar) 和 [Connector](#用-connector-提供集群网段) | Service |
+| 能用在 | Service、[sidecar](#给-pod-加-latchet-sidecar) 和 [Connector](#用-connector-提供集群网段) | Service、[sidecar](#给-pod-加-latchet-sidecar) 和 [Connector](#用-connector-提供集群网段) |
 | 标签 | 所有节点的标签相同 | 每个 Service 用 `latchet.dev/tags` 各自申请 |
-| 有效期 | 最长 90 天。到期前把 Secret 换成新密钥，否则重启的 Pod 无法加入。 | 为每个副本单独签发一把密钥 |
+| 有效期 | 最长 90 天。到期前把 Secret 换成新密钥，否则重启的 Pod 无法加入。 | 为每个 Service 副本和 Connector 单独签发密钥，并自动轮换 `latchet-sidecar-join` |
 
 创建加入密钥时，展开**高级：节点有效期与选项**，打开**仅限临时节点**，**使用次数**选**不限次数**，**密钥有效期**选 **90 天**，**标签**填 `k8s-svc`。规则里按 `node:<名字>` 区分不同服务。
 
-Operator 令牌是只有 `keys:create` 权限、只限一个网络、并设了 `key_ephemeral_only: true` 的令牌。`operator_namespace` 填 Service 所在的命名空间，`operator_services` 填多个副本共用的名字，`key_allowed_tags` 填 Service 可以申请的标签。
+Operator 令牌是只有 `keys:create` 权限、只限一个网络、并设了 `key_ephemeral_only: true` 的令牌。`operator_namespace` 填 Service（以及注入 sidecar 的 Pod）所在的命名空间，`operator_services` 填多个副本共用的名字，`key_allowed_tags` 填 Service 可以申请的标签。要让同一个 Operator 令牌同时用于 Connector 或 Pod sidecar，创建令牌时需显式开启 `operator_allow_connectors: true` 或 `operator_allow_sidecars: true`；仅用于 Service 的令牌默认拒绝为 Connector 和 sidecar 签发密钥。
 
 ## 用 Helm 安装
 
@@ -178,7 +178,7 @@ kubectl -n latchet-system describe connector cluster-router
 ## 安全边界
 
 * **副本隔离**。每个副本独占代理 `Deployment`、内存 Ed25519 私钥（不落盘也不写进 `Secret`）、`ServiceAccount`，以及仅通过 `resourceNames` 限定到自身状态 `ConfigMap` 的 `Role`。
-* 用加入密钥时，Operator 管理 Service 和 Connector 时无需读写 Secret。开启 sidecar 注入后，Operator 需要读取应用命名空间里的 `latchet-sidecar-join`。Operator 没有 `pods/exec` 权限。
+* **最小权限 Operator RBAC**：用加入密钥时，Operator 管理 Service 和 Connector 无需读写 Secret，开启 sidecar 注入后仅需在应用命名空间里 `get` `latchet-sidecar-join`。用 Operator 令牌时，应用命名空间里的 Secret 写入权限仍通过 `resourceNames` 严格限定在 `latchet-sidecar-join`。Operator 没有 `pods/exec` 权限。
 * **发布代理默认拒绝入站**：expose 与 LoadBalancer 代理只主动向外建连，均附带全拒绝入站 `NetworkPolicy`。
 * **谁能发布**：能在被监听的命名空间里创建或修改 `Service` 的人，可以用任何空闲的节点名发布。如果规则里写了某个节点名，又信不过这些人，就把规则改成按标签写，或者设置 `watchNamespace`，让 Operator 只看一个命名空间。
 * **不能发布 ExternalName 类型的 Service**：否则代理会替写这个 `Service` 的人去连别的命名空间或主机。
@@ -206,7 +206,10 @@ Operator 会启动 `web-0`、`web-1` 和 `web-2`，每个副本用自己的密�
 
 ## 给 Pod 加 Latchet sidecar
 
-需要 Kubernetes 1.30 或更高版本，Operator 要[用加入密钥](#用加入密钥)安装。选一个应用命名空间。能在里面创建 Pod 的人都能用到它的加入密钥，所以照第一把的设置再建一把，只带这些 Pod 需要的标签，比如 `k8s-sidecar`。
+需要 Kubernetes 1.30 或更高版本。选一个应用命名空间。能在里面创建 Pod 的人都能用到它的加入密钥。
+
+* **用 Operator 令牌：** 创建令牌时把 `operator_namespace` 设为该应用命名空间并开启 `operator_allow_sidecars: true`，然后用 `--set injection.namespace=<命名空间>` 升级 chart。Operator 会自动在该命名空间签发并轮换 `latchet-sidecar-join`，并在更新后撤销旧密钥，无需手动轮换。
+* **用加入密钥：** 照第一把的设置再建一把，只带这些 Pod 需要的标签，比如 `k8s-sidecar`，在开启 `injection.namespace` 前存入 `latchet-sidecar-join`：
 
 运行下一行，粘贴刚创建的密钥，按回车。再运行剩下的命令。
 
@@ -244,7 +247,7 @@ Operator 停机时，Pod 照常创建，只是没有 sidecar。Operator 恢复�
 
 ## 用 Connector 提供集群网段
 
-Connector 会运行一个路由节点，把集群能访问的 IPv4 网段（比如 Service 网段）提供给私网。Operator 要[用加入密钥](#用加入密钥)安装：
+Connector 会运行一个路由节点，把集群能访问的 IPv4 网段（比如 Service 网段）提供给私网。支持[加入密钥](#用加入密钥)或开启了 `operator_allow_connectors: true` 的 [Operator 令牌](#用-operator-令牌)（后者会为每个 Connector 单独签发、续期并撤销临时 Secret）：
 
 ```sh
 helm upgrade latchet-operator oci://ghcr.io/latchet-dev/charts/latchet-operator -n latchet-system --reuse-values --set connectors.enabled=true

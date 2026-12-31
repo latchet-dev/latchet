@@ -32,23 +32,54 @@ use crate::config::{ProxyMode, ServicePlan};
 const CLOUD_API_TIMEOUT: Duration = Duration::from_secs(15);
 const MAX_CLOUD_RESPONSE_BYTES: usize = 64 * 1024;
 
-/// Metadata describing the Kubernetes Service a proxy node represents.
+/// Kind of Kubernetes workload requesting a join key.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WorkloadKind {
+    /// Managed Kubernetes Service proxy (`expose`, `loadbalancer`, or `egress`).
+    Service(ProxyMode),
+    /// Cluster-level Connector router (`k8s_connector` / `connector`).
+    Connector,
+    /// Shared per-namespace Pod sidecar key (`k8s_sidecar` / `sidecar`).
+    Sidecar,
+}
+
+impl WorkloadKind {
+    /// Wire `node_kind` sent to the hosted cloud operator mint endpoint.
+    pub fn node_kind(self) -> &'static str {
+        match self {
+            Self::Service(_) => "k8s_service",
+            Self::Connector => "k8s_connector",
+            Self::Sidecar => "k8s_sidecar",
+        }
+    }
+
+    /// Wire `mode` sent to the hosted cloud operator mint endpoint.
+    pub fn mode_str(self) -> &'static str {
+        match self {
+            Self::Service(mode) => mode.as_str(),
+            Self::Connector => "connector",
+            Self::Sidecar => "sidecar",
+        }
+    }
+}
+
+/// Metadata describing the Kubernetes workload a join key represents.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ProxyIdentityRequest {
     /// Logical cluster name configured on the operator.
     pub cluster: String,
-    /// Kubernetes namespace of the Service.
+    /// Kubernetes namespace of the workload.
     pub namespace: String,
-    /// Kubernetes Service name.
+    /// Kubernetes Service, Connector, or sidecar Secret name.
     pub service: String,
-    /// Kubernetes UID distinguishes a recreated Service from a key rotation.
+    /// Kubernetes UID (or stable workload identifier) distinguishing recreation from rotation.
     pub service_uid: String,
     /// Requested Latchet node name.
     pub node_name: String,
     /// Shared label requested only from the scoped credential issuer.
     pub service_group: Option<String>,
-    /// Proxy workflow (`expose`, `loadbalancer`, or `egress`).
-    pub mode: ProxyMode,
+    /// Workload kind and workflow (`Service(ProxyMode)`, `Connector`, or `Sidecar`).
+    pub workload: WorkloadKind,
     /// Optional tags requested via `latchet.dev/tags`.
     pub requested_tags: Vec<Tag>,
 }
@@ -63,8 +94,36 @@ impl ProxyIdentityRequest {
             service_uid: plan.uid.clone(),
             node_name: plan.node_name.as_str().to_owned(),
             service_group: plan.service_group.as_ref().map(|n| n.as_str().to_owned()),
-            mode: plan.mode,
+            workload: WorkloadKind::Service(plan.mode),
             requested_tags: plan.requested_tags.clone(),
+        }
+    }
+
+    /// Builds a credential request for a Kubernetes `Connector` router.
+    pub fn for_connector(cluster: &str, namespace: &str, name: &str, uid: &str) -> Self {
+        Self {
+            cluster: cluster.to_owned(),
+            namespace: namespace.to_owned(),
+            service: name.to_owned(),
+            service_uid: uid.to_owned(),
+            node_name: name.to_owned(),
+            service_group: None,
+            workload: WorkloadKind::Connector,
+            requested_tags: Vec::new(),
+        }
+    }
+
+    /// Builds a credential request for the auto-rotated namespace sidecar Secret.
+    pub fn for_sidecar(cluster: &str, namespace: &str) -> Self {
+        Self {
+            cluster: cluster.to_owned(),
+            namespace: namespace.to_owned(),
+            service: "latchet-sidecar-join".to_owned(),
+            service_uid: format!("sidecar-{namespace}"),
+            node_name: "latchet-sidecar".to_owned(),
+            service_group: None,
+            workload: WorkloadKind::Sidecar,
+            requested_tags: Vec::new(),
         }
     }
 }
@@ -371,8 +430,8 @@ impl CredentialProvider for HostedCloudTokenProvider {
                 service_uid: req.service_uid.clone(),
                 node_name: req.node_name.clone(),
                 service_group: req.service_group.clone(),
-                node_kind: "k8s_service".to_owned(),
-                mode: req.mode.as_str().to_owned(),
+                node_kind: req.workload.node_kind().to_owned(),
+                mode: req.workload.mode_str().to_owned(),
                 ephemeral: true,
                 tags: req
                     .requested_tags
@@ -386,7 +445,7 @@ impl CredentialProvider for HostedCloudTokenProvider {
                 .request("POST", "/v1/operator/join-keys", Some(&bytes))
                 .await?;
             if status != 200 && status != 201 {
-                return Err(format!("cloud API returned HTTP {status} minting join key"));
+                return Err(format_cloud_error(status, &resp_body));
             }
             let parsed: MintJoinKeyResponse = serde_json::from_slice(&resp_body)
                 .map_err(|e| format!("decode mint response: {e}"))?;
@@ -432,6 +491,29 @@ impl CredentialProvider for HostedCloudTokenProvider {
             }
         })
     }
+}
+
+fn format_cloud_error(status: u16, body: &[u8]) -> String {
+    if let Ok(parsed) = serde_json::from_slice::<serde_json::Value>(body) {
+        let err = &parsed["error"];
+        let code = err["code"].as_str().unwrap_or_default();
+        let message = err["message"].as_str().unwrap_or_default();
+        let hint = err["hint"].as_str().unwrap_or_default();
+        if !code.is_empty() || !message.is_empty() {
+            let mut out = format!("cloud API returned HTTP {status}");
+            if !code.is_empty() {
+                out.push_str(&format!(" ({code})"));
+            }
+            if !message.is_empty() {
+                out.push_str(&format!(": {message}"));
+            }
+            if !hint.is_empty() {
+                out.push_str(&format!(" {hint}"));
+            }
+            return out;
+        }
+    }
+    format!("cloud API returned HTTP {status} minting join key")
 }
 
 fn parse_https_url(url: &str) -> Result<(String, u16, String), String> {
@@ -556,7 +638,7 @@ mod tests {
             service: "web".to_owned(),
             service_uid: "uid-1".to_owned(),
             node_name: "web-shop".to_owned(),
-            mode: ProxyMode::Expose,
+            workload: WorkloadKind::Service(ProxyMode::Expose),
             requested_tags: vec![],
         };
         let got = provider.provision(&req).await.unwrap();
@@ -635,7 +717,7 @@ mod tests {
             service: "web".to_owned(),
             service_uid: "uid-1".to_owned(),
             node_name: "web-shop".to_owned(),
-            mode: ProxyMode::LoadBalancer,
+            workload: WorkloadKind::Service(ProxyMode::LoadBalancer),
             requested_tags: vec![Tag::parse("k8s-web").unwrap()],
         };
         let minted = provider.provision(&req).await.unwrap();
@@ -681,5 +763,32 @@ mod tests {
             format_host_header("app.latchet.dev", 8443),
             "app.latchet.dev:8443"
         );
+    }
+
+    #[test]
+    fn connector_and_sidecar_requests_use_expected_kinds_and_modes() {
+        let connector = ProxyIdentityRequest::for_connector(
+            "prod",
+            "latchet-system",
+            "cluster-router",
+            "550e8400-e29b-41d4-a716-446655440000",
+        );
+        assert_eq!(connector.workload.node_kind(), "k8s_connector");
+        assert_eq!(connector.workload.mode_str(), "connector");
+        assert_eq!(connector.service_group, None);
+
+        let sidecar = ProxyIdentityRequest::for_sidecar("prod", "apps");
+        assert_eq!(sidecar.workload.node_kind(), "k8s_sidecar");
+        assert_eq!(sidecar.workload.mode_str(), "sidecar");
+        assert_eq!(sidecar.namespace, "apps");
+        assert_eq!(sidecar.service_group, None);
+
+        let err = format_cloud_error(
+            403,
+            br#"{"error":{"code":"operator_scope","message":"The operator token does not allow Connector join keys.","hint":"Enable operator_allow_connectors on the operator token."}}"#,
+        );
+        assert!(err.contains("HTTP 403"));
+        assert!(err.contains("operator_scope"));
+        assert!(err.contains("operator_allow_connectors"));
     }
 }

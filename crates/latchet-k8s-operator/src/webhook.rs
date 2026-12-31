@@ -4,7 +4,8 @@
 //! preventing workload recovery during an outage. Never rely on injection to
 //! enforce isolation. Admission is limited to opted-in creates in one namespace.
 use crate::{
-    config::OperatorConfig,
+    config::{OperatorConfig, LABEL_MANAGED_BY, LABEL_ROLE, MANAGED_BY_VALUE},
+    credentials::{CredentialProvider, ProxyIdentityRequest, ProxyJoinSource},
     events::timestamp,
     k8s::{encode_query_value, K8sApi, K8sClient},
     workloads,
@@ -14,8 +15,8 @@ use latchet_proto::{discovery::JoinCredential, identity::NodeName, limits::MAX_J
 use rustls::{pki_types::PrivatePkcs8KeyDer, ServerConfig};
 use serde_json::{json, Value};
 use std::{
-    sync::Arc,
-    time::{Duration, Instant},
+    sync::{Arc, Mutex},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
@@ -30,8 +31,15 @@ type AdmissionCheck = (String, oneshot::Sender<bool>);
 const LIMIT: usize = 256 * 1024;
 const HEADER: usize = 8192;
 const INJECT: &str = "/metadata/annotations/latchet.dev~1inject";
+const SIDECAR_SECRET_NAME: &str = "latchet-sidecar-join";
+const RENEW_LEAD_SECS: u64 = 30;
 
-pub fn start(api: Arc<K8sClient>, cfg: OperatorConfig, ns: String) -> Result<(), String> {
+pub fn start(
+    api: Arc<K8sClient>,
+    cfg: OperatorConfig,
+    creds: Arc<dyn CredentialProvider>,
+    ns: String,
+) -> Result<(), String> {
     let service =
         std::env::var("LATCHET_WEBHOOK_SERVICE").map_err(|_| "Set the webhook Service name.")?;
     let period = std::env::var("LATCHET_ROTATE_SECONDS")
@@ -43,7 +51,17 @@ pub fn start(api: Arc<K8sClient>, cfg: OperatorConfig, ns: String) -> Result<(),
     let dns = format!("{name}.svc");
     let path =
         format!("/apis/admissionregistration.k8s.io/v1/mutatingwebhookconfigurations/{name}");
-    tokio::spawn(observe(api.clone(), cfg.clone(), ns.clone()));
+    let cred_error: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+    if creds.kind() != "static-join-secret" {
+        tokio::spawn(maintain_sidecar_secret(
+            api.clone(),
+            cfg.clone(),
+            creds,
+            ns.clone(),
+            cred_error.clone(),
+        ));
+    }
+    tokio::spawn(observe(api.clone(), cfg.clone(), ns.clone(), cred_error));
     tokio::spawn(async move {
         let Ok(listener) = TcpListener::bind("0.0.0.0:8443").await else {
             tracing::error!("Cannot listen for Pod admission. Check port 8443.");
@@ -481,17 +499,257 @@ fn inject(pod: &Value, cfg: &OperatorConfig, ns: &str, uid: &str) -> Result<Valu
     Ok(json!([add,{"op":"add","path":"/spec/containers/-","value":sidecar}]))
 }
 
+async fn maintain_sidecar_secret(
+    api: Arc<K8sClient>,
+    cfg: OperatorConfig,
+    creds: Arc<dyn CredentialProvider>,
+    ns: String,
+    cred_error: Arc<Mutex<Option<String>>>,
+) {
+    loop {
+        match sync_sidecar_secret(&*api, &cfg, creds.as_ref(), &ns).await {
+            Ok(wait) => {
+                if let Ok(mut guard) = cred_error.lock() {
+                    *guard = None;
+                }
+                sleep(wait).await;
+            }
+            Err(err) => {
+                tracing::warn!(namespace = %ns, error = %err, "Cannot rotate sidecar join Secret.");
+                if let Ok(mut guard) = cred_error.lock() {
+                    *guard = Some(err);
+                }
+                sleep(Duration::from_secs(10)).await;
+            }
+        }
+    }
+}
+
+async fn sync_sidecar_secret(
+    api: &impl K8sApi,
+    cfg: &OperatorConfig,
+    creds: &dyn CredentialProvider,
+    ns: &str,
+) -> Result<Duration, String> {
+    let req = ProxyIdentityRequest::for_sidecar(&cfg.cluster_name, ns);
+    let issuer = creds.scope_id()?;
+    let scope = json!([
+        issuer,
+        req.cluster,
+        req.namespace,
+        req.workload.node_kind(),
+        req.workload.mode_str()
+    ])
+    .to_string();
+    let secret_path = format!("/api/v1/namespaces/{ns}/secrets/{SIDECAR_SECRET_NAME}");
+    let mut previous = None;
+    let mut existed = false;
+
+    let existing = api.request("GET", &secret_path, None, None).await?;
+    if existing.status == 200 {
+        existed = true;
+        let annotations = &existing.body["metadata"]["annotations"];
+        revoke_previous_sidecar_key(api, creds, &secret_path, annotations).await?;
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_err(|e| e.to_string())?
+            .as_secs();
+        let has_valid_key = existing.body["data"]["LATCHET_JOIN"]
+            .as_str()
+            .is_some_and(valid_join_key);
+        if has_valid_key {
+            if let Some(expiry) = annotations["latchet.dev/join-expiry"]
+                .as_str()
+                .and_then(|s| s.parse::<u64>().ok())
+                .filter(|&t| {
+                    t > now + RENEW_LEAD_SECS
+                        && annotations["latchet.dev/join-scope"].as_str() == Some(scope.as_str())
+                })
+            {
+                let remaining = expiry.saturating_sub(now + RENEW_LEAD_SECS);
+                return Ok(Duration::from_secs(remaining.clamp(5, 60)));
+            }
+        }
+        previous = annotations["latchet.dev/cloud-key-id"]
+            .as_str()
+            .map(|id| (id.to_owned(), annotations["latchet.dev/issuer"].clone()));
+    } else if existing.status != 404 {
+        return Err(format!(
+            "GET {secret_path} returned HTTP {}",
+            existing.status
+        ));
+    }
+
+    match creds.provision(&req).await? {
+        ProxyJoinSource::SharedSecret { .. } => Ok(Duration::from_secs(60)),
+        ProxyJoinSource::MintedKey {
+            token,
+            key_id,
+            expires_at,
+            ..
+        } => {
+            let mut annotations = serde_json::Map::new();
+            if let Some(id) = key_id.as_deref() {
+                annotations.insert("latchet.dev/cloud-key-id".to_owned(), json!(id));
+            }
+            annotations.insert("latchet.dev/issuer".to_owned(), json!(issuer));
+            if let Some((old, old_issuer)) = previous {
+                annotations.insert("latchet.dev/previous-key-id".to_owned(), json!(old));
+                annotations.insert("latchet.dev/previous-issuer".to_owned(), old_issuer);
+            }
+            annotations.insert("latchet.dev/join-scope".to_owned(), json!(scope));
+            annotations.insert(
+                "latchet.dev/join-expiry".to_owned(),
+                json!(expires_at.unwrap_or(u64::MAX).to_string()),
+            );
+            let secret = json!({
+                "apiVersion": "v1",
+                "kind": "Secret",
+                "type": "Opaque",
+                "metadata": {
+                    "name": SIDECAR_SECRET_NAME,
+                    "namespace": ns,
+                    "labels": {
+                        LABEL_MANAGED_BY: MANAGED_BY_VALUE,
+                        LABEL_ROLE: "sidecar-join",
+                    },
+                    "annotations": annotations,
+                },
+                "data": {
+                    "LATCHET_JOIN": STANDARD.encode(token.as_bytes()),
+                }
+            });
+            write_sidecar_secret(
+                api,
+                &format!("/api/v1/namespaces/{ns}/secrets"),
+                &secret_path,
+                &secret,
+                existed,
+            )
+            .await?;
+            revoke_previous_sidecar_key(
+                api,
+                creds,
+                &secret_path,
+                &secret["metadata"]["annotations"],
+            )
+            .await?;
+            let now = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map_err(|e| e.to_string())?
+                .as_secs();
+            let wait = expires_at
+                .map(|t| t.saturating_sub(now + RENEW_LEAD_SECS).clamp(5, 60))
+                .unwrap_or(60);
+            Ok(Duration::from_secs(wait))
+        }
+    }
+}
+
+async fn write_sidecar_secret(
+    api: &impl K8sApi,
+    collection_path: &str,
+    item_path: &str,
+    body: &Value,
+    existed: bool,
+) -> Result<(), String> {
+    if !existed {
+        let resp = api
+            .request(
+                "POST",
+                collection_path,
+                Some("application/json"),
+                Some(body),
+            )
+            .await?;
+        if (200..300).contains(&resp.status) {
+            return Ok(());
+        }
+        if resp.status == 403 {
+            // RBAC scoped by resourceNames may reject collection POST while permitting named SSA PATCH.
+            let ssa = format!("{item_path}?fieldManager=latchet-sidecar");
+            let resp = api
+                .request(
+                    "PATCH",
+                    &ssa,
+                    Some("application/apply-patch+yaml"),
+                    Some(body),
+                )
+                .await?;
+            if (200..300).contains(&resp.status) {
+                return Ok(());
+            }
+            return Err(format!("PATCH {ssa} returned HTTP {}", resp.status));
+        }
+        if resp.status != 409 {
+            return Err(format!(
+                "POST {collection_path} returned HTTP {}",
+                resp.status
+            ));
+        }
+    }
+    let resp = api
+        .request(
+            "PATCH",
+            item_path,
+            Some("application/merge-patch+json"),
+            Some(body),
+        )
+        .await?;
+    if (200..300).contains(&resp.status) {
+        Ok(())
+    } else {
+        Err(format!("PATCH {item_path} returned HTTP {}", resp.status))
+    }
+}
+
+async fn revoke_previous_sidecar_key(
+    api: &impl K8sApi,
+    creds: &dyn CredentialProvider,
+    path: &str,
+    annotations: &Value,
+) -> Result<(), String> {
+    let Some(id) = annotations["latchet.dev/previous-key-id"].as_str() else {
+        return Ok(());
+    };
+    let issuer = creds.scope_id()?;
+    creds
+        .revoke(
+            id,
+            annotations["latchet.dev/previous-issuer"].as_str() != Some(issuer.as_str()),
+        )
+        .await?;
+    let patch = json!({"metadata":{"annotations":{"latchet.dev/previous-key-id":null,"latchet.dev/previous-issuer":null}}});
+    let resp = api
+        .request(
+            "PATCH",
+            path,
+            Some("application/merge-patch+json"),
+            Some(&patch),
+        )
+        .await?;
+    if (200..300).contains(&resp.status) || resp.status == 404 {
+        Ok(())
+    } else {
+        Err(format!("PATCH {path} returned HTTP {}", resp.status))
+    }
+}
+
 async fn skip_reason(
     api: &K8sClient,
     cfg: &OperatorConfig,
     ns: &str,
     pod: &Value,
     uid: &str,
+    cred_error: &Mutex<Option<String>>,
 ) -> String {
     if let Err(why) = inject(pod, cfg, ns, uid) {
         return why;
     }
     if let Some(why) = namespace_blocker(api, ns).await {
+        if let Some(err) = cred_error.lock().ok().and_then(|g| g.clone()) {
+            return format!("{why} Operator could not mint the sidecar key: {err}");
+        }
         return why;
     }
     let account = pod["spec"]["serviceAccountName"]
@@ -508,7 +766,12 @@ async fn skip_reason(
 /// How long a Pod without its sidecar counts as reported.
 const REPORT_AGAIN: Duration = Duration::from_secs(30 * 60);
 
-async fn observe(api: Arc<K8sClient>, cfg: OperatorConfig, ns: String) {
+async fn observe(
+    api: Arc<K8sClient>,
+    cfg: OperatorConfig,
+    ns: String,
+    cred_error: Arc<Mutex<Option<String>>>,
+) {
     let base = format!("/api/v1/namespaces/{ns}");
     // Two 3 MiB Pods plus the list envelope fit the 8 MiB client limit.
     let mut cursor = String::new();
@@ -553,7 +816,7 @@ async fn observe(api: Arc<K8sClient>, cfg: OperatorConfig, ns: String) {
                 {
                     continue;
                 }
-                let why = skip_reason(&api, &cfg, &ns, pod, uid).await;
+                let why = skip_reason(&api, &cfg, &ns, pod, uid, &cred_error).await;
                 let now = timestamp(std::time::SystemTime::now());
                 let owner = json!({"kind":"Pod","apiVersion":"v1","name":name,"uid":uid});
                 let event = json!({"apiVersion":"v1","kind":"Event","metadata":{"name":format!("injection-{uid}"),"namespace":ns,"ownerReferences":[owner]},
@@ -639,5 +902,197 @@ mod tests {
         pod["metadata"]["annotations"]["latchet.dev/forward"] = json!("5432=db:5432");
         pod["spec"]["initContainers"] = json!([{"name":"latchet"}]);
         assert!(!admit(&pod));
+    }
+
+    #[tokio::test]
+    async fn sync_sidecar_secret_creates_renews_and_revokes_previous_key() {
+        use crate::credentials::BoxFuture;
+        use crate::k8s::ApiResponse as K8sResponse;
+        use std::collections::BTreeMap;
+
+        struct MockSecretK8s {
+            secrets: Mutex<BTreeMap<String, Value>>,
+            deny_post: bool,
+        }
+
+        fn merge_val(target: &mut Value, patch: &Value) {
+            match (target, patch) {
+                (Value::Object(t), Value::Object(p)) => {
+                    for (k, v) in p {
+                        if v.is_null() {
+                            t.remove(k);
+                        } else {
+                            merge_val(t.entry(k.clone()).or_insert(Value::Null), v);
+                        }
+                    }
+                }
+                (t, p) => *t = p.clone(),
+            }
+        }
+
+        impl K8sApi for MockSecretK8s {
+            fn request<'a>(
+                &'a self,
+                method: &'a str,
+                path: &'a str,
+                _content_type: Option<&'a str>,
+                body: Option<&'a Value>,
+            ) -> BoxFuture<'a, Result<K8sResponse, String>> {
+                Box::pin(async move {
+                    let base = path.split('?').next().unwrap_or(path);
+                    let mut secrets = self.secrets.lock().unwrap();
+                    match method {
+                        "GET" => Ok(match secrets.get(base) {
+                            Some(v) => K8sResponse {
+                                status: 200,
+                                body: v.clone(),
+                            },
+                            None => K8sResponse {
+                                status: 404,
+                                body: json!({}),
+                            },
+                        }),
+                        "POST" => {
+                            if self.deny_post {
+                                return Ok(K8sResponse {
+                                    status: 403,
+                                    body: json!({}),
+                                });
+                            }
+                            let obj = body.unwrap().clone();
+                            let name = obj["metadata"]["name"].as_str().unwrap();
+                            secrets.insert(format!("{base}/{name}"), obj);
+                            Ok(K8sResponse {
+                                status: 201,
+                                body: json!({}),
+                            })
+                        }
+                        "PATCH" => {
+                            let patch = body.unwrap();
+                            let entry = secrets
+                                .entry(base.to_owned())
+                                .or_insert_with(|| json!({"metadata":{"annotations":{}}}));
+                            merge_val(entry, patch);
+                            Ok(K8sResponse {
+                                status: 200,
+                                body: entry.clone(),
+                            })
+                        }
+                        _ => Ok(K8sResponse {
+                            status: 405,
+                            body: json!({}),
+                        }),
+                    }
+                })
+            }
+        }
+
+        struct FakeSidecarCreds {
+            next_expiry: Mutex<u64>,
+            minted: Mutex<Vec<String>>,
+            revoked: Mutex<Vec<String>>,
+        }
+
+        impl CredentialProvider for FakeSidecarCreds {
+            fn kind(&self) -> &'static str {
+                "hosted-cloud-scoped-token"
+            }
+
+            fn scope_id(&self) -> Result<String, String> {
+                Ok("scope-sidecar".to_owned())
+            }
+
+            fn provision<'a>(
+                &'a self,
+                req: &'a ProxyIdentityRequest,
+            ) -> BoxFuture<'a, Result<ProxyJoinSource, String>> {
+                Box::pin(async move {
+                    assert_eq!(req.workload.node_kind(), "k8s_sidecar");
+                    assert_eq!(req.workload.mode_str(), "sidecar");
+                    assert_eq!(req.namespace, "apps");
+                    let mut minted = self.minted.lock().unwrap();
+                    let idx = minted.len() + 1;
+                    let key_id = format!("jk-sidecar-{idx}");
+                    minted.push(key_id.clone());
+                    let secret_body = latchet_proto::discovery::ShortJoinKey::new(
+                        [idx as u8; 16],
+                        &latchet_proto::identity::NodeId::from_bytes([0x9f; 32]),
+                        latchet_proto::discovery::DiscoveryDomain::parse("join.example.com")
+                            .expect("domain"),
+                    )
+                    .encode();
+                    let exp = *self.next_expiry.lock().unwrap();
+                    Ok(ProxyJoinSource::MintedKey {
+                        token: Zeroizing::new(secret_body),
+                        key_id: Some(key_id),
+                        expires_at: Some(exp),
+                        granted_tags: vec![],
+                    })
+                })
+            }
+
+            fn revoke<'a>(
+                &'a self,
+                key_id: &'a str,
+                _previous_account: bool,
+            ) -> BoxFuture<'a, Result<(), String>> {
+                Box::pin(async move {
+                    self.revoked.lock().unwrap().push(key_id.to_owned());
+                    Ok(())
+                })
+            }
+        }
+
+        let cfg = OperatorConfig {
+            cluster_name: "prod".into(),
+            proxy_namespace: "latchet-system".into(),
+            watch_namespace: None,
+            proxy_image: "proxy".into(),
+            proxy_image_pull_policy: "IfNotPresent".into(),
+            proxy_cpu_request: "25m".into(),
+            proxy_memory_request: "32Mi".into(),
+            proxy_memory_limit: "256Mi".into(),
+            resync_seconds: 30,
+            manage_network_policies: true,
+        };
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        let api = MockSecretK8s {
+            secrets: Mutex::new(BTreeMap::new()),
+            deny_post: true,
+        };
+        let creds = FakeSidecarCreds {
+            next_expiry: Mutex::new(now + 3600),
+            minted: Mutex::new(vec![]),
+            revoked: Mutex::new(vec![]),
+        };
+        let secret_path = "/api/v1/namespaces/apps/secrets/latchet-sidecar-join";
+
+        // First sync creates latchet-sidecar-join (falling back to named SSA PATCH when collection POST is 403).
+        sync_sidecar_secret(&api, &cfg, &creds, "apps")
+            .await
+            .unwrap();
+        assert_eq!(creds.minted.lock().unwrap().as_slice(), &["jk-sidecar-1"]);
+        assert!(api.secrets.lock().unwrap().contains_key(secret_path));
+
+        // Second sync reuses valid key without re-minting.
+        sync_sidecar_secret(&api, &cfg, &creds, "apps")
+            .await
+            .unwrap();
+        assert_eq!(creds.minted.lock().unwrap().as_slice(), &["jk-sidecar-1"]);
+
+        // Expiring key triggers rotation and revokes previous cloud key.
+        api.secrets.lock().unwrap().get_mut(secret_path).unwrap()["metadata"]["annotations"]
+            ["latchet.dev/join-expiry"] = json!((now + 10).to_string());
+        sync_sidecar_secret(&api, &cfg, &creds, "apps")
+            .await
+            .unwrap();
+        assert_eq!(
+            creds.minted.lock().unwrap().as_slice(),
+            &["jk-sidecar-1", "jk-sidecar-2"]
+        );
+        assert_eq!(creds.revoked.lock().unwrap().as_slice(), &["jk-sidecar-1"]);
     }
 }

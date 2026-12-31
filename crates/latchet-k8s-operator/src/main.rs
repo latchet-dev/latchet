@@ -235,18 +235,15 @@ async fn run_operator(cli: Cli) -> Result<(), String> {
     };
 
     let client = Arc::new(K8sClient::from_env()?);
-    if creds.kind() == "static-join-secret" {
-        if std::env::var_os("LATCHET_CONNECTORS").is_some() {
-            tokio::spawn(workloads::connectors(
-                client.clone(),
-                cfg.clone(),
-                cli.join_secret,
-                cli.join_secret_key,
-            ));
-        }
-        if let Ok(namespace) = std::env::var("LATCHET_INJECT_NAMESPACE") {
-            webhook::start(client.clone(), cfg.clone(), namespace)?;
-        }
+    if std::env::var_os("LATCHET_CONNECTORS").is_some() {
+        tokio::spawn(workloads::connectors(
+            client.clone(),
+            cfg.clone(),
+            creds.clone(),
+        ));
+    }
+    if let Ok(namespace) = std::env::var("LATCHET_INJECT_NAMESPACE") {
+        webhook::start(client.clone(), cfg.clone(), creds.clone(), namespace)?;
     }
     let reconciler = Arc::new(Reconciler::new(
         Arc::clone(&client),
