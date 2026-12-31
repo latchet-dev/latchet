@@ -1,4 +1,4 @@
-<!-- source-sha256: de2e79b3b0dfb1a69ec3a57bf8e17a0610c3165132db6b6484eb13b7ce6940f1 -->
+<!-- source-sha256: ef6ea4c682bb712cd367a2d16e549ca67156eec5043389b7d9bedd6443e0aef4 -->
 # 从 Tailscale 迁移
 
 你可以在同一台主机上并行运行 Latchet 和 Tailscale，按服务逐个切换。修改应用连接地址会重新建立连接，所以在每个服务验证通过前请保留 Tailscale。
@@ -47,7 +47,7 @@
 }
 ```
 
-如果还需要迁移子网路由，请在 `"routes"` 中指定已安装的路由节点（见[部署路由节点](../reference/recipe-router.md)）。运行 `sudo latchet policy draft-check latchet-policy.json` 可在本地检查草案——它只能看到当前节点可见的对端和路由，完整检查请在面板 **访问** 提交提案。查看**当前生效策略**（而非草案）请在 `web` 上运行 `sudo latchet policy explain self api tcp:8000`。详见[策略指南](../reference/policy-guide.md)。
+如果还需要迁移子网路由，请在 `"routes"` 中指定已安装的路由节点（见[部署路由节点](../reference/recipe-router.md)）。运行 `sudo latchet policy draft-check latchet-policy.json` 可在本地检查草案——它只是单节点或离线语法检查，只能看到当前节点可见的对端和路由。如需全网检查并查看收窄草案可能阻断的近期观测流量，请在面板 **访问** 中运行**检查草稿**（或调用 `POST .../policy/draft-check`）。查看**当前生效策略**（而非草案）请在 `web` 上运行 `sudo latchet policy explain self api tcp:8000`。详见[策略指南](../reference/policy-guide.md)。
 
 ## 与 Tailscale 并行运行
 
