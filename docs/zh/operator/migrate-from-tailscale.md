@@ -1,4 +1,4 @@
-<!-- source-sha256: de2e79b3b0dfb1a69ec3a57bf8e17a0610c3165132db6b6484eb13b7ce6940f1 -->
+<!-- source-sha256: c0af13c6bd61db43035a424e2d9c6fe2f4cb4308c393927ef79c658efbf184b6 -->
 # 从 Tailscale 迁移
 
 你可以在同一台主机上并行运行 Latchet 和 Tailscale，按服务逐个切换。修改应用连接地址会重新建立连接，所以在每个服务验证通过前请保留 Tailscale。
@@ -47,7 +47,7 @@
 }
 ```
 
-如果还需要迁移子网路由，请在 `"routes"` 中指定已安装的路由节点（见[部署路由节点](../reference/recipe-router.md)）。运行 `sudo latchet policy draft-check latchet-policy.json` 可在本地检查草案——它只能看到当前节点可见的对端和路由，完整检查请在面板 **访问** 提交提案。查看**当前生效策略**（而非草案）请在 `web` 上运行 `sudo latchet policy explain self api tcp:8000`。详见[策略指南](../reference/policy-guide.md)。
+如果还需要迁移子网路由，请在 `"routes"` 中指定已安装的路由节点（见[部署路由节点](../reference/recipe-router.md)）。运行 `sudo latchet policy draft-check latchet-policy.json` 可在本地检查草案，但它只能看到当前节点可见的对端和路由。要检查整个网络，请在面板 **访问** 里编辑策略 JSON，点**检查草稿**：它还会列出草案会切断的近期连接。查看**当前生效策略**（而非草案）请在 `web` 上运行 `sudo latchet policy explain self api tcp:8000`。详见[策略指南](../reference/policy-guide.md)。
 
 ## 与 Tailscale 并行运行
 
