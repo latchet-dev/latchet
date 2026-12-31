@@ -1,7 +1,7 @@
-<!-- source-sha256: c4be52b8cb6eabcd7a002fdd8ae4365e32222e0e0a33a55ff6e4fd93a180f56c -->
+<!-- source-sha256: 6942c8665ba5dae188766aac7716ca4c1a2d05af14f9534a570a13177f88a791 -->
 # 把单片机接入网络
 
-单片机跑不了 Latchet 节点。`latchet-mcu-gateway` 运行在同一局域网的一台 Linux 主机上，给每个设备一个自己的节点，有自己的名字、标签、发布的端口和访问规则。设备和网关之间用一个很小的 TLS 1.3 协议通信，见 [MCU 网关规格](../spec/mcu-gateway.md)。固件要支持这个协议，可以从 C 语言的示例 [`examples/mcu-device`](https://github.com/latchet-dev/latchet/tree/main/examples/mcu-device) 开始。
+单片机跑不了 Latchet 节点。`latchet-gateway` 运行在同一局域网的一台 Linux 主机上，给每个设备一个自己的节点，有自己的名字、标签、发布的端口和访问规则。设备和网关之间用一个很小的 TLS 1.3 协议通信，见 [MCU 网关规格](../spec/mcu-gateway.md)。固件要支持这个协议，可以从 C 语言的示例 [`examples/mcu-device`](https://github.com/latchet-dev/latchet/tree/main/examples/mcu-device) 开始。
 
 网关保存着每个设备的节点密钥，也看得到它们的流量，所以要放在你自己管理的主机上。见[威胁模型](../threat-model.md#64-a-compromised-mcu-gateway)。
 
@@ -12,8 +12,8 @@
 ```sh
 git clone https://github.com/latchet-dev/latchet
 cd latchet
-cargo build --release -p latchet-mcu-gateway
-sudo install target/release/latchet-mcu-gateway /usr/local/bin/
+cargo build --release -p latchet-gateway
+sudo install target/release/latchet-gateway /usr/local/bin/
 ```
 
 ## 2. 创建网关的加入密钥
@@ -35,19 +35,19 @@ sudo install target/release/latchet-mcu-gateway /usr/local/bin/
 在网关主机上，把密钥放进 `LATCHET_JOIN`，用设备要连接的地址启动网关。只有第一次启动需要密钥。
 
 ```sh
-export LATCHET_MCU_STATE_DIR=/var/lib/latchet-mcu
+export LATCHET_GATEWAY_STATE_DIR=/var/lib/latchet-gateway
 export LATCHET_JOIN='PASTE_KEY_HERE'
-latchet-mcu-gateway run --listen 10.0.1.10:7443
+latchet-gateway run --listen 10.0.1.10:7443
 ```
 
 `--listen` 是网关给设备开的唯一端口，要写这台主机的一个具体地址，不能写 `0.0.0.0` 或 `::`。写私有地址时，只有同一子网的机器能连。要允许别的网段，用 `--from`，每个网段写一次，例如 `--from 10.0.2.0/24`。写公网地址时必须带 `--from`。能连上网关的机器都可以尝试 TLS 握手，但只有你批准过的设备能继续。新设备最多只能提出申请，而且只在接受申请期间。和其他 Latchet 节点一样，网关和每个设备的节点还各用一个 UDP 端口和其他节点连接。
 
-下面的命令都在同一台主机上、用同一个用户和同样的 `LATCHET_MCU_STATE_DIR` 运行。
+下面的命令都在同一台主机上、用同一个用户和同样的 `LATCHET_GATEWAY_STATE_DIR` 运行。
 
 ## 4. 把网关公钥写进固件
 
 ```sh
-latchet-mcu-gateway key
+latchet-gateway key
 ```
 
 它会输出网关的公钥（SubjectPublicKeyInfo DER，91 字节，十六进制）和指纹。把公钥写进固件。没有写入公钥的设备会记住它第一次连上的网关；如果两边显示的代码不一致，重置设备。
@@ -57,15 +57,15 @@ latchet-mcu-gateway key
 开始接受申请，最长 10 分钟，然后给设备通电。
 
 ```sh
-latchet-mcu-gateway claim open --for 5m
-latchet-mcu-gateway devices
+latchet-gateway claim open --for 5m
+latchet-gateway devices
 ```
 
 核对列表里的代码和设备显示的代码。不一致就不要批准。一致时，给它名字、标签和它提供服务的端口，最多 4 个：
 
 ```sh
-latchet-mcu-gateway approve ABCD-EFGH-JKLM-NPQR --name sensor-1 --tag device --publish tcp:80
-latchet-mcu-gateway claim close
+latchet-gateway approve ABCD-EFGH-JKLM-NPQR --name sensor-1 --tag device --publish tcp:80
+latchet-gateway claim close
 ```
 
 设备现在有了自己的节点，在面板的**节点**里可以看到，详情里写着是哪台网关添加的。
@@ -90,7 +90,7 @@ latchet-mcu-gateway claim close
 
 在面板的**节点**里打开这个设备，点**移除**就可以了，网关随后会删除它的密钥。
 
-也可以在网关上运行 `latchet-mcu-gateway forget sensor-1`。网关不再接受这个设备，但它的节点还在网络里，要到面板里移除。命令会输出节点密钥的开头（如果知道的话），面板里的**节点 ID** 就是这几个字符，移除前可以核对。
+也可以在网关上运行 `latchet-gateway forget sensor-1`。网关不再接受这个设备，但它的节点还在网络里，要到面板里移除。命令会输出节点密钥的开头（如果知道的话），面板里的**节点 ID** 就是这几个字符，移除前可以核对。
 
 不想让网关再添加设备、但保留已有的设备时，在面板的**加入密钥**里打开它的密钥，点**撤销**。
 

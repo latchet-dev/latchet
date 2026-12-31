@@ -10,17 +10,15 @@ use std::time::{Duration, Instant};
 
 use fake_control::FakeControl;
 use latchet_core::lan::{IpNet, Sources};
-use latchet_mcu_gateway::cert::{generate_key, subject_public_key, LinkIdentity};
-use latchet_mcu_gateway::code::claim_code;
-use latchet_mcu_gateway::gateway::{link_identity, Gateway};
-use latchet_mcu_gateway::limits::{
-    MAX_HANDSHAKES, MAX_HANDSHAKES_PER_ADDRESS, MAX_RECORD_PLAINTEXT,
-};
-use latchet_mcu_gateway::listen;
-use latchet_mcu_gateway::local::{self, Answer, ApprovedDevice, Command, Devices};
-use latchet_mcu_gateway::store::{device_id, Record, Status, Store};
-use latchet_mcu_gateway::sys;
-use latchet_mcu_gateway::tls::{server_config, Admission, ALPN};
+use latchet_gateway::cert::{generate_key, subject_public_key, LinkIdentity};
+use latchet_gateway::code::claim_code;
+use latchet_gateway::gateway::{link_identity, Gateway};
+use latchet_gateway::limits::{MAX_HANDSHAKES, MAX_HANDSHAKES_PER_ADDRESS, MAX_RECORD_PLAINTEXT};
+use latchet_gateway::listen;
+use latchet_gateway::local::{self, Answer, ApprovedDevice, Command, Devices};
+use latchet_gateway::store::{device_id, Record, Status, Store};
+use latchet_gateway::sys;
+use latchet_gateway::tls::{server_config, Admission, ALPN};
 use latchet_proto::errors::ErrorCode;
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
 use rustls::client::Resumption;

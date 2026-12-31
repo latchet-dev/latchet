@@ -1,6 +1,6 @@
 # Put microcontrollers on your network
 
-A microcontroller cannot run a Latchet node. `latchet-mcu-gateway` runs on a
+A microcontroller cannot run a Latchet node. `latchet-gateway` runs on a
 Linux host on the same local network and gives each device a node of
 its own, with its own name, tags, published ports and access rules. The device
 speaks a small TLS 1.3 protocol to the gateway, described in the
@@ -19,8 +19,8 @@ There is no release package yet. Build it from the source repository:
 ```sh
 git clone https://github.com/latchet-dev/latchet
 cd latchet
-cargo build --release -p latchet-mcu-gateway
-sudo install target/release/latchet-mcu-gateway /usr/local/bin/
+cargo build --release -p latchet-gateway
+sudo install target/release/latchet-gateway /usr/local/bin/
 ```
 
 ## 2. Create the gateway's join key
@@ -45,9 +45,9 @@ On the gateway host, put the key in `LATCHET_JOIN` and start the gateway with
 the address devices will connect to. The key is needed for the first start only.
 
 ```sh
-export LATCHET_MCU_STATE_DIR=/var/lib/latchet-mcu
+export LATCHET_GATEWAY_STATE_DIR=/var/lib/latchet-gateway
 export LATCHET_JOIN='PASTE_KEY_HERE'
-latchet-mcu-gateway run --listen 10.0.1.10:7443
+latchet-gateway run --listen 10.0.1.10:7443
 ```
 
 `--listen` is the only port the gateway opens for devices. It takes one address
@@ -60,12 +60,12 @@ Like every Latchet node, the gateway's node and each device's node also use a UD
 port for their connections to peers.
 
 Run the commands below on the same host, as the same user, with the same
-`LATCHET_MCU_STATE_DIR`.
+`LATCHET_GATEWAY_STATE_DIR`.
 
 ## 4. Flash the gateway key
 
 ```sh
-latchet-mcu-gateway key
+latchet-gateway key
 ```
 
 This prints the gateway's public key (SubjectPublicKeyInfo DER, 91 bytes, in
@@ -78,8 +78,8 @@ device.
 Open claim mode, for at most 10 minutes, and power on the device.
 
 ```sh
-latchet-mcu-gateway claim open --for 5m
-latchet-mcu-gateway devices
+latchet-gateway claim open --for 5m
+latchet-gateway devices
 ```
 
 Compare the code in the list with the one the device shows. If they differ, do
@@ -87,8 +87,8 @@ not approve it. If they match, approve it with a name, a tag and the ports it
 serves, at most 4:
 
 ```sh
-latchet-mcu-gateway approve ABCD-EFGH-JKLM-NPQR --name sensor-1 --tag device --publish tcp:80
-latchet-mcu-gateway claim close
+latchet-gateway approve ABCD-EFGH-JKLM-NPQR --name sensor-1 --tag device --publish tcp:80
+latchet-gateway claim close
 ```
 
 The device now has a node. It is under **Nodes** in the panel, and its details
@@ -125,7 +125,7 @@ connects only to a server with the key it knows.
 In the panel, open the device under **Nodes** and choose **Remove**. That
 is enough: the gateway then deletes the device's keys.
 
-`latchet-mcu-gateway forget sensor-1` works from the gateway side. It drops the
+`latchet-gateway forget sensor-1` works from the gateway side. It drops the
 device there, and its node stays in the network until you remove it in the
 panel. It prints the start of the node's key, when it knows it. The panel shows
 the same characters as the **Node ID**, so you can check that you remove the

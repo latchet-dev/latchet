@@ -6,8 +6,6 @@ What changed for users, newest release first. [What is stable](stability.md) say
 
 ### New
 
-- `latchet-mcu-gateway` takes its state directory from
-  `LATCHET_MCU_STATE_DIR` when `--state-dir` is not given.
 - The [MCU gateway](operator/mcu-gateway.md) works on networks at
   <https://app.latchet.dev>. A join key can allow sub-nodes that stay in the
   network while they are offline.
@@ -15,6 +13,9 @@ What changed for users, newest release first. [What is stable](stability.md) say
 
 ### Changed
 
+- The program `latchet-mcu-gateway` is now `latchet-gateway`. It reads the same
+  state directory, which `LATCHET_GATEWAY_STATE_DIR` can name instead of
+  `--state-dir`.
 - `latchet update --dry-run` now checks the release signature, fails where the
   update would, and says when the update needs root or, on Windows,
   administrator rights (`needs_elevation` with `--json`).
