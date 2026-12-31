@@ -1,4 +1,4 @@
-<!-- source-sha256: 3c02e1b9650e652acc21b3f6024da0bafe4ec05cf0f6c7267a60d1848baef375 -->
+<!-- source-sha256: aff25e23c02f809cbeece2395737f26c8326a2d038e42eed17e3a9ac42ffd7a0 -->
 # Latchet
 
 > Latchet 给应用和 AI Agent 提供私有网络。进程引入库就能加入一个端到端加密的网络。没发布的端口访问不到，已发布的端口谁能访问由网络策略决定。不需要 root、虚拟网卡或公网端口。
@@ -38,4 +38,5 @@
 - [运维 Latchet 中继](operator/relay.md)：部署中继、轮换中继密钥、Docker 的 host 网络模式、限流和统计。
 - [冷备控制面](reference/cold-standby.md)：定期备份、手动切换，同一时间只运行一台。
 - [校验审批日志](audit.md)：离线校验策略审批日志。
+- [把打印机、摄像头等设备接入网络](operator/lan-devices.md)：装不了 Latchet 的机器由同一子网的网关代理，每台一个节点，涵盖添加、放行、换地址和移除。
 - [MCU gateway](operator/mcu-gateway.md)：让局域网里的每个单片机成为一个节点，涵盖构建、启动、批准和移除设备。

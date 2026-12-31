@@ -421,7 +421,7 @@ pub fn parse_network_hint(raw: &str) -> Result<String, String> {
 }
 
 /// The request body of the authorize call.
-pub fn authorize_body(kind: Option<&str>, network: Option<&str>) -> String {
+pub fn authorize_body(kind: Option<&str>, network: Option<&str>, name: Option<&str>) -> String {
     let hostname = clip(&latchet_core::control::hostname(), 100);
     let mut body = json!({
         "hostname": if hostname.is_empty() { "unknown".to_owned() } else { hostname },
@@ -435,6 +435,12 @@ pub fn authorize_body(kind: Option<&str>, network: Option<&str>) -> String {
     if let Some(network) = network {
         body["network"] = json!(network);
     }
+    if let Some(name) = name
+        .map(|raw| clip(raw.trim(), 63))
+        .filter(|value| !value.is_empty())
+    {
+        body["name"] = json!(name);
+    }
     body.to_string()
 }
 
@@ -442,9 +448,10 @@ async fn authorize(
     server: &Server,
     kind: Option<&str>,
     network: Option<&str>,
+    name: Option<&str>,
 ) -> Result<Authorization, ErrorObject> {
     let response = match server
-        .post_json(AUTHORIZE_PATH, &authorize_body(kind, network))
+        .post_json(AUTHORIZE_PATH, &authorize_body(kind, network, name))
         .await
     {
         Ok(response) => response,
@@ -655,26 +662,31 @@ pub async fn login_command(
         ensure_state_dir_writable(&state_dir)?;
     }
 
-    let authorization = authorize(&server, kind.map(sys::node_kind::NodeKind::as_str), network)
-        .await
-        .map_err(|error| {
-            if error.code != ErrorCode::Unsupported {
-                return error;
-            }
-            // With --env-file the installer is calling, and it is what takes
-            // the key.
-            let scope = if env_file.is_none() {
-                sys::state_dir::install_scope(&state_dir)
-            } else if sys::state_dir::user_installer_state_dir().as_deref() == Some(&state_dir) {
-                Some(InstalledScope::User)
-            } else {
-                Some(InstalledScope::System)
-            };
-            error.with_hint(format!(
-                "This server uses join keys; get one from its administrator and run: {}",
-                sys::state_dir::join_key_command(scope, &state_dir)
-            ))
-        })?;
+    let authorization = authorize(
+        &server,
+        kind.map(sys::node_kind::NodeKind::as_str),
+        network,
+        args.name.as_deref(),
+    )
+    .await
+    .map_err(|error| {
+        if error.code != ErrorCode::Unsupported {
+            return error;
+        }
+        // With --env-file the installer is calling, and it is what takes
+        // the key.
+        let scope = if env_file.is_none() {
+            sys::state_dir::install_scope(&state_dir)
+        } else if sys::state_dir::user_installer_state_dir().as_deref() == Some(&state_dir) {
+            Some(InstalledScope::User)
+        } else {
+            Some(InstalledScope::System)
+        };
+        error.with_hint(format!(
+            "This server uses join keys; get one from its administrator and run: {}",
+            sys::state_dir::join_key_command(scope, &state_dir)
+        ))
+    })?;
     if json_output {
         println!("{}", pending_json(&authorization));
     } else {
@@ -704,7 +716,8 @@ pub async fn login_command(
             grant.network, grant.node_name
         );
     }
-    let name = args.name.take().unwrap_or_else(|| grant.node_name.clone());
+    // The browser approval decides the final node name; --name was only a hint.
+    let name = grant.node_name.clone();
     if let Some(path) = env_file {
         let text = format!(
             "{}={}\n{}={name}\nLATCHET_NETWORK={}\n",
@@ -1586,7 +1599,7 @@ mod tests {
 
     #[test]
     fn the_authorize_body_fits_the_server_limits() {
-        let body: Value = serde_json::from_str(&authorize_body(None, None)).expect("json");
+        let body: Value = serde_json::from_str(&authorize_body(None, None, None)).expect("json");
         for (name, limit) in [("hostname", 100), ("os", 32), ("arch", 32), ("version", 64)] {
             let text = body[name].as_str().expect(name);
             assert!(!text.is_empty() && text.len() <= limit, "{name}");
@@ -1595,13 +1608,13 @@ mod tests {
 
     #[test]
     fn the_authorize_body_carries_a_kind_only_when_given() {
-        let plain: Value = serde_json::from_str(&authorize_body(None, None)).expect("json");
+        let plain: Value = serde_json::from_str(&authorize_body(None, None, None)).expect("json");
         assert!(plain.get("kind").is_none());
         let computer: Value =
-            serde_json::from_str(&authorize_body(Some("computer"), None)).expect("json");
+            serde_json::from_str(&authorize_body(Some("computer"), None, None)).expect("json");
         assert_eq!(computer["kind"], "computer");
         let server: Value =
-            serde_json::from_str(&authorize_body(Some("server"), None)).expect("json");
+            serde_json::from_str(&authorize_body(Some("server"), None, None)).expect("json");
         assert_eq!(server["kind"], "server");
     }
 
@@ -1659,11 +1672,29 @@ mod tests {
 
     #[test]
     fn the_authorize_body_carries_a_network_only_when_given() {
-        let plain: Value = serde_json::from_str(&authorize_body(None, None)).expect("json");
+        let plain: Value = serde_json::from_str(&authorize_body(None, None, None)).expect("json");
         assert!(plain.get("network").is_none());
         let hinted: Value =
-            serde_json::from_str(&authorize_body(None, Some("0b6f-AB_9"))).expect("json");
+            serde_json::from_str(&authorize_body(None, Some("0b6f-AB_9"), None)).expect("json");
         assert_eq!(hinted["network"], "0b6f-AB_9");
+    }
+
+    #[test]
+    fn the_authorize_body_carries_a_name_only_when_given_and_keeps_hostname() {
+        let plain: Value = serde_json::from_str(&authorize_body(None, None, None)).expect("json");
+        assert!(plain.get("name").is_none());
+        let blank: Value =
+            serde_json::from_str(&authorize_body(None, None, Some("   \n\t  "))).expect("json");
+        assert!(blank.get("name").is_none());
+        let hinted: Value =
+            serde_json::from_str(&authorize_body(None, None, Some("prod-db"))).expect("json");
+        assert_eq!(hinted["name"], "prod-db");
+        assert_eq!(hinted["hostname"], plain["hostname"]);
+        let long_raw = format!("  {}\x07  ", "a".repeat(80));
+        let clipped: Value =
+            serde_json::from_str(&authorize_body(None, None, Some(&long_raw))).expect("json");
+        assert_eq!(clipped["name"].as_str().unwrap().len(), 63);
+        assert!(!clipped["name"].as_str().unwrap().contains('\x07'));
     }
 
     #[test]
@@ -1702,7 +1733,7 @@ mod tests {
         });
 
         let server = Server::parse(&format!("http://127.0.0.1:{}", addr.port())).expect("server");
-        let err = authorize(&server, Some("server"), None)
+        let err = authorize(&server, Some("server"), None, None)
             .await
             .expect_err("self-hosted server must fail login");
         assert_eq!(
@@ -1717,7 +1748,7 @@ mod tests {
 
         let https_server =
             Server::parse(&format!("https://127.0.0.1:{}", addr.port())).expect("https server");
-        let https_err = authorize(&https_server, Some("server"), None)
+        let https_err = authorize(&https_server, Some("server"), None, None)
             .await
             .expect_err("self-hosted https server must fail login");
         assert_eq!(
@@ -1761,7 +1792,7 @@ mod tests {
 
         let https_server =
             Server::parse(&format!("https://127.0.0.1:{}", addr.port())).expect("https server");
-        let err = authorize(&https_server, Some("server"), None)
+        let err = authorize(&https_server, Some("server"), None, None)
             .await
             .expect_err("untrusted plain TLS server must fail");
         assert_eq!(

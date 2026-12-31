@@ -1,4 +1,4 @@
-<!-- source-sha256: b9b6e33758d02a423559c3e0515972c6948349160925a49c4ea73e3dd51cc8d5 -->
+<!-- source-sha256: 5d51a562583fa4a03ecd6286ae082000be048f88ad7d08c0237a5caffac93f16 -->
 # 把单片机接入网络
 
 单片机跑不了 Latchet 节点。`latchet-gateway` 运行在同一局域网的一台 Linux 主机上，给每个设备一个自己的节点，有自己的名字、标签、发布的端口和访问规则。设备和网关之间用一个很小的 TLS 1.3 协议通信，见 [MCU 网关规格](../spec/mcu-gateway.md)。固件要支持这个协议，可以从 C 语言的示例 [`examples/mcu-device`](https://github.com/latchet-dev/latchet/tree/main/examples/mcu-device) 开始。
@@ -112,7 +112,9 @@ sudo systemctl enable --now latchet-gateway
 |---|---|---|
 | `delegation_denied` | 网关的加入密钥不允许长期保留的子节点，或者已经撤销 | 按第 2 步新建密钥，移除网关的节点，再用新密钥和空的状态目录启动网关。 |
 | `delegation_limit` | 设备数已经到了**最多子节点数** | 移除不再使用的设备。 |
-| `name_taken` | 有一条访问规则已经写了这个名字 | 换一个名字，或先把它从规则里去掉。 |
+| `name_taken` | 这台网关的另一个设备已经用了这个名字 | 换一个名字。 |
+
+如果别的节点已经用了这个名字，或者还有访问规则写着它，设备的名字后面会加上数字，例如 `sensor-1-2`，`approve` 会提示。写给 `sensor-1` 的规则对它不生效。
 
 ## 移除设备
 

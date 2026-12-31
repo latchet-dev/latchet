@@ -223,7 +223,7 @@ jobs:
           if [ ! -x "$BASE/gradle-$GRADLE_VERSION/bin/gradle" ]; then
             work=$(mktemp -d)
             trap 'rm -rf "$work"' EXIT
-            curl -fsSL -o "$work/gradle.zip" "https://services.gradle.org/distributions/gradle-${GRADLE_VERSION}-bin.zip"
+            curl -fsSL --retry 5 -o "$work/gradle.zip" "https://services.gradle.org/distributions/gradle-${GRADLE_VERSION}-bin.zip"
             echo "$GRADLE_SHA256  $work/gradle.zip" | sha256sum -c -
             unzip -q "$work/gradle.zip" -d "$BASE"
           fi

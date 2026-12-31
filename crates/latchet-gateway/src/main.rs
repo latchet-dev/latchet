@@ -1,8 +1,8 @@
 //! `latchet-gateway`: runs the gateway and the commands of the person who
-//! approves devices.
+//! approves and adds devices.
 
 use std::fmt::Write as _;
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
@@ -13,7 +13,8 @@ use serde_json::json;
 
 use latchet_gateway::code::fingerprint;
 use latchet_gateway::gateway::{link_identity, Gateway};
-use latchet_gateway::limits::OPEN_FILES_NEEDED;
+use latchet_gateway::lan::Refused;
+use latchet_gateway::limits::{MACHINE_CONNECTIONS, OPEN_FILES_NEEDED};
 use latchet_gateway::listen;
 use latchet_gateway::local::{self, Answer, Command, Failure};
 use latchet_gateway::sys;
@@ -22,7 +23,7 @@ use latchet_gateway::sys;
 #[command(
     name = "latchet-gateway",
     version,
-    about = "Gives microcontrollers on your local network their own nodes"
+    about = "Gives devices on your local network that cannot run Latchet their own nodes"
 )]
 struct Cli {
     /// Directory with the gateway's keys and devices (required).
@@ -44,14 +45,14 @@ struct Cli {
 enum Action {
     /// Run the gateway. The first start joins with the key in LATCHET_JOIN.
     Run {
-        /// Address devices connect to. Everyone who can reach it can try a
-        /// TLS handshake; only approved keys get further, and new keys only
-        /// while claim mode is open. Use the address of the device network.
+        /// Address microcontrollers connect to; leave it out if you have none.
+        /// Everyone who can reach it can try a TLS handshake; only approved
+        /// keys get further, and new keys only while claim mode is open.
         #[arg(long, value_name = "IP:PORT")]
-        listen: SocketAddr,
+        listen: Option<SocketAddr>,
         /// Range of addresses that may connect to `--listen`, as ADDRESS/BITS;
         /// repeat for more.
-        #[arg(long = "from", value_name = "CIDR")]
+        #[arg(long = "from", value_name = "CIDR", requires = "listen")]
         from: Vec<String>,
         /// Name of the gateway's own node, used at the first start.
         #[arg(long)]
@@ -62,7 +63,7 @@ enum Action {
         #[command(subcommand)]
         action: ClaimAction,
     },
-    /// List approved and waiting devices.
+    /// List the devices, and those waiting for approval.
     Devices,
     /// Approve a waiting device whose code matches the one it shows.
     Approve {
@@ -74,6 +75,33 @@ enum Action {
         tags: Vec<String>,
         /// A port peers may reach, as tcp:PORT; at most 4.
         #[arg(long = "publish", value_parser = published)]
+        ports: Vec<u16>,
+    },
+    /// Add a machine that cannot run Latchet, such as a printer, by its address.
+    Add {
+        /// Name of its node.
+        name: String,
+        /// Its address on the local network. Give it a fixed one: whoever has
+        /// the address is the machine.
+        address: IpAddr,
+        /// A tag the gateway may give; repeat for more.
+        #[arg(long = "tag", required = true)]
+        tags: Vec<String>,
+        /// A port of the machine peers may reach, as tcp:PORT; at most 4.
+        #[arg(long = "publish", required = true, value_parser = published)]
+        ports: Vec<u16>,
+    },
+    /// Give an added machine another address or other ports. Its node and the
+    /// access rules that name it stay.
+    #[command(group(clap::ArgGroup::new("what").required(true).multiple(true)))]
+    Change {
+        name: String,
+        /// Its new address.
+        #[arg(long, group = "what")]
+        address: Option<IpAddr>,
+        /// A port peers may reach, as tcp:PORT, in place of the ones before; at
+        /// most 4.
+        #[arg(long = "publish", value_parser = published, group = "what")]
         ports: Vec<u16>,
     },
     /// Drop a device here. The administrator removes its node.
@@ -148,14 +176,14 @@ fn hint(error: ErrorCode) -> &'static str {
 
 fn format_devices(devices: &local::Devices) -> String {
     let mut out = String::new();
-    if devices.claim_mode.open {
-        let _ = writeln!(
-            out,
-            "Claim mode is open for {} seconds.",
-            devices.claim_mode.seconds_left
-        );
-    } else {
-        let _ = writeln!(out, "Claim mode is closed.");
+    match &devices.claim_mode {
+        Some(mode) if mode.open => {
+            let _ = writeln!(out, "Claim mode is open for {} seconds.", mode.seconds_left);
+        }
+        Some(_) => {
+            let _ = writeln!(out, "Claim mode is closed.");
+        }
+        None => {}
     }
     if let Some(code) = &devices.gateway_error {
         match ErrorCode::parse(code) {
@@ -172,17 +200,22 @@ fn format_devices(devices: &local::Devices) -> String {
             }
         }
     }
-    let _ = writeln!(out, "Approved:");
+    let _ = writeln!(out, "Devices:");
     if devices.approved.is_empty() {
-        let _ = writeln!(out, "  No approved devices yet.");
+        let _ = writeln!(out, "  No devices yet.");
     } else {
         for device in &devices.approved {
+            let identity = match (device.address, &device.fingerprint, &device.code) {
+                (Some(address), ..) => format!("address {address}"),
+                (None, Some(fingerprint), Some(code)) => {
+                    format!("fingerprint {fingerprint}  code {code}")
+                }
+                _ => String::new(),
+            };
             let _ = writeln!(
                 out,
-                "  {}  fingerprint {}  code {}  tags {}  ports {}  {}{}",
+                "  {}  {identity}  tags {}  ports {}  {}{}",
                 device.name,
-                device.fingerprint,
-                device.code,
                 device.tags.join(","),
                 format_ports(&device.publish),
                 device.state,
@@ -194,11 +227,20 @@ fn format_devices(devices: &local::Devices) -> String {
             if let Some(error) = device.error.as_deref().and_then(ErrorCode::parse) {
                 let _ = writeln!(out, "    {} {}", error.default_message(), hint(error));
             }
+            let refused = device.error.as_deref().and_then(Refused::parse);
+            if let (Some(refused), Some(address)) = (refused, device.address) {
+                let (message, hint) = refused.explain(address);
+                let _ = writeln!(out, "    {message} {hint}");
+            }
         }
     }
+    // Without a listener no device can ask to be approved.
+    let Some(claim_mode) = &devices.claim_mode else {
+        return out;
+    };
     let _ = writeln!(out, "Waiting:");
     if devices.pending.is_empty() {
-        if devices.claim_mode.open {
+        if claim_mode.open {
             let _ = writeln!(
                 out,
                 "  No devices waiting. Power on a device so it can ask to be enrolled."
@@ -221,6 +263,13 @@ fn format_devices(devices: &local::Devices) -> String {
     out
 }
 
+/// Why a node has another name than the one asked for.
+fn renamed(asked: &str, name: &str) -> String {
+    format!(
+        "The name {asked} is in use, or an access rule still names it, so the node is {name}. Rules for {asked} do not apply to it."
+    )
+}
+
 fn print(answer: &Answer, json: bool) {
     if json {
         println!("{}", json!(answer));
@@ -232,10 +281,24 @@ fn print(answer: &Answer, json: bool) {
         }
         Answer::ClaimMode(_) => println!("Claim mode is closed."),
         Answer::Devices(devices) => print!("{}", format_devices(devices)),
-        Answer::Approved(device) => println!(
-            "Approved {} (fingerprint {}).",
-            device.name, device.fingerprint
+        Answer::Changed { changed } => println!(
+            "{} is now {} with {}.",
+            changed.name,
+            changed
+                .address
+                .map_or(String::new(), |address| address.to_string()),
+            format_ports(&changed.publish)
         ),
+        Answer::Approved(device) => match (device.address, &device.fingerprint) {
+            (Some(address), _) => println!(
+                "Added {} ({address}). Nodes your access rules allow can reach it now.",
+                device.name
+            ),
+            (None, Some(fingerprint)) => {
+                println!("Approved {} (fingerprint {fingerprint}).", device.name);
+            }
+            (None, None) => println!("Approved {}.", device.name),
+        },
         Answer::Forgotten {
             forgotten,
             remove_node_command,
@@ -253,12 +316,15 @@ fn print(answer: &Answer, json: bool) {
 
 async fn run(
     state_dir: &Path,
-    listen: SocketAddr,
+    listen: Option<SocketAddr>,
     from: &[String],
     name: Option<String>,
     json: bool,
 ) -> Result<(), Failure> {
-    let allowed = listen::resolve_allowed(listen, from)?;
+    let link = match listen {
+        Some(listen) => Some((listen, listen::resolve_allowed(listen, from)?)),
+        None => None,
+    };
     let failed = |what: &str, error: std::io::Error| {
         Failure::new(
             "io_error",
@@ -275,17 +341,28 @@ async fn run(
             );
         }
     }
+    latchet_core::session::limit_local_sockets(MACHINE_CONNECTIONS);
     let gateway =
         Gateway::open(state_dir).map_err(|e| failed("The state directory could not be used", e))?;
-    let devices = tokio::net::TcpListener::bind(listen)
-        .await
-        .map_err(|error| {
-            Failure::new(
-                "io_error",
-                &format!("Could not listen on {listen}: {error}."),
-                "Pass an address of this host that is free.",
-            )
-        })?;
+    let link = match link {
+        Some((listen, allowed)) => {
+            let devices = tokio::net::TcpListener::bind(listen)
+                .await
+                .map_err(|error| {
+                    Failure::new(
+                        "io_error",
+                        &format!("Could not listen on {listen}: {error}."),
+                        "Pass an address of this host that is free.",
+                    )
+                })?;
+            let address = devices.local_addr().map_or(listen, |address| address);
+            Some((devices, Sources::new(address, allowed), address))
+        }
+        None => {
+            gateway.without_device_link();
+            None
+        }
+    };
     let socket = sys::bind_local(&local::socket_path(state_dir))
         .map_err(|e| failed("The local socket could not be opened", e))?;
     gateway
@@ -293,16 +370,23 @@ async fn run(
         .await
         .map_err(|error| Failure::new(error.code.as_str(), &error.message, &error.hint))?;
     gateway.start_children();
-    let address = devices.local_addr().map_or(listen, |address| address);
-    let sources = Sources::new(address, allowed);
-    if json {
-        println!("{}", json!({"event": "listening", "address": address}));
-    } else {
-        println!("Listening for devices on {address}.");
+    match &link {
+        Some((_, _, address)) if json => {
+            println!("{}", json!({"event": "listening", "address": address}));
+        }
+        Some((_, _, address)) => println!("Listening for devices on {address}."),
+        None if json => println!("{}", json!({"event": "ready"})),
+        None => println!("The gateway is running. Add a machine with `latchet-gateway add`."),
     }
     tokio::spawn(local::serve(gateway.clone(), socket));
+    let serve_link = async {
+        match link {
+            Some((devices, sources, _)) => gateway.clone().serve_devices(devices, sources).await,
+            None => std::future::pending().await,
+        }
+    };
     tokio::select! {
-        () = gateway.clone().serve_devices(devices, sources) => {}
+        () = serve_link => {}
         result = sys::shutdown_signal() => {
             result.map_err(|e| failed("Signals could not be watched", e))?;
         }
@@ -385,11 +469,40 @@ async fn main() -> ExitCode {
             tags,
             ports,
         },
+        Action::Add {
+            name,
+            address,
+            tags,
+            ports,
+        } => Command::Add {
+            address,
+            name,
+            tags,
+            ports,
+        },
+        Action::Change {
+            name,
+            address,
+            ports,
+        } => Command::Change {
+            name,
+            address,
+            ports,
+        },
         Action::Forget { name } => Command::Forget { name },
+    };
+    let asked = match &command {
+        Command::Add { name, .. } | Command::Approve { name, .. } => Some(name.clone()),
+        _ => None,
     };
     match local::call(&state_dir, &command).await {
         Ok(answer) => {
             print(&answer, json);
+            if let (Answer::Approved(device), Some(asked)) = (&answer, asked) {
+                if device.name != asked {
+                    eprintln!("note: {}", renamed(&asked, &device.name));
+                }
+            }
             ExitCode::SUCCESS
         }
         Err(failure) => report(&failure, json),
@@ -440,8 +553,9 @@ mod tests {
     ) -> ApprovedDevice {
         ApprovedDevice {
             name: name.to_owned(),
-            fingerprint: "aa:bb:cc".to_owned(),
-            code: "ABCD-EFGH-JKLM-NPQR".to_owned(),
+            fingerprint: Some("aa:bb:cc".to_owned()),
+            code: Some("ABCD-EFGH-JKLM-NPQR".to_owned()),
+            address: None,
             tags: vec!["device".to_owned()],
             publish,
             state: state.to_owned(),
@@ -467,7 +581,7 @@ mod tests {
         assert_eq!(cli.state_dir, Some(PathBuf::from("/tmp/mcu")));
         match cli.command {
             Action::Run { listen, from, .. } => {
-                assert_eq!(listen, "10.0.1.10:7443".parse::<SocketAddr>().unwrap());
+                assert_eq!(listen, "10.0.1.10:7443".parse().ok());
                 assert_eq!(from, vec!["10.0.1.0/24", "10.0.2.5/32"]);
             }
             _ => panic!("expected Run"),
@@ -536,10 +650,10 @@ mod tests {
     #[test]
     fn format_devices_formats_ports_and_none() {
         let devices = Devices {
-            claim_mode: ClaimMode {
+            claim_mode: Some(ClaimMode {
                 open: false,
                 seconds_left: 0,
-            },
+            }),
             gateway_error: None,
             approved: vec![
                 sample_device("sensor-1", vec![80, 443], "ready", None),
@@ -555,19 +669,65 @@ mod tests {
     }
 
     #[test]
+    fn a_machine_is_added_by_address_and_shown_with_it() {
+        let add = |rest: &[&str]| {
+            let command = ["latchet-gateway", "add", "printer-1", "10.0.1.23"];
+            Cli::try_parse_from(command.iter().chain(rest))
+        };
+        let cli = add(&["--tag", "device", "--publish", "tcp:9100"]).unwrap();
+        assert!(matches!(cli.command, Action::Add { address, ports, .. }
+            if address == IpAddr::from([10, 0, 1, 23]) && ports == [9100]));
+        assert!(add(&["--tag", "device"]).is_err());
+        let change = |rest: &[&str]| {
+            let command = ["latchet-gateway", "change", "printer-1"];
+            Cli::try_parse_from(command.iter().chain(rest)).is_ok()
+        };
+        assert!(change(&["--address", "10.0.1.24"]));
+        assert!(change(&["--publish", "tcp:80", "--publish", "tcp:443"]));
+        assert!(!change(&[]));
+        // Without microcontrollers there is nothing to listen for.
+        assert!(Cli::try_parse_from(["latchet-gateway", "run"]).is_ok());
+        assert!(Cli::try_parse_from(["latchet-gateway", "run", "--from", "10.0.1.0/24"]).is_err());
+
+        let mut printer = sample_device("printer-1", vec![9100], "failed", None);
+        printer.fingerprint = None;
+        printer.code = None;
+        printer.address = Some(IpAddr::from([10, 0, 1, 23]));
+        printer.error = Some(Refused::NotAttached.code().to_owned());
+        let text = format_devices(&Devices {
+            claim_mode: None,
+            gateway_error: None,
+            approved: vec![printer],
+            pending: vec![],
+        });
+        assert!(
+            text.contains("  printer-1  address 10.0.1.23  tags device  ports tcp:9100  failed"),
+            "{text}"
+        );
+        assert!(
+            !text.contains("laim") && !text.contains("Waiting"),
+            "{text}"
+        );
+        assert!(
+            text.contains("    10.0.1.23 is not in a network this host is attached to. Run"),
+            "{text}"
+        );
+    }
+
+    #[test]
     fn format_devices_empty_states_follow_claim_mode() {
         let closed = Devices {
-            claim_mode: ClaimMode {
+            claim_mode: Some(ClaimMode {
                 open: false,
                 seconds_left: 0,
-            },
+            }),
             gateway_error: None,
             approved: vec![],
             pending: vec![],
         };
         let closed_text = format_devices(&closed);
         assert!(
-            closed_text.contains("Approved:\n  No approved devices yet.\n"),
+            closed_text.contains("Devices:\n  No devices yet.\n"),
             "{closed_text}"
         );
         assert!(
@@ -577,10 +737,10 @@ mod tests {
         );
 
         let open = Devices {
-            claim_mode: ClaimMode {
+            claim_mode: Some(ClaimMode {
                 open: true,
                 seconds_left: 120,
-            },
+            }),
             gateway_error: None,
             approved: vec![],
             pending: vec![],
@@ -591,7 +751,7 @@ mod tests {
             "{open_text}"
         );
         assert!(
-            open_text.contains("Approved:\n  No approved devices yet.\n"),
+            open_text.contains("Devices:\n  No devices yet.\n"),
             "{open_text}"
         );
         assert!(
@@ -603,10 +763,10 @@ mod tests {
     #[test]
     fn format_devices_resolves_known_and_unknown_error_codes() {
         let known = Devices {
-            claim_mode: ClaimMode {
+            claim_mode: Some(ClaimMode {
                 open: false,
                 seconds_left: 0,
-            },
+            }),
             gateway_error: Some("control_unavailable".to_owned()),
             approved: vec![sample_device(
                 "sensor-1",
@@ -635,10 +795,10 @@ mod tests {
         );
 
         let unknown = Devices {
-            claim_mode: ClaimMode {
+            claim_mode: Some(ClaimMode {
                 open: false,
                 seconds_left: 0,
-            },
+            }),
             gateway_error: Some("future_gateway_err".to_owned()),
             approved: vec![sample_device(
                 "sensor-2",

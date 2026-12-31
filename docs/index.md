@@ -17,6 +17,7 @@ A private network for your programs and machines, with no ports open to the inte
 - [Authorize cross-organization access through a connector](reference/recipe-cross-org.md)
 - [Run in Kubernetes](operator/kubernetes.md)
 - [Connect an AWS VPC](operator/aws-vpc.md)
+- [Put printers, cameras and other machines on your network](operator/lan-devices.md)
 - [Put microcontrollers on your network](operator/mcu-gateway.md)
 - [Migrate from Tailscale](operator/migrate-from-tailscale.md)
 - [Migrate from WireGuard](operator/migrate-from-wireguard.md)

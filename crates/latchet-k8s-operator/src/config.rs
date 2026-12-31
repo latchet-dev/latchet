@@ -131,11 +131,6 @@ impl ProxyMode {
             ProxyMode::Egress => "egress",
         }
     }
-
-    /// True when this proxy publishes cluster ports into the private network.
-    pub const fn is_ingress_to_cluster(self) -> bool {
-        matches!(self, ProxyMode::Expose | ProxyMode::LoadBalancer)
-    }
 }
 
 /// One port mapping handled by a proxy pod.

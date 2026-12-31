@@ -66,7 +66,8 @@ Foreground login takes the options of `latchet up`. Both modes accept
   confirmation page selects it and the person still confirms. A network the
   person cannot use is ignored and the page lets them choose.
 
-Without `--name` the node gets the name chosen in the browser. `latchet login`
+`--name` only fills in the name on the confirmation page; the node gets the
+name confirmed there. `latchet login`
 takes no `--join`, except to
 [add another network](reference/cli.md#several-networks).
 

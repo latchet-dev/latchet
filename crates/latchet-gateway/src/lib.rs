@@ -7,6 +7,7 @@
 pub mod cert;
 pub mod code;
 pub mod gateway;
+pub mod lan;
 pub mod limits;
 pub mod listen;
 pub mod local;

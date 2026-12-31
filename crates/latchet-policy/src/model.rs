@@ -12,8 +12,8 @@ use latchet_proto::ip::Ipv4Cidr;
 use latchet_proto::limits::{MAX_INGRESS_PER_GATEWAY, MAX_ROUTES_PER_NODE};
 use latchet_proto::netmap::IngressEndpoint;
 use latchet_proto::policy::{
-    AllowList, NodeIdent, PortSpec, Proto, Rule, Selector, UtcTimestamp, DEFAULT_INGRESS_PORT_MAX,
-    DEFAULT_INGRESS_PORT_MIN,
+    AllowList, NodeIdent, PolicyDocument, PortSpec, Proto, Rule, Selector, UtcTimestamp,
+    DEFAULT_INGRESS_PORT_MAX, DEFAULT_INGRESS_PORT_MIN,
 };
 use latchet_proto::routes::{RouteIn, RouteOut, RouteTarget};
 
@@ -1363,6 +1363,9 @@ pub struct PolicyLimits {
     /// A document may keep naming them, so that the end of a share never
     /// blocks a later policy change.
     pub inactive_shares: BTreeSet<NodeName>,
+    /// Names of nodes that are gone and that the document may still name; see
+    /// [`keep_removed`](Self::keep_removed).
+    pub removed_nodes: BTreeSet<NodeName>,
 }
 
 impl PolicyLimits {
@@ -1377,7 +1380,22 @@ impl PolicyLimits {
             ingress_port_min: min,
             ingress_port_max: max,
             inactive_shares: BTreeSet::new(),
+            removed_nodes: BTreeSet::new(),
         })
+    }
+
+    /// Lets a document keep the names in `current`, the policy in force, that
+    /// none of `nodes` has any more.
+    ///
+    /// Such a name matches nothing. Refusing it would block every other change
+    /// until all of them are gone at once. A name `current` does not have is
+    /// still refused, as a typo.
+    pub fn keep_removed(&mut self, current: &PolicyDocument, nodes: &[NodeInfo]) {
+        // `node:` never names a node of another network.
+        let own = nodes.iter().filter(|node| !node.is_foreign());
+        let present: BTreeSet<&NodeName> = own.map(|node| &node.name).collect();
+        let named = node_names(current);
+        self.removed_nodes = named.difference(&present).copied().cloned().collect();
     }
 
     /// The largest number of ingress entries one gateway may serve.
@@ -1392,8 +1410,38 @@ impl Default for PolicyLimits {
             ingress_port_min: DEFAULT_INGRESS_PORT_MIN,
             ingress_port_max: DEFAULT_INGRESS_PORT_MAX,
             inactive_shares: BTreeSet::new(),
+            removed_nodes: BTreeSet::new(),
         }
     }
+}
+
+/// Every name a policy document gives in a `node:` selector.
+pub fn node_names(document: &PolicyDocument) -> BTreeSet<&NodeName> {
+    let rules = document
+        .rules
+        .iter()
+        .flat_map(|rule| rule.src.iter().chain(&rule.dst));
+    let tests = document
+        .tests
+        .iter()
+        .flat_map(|test| [&test.src, &test.dst]);
+    let routes = document
+        .routes
+        .iter()
+        .flat_map(|route| route.src.iter().chain(route.via.as_slice()));
+    let endpoints = document
+        .endpoints
+        .iter()
+        .flat_map(|endpoint| [&endpoint.gateway, &endpoint.target]);
+    rules
+        .chain(tests)
+        .chain(routes)
+        .chain(endpoints)
+        .filter_map(|selector| match selector {
+            Selector::Node(name) => Some(name),
+            _ => None,
+        })
+        .collect()
 }
 
 /// One connection attempt a node reported, aggregated over a window.

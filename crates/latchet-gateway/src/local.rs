@@ -2,6 +2,7 @@
 //! Unix socket in the state directory that only its owner can open.
 
 use std::io;
+use std::net::IpAddr;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
@@ -38,6 +39,19 @@ pub enum Command {
         tags: Vec<String>,
         ports: Vec<u16>,
     },
+    Add {
+        address: IpAddr,
+        name: String,
+        tags: Vec<String>,
+        ports: Vec<u16>,
+    },
+    /// Replaces what is given; the rest stays.
+    Change {
+        name: String,
+        address: Option<IpAddr>,
+        #[serde(default)]
+        ports: Vec<u16>,
+    },
     Forget {
         name: String,
     },
@@ -52,13 +66,19 @@ pub struct ClaimMode {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ApprovedDevice {
     pub name: String,
-    pub fingerprint: String,
-    pub code: String,
+    /// What the device shows; a machine without a key has neither.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fingerprint: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub code: Option<String>,
+    /// The address of a machine without a key, which is all that identifies it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub address: Option<IpAddr>,
     pub tags: Vec<String>,
     pub publish: Vec<u16>,
     /// `joining`, `starting`, `ready` or `failed`.
     pub state: String,
-    /// The error code of a device whose node is not running because of it.
+    /// The error code of a device that is not served because of it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
 }
@@ -74,7 +94,9 @@ pub struct PendingDevice {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Devices {
-    pub claim_mode: ClaimMode,
+    /// Nothing without a listener for microcontrollers.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub claim_mode: Option<ClaimMode>,
     /// The error code of the gateway's own node, when it is not running because
     /// of it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -88,6 +110,9 @@ pub struct Devices {
 #[serde(untagged)]
 pub enum Answer {
     Devices(Devices),
+    Changed {
+        changed: ApprovedDevice,
+    },
     Approved(ApprovedDevice),
     Forgotten {
         forgotten: String,
@@ -156,7 +181,7 @@ async fn read_line(stream: &mut (impl AsyncRead + Unpin), limit: usize) -> io::R
 
 async fn run(gateway: &Arc<Gateway>, command: Command) -> Result<Answer, Failure> {
     match command {
-        Command::ClaimOpen { seconds } => Ok(gateway.claim_open(Duration::from_secs(seconds))),
+        Command::ClaimOpen { seconds } => gateway.claim_open(Duration::from_secs(seconds)),
         Command::ClaimClose => Ok(gateway.claim_close()),
         Command::Devices => Ok(gateway.devices()),
         Command::Approve {
@@ -165,6 +190,17 @@ async fn run(gateway: &Arc<Gateway>, command: Command) -> Result<Answer, Failure
             tags,
             ports,
         } => gateway.approve(&code, &name, &tags, &ports).await,
+        Command::Add {
+            address,
+            name,
+            tags,
+            ports,
+        } => gateway.add(address, &name, &tags, &ports).await,
+        Command::Change {
+            name,
+            address,
+            ports,
+        } => gateway.change(&name, address, &ports).await,
         Command::Forget { name } => gateway.forget(&name).await,
     }
 }
