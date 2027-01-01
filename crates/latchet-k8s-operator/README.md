@@ -13,8 +13,8 @@ reconciles isolated, non-root Latchet proxy Deployments for three workflows:
    selector-less `Service`, and creates a `NetworkPolicy` restricting access to
    the allowed source namespace and optional `latchet.dev/allow-from` pod labels.
 
-With a join key, the chart can also inject a sidecar on Pod creation and run
-a router for each Connector. See the [operator guide](../../docs/operator/kubernetes-operator.md).
+With either a join key or an operator token, the chart can also inject a sidecar
+on Pod creation and run a router for each Connector. See the [operator guide](../../docs/operator/kubernetes-operator.md).
 
 ## Implementation choice
 
@@ -51,6 +51,9 @@ separate Go module:
   * Join key: mounts a pre-created reusable ephemeral join
     key Secret in the operator namespace (tags fixed by that key).
   * Operator token: defines the `CredentialProvider` trait and typed HTTP client
-    interface for scoped operator tokens that mint per-service ephemeral keys
-    within an allowed tag subset (the cloud server endpoint is implemented
-    separately).
+    interface for scoped operator tokens that mint and renew ephemeral keys
+    within an allowed tag subset for Services, Connectors (requires explicit
+    opt-in via `operator_connectors`), and sidecars (requires explicit opt-in
+    via `operator_allow_sidecars: true`; Service-only tokens deny Connector and
+    sidecar minting by default). The cloud server endpoint is implemented
+    separately.

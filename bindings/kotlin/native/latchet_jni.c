@@ -734,6 +734,15 @@ JNIEXPORT void JNICALL Java_dev_latchet_Native_streamWaitClosed(JNIEnv *env, jcl
     }
 }
 
+JNIEXPORT void JNICALL Java_dev_latchet_Native_streamEnd(JNIEnv *env, jclass cls, jlong stream) {
+    (void)cls;
+    char *error = NULL;
+    int32_t status = latchet_stream_end((latchet_stream)stream, &error);
+    if (status != LATCHET_OK) {
+        throw_error(env, status, error);
+    }
+}
+
 JNIEXPORT void JNICALL Java_dev_latchet_Native_streamFree(JNIEnv *env, jclass cls, jlong stream) {
     (void)cls;
     char *error = NULL;

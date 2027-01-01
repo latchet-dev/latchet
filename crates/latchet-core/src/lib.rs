@@ -21,6 +21,8 @@ pub mod control;
 #[doc(hidden)]
 pub mod cross_org;
 #[doc(hidden)]
+pub mod cut;
+#[doc(hidden)]
 pub mod dataplane;
 #[doc(hidden)]
 pub mod discovery;

@@ -40,10 +40,10 @@ helm install latchet-operator oci://ghcr.io/latchet-dev/charts/latchet-operator 
 | `injection.tags` | `[]` | Tags requested for the auto-rotated sidecar join key in cloud mode (must be allowed by the operator token). |
 | `connectors.enabled` | `false` | Reconcile Connectors in the release namespace (uses the join Secret in static mode, or per-Connector minted Secrets in cloud mode). |
 
-Both features work with either a join Secret or an operator token. Injection grants get on ServiceAccounts and get (plus create, update, and patch when `cloud.enabled` is true) on the single named Secret `latchet-sidecar-join`, list on Pods, ResourceQuotas and LimitRanges, and
+Both features work with either a join Secret or an operator token. Injection grants get on ServiceAccounts and get (plus create and patch when `cloud.enabled` is true) on the single named Secret `latchet-sidecar-join`, list on Pods, ResourceQuotas and LimitRanges, and
 Event create in the application namespace and patch on the release's named
 MutatingWebhookConfiguration. Kubernetes cannot restrict patch to the CA field.
-The Pod ServiceAccount must permit the sidecar Secret. Admission skips namespaces with ResourceQuotas or LimitRanges. Connectors add only list on Connectors in the release namespace. Restrict
+The Pod ServiceAccount must permit the sidecar Secret. Admission skips namespaces with ResourceQuotas or LimitRanges. Connectors add list on Connectors and create on Events in the release namespace. Restrict
 Connector writes to network operators. Helm installs the CRD on first install.
 For upgrades apply `crds/connectors.yaml` first. Before uninstalling, delete
 Connectors and stop publishing Services, as the operator guide describes. Helm

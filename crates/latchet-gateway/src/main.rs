@@ -109,6 +109,9 @@ enum Action {
         /// most 4.
         #[arg(long = "publish", value_parser = published, group = "what")]
         ports: Vec<u16>,
+        /// Take all its published ports away.
+        #[arg(long, group = "what", conflicts_with = "ports")]
+        no_publish: bool,
         /// What the machine reaches through this host, as tcp:PORT=NODE:PORT, in
         /// place of the ones before; at most 4.
         #[arg(long = "forward", value_name = "tcp:PORT=NODE:PORT", group = "what")]
@@ -354,6 +357,21 @@ fn renamed(asked: &str, name: &str) -> String {
     )
 }
 
+fn format_changed(changed: &ApprovedDevice) -> String {
+    let address = changed
+        .address
+        .map_or(String::new(), |address| address.to_string());
+    if changed.publish.is_empty() {
+        format!("{} is now {address}.", changed.name)
+    } else {
+        format!(
+            "{} is now {address} with {}.",
+            changed.name,
+            format_ports(&changed.publish)
+        )
+    }
+}
+
 fn print(answer: &Answer, json: bool) {
     if json {
         println!("{}", json!(answer));
@@ -366,14 +384,7 @@ fn print(answer: &Answer, json: bool) {
         Answer::ClaimMode(_) => println!("Claim mode is closed."),
         Answer::Devices(devices) => print!("{}", format_devices(devices)),
         Answer::Changed { changed } => {
-            println!(
-                "{} is now {} with {}.",
-                changed.name,
-                changed
-                    .address
-                    .map_or(String::new(), |address| address.to_string()),
-                format_ports(&changed.publish)
-            );
+            println!("{}", format_changed(changed));
             print_forwards(changed);
         }
         Answer::Approved(device) => match (device.address, &device.fingerprint) {
@@ -590,12 +601,13 @@ async fn main() -> ExitCode {
             name,
             address,
             ports,
+            no_publish,
             forwards,
             no_forward,
         } => Command::Change {
             name,
             address,
-            ports,
+            ports: (no_publish || !ports.is_empty()).then_some(ports),
             forwards: (no_forward || !forwards.is_empty()).then_some(forwards),
         },
         Action::Forget { name } => Command::Forget { name },
@@ -929,6 +941,56 @@ mod tests {
         assert!(
             unknown_text.contains("failed (future_device_err)\nWaiting:"),
             "{unknown_text}"
+        );
+    }
+
+    #[test]
+    fn change_parses_no_publish_and_rejects_conflict() {
+        let cli = Cli::try_parse_from(["latchet-gateway", "change", "printer-1", "--no-publish"])
+            .unwrap();
+        assert!(matches!(
+            cli.command,
+            Action::Change {
+                ref ports,
+                no_publish: true,
+                no_forward: false,
+                ..
+            } if ports.is_empty()
+        ));
+        assert!(Cli::try_parse_from([
+            "latchet-gateway",
+            "change",
+            "printer-1",
+            "--no-publish",
+            "--publish",
+            "tcp:80",
+        ])
+        .is_err());
+        assert!(Cli::try_parse_from([
+            "latchet-gateway",
+            "change",
+            "printer-1",
+            "--no-publish",
+            "--forward",
+            "tcp:5432=db:5432",
+        ])
+        .is_ok());
+    }
+
+    #[test]
+    fn format_changed_omits_with_none_for_forward_only_machine() {
+        let mut published = sample_device("printer-1", vec![631], "ready", None);
+        published.address = Some(IpAddr::from([10, 0, 1, 24]));
+        assert_eq!(
+            format_changed(&published),
+            "printer-1 is now 10.0.1.24 with tcp:631."
+        );
+
+        let mut forward_only = sample_device("recorder-1", vec![], "ready", None);
+        forward_only.address = Some(IpAddr::from([10, 0, 1, 40]));
+        assert_eq!(
+            format_changed(&forward_only),
+            "recorder-1 is now 10.0.1.40."
         );
     }
 

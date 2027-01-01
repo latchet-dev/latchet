@@ -1045,7 +1045,7 @@ impl RewriteHost for NodeRewriteHost {
                 }
             }
             .map_err(io_failure)?;
-            Ok(Box::new(stream) as Box<dyn PeerStream>)
+            Ok(Box::new(stream.reset_unless_finished()) as Box<dyn PeerStream>)
         })
     }
 

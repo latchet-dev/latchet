@@ -198,5 +198,5 @@ func (g *gateway) bridge(i *ingress, public *net.TCPConn, source netip.Addr) {
 		return
 	}
 	g.record(i, source, session.Allowed)
-	g.node.splice(public, stream)
+	g.node.splice(public, stream, drainTime)
 }

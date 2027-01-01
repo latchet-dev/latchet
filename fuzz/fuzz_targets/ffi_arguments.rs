@@ -14,7 +14,7 @@ use latchet_ffi::{
     latchet_accept, latchet_dial, latchet_expose, latchet_forward, latchet_listen,
     latchet_listener_free, latchet_mint_join_token, latchet_node_free, latchet_proxy,
     latchet_service_free, latchet_shutdown, latchet_status_json, latchet_stream_free,
-    latchet_stream_wait_closed, latchet_string_free, latchet_up, latchet_whois, LatchetListener,
+    latchet_stream_end, latchet_stream_wait_closed, latchet_string_free, latchet_up, latchet_whois, LatchetListener,
     LatchetNode, LatchetOptions, LatchetService, LatchetStream,
 };
 use libfuzzer_sys::fuzz_target;
@@ -117,6 +117,8 @@ fuzz_target!(|data: &[u8]| {
         assert_ne!(latchet_shutdown(node, 1, error), STATUS_OK);
         discard(error);
         assert_ne!(latchet_stream_wait_closed(stream, 1, error), STATUS_OK);
+        discard(error);
+        assert_ne!(latchet_stream_end(stream, error), STATUS_OK);
         discard(error);
         // Null options, and options that are complete but have nowhere to put
         // the node.

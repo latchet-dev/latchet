@@ -174,8 +174,10 @@ and ends its open connections.
 
 To give a machine another address, other ports or other forwards, use `change`.
 Its node and the access rules that name it stay. `--publish` replaces all ports,
-`--forward` all forwards, and `--no-forward` takes the forwards away. Open
-connections that this no longer covers end.
+`--no-publish` takes the ports away, `--forward` replaces all forwards, and
+`--no-forward` takes the forwards away. A machine keeps at least one port or
+forward; use `forget` to drop it. Open connections that this no longer covers
+end.
 
 ```sh
 latchet-gateway change printer-1 --address 10.0.1.24

@@ -44,7 +44,7 @@ func (n *Node) Proxy() (closer io.Closer, httpURL, socksURL string, failure *wir
 	if err != nil {
 		return nil, "", "", wire.Errorf(wire.CodeIoError, "Could not bind the loopback proxy: %v.", err)
 	}
-	l, failure := n.serveLocal(listener, proxyTunnels, func(client *net.TCPConn) { n.serveProxy(client, token) })
+	l, failure := n.serveLocal(listener, proxyTunnels, func(client *net.TCPConn, stop func() bool) { n.serveProxy(client, token, stop) })
 	if failure != nil {
 		return nil, "", "", failure
 	}
@@ -67,7 +67,7 @@ func socksAnswer(status byte) refusedClient {
 	return refusedClient{socksVersion, status, 0, 1, 0, 0, 0, 0, 0, 0}
 }
 
-func (n *Node) serveProxy(client *net.TCPConn, token string) {
+func (n *Node) serveProxy(client *net.TCPConn, token string, stop func() bool) {
 	_ = client.SetDeadline(time.Now().Add(proxyHandshake))
 	remote, leftover, err := n.openTunnel(client, token)
 	if err != nil {
@@ -89,10 +89,15 @@ func (n *Node) serveProxy(client *net.TCPConn, token string) {
 	if len(leftover) > 0 {
 		if _, err := remote.Write(leftover); err != nil {
 			remote.Close()
+			closeSide(client, false)
 			return
 		}
 	}
-	n.splice(client, remote)
+	if stop() {
+		n.splice(client, remote, 0)
+	} else {
+		remote.Close()
+	}
 }
 
 func (n *Node) openTunnel(client *net.TCPConn, token string) (*session.Stream, []byte, error) {

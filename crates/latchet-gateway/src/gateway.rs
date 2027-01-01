@@ -1103,13 +1103,15 @@ impl Gateway {
         &self,
         name: &str,
         address: Option<IpAddr>,
-        ports: &[u16],
+        ports: Option<&[u16]>,
         forwards: Option<&[Forward]>,
     ) -> Result<Answer, Failure> {
         if let Some(address) = address {
             check_address(address)?;
         }
-        check_ports(ports)?;
+        if let Some(ports) = ports {
+            check_ports(ports)?;
+        }
         let before;
         let device = {
             let registry = self.registry();
@@ -1129,13 +1131,20 @@ impl Gateway {
             if record.status == Status::Joining {
                 return Err(busy());
             }
+            let next_ports = ports.unwrap_or(&record.ports);
+            let next_forwards = forwards.unwrap_or(&record.forwards);
+            if next_ports.is_empty() && next_forwards.is_empty() {
+                return Err(Failure::invalid(
+                    "A machine needs at least one published port or forward.",
+                    "Keep a port or forward, or run `latchet-gateway forget` to drop the machine.",
+                ));
+            }
             before = record.clone();
             let machine = address.or(record.lan);
             // A change of the published ports has nothing to do with them.
             if let (Some(machine), true) = (machine, address.is_some() || forwards.is_some()) {
-                let forwards = forwards.unwrap_or(&record.forwards);
-                check_forwards(machine, forwards)?;
-                self.check_listen(machine, forwards)?;
+                check_forwards(machine, next_forwards)?;
+                self.check_listen(machine, next_forwards)?;
             }
             record.lan = machine;
             if address.is_some() {
@@ -1145,7 +1154,7 @@ impl Gateway {
             if let Some(forwards) = forwards {
                 record.forwards = forwards.to_vec();
             }
-            if !ports.is_empty() {
+            if let Some(ports) = ports {
                 record.ports = ports.to_vec();
             }
             drop(record);

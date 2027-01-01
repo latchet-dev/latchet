@@ -362,7 +362,10 @@ impl Gateway {
     ) {
         let mut changed = device.changed.subscribe();
         let hardware = match self.known_machine(device, source).await {
-            Ok(hardware) => hardware,
+            Ok(hardware) => {
+                device.clear_machine_fault();
+                hardware
+            }
             Err(code) => {
                 device.set_machine_fault(code);
                 return;
@@ -409,7 +412,6 @@ impl Gateway {
         let code = match tokio::time::timeout(DIAL_TIMEOUT, dial).await {
             Ok(Ok(peer)) => {
                 device.clear_forward_fault(forward.listen);
-                device.clear_machine_fault();
                 return relay(stream, PeerStream::new(peer), socket).await;
             }
             Ok(Err(error)) => error.code.as_str(),
