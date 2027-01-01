@@ -40,7 +40,7 @@ func TestSpliceLetsGoOfASilentService(t *testing.T) {
 	backend, service := tcpPair(t)
 	done := make(chan struct{})
 	go func() {
-		(&Node{ctx: context.Background()}).splice(halfClosed{stream}, backend)
+		(&Node{ctx: context.Background()}).splice(halfClosed{stream}, backend, drainTime)
 		close(done)
 	}()
 	io.WriteString(client, "request")
@@ -52,6 +52,76 @@ func TestSpliceLetsGoOfASilentService(t *testing.T) {
 	case <-done:
 	case <-time.After(5 * time.Second):
 		t.Fatal("the connection to the service stayed open after its peer left")
+	}
+}
+
+func TestSpliceCarriesABreakOn(t *testing.T) {
+	for _, breaks := range []bool{false, true} {
+		for _, reversed := range []bool{false, true} {
+			client, near := tcpPair(t)
+			far, service := tcpPair(t)
+			if reversed {
+				near, far = far, near
+				client, service = service, client
+			}
+			go (&Node{ctx: context.Background()}).splice(near, far, drainTime)
+			io.WriteString(client, "part")
+			got := make([]byte, 4)
+			if _, err := io.ReadFull(service, got); err != nil || string(got) != "part" {
+				t.Fatalf("%q, %v", got, err)
+			}
+			if breaks {
+				_ = client.SetLinger(0)
+			}
+			client.Close()
+			_ = service.SetReadDeadline(time.Now().Add(10 * time.Second))
+			_, err := service.Read(got)
+			if timeout, ok := err.(net.Error); ok && timeout.Timeout() || (err == io.EOF) == breaks {
+				t.Fatalf("broken %v, reversed %v: the other side got %v", breaks, reversed, err)
+			}
+		}
+	}
+}
+
+// What the service has not taken yet still arrives after the client broke off.
+func TestSpliceDeliversWhatCameBeforeABreak(t *testing.T) {
+	client, near := tcpPair(t)
+	far, service := tcpPair(t)
+	_ = service.SetReadBuffer(32 << 10)
+	_ = far.SetWriteBuffer(1 << 20)
+	go (&Node{ctx: context.Background()}).splice(near, far, drainTime)
+	sent := make([]byte, 128<<10)
+	if _, err := client.Write(sent); err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(200 * time.Millisecond)
+	_ = client.SetLinger(0)
+	client.Close()
+	time.Sleep(200 * time.Millisecond)
+	got, err := io.ReadAll(service)
+	if len(got) != len(sent) || err == nil {
+		t.Fatalf("%d of %d bytes, then %v", len(got), len(sent), err)
+	}
+}
+
+func TestSpliceDoesNotHoldUpAStoppingNode(t *testing.T) {
+	client, near := tcpPair(t)
+	far, _ := tcpPair(t)
+	ctx, stop := context.WithCancel(context.Background())
+	defer stop()
+	done := make(chan struct{})
+	go func() {
+		(&Node{ctx: ctx}).splice(near, far, time.Minute)
+		close(done)
+	}()
+	_ = client.SetLinger(0)
+	client.Close()
+	time.Sleep(100 * time.Millisecond)
+	stop()
+	select {
+	case <-done:
+	case <-time.After(500 * time.Millisecond):
+		t.Fatal("a broken connection held up the stopping node")
 	}
 }
 
@@ -79,7 +149,7 @@ func TestSpliceLetsGoOfAStalledService(t *testing.T) {
 		defer stop()
 		revoked, done := make(chan struct{}), make(chan struct{})
 		go func() {
-			(&Node{ctx: ctx}).splice(withdrawn{stream, revoked}, backend)
+			(&Node{ctx: ctx}).splice(withdrawn{stream, revoked}, backend, drainTime)
 			close(done)
 		}()
 		_ = client.SetWriteDeadline(time.Now().Add(500 * time.Millisecond))

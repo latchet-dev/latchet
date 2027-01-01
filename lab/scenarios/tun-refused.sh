@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
-# TUN connect failures must reach the application as ECONNREFUSED or a timeout.
+# TUN connect failures must reach the application as ECONNREFUSED or a timeout, and a
+# connection that breaks off must end with an error on the other side.
 set -euo pipefail
 source "$(dirname "$0")/../lib.sh"
 
@@ -32,7 +33,7 @@ cleanup() {
     lab_compose exec -T node_a "$LATCHET" down --state-dir /tmp/t3-a-system >/dev/null 2>&1 || true
     lab_compose exec -T node_a "$LATCHET" down --state-dir /tmp/t3-a-userspace >/dev/null 2>&1 || true
     lab_compose exec -T node_b "$LATCHET" down --state-dir /tmp/t3-b >/dev/null 2>&1 || true
-    lab_compose exec -T node_b sh -c "pkill -9 -f '[h]ttp_probe.py' >/dev/null 2>&1; true" >/dev/null 2>&1 || true
+    lab_compose exec -T node_b sh -c "pkill -9 -f '[h]ttp_probe.py|[c]ut_off.py' >/dev/null 2>&1; true" >/dev/null 2>&1 || true
     emit_result
 }
 trap cleanup EXIT
@@ -58,11 +59,13 @@ restart_echo() {
     fi
     lab_exec_detached node_b sh -c "LATCHET_JOIN=\$(cat /lab-secrets/t3-echo.token) $LATCHET up --name b --state-dir /tmp/t3-b --json >/tmp/t3-b.out 2>/tmp/t3-b.log"
     wait_started node_b /tmp/t3-b.out || return 1
-    # The state directory keeps the published port across a restart, and a
+    lab_check node_b sh -c "ss -ltn | grep -q ':8083 '" \
+        || lab_exec_detached node_b python3 -u /lab/cut_off.py serve 8083
+    # The state directory keeps the published ports across a restart, and a
     # second `expose add` of the same port is refused.
-    lab_compose exec -T node_b "$LATCHET" expose add 8000 --target 127.0.0.1:8080 --state-dir /tmp/t3-b >/dev/null 2>&1 \
-        || lab_compose exec -T node_b "$LATCHET" --json --state-dir /tmp/t3-b status 2>/dev/null | grep -Eq '"published": ?1,' \
-        || return 1
+    lab_compose exec -T node_b "$LATCHET" expose add 8000 --target 127.0.0.1:8080 --state-dir /tmp/t3-b >/dev/null 2>&1 || true
+    lab_compose exec -T node_b "$LATCHET" expose add 8003 --target 127.0.0.1:8083 --state-dir /tmp/t3-b >/dev/null 2>&1 || true
+    lab_compose exec -T node_b "$LATCHET" --json --state-dir /tmp/t3-b status 2>/dev/null | grep -Eq '"published": ?2,'
 }
 
 lab_reset
@@ -81,7 +84,7 @@ done
 if ! restart_echo; then detail="echo-start:FAIL;"; ok=false; exit 1; fi
 
 cat > "$SECRETS/t3-policy.json" <<'JSON'
-{"rules": [{"src": ["tag:saas"], "dst": ["tag:echo"], "ports": ["tcp:8000", "tcp:8001"]}], "tests": [], "endpoints": [], "routes": []}
+{"rules": [{"src": ["tag:saas"], "dst": ["tag:echo"], "ports": ["tcp:8000", "tcp:8001", "tcp:8003"]}], "tests": [], "endpoints": [], "routes": []}
 JSON
 cp "$SECRETS/t3-policy.json" "$SECRETS/t3-policy-proposed.json"
 proposal="$(lab_compose exec -T node_wan "$SERVER" --json --data "$DATA" admin policy propose /lab-secrets/t3-policy-proposed.json 2>&1)"
@@ -120,6 +123,12 @@ run_mode() {
         sleep 0.5
     done
     [ "$published_ok" = true ] && record "$label.published-200" ok || record "$label.published-200" "${code:-none}"
+    local ends name
+    ends="$(lab_compose exec -T node_a timeout 90 python3 /lab/cut_off.py check "$peer_ip" 8003 2>/dev/null | tr -d '\r' || true)"
+    for name in service-ends service-breaks client-ends client-breaks; do
+        code="$(printf '%s\n' "$ends" | sed -n "s/^$name=//p")"
+        record "$label.$name" "${code:-none}"
+    done
     code="$(lab_compose exec -T node_a curl -sS --max-time 5 -o /dev/null -w '%{http_code}
 ' "http://$peer_ip:8001" 2>/dev/null; echo "rc=$?")"
     # curl exits 7 for ECONNREFUSED; the HTTP code line is empty on a refused connection.

@@ -108,10 +108,10 @@ pub(crate) async fn relay<D, P>(
     socket: &socket2::Socket,
 ) -> bool
 where
-    D: AsyncRead + AsyncWrite + Unpin,
-    P: Reset + AsyncRead + AsyncWrite + Unpin,
+    D: AsyncRead + AsyncWrite + Unpin + Send,
+    P: Reset + AsyncRead + AsyncWrite + Unpin + Send,
 {
-    let copy = tokio::io::copy_bidirectional(&mut device, &mut peer);
+    let copy = latchet_core::cut::carry(&mut device, &mut peer);
     tokio::pin!(copy);
     loop {
         tokio::select! {

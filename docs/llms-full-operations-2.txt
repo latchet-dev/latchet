@@ -43,6 +43,15 @@ What changed for users, newest release first. [What is stable](stability.md) say
 - Access rules that name a removed node no longer keep other rules from being
   changed. Before, such names had to go all at once. A rule for a node that was
   never there is still refused.
+- A connection that breaks off now ends with an error on the other side too.
+  Before, the other side saw a normal end and could take half a transfer for
+  the whole. This covers published ports, forwards, the proxy, router and exit
+  nodes, Latchet as a system network, and connections of the Go, Swift and
+  Kotlin SDKs. A C program calls `latchet_stream_end()` after reading end of
+  file.
+- Go, Swift and Kotlin SDKs, and the C library: a program that closes a
+  connection while the other side is still sending no longer loses the end of
+  what it wrote.
 
 ## 0.2.8 (2026-12-31)
 

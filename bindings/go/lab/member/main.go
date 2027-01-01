@@ -409,7 +409,9 @@ func via(ctx context.Context, node *latchet.Node) error {
 		fields := row{}
 		conn, err := open(ctx, node)
 		if err == nil {
-			_ = conn.SetDeadline(time.Now().Add(*timeout))
+			// A router can stop in the middle of a connection; the next one
+			// is what shows the standby.
+			_ = conn.SetDeadline(time.Now().Add(min(*timeout, 2*time.Second)))
 			var read int
 			if read, err = conn.Read(buffer); err == nil {
 				fields["answer"] = strings.TrimSpace(string(buffer[:read]))

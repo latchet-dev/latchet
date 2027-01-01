@@ -5,6 +5,18 @@
 //! mode. On platforms without descriptor passing the same verbs report that
 //! they are unsupported instead of pretending.
 
+use std::sync::atomic::AtomicBool;
+
+/// What the library's end of a pair knows about how the stream went.
+#[derive(Debug, Default)]
+pub(crate) struct Ending {
+    /// The caller was not told the end of the answer. A socket pair cannot carry
+    /// a reset: the caller only reads an end of file, so this says which kind.
+    pub(crate) broken: AtomicBool,
+    /// The caller takes no more of the answer.
+    pub(crate) left: AtomicBool,
+}
+
 #[cfg(unix)]
 mod unix;
 #[cfg(unix)]

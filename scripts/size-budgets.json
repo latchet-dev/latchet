@@ -43,7 +43,7 @@
       "linux-amd64": {
         "max_increment_bytes": 7334000,
         "max_stripped_increment_bytes": 6666000,
-        "max_archive_bytes": 11683000
+        "max_archive_bytes": 11750000
       },
       "darwin-arm64": {
         "max_increment_bytes": 8550000,
@@ -84,7 +84,7 @@
     },
     "packages": {
       "max_go_targz_bytes": 1300000,
-      "max_rust_targz_bytes": 1020000,
+      "max_rust_targz_bytes": 1050000,
       "max_swift_src_targz_bytes": 40000
     }
   },

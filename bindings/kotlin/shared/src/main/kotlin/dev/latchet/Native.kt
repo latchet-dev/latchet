@@ -91,6 +91,7 @@ internal object Native {
     @JvmStatic external fun mintJoinToken(node: Long, tagsJson: ByteArray, ttlSecs: Int, maxUses: Int, timeoutMs: Int): ByteArray
 
     @JvmStatic external fun streamWaitClosed(stream: Long, timeoutMs: Int)
+    @JvmStatic external fun streamEnd(stream: Long)
     @JvmStatic external fun streamFree(stream: Long)
 
     @JvmStatic external fun shutdownFd(fd: Int, how: Int): Int

@@ -799,6 +799,78 @@ async fn forward_carries_a_local_connection_into_the_network() {
     echo.abort();
 }
 
+/// An end of file says that everything was sent. A side that broke off did not
+/// say that, so the other one gets an error, after what was sent before.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_connection_that_broke_off_does_not_look_finished() {
+    let pair = start_pair(
+        NodePlan::new("local")
+            .allow_out(vec![tcp(8003)])
+            .peer_services(vec![service(Proto::Tcp, 8003)]),
+        NodePlan::new("api").allow_in(vec![tcp(8003)]),
+    )
+    .await;
+    let backend = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let listener = pair.b.layer.listen_tcp(8003).expect("listen");
+    let api = FakeHost::new(&pair.b).services();
+    let _published = api.expose_tcp(listener, 8003, backend.local_addr().unwrap());
+    let local = FakeHost::new(&pair.a).services();
+    let any = "127.0.0.1:0".parse().unwrap();
+    let forward = local.forward_tcp(any, pair.b.id(), 8003).await.unwrap();
+    let proxy = local.proxy().await.expect("proxy");
+    let token = token_from_url(proxy.http_url());
+
+    for through_proxy in [false, true] {
+        let connect = async || {
+            if !through_proxy {
+                return tokio::net::TcpStream::connect(forward.local_addr())
+                    .await
+                    .unwrap();
+            }
+            let mut client = tokio::net::TcpStream::connect((Ipv4Addr::LOCALHOST, proxy.port()))
+                .await
+                .unwrap();
+            assert_eq!(socks5_authenticate(&mut client, &token, &token).await, 0);
+            assert_eq!(socks5_connect(&mut client, "api", 8003).await, 0);
+            client
+        };
+        // The first connection may be the reachability probe.
+        let accept = async || loop {
+            let (mut service, _) = timeout(STEP, backend.accept()).await.unwrap().unwrap();
+            let mut request = [0u8; 7];
+            if service.read_exact(&mut request).await.is_ok() {
+                break service;
+            }
+        };
+        for (service_breaks, orderly) in [(true, false), (false, false), (true, true)] {
+            let mut client = connect().await;
+            client.write_all(b"request").await.unwrap();
+            let mut service = accept().await;
+            let (mut breaks, mut stays) = if service_breaks {
+                (service, client)
+            } else {
+                service.write_all(b"ready").await.unwrap();
+                client.read_exact(&mut [0u8; 5]).await.unwrap();
+                (client, service)
+            };
+            breaks.write_all(b"half").await.unwrap();
+            if !orderly {
+                if std::env::consts::OS == "windows" {
+                    // There a reset takes what was not read yet with it.
+                    tokio::time::sleep(Duration::from_millis(200)).await;
+                }
+                breaks.set_zero_linger().unwrap();
+            }
+            drop(breaks);
+            let mut got = Vec::new();
+            let end = timeout(STEP, stays.read_to_end(&mut got)).await.unwrap();
+            let case = (through_proxy, service_breaks, orderly);
+            assert_eq!(got, b"half", "{case:?}");
+            assert_eq!(end.is_ok(), orderly, "{case:?}: {end:?}");
+        }
+    }
+}
+
 #[cfg(feature = "daemon")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_source_that_loses_a_forward_has_its_connections_closed() {

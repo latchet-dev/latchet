@@ -48,8 +48,10 @@
  * half-closes the stream in the same direction. No bytes cross the ABI per
  * message, and one connection costs one descriptor and one copy task until the
  * descriptor is closed. The same calls can return a latchet_stream handle,
- * which names the stream for latchet_stream_wait_closed(): the operating system
- * reuses a descriptor number as soon as it is closed, a handle is never reused.
+ * which names the stream for latchet_stream_wait_closed() and
+ * latchet_stream_end(): the operating system reuses a descriptor number as soon
+ * as it is closed, a handle is never reused. A connection that broke off reads
+ * as end of file; latchet_stream_end() says whether the peer finished.
  * Pass null for out_stream when the handle is not needed; then there is nothing
  * to release. The data plane calls report LATCHET_UNSUPPORTED on platforms that
  * have no descriptor passing.
@@ -768,6 +770,24 @@ int32_t latchet_mint_join_token(latchet_node node, const char * tags_json, uint3
  * The handle must be a value this library returned or zero.
  */
 int32_t latchet_stream_wait_closed(latchet_stream stream, int32_t timeout_ms, char ** out_error);
+
+/*
+ * Says how a stream ended, for a caller that just read end of file.
+ *
+ * The descriptor is one end of a local socket pair, which cannot carry a reset:
+ * a connection that broke off reads the same as one the peer finished. This
+ * call tells them apart and never blocks. It succeeds when the peer ended the
+ * stream in order, and otherwise returns an error with the code
+ * peer_unreachable, or policy_denied when the permission was withdrawn.
+ * stream is the handle latchet_dial, latchet_dial_via or
+ * latchet_accept returned next to the descriptor.
+ *
+ * Safety:
+ *
+ * The handle must be a value this library returned or zero, and out_error
+ * must be null or writable for one string pointer.
+ */
+int32_t latchet_stream_end(latchet_stream stream, char ** out_error);
 
 /*
  * Releases a stream handle, reporting any internal failure through

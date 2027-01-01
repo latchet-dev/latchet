@@ -34,6 +34,7 @@ use tokio::sync::{watch, Notify, OwnedSemaphorePermit, Semaphore};
 use tokio::task::JoinHandle;
 use tracing::{debug, info, warn};
 
+use crate::cut::{carry, LocalStream};
 use crate::node::{unix_now, NetmapSink, NodeEvent, WeakNode};
 use crate::own_ports::OwnPort;
 
@@ -188,7 +189,7 @@ impl IngressHost for NodeHost {
             if !listed {
                 return Err(ErrorObject::from_code(ErrorCode::PortNotPublished));
             }
-            Ok(Box::new(stream) as Box<dyn BridgeIo>)
+            Ok(Box::new(stream.reset_unless_finished()) as Box<dyn BridgeIo>)
         })
     }
 
@@ -624,7 +625,7 @@ async fn bridge(
     inner: Arc<GatewayInner>,
     entry: IngressEndpoint,
     source: SocketAddr,
-    mut public: TcpStream,
+    public: TcpStream,
     permit: (OwnedSemaphorePermit, Box<dyn Send>),
 ) {
     // Holding the permit here, not in the accept loop, is what makes the
@@ -659,7 +660,8 @@ async fn bridge(
     record(&inner, &entry, source, IngressResult::Allowed);
     // The two directions are copied with half-close support and small fixed
     // buffers, so one public peer cannot pin memory beyond the connection limit.
-    if let Err(error) = tokio::io::copy_bidirectional(&mut public, &mut remote).await {
+    let mut public = LocalStream::new(public);
+    if let Err(error) = carry(&mut remote, &mut public).await {
         debug!(ingress = %entry.name, source = %source, %error, "public ingress bridge ended with an error");
     }
 }
