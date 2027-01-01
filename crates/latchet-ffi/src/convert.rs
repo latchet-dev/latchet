@@ -3,8 +3,7 @@
 //! Every raw pointer the ABI takes is handled here so the unsafe argument is
 //! written down once instead of in every export.
 
-use std::ffi::CString;
-use std::os::raw::c_char;
+use std::ffi::{c_char, CString};
 
 use latchet_proto::limits::MAX_UDP_PAYLOAD;
 
@@ -228,8 +227,6 @@ fn missing(what: &str) -> FfiError {
 }
 #[cfg(test)]
 mod tests {
-    use std::os::raw::c_char;
-
     use super::*;
 
     /// A caller that passes a null string is told what to pass instead.
