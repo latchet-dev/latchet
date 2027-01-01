@@ -11,10 +11,10 @@ const CHECK_TRIES: usize = 2;
 /// Whether a new connection of the daemon still reaches one of these servers.
 /// Open ones say nothing for a while after the way out of this machine closed.
 async fn reaches_any(controls: &[SocketAddr]) -> bool {
+    if controls.is_empty() {
+        return false;
+    }
     for _ in 0..CHECK_TRIES {
-        if controls.is_empty() {
-            return false;
-        }
         // Bound to the transport's card, a server behind another one would look
         // lost although the open connection to it goes on.
         let attempt = latchet_core::egress::connect_as_control(controls.to_vec());

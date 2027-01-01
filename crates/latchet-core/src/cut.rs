@@ -157,10 +157,8 @@ struct Way {
     over: bool,
     /// The side that failed takes nothing any more, whatever its socket says.
     source_lost: bool,
-    target_lost: bool,
-    /// The write that failed took the error of the connection with it, so the
-    /// other direction would read an ordinary end.
-    took_error: bool,
+    /// What a write to the target failed with.
+    write_error: Option<ErrorKind>,
 }
 
 impl Way {
@@ -173,13 +171,19 @@ impl Way {
             ended: false,
             over: false,
             source_lost: false,
-            target_lost: false,
-            took_error: false,
+            write_error: None,
         }
     }
 
     /// Reads only when everything before is written, so an error of the source
     /// never overtakes its data.
+    /// The write that failed took the error of the connection with it, so the
+    /// other direction would read an ordinary end.
+    fn took_error(&self) -> bool {
+        self.write_error
+            .is_some_and(|kind| kind != ErrorKind::BrokenPipe)
+    }
+
     fn poll(
         &mut self,
         from: &mut dyn Carried,
@@ -218,8 +222,7 @@ impl Way {
                         self.flushed = false;
                     }
                     Err(error) => {
-                        self.target_lost = true;
-                        self.took_error = error.kind() != ErrorKind::BrokenPipe;
+                        self.write_error = Some(error.kind());
                         return Poll::Ready(Err(error));
                     }
                 }
@@ -277,10 +280,10 @@ impl<'a> Pair<'a> {
         let (first, second) = (&mut *self.first, &mut *self.second);
         let there = self
             .there
-            .poll(first, second, self.back.took_error, context)?;
+            .poll(first, second, self.back.took_error(), context)?;
         let back = self
             .back
-            .poll(second, first, self.there.took_error, context)?;
+            .poll(second, first, self.there.took_error(), context)?;
         if there.is_pending() || back.is_pending() {
             return Poll::Pending;
         }
@@ -288,10 +291,10 @@ impl<'a> Pair<'a> {
     }
 
     fn undelivered(&mut self) -> [Undelivered; 2] {
-        let first =
-            (!self.there.source_lost && !self.back.target_lost).then(|| self.first.undelivered());
-        let second =
-            (!self.back.source_lost && !self.there.target_lost).then(|| self.second.undelivered());
+        let first = (!self.there.source_lost && self.back.write_error.is_none())
+            .then(|| self.first.undelivered());
+        let second = (!self.back.source_lost && self.there.write_error.is_none())
+            .then(|| self.second.undelivered());
         [first, second].map(|left| left.unwrap_or(Undelivered::Bytes(0)))
     }
 }

@@ -784,8 +784,8 @@ impl StreamShared {
         StreamFailure::from_u8(self.failure.load(Ordering::SeqCst))
     }
 
-    /// Why the stream ended early; a peer that only refused to take more has not
-    /// failed it.
+    /// A peer that stopped reading leaves the stream readable, so it is not
+    /// marked failed; the code is still reported.
     fn error_code(&self) -> Option<ErrorCode> {
         let refused = self.send_end() == SendEnd::Stopped;
         self.failure()

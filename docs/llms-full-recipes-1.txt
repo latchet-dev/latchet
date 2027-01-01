@@ -2031,6 +2031,8 @@ reboot:
   on again when the exit node goes off, or at the latest when Windows restarts.
   Forwarding belongs to internet sharing and the mobile hotspot, so with it the
   exit node is not used: `latchet status` names the card and how to turn it off.
+  If it is switched on while the exit node is in use, nothing gets out until
+  forwarding is off again.
 - It installs `0.0.0.0/1` and `128.0.0.0/1` onto `latchet0`. If another VPN or
   proxy app already holds either half, Latchet leaves it alone, reports the
   conflict in `latchet status`, and retries every few seconds until it clears.

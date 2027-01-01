@@ -1670,9 +1670,10 @@ impl Host {
             let saved = latchet_core::state::load(&location).ok()??;
             let at = egress::connected_control(saved.node_id)?;
             let endpoint = saved.control_reached.unwrap_or(saved.control);
-            let (host, port) = endpoint.rsplit_once(':')?;
-            let address = SocketAddr::new(at, port.parse().ok()?);
-            (!egress::is_proxied(host) && !egress::is_carried(address)).then_some(address)
+            let endpoint = latchet_proto::identity::ControlEndpoint::parse(&endpoint).ok()?;
+            let address = SocketAddr::new(at, endpoint.port());
+            (!egress::is_proxied(endpoint.host()) && !egress::is_carried(address))
+                .then_some(address)
         });
         open.collect()
     }

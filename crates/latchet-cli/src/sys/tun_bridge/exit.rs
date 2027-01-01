@@ -1088,7 +1088,11 @@ impl ExitRules {
         // The routing stays: letting the traffic out directly is not what was
         // asked for, and the status says what is wrong.
         match self.keep_strict(change.cards) {
-            Err(problem) => self.fail(problem),
+            Err(problem) if self.problem.as_ref() != Some(&problem) => {
+                warn!(%problem, "the exit node carries no traffic");
+                self.problem = Some(problem);
+            }
+            Err(_) => {}
             Ok(()) => self.problem = None,
         }
         if change.interface.is_some() || change.interface6.is_some() {
