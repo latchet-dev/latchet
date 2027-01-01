@@ -432,11 +432,7 @@ fn macos_public_ipv6_egress(
 fn windows_best_interface(address: std::net::IpAddr) -> io::Result<Option<String>> {
     use std::net::IpAddr;
     use windows_sys::Win32::Foundation::NO_ERROR;
-    use windows_sys::Win32::NetworkManagement::IpHelper::{
-        ConvertInterfaceIndexToLuid, ConvertInterfaceLuidToAlias, GetBestInterfaceEx,
-        IF_TYPE_SOFTWARE_LOOPBACK,
-    };
-    use windows_sys::Win32::NetworkManagement::Ndis::{IF_MAX_STRING_SIZE, NET_LUID_LH};
+    use windows_sys::Win32::NetworkManagement::IpHelper::GetBestInterfaceEx;
     use windows_sys::Win32::Networking::WinSock::{
         AF_INET, AF_INET6, IN6_ADDR, IN6_ADDR_0, IN_ADDR, IN_ADDR_0, SOCKADDR, SOCKADDR_IN,
         SOCKADDR_IN6, SOCKADDR_IN6_0,
@@ -484,28 +480,133 @@ fn windows_best_interface(address: std::net::IpAddr) -> io::Result<Option<String
     if status != NO_ERROR {
         return Ok(None);
     }
+    Ok(interface_alias(index))
+}
+
+/// The name of a network card, none for the loopback interface.
+#[cfg(target_os = "windows")]
+fn interface_alias(index: u32) -> Option<String> {
+    use windows_sys::Win32::Foundation::NO_ERROR;
+    use windows_sys::Win32::NetworkManagement::IpHelper::{
+        ConvertInterfaceIndexToLuid, ConvertInterfaceLuidToAlias, IF_TYPE_SOFTWARE_LOOPBACK,
+    };
+    use windows_sys::Win32::NetworkManagement::Ndis::{IF_MAX_STRING_SIZE, NET_LUID_LH};
+
     let mut luid = NET_LUID_LH::default();
     // SAFETY: `luid` is a writable `NET_LUID_LH`.
     if unsafe { ConvertInterfaceIndexToLuid(index, &mut luid) } != NO_ERROR {
-        return Ok(None);
+        return None;
     }
     // SAFETY: `luid` was initialized by `ConvertInterfaceIndexToLuid`; the top
     // 16 bits of `NET_LUID_LH.Value` hold `IfType`.
     if ((unsafe { luid.Value } >> 48) as u32) == IF_TYPE_SOFTWARE_LOOPBACK {
-        return Ok(None);
+        return None;
     }
     let mut alias = vec![0u16; IF_MAX_STRING_SIZE as usize + 1];
     // SAFETY: `luid` is initialized and `alias` is a writable UTF-16 buffer of
     // length `alias.len()`.
     if unsafe { ConvertInterfaceLuidToAlias(&luid, alias.as_mut_ptr(), alias.len()) } != NO_ERROR {
-        return Ok(None);
+        return None;
     }
     let end = alias
         .iter()
         .position(|unit| *unit == 0)
         .unwrap_or(alias.len());
     let name = String::from_utf16_lossy(&alias[..end]);
-    Ok((!name.is_empty()).then_some(name))
+    (!name.is_empty()).then_some(name)
+}
+
+/// How Windows treats what is sent from one network card, for one address
+/// family.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CardState {
+    /// The name of the card.
+    pub name: String,
+    /// False without a cable or a wireless network.
+    pub connected: bool,
+    /// IP forwarding is on, as Internet Connection Sharing needs it.
+    pub forwards: bool,
+    /// Packets with an address of this card may leave through another one.
+    pub weak_send: bool,
+}
+
+/// The network cards of this host, by interface index.
+///
+/// Windows follows `IP_UNICAST_IF` only on a card with neither forwarding nor
+/// weak host sends. With one of them it looks the route up as if the socket
+/// were not bound.
+pub trait Cards: Send {
+    /// The state of a card, or `None` when it is not known.
+    fn state(&self, index: u32, ipv6: bool) -> Option<CardState>;
+    /// Switches weak host sends of a card until the next start of Windows.
+    fn set_weak_send(&self, index: u32, ipv6: bool, on: bool) -> io::Result<()>;
+}
+
+/// [Cards] of the running system. Only Windows answers.
+pub struct HostCards;
+
+#[cfg(not(target_os = "windows"))]
+impl Cards for HostCards {
+    fn state(&self, _index: u32, _ipv6: bool) -> Option<CardState> {
+        None
+    }
+
+    fn set_weak_send(&self, _index: u32, _ipv6: bool, _on: bool) -> io::Result<()> {
+        Err(io::ErrorKind::Unsupported.into())
+    }
+}
+
+#[cfg(target_os = "windows")]
+impl Cards for HostCards {
+    fn state(&self, index: u32, ipv6: bool) -> Option<CardState> {
+        let row = ip_interface(index, ipv6).ok()?;
+        Some(CardState {
+            name: interface_alias(index).unwrap_or_else(|| format!("interface {index}")),
+            connected: row.Connected,
+            forwards: row.ForwardingEnabled,
+            weak_send: row.WeakHostSend,
+        })
+    }
+
+    fn set_weak_send(&self, index: u32, ipv6: bool, on: bool) -> io::Result<()> {
+        use windows_sys::Win32::Foundation::NO_ERROR;
+        use windows_sys::Win32::NetworkManagement::IpHelper::SetIpInterfaceEntry;
+
+        let mut row = ip_interface(index, ipv6)?;
+        row.WeakHostSend = on;
+        if !ipv6 {
+            // Windows refuses the IPv4 row it just gave with another value.
+            row.SitePrefixLength = 0;
+        }
+        // SAFETY: `row` was filled in by `GetIpInterfaceEntry`.
+        match unsafe { SetIpInterfaceEntry(&mut row) } {
+            NO_ERROR => Ok(()),
+            code => Err(io::Error::from_raw_os_error(code as i32)),
+        }
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn ip_interface(
+    index: u32,
+    ipv6: bool,
+) -> io::Result<windows_sys::Win32::NetworkManagement::IpHelper::MIB_IPINTERFACE_ROW> {
+    use windows_sys::Win32::Foundation::NO_ERROR;
+    use windows_sys::Win32::NetworkManagement::IpHelper::{
+        GetIpInterfaceEntry, InitializeIpInterfaceEntry, MIB_IPINTERFACE_ROW,
+    };
+    use windows_sys::Win32::Networking::WinSock::{AF_INET, AF_INET6};
+
+    let mut row = MIB_IPINTERFACE_ROW::default();
+    // SAFETY: `row` is a writable `MIB_IPINTERFACE_ROW`.
+    unsafe { InitializeIpInterfaceEntry(&mut row) };
+    row.Family = if ipv6 { AF_INET6 } else { AF_INET };
+    row.InterfaceIndex = index;
+    // SAFETY: `row` is initialized and names the card by family and index.
+    match unsafe { GetIpInterfaceEntry(&mut row) } {
+        NO_ERROR => Ok(row),
+        code => Err(io::Error::from_raw_os_error(code as i32)),
+    }
 }
 
 /// Parses `ip route get` output for an active non-loopback egress interface,

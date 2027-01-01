@@ -3,6 +3,26 @@
 
 use super::*;
 
+/// How long a server may take to answer a check with the exit node on.
+const CHECK_WAIT: Duration = Duration::from_secs(5);
+/// How often the check is repeated: changing the routes can cost a packet.
+const CHECK_TRIES: usize = 2;
+
+/// Whether a new connection of the daemon still reaches one of these servers.
+/// Open ones say nothing for a while after the way out of this machine closed.
+async fn reaches_any(controls: &[SocketAddr]) -> bool {
+    for _ in 0..CHECK_TRIES {
+        if controls.is_empty() {
+            return false;
+        }
+        let attempt = latchet_core::egress::connect_past_tunnel(controls);
+        if let Ok(Ok(_)) = tokio::time::timeout(CHECK_WAIT, attempt).await {
+            return true;
+        }
+    }
+    false
+}
+
 impl Machine {
     /// Stops this run of the daemon once the answer to the request is out.
     pub(super) fn stop_soon(&self) {
@@ -133,13 +153,15 @@ impl Machine {
 
     /// Switches the exit node on the running node.
     /// `further` says that it is not the first network's, which is saved with
-    /// the list of networks and not in the settings.
+    /// the list of networks and not in the settings. `controls` are the
+    /// servers that the networks are connected to.
     pub(super) async fn set_exit_node(
         &self,
         target: settings::ExitNodeArg,
         mode: tun_bridge::exit::ExitMode,
         pref: latchet_core::state::ExitNodePreference,
         further: bool,
+        controls: Vec<SocketAddr>,
     ) -> Result<Value, ErrorObject> {
         let change = settings::Change::ExitNode(target);
         // A start option says that an exit node is used, not whose.
@@ -149,7 +171,22 @@ impl Machine {
         if mode.is_enabled() {
             self.prepare_exit_node()?;
         }
+        let newly_on = mode.is_enabled() && !self.exit.outcome().installed;
+        // Only what works before can show that the exit node broke it.
+        let can_check = newly_on && reaches_any(&controls).await;
         self.apply_exit_node(mode, pref, further).await?;
+        if can_check && self.exit.outcome().installed && !reaches_any(&controls).await {
+            tracing::warn!(
+                ?controls,
+                "no new connection left this machine with the exit node on; switching it off again"
+            );
+            self.switch_exit_off().await;
+            return Err(ErrorObject::new(
+                ErrorCode::ControlUnavailable,
+                "With the exit node on, Latchet itself could not reach its server any more, so the exit node was switched off again. This machine's traffic goes out directly, as before.",
+            )
+            .with_hint("Another VPN, a firewall or a virtual machine program may change how this machine sends its traffic. Stop it and try again."));
+        }
         *self.setting_error.lock().expect("setting error") = None;
         value(json!({ "name": change.name(), "restart": false }))
     }

@@ -1260,6 +1260,11 @@ this machine's traffic. A `warn` says why the exit node carries none or only a p
   Latchet does not change routes of other programs.
 - The daemon could not mark its own connections: it needs `CAP_NET_ADMIN`. For the
   service on Linux, run the install script again with `--tun`.
+- Windows, IP forwarding is on for the network card: Windows would then send
+  Latchet's own connections into the tunnel too. Internet sharing, the mobile
+  hotspot and some virtual machine programs switch forwarding on. Stop them, or
+  run the command that `latchet status` shows. The exit node is then used within
+  ten seconds.
 
 To use this machine's own connection instead, run `latchet set exit-node off`. See
 [Send all of a machine's traffic through an exit node](reference/recipe-full-tunnel-linux.md).

@@ -41,6 +41,14 @@ What changed for users, newest release first. [What is stable](stability.md) say
 
 ### Fixed
 
+- Windows: with an exit node on, some computers had no network at all. This
+  happened when the network card forwards packets or allows weak host sends, as
+  virtual machine and internet sharing programs set it. Weak host sends are now
+  off while the exit node is in use and come back after it. With forwarding on,
+  the exit node is not used and `latchet status` says why. Network cards without
+  a cable are no longer chosen either.
+- `latchet set exit-node on` checks that Latchet still reaches its server. If it
+  does not, the exit node is switched off again with an error.
 - Access rules that name a removed node no longer keep other rules from being
   changed. Before, such names had to go all at once. A rule for a node that was
   never there is still refused.

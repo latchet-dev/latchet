@@ -258,6 +258,11 @@ reboot:
   tunnel never carries itself. Other programs' traffic to the addresses of the
   control server, relays and peers still goes through the exit node, and local
   LAN routes and other VPN routes keep their path.
+- Windows ignores that binding on a network card that allows weak host sends or
+  forwards packets. Latchet switches weak host sends off on the cards it uses and
+  on again when the exit node goes off, or at the latest when Windows restarts.
+  Forwarding belongs to internet sharing and the mobile hotspot, so with it the
+  exit node is not used: `latchet status` names the card and how to turn it off.
 - It installs `0.0.0.0/1` and `128.0.0.0/1` onto `latchet0`. If another VPN or
   proxy app already holds either half, Latchet leaves it alone, reports the
   conflict in `latchet status`, and retries every few seconds until it clears.

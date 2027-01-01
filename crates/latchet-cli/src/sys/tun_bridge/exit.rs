@@ -55,6 +55,13 @@
 //! interface's own default route without needing scoped half routes or host
 //! bypass routes, and active routes on the Wintun adapter disappear
 //! automatically if the daemon crashes.
+//!
+//! Windows ignores that binding on a card that forwards packets or may send
+//! them through another card (`WeakHostSend`): the daemon's own packets then
+//! enter the tunnel, and nothing leaves the machine any more. Weak host sends
+//! are switched off while the exit node is in use. Forwarding belongs to
+//! Internet Connection Sharing and the mobile hotspot, which would stop, so
+//! the exit node is not used on such a card.
 
 use std::collections::HashMap;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
@@ -72,7 +79,7 @@ use tracing::{info, warn};
 
 use crate::sys::host_net::{
     parse_netsh_interface_metrics, parse_netsh_routes, parse_netsh_routes6, parse_netstat_routes,
-    parse_netstat_routes6, BsdRoute, NetshRoute, NetshRoute6,
+    parse_netstat_routes6, BsdRoute, Cards, HostCards, NetshRoute, NetshRoute6,
 };
 use crate::tun::{CommandOutput, CommandRunner, RouteTool, ROUTE_METRIC};
 use latchet_tun::networks::{ExitUse, Networks, View};
@@ -766,6 +773,9 @@ struct Split {
     interface6: String,
     /// macOS: interface name the daemon's transport is currently bound to.
     bound_interface: String,
+    /// Windows: the cards whose weak host sends were switched off, and whether
+    /// for IPv6.
+    strict: Vec<(u32, bool)>,
 }
 
 /// What changed in macOS' default routes while exit routing is installed.
@@ -785,7 +795,12 @@ struct NetshChange {
     missing_halves: Vec<&'static str>,
     /// IPv6 half routes missing from the TUN device (e.g. removed externally).
     missing_halves6: Vec<&'static str>,
+    /// The cards with the default route of each family.
+    cards: DefaultCards,
 }
+
+/// The cards with the IPv4 and the IPv6 default route on Windows, by index.
+type DefaultCards = (Option<u32>, Option<u32>);
 
 type Bind = fn(Option<&str>, Option<&str>) -> std::io::Result<()>;
 
@@ -809,7 +824,9 @@ pub struct ExitRules {
     /// macOS/Windows: binds the IPv4 and the IPv6 transport to an interface
     /// each, or unbinds them.
     bind: Bind,
-    /// Why the routing that was asked for is not in place.
+    /// Windows: what the network cards are set to.
+    cards: Box<dyn Cards>,
+    /// Why the routing that was asked for is not in place or does not work.
     problem: Option<String>,
 }
 
@@ -854,6 +871,7 @@ impl ExitRules {
                 ..Split::default()
             },
             bind,
+            cards: Box::new(HostCards),
             problem: None,
         };
         // The routing of a daemon that still runs is not a leftover.
@@ -1035,16 +1053,22 @@ impl ExitRules {
         let interface6 = v6
             .or(v4.filter(|_| routes6.is_some() || interface.is_some()))
             .filter(|idx| idx.to_string() != self.split.interface6);
+        let cards = (v4, v6);
+        // Another program can change the cards at any time.
+        let cards_changed = self.problem != self.forwarding(cards)
+            || default_cards(cards).any(|(index, ipv6)| self.sends_weakly(index, ipv6));
         (interface.is_some()
             || interface6.is_some()
             || !missing_halves.is_empty()
-            || !missing_halves6.is_empty())
-        .then_some(NetshChange {
-            interface,
-            interface6,
-            missing_halves,
-            missing_halves6,
-        })
+            || !missing_halves6.is_empty()
+            || cards_changed)
+            .then_some(NetshChange {
+                interface,
+                interface6,
+                missing_halves,
+                missing_halves6,
+                cards,
+            })
     }
 
     /// Windows: updates the bound physical interfaces and repairs any missing
@@ -1055,6 +1079,12 @@ impl ExitRules {
         }
         if let Some(interface6) = change.interface6 {
             self.split.interface6 = interface6.to_string();
+        }
+        // The routing stays: letting the traffic out directly is not what was
+        // asked for, and the status says what is wrong.
+        match self.keep_strict(change.cards) {
+            Err(problem) => self.fail(problem),
+            Ok(()) => self.problem = None,
         }
         if change.interface.is_some() || change.interface6.is_some() {
             if let Err(error) =
@@ -1823,10 +1853,16 @@ impl ExitRules {
                 return;
             }
         }
+        if let Err(problem) = self.keep_strict((v4, v6)) {
+            self.fail(problem);
+            self.release_strict();
+            return;
+        }
         let (interface, interface6) = (interface.to_string(), interface6.to_string());
         if let Err(error) = (self.bind)(Some(&interface), Some(&interface6)) {
             // One family can be bound although the other is not.
             let _ = (self.bind)(None, None);
+            self.release_strict();
             let label = if interface == interface6 {
                 interface
             } else {
@@ -1879,6 +1915,8 @@ impl ExitRules {
         self.problem = None;
         info!(
             device = %self.device,
+            interface = %self.split.interface,
+            interface6 = %self.split.interface6,
             ipv6_blocked = self.ipv6_installed,
             "traffic that no more specific route claims now goes through the exit node"
         );
@@ -1946,8 +1984,61 @@ impl ExitRules {
         if let Err(error) = (self.bind)(None, None) {
             warn!(%error, "the daemon's own traffic stays on the interface it was bound to");
         }
+        self.release_strict();
         self.split.interface.clear();
         self.split.interface6.clear();
+    }
+
+    /// Why Windows would send the daemon's own packets into the tunnel because
+    /// a card forwards packets.
+    fn forwarding(&self, cards: DefaultCards) -> Option<String> {
+        default_cards(cards).find_map(|(index, ipv6)| {
+            let card = self.cards.state(index, ipv6).filter(|card| card.forwards)?;
+            Some(forwarding_on(&card.name, ipv6))
+        })
+    }
+
+    fn sends_weakly(&self, index: u32, ipv6: bool) -> bool {
+        self.cards
+            .state(index, ipv6)
+            .is_some_and(|card| card.weak_send)
+    }
+
+    /// Makes Windows follow the binding of the transport on these cards, or
+    /// says why it will not.
+    fn keep_strict(&mut self, cards: DefaultCards) -> Result<(), String> {
+        if let Some(problem) = self.forwarding(cards) {
+            return Err(problem);
+        }
+        for (index, ipv6) in default_cards(cards) {
+            if !self.sends_weakly(index, ipv6) {
+                continue;
+            }
+            self.cards
+                .set_weak_send(index, ipv6, false)
+                .map_err(|error| {
+                    format!(
+                        "the daemon's own traffic could not be kept on interface {index}: {error}"
+                    )
+                })?;
+            info!(
+                interface = index,
+                ipv6, "switched weak host sends off while the exit node is in use"
+            );
+            if !self.split.strict.contains(&(index, ipv6)) {
+                self.split.strict.push((index, ipv6));
+            }
+        }
+        Ok(())
+    }
+
+    /// Gives the cards the setting back that they had.
+    fn release_strict(&mut self) {
+        for (index, ipv6) in std::mem::take(&mut self.split.strict) {
+            if let Err(error) = self.cards.set_weak_send(index, ipv6, true) {
+                warn!(%error, interface = index, "weak host sends could not be switched on again; a restart of Windows does it");
+            }
+        }
     }
 
     fn own_netsh_interface<R: NetshRouteEntry>(&self, routes: &[R]) -> Option<u32> {
@@ -1959,7 +2050,8 @@ impl ExitRules {
 
     /// The interface index (`Idx`) of Windows' active default route of one
     /// family, excluding this TUN device. Windows ranks routes by the sum of
-    /// route metric and interface metric.
+    /// route metric and interface metric. It also lists those of cards that are
+    /// not connected, and uses none of them.
     fn original_netsh_interface<R: NetshRouteEntry>(
         &self,
         routes: &[R],
@@ -1973,6 +2065,10 @@ impl ExitRules {
                 route.matches_prefix(R::DEFAULT)
                     && Some(route.interface()) != own_idx
                     && route.interface_name() != Some(self.device.as_str())
+                    && self
+                        .cards
+                        .state(route.interface(), R::FAMILY == Family::V6)
+                        .is_none_or(|card| card.connected)
             })
             .min_by_key(|route| {
                 route
@@ -2054,6 +2150,20 @@ impl ExitRules {
             &self.device,
         ])
     }
+}
+
+/// The card of each default route, and whether it is the IPv6 one.
+fn default_cards((v4, v6): DefaultCards) -> impl Iterator<Item = (u32, bool)> {
+    let v6 = v6.map(|index| (index, true));
+    v4.map(|index| (index, false)).into_iter().chain(v6)
+}
+
+/// Why no exit node can be used through a card that forwards packets.
+fn forwarding_on(card: &str, ipv6: bool) -> String {
+    let family = if ipv6 { "IPv6" } else { "IPv4" };
+    format!(
+        "{family} forwarding is on for the network card \"{card}\", so Windows would send Latchet's own connections into the tunnel as well. Internet sharing, the mobile hotspot and some virtual machine programs switch it on. Stop them, or run Set-NetIPInterface -InterfaceAlias \"{card}\" -AddressFamily {family} -Forwarding Disabled in an administrator PowerShell. Latchet then uses the exit node by itself"
+    )
 }
 
 /// Why the routing is not installed while another program holds a half.
@@ -2430,6 +2540,7 @@ fn checked(
 
 #[cfg(test)]
 mod tests {
+    use crate::sys::host_net::CardState;
     use std::collections::BTreeMap;
     use std::sync::Mutex;
 
@@ -5412,6 +5523,132 @@ No       Manual    5    8000::/1                   19  latchet0
         exit.check(&view, |_| true, &recorder);
         assert_eq!(*BOUND.lock().expect("lock"), both("16"));
         assert!(exit.rules.installed());
+    }
+
+    /// Network cards whose settings a test changes.
+    #[derive(Clone, Default)]
+    struct TestCards(Arc<Mutex<HashMap<(u32, bool), CardState>>>);
+
+    impl TestCards {
+        fn put(&self, index: u32, ipv6: bool, change: impl FnOnce(&mut CardState)) {
+            let mut cards = self.0.lock().expect("lock");
+            change(cards.entry((index, ipv6)).or_insert_with(|| CardState {
+                name: format!("Card {index}"),
+                connected: true,
+                forwards: false,
+                weak_send: false,
+            }));
+        }
+
+        fn weak(&self, index: u32, ipv6: bool) -> bool {
+            self.state(index, ipv6).is_some_and(|card| card.weak_send)
+        }
+    }
+
+    impl Cards for TestCards {
+        fn state(&self, index: u32, ipv6: bool) -> Option<CardState> {
+            self.0.lock().expect("lock").get(&(index, ipv6)).cloned()
+        }
+
+        fn set_weak_send(&self, index: u32, ipv6: bool, on: bool) -> std::io::Result<()> {
+            self.put(index, ipv6, |card| card.weak_send = on);
+            Ok(())
+        }
+    }
+
+    /// Windows lists the default route of a card without a cable, and its
+    /// metric can be the best one.
+    #[test]
+    fn windows_leaves_out_cards_that_are_not_connected() {
+        let recorder = Recorder {
+            netsh_routes: Mutex::new(String::from(WIN_ROUTES_ETHERNET)),
+            netsh_interfaces: Mutex::new(String::from(WIN_INTERFACES_ETHERNET)),
+            ..Recorder::default()
+        };
+        let cards = TestCards::default();
+        cards.put(12, false, |card| card.connected = false);
+        let mut exit = win_exit("win-unplugged", |_, _| Ok(()), &recorder);
+        exit.rules.cards = Box::new(cards);
+        exit.apply(&View::of(&exit_map()), |_| true, &recorder);
+        assert!(exit.rules.installed());
+        assert_eq!(exit.rules.split.interface, "15");
+    }
+
+    /// With weak host sends on, Windows ignores which card the transport is
+    /// bound to. The setting comes back once the exit node is off.
+    #[test]
+    fn windows_switches_weak_host_sends_off_while_the_exit_node_is_used() {
+        let recorder = Recorder {
+            netsh_routes: Mutex::new(String::from(WIN_ROUTES_ETHERNET)),
+            netsh_interfaces: Mutex::new(String::from(WIN_INTERFACES_ETHERNET)),
+            netsh_routes6: Mutex::new(String::from("No Manual 0 ::/0 12 fe80::1\n")),
+            ..Recorder::default()
+        };
+        let cards = TestCards::default();
+        for ipv6 in [false, true] {
+            cards.put(12, ipv6, |card| card.weak_send = true);
+        }
+        cards.put(15, false, |card| card.weak_send = true);
+        let mut exit = win_exit("win-weak", |_, _| Ok(()), &recorder);
+        exit.rules.cards = Box::new(cards.clone());
+        let view = View::of(&exit_map());
+        exit.apply(&view, |_| true, &recorder);
+        assert!(exit.rules.installed());
+        assert!(!cards.weak(12, false) && !cards.weak(12, true));
+        assert!(cards.weak(15, false), "an unused card keeps its setting");
+
+        // Another program switches it on again.
+        *recorder.netsh_routes.lock().expect("lock") = format!("{WIN_ROUTES_ETHERNET}{WIN_HALVES}");
+        cards.put(12, false, |card| card.weak_send = true);
+        exit.check(&view, |_| true, &recorder);
+        assert!(!cards.weak(12, false));
+
+        exit.stop(&recorder);
+        assert!(cards.weak(12, false) && cards.weak(12, true));
+    }
+
+    /// Internet sharing would stop without forwarding, so the exit node is
+    /// not used on such a card, and the status names the card.
+    #[test]
+    fn windows_does_not_use_the_exit_node_through_a_card_that_forwards() {
+        let recorder = Recorder {
+            netsh_routes: Mutex::new(String::from(WIN_ROUTES_ETHERNET)),
+            netsh_interfaces: Mutex::new(String::from(WIN_INTERFACES_ETHERNET)),
+            ..Recorder::default()
+        };
+        let cards = TestCards::default();
+        cards.put(12, false, |card| {
+            card.forwards = true;
+            card.weak_send = true;
+        });
+        let mut exit = win_exit("win-forward", |_, _| Ok(()), &recorder);
+        exit.rules.cards = Box::new(cards.clone());
+        let view = View::of(&exit_map());
+        exit.apply(&view, |_| true, &recorder);
+        let outcome = exit.switch.outcome();
+        assert!(!outcome.installed);
+        assert!(outcome.problem.is_some_and(|text| text.contains("Card 12")));
+        assert!(cards.weak(12, false), "nothing was changed");
+        assert!(!take(&recorder)
+            .iter()
+            .any(|call| call.contains("add route")));
+
+        // It is used by itself once the sharing ended.
+        cards.put(12, false, |card| card.forwards = false);
+        exit.check(&view, |_| true, &recorder);
+        let outcome = exit.switch.outcome();
+        assert!(outcome.installed && outcome.problem.is_none());
+
+        // Sharing started later: the traffic stays, and the status says why
+        // nothing gets out.
+        *recorder.netsh_routes.lock().expect("lock") = format!("{WIN_ROUTES_ETHERNET}{WIN_HALVES}");
+        cards.put(12, false, |card| card.forwards = true);
+        exit.check(&view, |_| true, &recorder);
+        let outcome = exit.switch.outcome();
+        assert!(outcome.installed && outcome.problem.is_some());
+        cards.put(12, false, |card| card.forwards = false);
+        exit.check(&view, |_| true, &recorder);
+        assert_eq!(exit.switch.outcome().problem, None);
     }
 
     /// What keeps the IPv6 halves away when the exit node starts can end later.
