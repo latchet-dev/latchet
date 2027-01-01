@@ -38,45 +38,62 @@ pub async fn connectors(
     );
     let events = Reporter::default();
     loop {
-        events.begin_pass();
-        // Four maximum-sized Kubernetes objects fit below the client's 8 MiB cap.
-        let mut cursor = String::new();
-        let mut live_uids = BTreeSet::new();
-        let mut listed_all = true;
-        loop {
-            let page = format!("{path}?limit=4&continue={}", encode_query_value(&cursor));
-            let response = api.request("GET", &page, None, None).await;
-            let Some(body) = response.ok().filter(|r| r.status == 200).map(|r| r.body) else {
-                tracing::warn!("Cannot list Connectors. Check the CRD and operator permissions.");
-                listed_all = false;
-                break;
-            };
-            let Some(items) = body["items"].as_array() else {
-                listed_all = false;
-                break;
-            };
-            for item in items {
-                if item["metadata"]["deletionTimestamp"].is_null() {
-                    if let Some(uid) = item["metadata"]["uid"].as_str() {
-                        live_uids.insert(uid.to_owned());
-                    }
-                    check(&*api, &events, &cfg, creds.as_ref(), item).await;
-                }
-            }
-            let Some(next) = body["metadata"]["continue"]
-                .as_str()
-                .filter(|s| !s.is_empty() && s.len() <= 4096 && *s != cursor)
-            else {
-                break;
-            };
-            cursor = next.into();
-        }
-        if listed_all && creds.kind() != "static-join-secret" {
-            cleanup_orphaned_connector_secrets(&*api, &cfg, creds.as_ref(), &live_uids).await;
-        }
-        events.end_pass();
+        pass(&*api, &events, &cfg, creds.as_ref(), &path).await;
         tokio::time::sleep(Duration::from_secs(5)).await;
     }
+}
+
+/// Reconciles every Connector listed under `path`.
+async fn pass(
+    api: &impl K8sApi,
+    events: &Reporter,
+    cfg: &OperatorConfig,
+    creds: &dyn CredentialProvider,
+    path: &str,
+) {
+    events.begin_pass();
+    // Four maximum-sized Kubernetes objects fit below the client's 8 MiB cap.
+    let mut cursor = String::new();
+    let mut live_uids = BTreeSet::new();
+    let mut listed_all = true;
+    loop {
+        let page = format!("{path}?limit=4&continue={}", encode_query_value(&cursor));
+        let response = api.request("GET", &page, None, None).await;
+        let Some(body) = response.ok().filter(|r| r.status == 200).map(|r| r.body) else {
+            tracing::warn!("Cannot list Connectors. Check the CRD and operator permissions.");
+            listed_all = false;
+            break;
+        };
+        let Some(items) = body["items"].as_array() else {
+            listed_all = false;
+            break;
+        };
+        for item in items {
+            if item["metadata"]["deletionTimestamp"].is_null() {
+                if let Some(uid) = item["metadata"]["uid"].as_str() {
+                    live_uids.insert(uid.to_owned());
+                }
+                check(api, events, cfg, creds, item).await;
+            }
+        }
+        let Some(next) = body["metadata"]["continue"]
+            .as_str()
+            .filter(|s| !s.is_empty())
+        else {
+            break;
+        };
+        if next.len() > 4096 || next == cursor {
+            // The Connectors on the unread pages are not deleted ones.
+            tracing::warn!("Cannot list Connectors. The continue token is not valid.");
+            listed_all = false;
+            break;
+        }
+        cursor = next.into();
+    }
+    if listed_all && creds.kind() != "static-join-secret" {
+        cleanup_orphaned_connector_secrets(api, cfg, creds, &live_uids).await;
+    }
+    events.end_pass();
 }
 
 /// The first entry of `spec.cidrs` that is not an IPv4 network.
@@ -202,20 +219,33 @@ async fn reconcile(
         parsed.push(text);
     }
     let mut outcome = ReconcileOutcome::default();
-    let (secret, key, cloud_meta) = match ensure_connector_secret(api, cfg, creds, name, uid).await
-    {
-        Ok(ensured) => ensured,
+    let join = match ensure_connector_secret(api, cfg, creds, name, uid).await {
+        Ok(mut join) => {
+            outcome.cred_error = join.error.take();
+            join
+        }
         Err(err) => {
             outcome.cred_error = Some(err);
             if creds.kind() == "static-join-secret" {
                 return outcome;
             }
             // Narrowing or withdrawing access must never wait for a credential.
-            (
-                format!("router-{uid}-join"),
-                "LATCHET_JOIN".to_owned(),
-                recorded_key(api, ns, uid).await,
-            )
+            let (cloud, scope) = match recorded(api, ns, uid).await {
+                Some(found) => found,
+                // Applying without the record would drop it and restart the router.
+                None if replicas > 0 => {
+                    outcome.apply_failed = true;
+                    return outcome;
+                }
+                None => (None, None),
+            };
+            ConnectorJoin {
+                secret: format!("router-{uid}-join"),
+                key: "LATCHET_JOIN".to_owned(),
+                cloud,
+                scope,
+                error: None,
+            }
         }
     };
     // UID names keep a replacement separate while the old owner's children exit.
@@ -224,7 +254,7 @@ async fn reconcile(
     let metadata = json!({"name":id,"namespace":ns,"labels":labels,
         "ownerReferences":[{"apiVersion":"latchet.dev/v1alpha1","kind":"Connector","name":name,"uid":uid,"controller":true}]});
     let mut deploy_metadata = metadata.clone();
-    if let Some((key_id, issuer)) = cloud_meta {
+    if let Some((key_id, issuer)) = join.cloud {
         deploy_metadata["annotations"] = json!({
             "latchet.dev/cloud-key-id": key_id,
             "latchet.dev/issuer": issuer,
@@ -232,8 +262,8 @@ async fn reconcile(
     }
     let mut router = container(
         cfg,
-        &secret,
-        &key,
+        &join.secret,
+        &join.key,
         vec![
             "up".into(),
             "--ephemeral".into(),
@@ -265,10 +295,15 @@ async fn reconcile(
     if !policy_ready {
         replicas = 0;
     }
-    let deployment = json!({"apiVersion":"apps/v1","kind":"Deployment","metadata":deploy_metadata,
+    let mut deployment = json!({"apiVersion":"apps/v1","kind":"Deployment","metadata":deploy_metadata,
         "spec":{"replicas":replicas,"strategy":{"type":"Recreate"},"selector":{"matchLabels":labels},
         "template":{"metadata":{"labels":labels},"spec":{"automountServiceAccountToken":false,
         "containers":[router],"volumes":[state()]}}}});
+    // Secret changes alone do not restart a router that joined another network.
+    if let Some(scope) = join.scope {
+        deployment["spec"]["template"]["metadata"]["annotations"] =
+            json!({"latchet.dev/join-scope": scope});
+    }
     let updated = apply(
         api,
         &format!("/apis/apps/v1/namespaces/{ns}/deployments/{id}"),
@@ -279,16 +314,39 @@ async fn reconcile(
     outcome
 }
 
-/// The key the Deployment names. When its Secret is gone, nothing else tells
-/// which key to revoke once a new one is there, so an update keeps it.
-async fn recorded_key(api: &impl K8sApi, ns: &str, uid: &str) -> Option<(String, String)> {
+/// How a router Deployment gets its join key.
+struct ConnectorJoin {
+    secret: String,
+    key: String,
+    /// Cloud key ID and issuer.
+    cloud: Option<(String, String)>,
+    scope: Option<String>,
+    error: Option<String>,
+}
+
+/// Cloud key ID with its issuer, and join scope.
+type Recorded = (Option<(String, String)>, Option<String>);
+
+/// What the Deployment says about the key its router uses. An update must keep
+/// it: a new scope restarts the router, and when the Secret is gone nothing else
+/// tells which key to revoke. `None` if the Deployment could not be read.
+async fn recorded(api: &impl K8sApi, ns: &str, uid: &str) -> Option<Recorded> {
     let path = format!("/apis/apps/v1/namespaces/{ns}/deployments/router-{uid}");
     let found = api.request("GET", &path, None, None).await.ok()?;
+    match found.status {
+        200 => {}
+        404 => return Some((None, None)),
+        _ => return None,
+    }
     let annotations = &found.body["metadata"]["annotations"];
-    Some((
-        annotations["latchet.dev/cloud-key-id"].as_str()?.to_owned(),
-        annotations["latchet.dev/issuer"].as_str()?.to_owned(),
-    ))
+    let key = annotations["latchet.dev/cloud-key-id"]
+        .as_str()
+        .zip(annotations["latchet.dev/issuer"].as_str())
+        .map(|(id, issuer)| (id.to_owned(), issuer.to_owned()));
+    let scope = found.body["spec"]["template"]["metadata"]["annotations"]["latchet.dev/join-scope"]
+        .as_str()
+        .map(str::to_owned);
+    Some((key, scope))
 }
 
 async fn ensure_connector_secret(
@@ -297,7 +355,7 @@ async fn ensure_connector_secret(
     creds: &dyn CredentialProvider,
     name: &str,
     uid: &str,
-) -> Result<(String, String, Option<(String, String)>), String> {
+) -> Result<ConnectorJoin, String> {
     let req =
         ProxyIdentityRequest::for_connector(&cfg.cluster_name, &cfg.proxy_namespace, name, uid);
     let issuer = creds.scope_id()?;
@@ -337,14 +395,27 @@ async fn ensure_connector_secret(
     )
     .await?
     {
-        EnsuredJoinSecret::Shared { secret_name, key } => Ok((secret_name, key, None)),
+        EnsuredJoinSecret::Shared { secret_name, key } => Ok(ConnectorJoin {
+            secret: secret_name,
+            key,
+            cloud: None,
+            scope: None,
+            error: None,
+        }),
         EnsuredJoinSecret::Minted {
             secret_name,
             key,
             key_id,
             issuer,
+            error,
             ..
-        } => Ok((secret_name, key, key_id.map(|id| (id, issuer)))),
+        } => Ok(ConnectorJoin {
+            secret: secret_name,
+            key,
+            cloud: key_id.map(|id| (id, issuer)),
+            scope: Some(scope),
+            error,
+        }),
     }
 }
 
@@ -1000,5 +1071,127 @@ mod tests {
                 && !msg.contains("latchet-operator-cloud-token"),
             "{msg}"
         );
+    }
+
+    /// The same cloud API reached with another operator token.
+    struct Reissued(FakeCloudCreds, &'static str);
+
+    impl CredentialProvider for Reissued {
+        fn kind(&self) -> &'static str {
+            self.0.kind()
+        }
+
+        fn scope_id(&self) -> Result<String, String> {
+            Ok(self.1.to_owned())
+        }
+
+        fn provision<'a>(
+            &'a self,
+            req: &'a ProxyIdentityRequest,
+        ) -> BoxFuture<'a, Result<ProxyJoinSource, String>> {
+            self.0.provision(req)
+        }
+
+        fn revoke<'a>(
+            &'a self,
+            key_id: &'a str,
+            previous_account: bool,
+        ) -> BoxFuture<'a, Result<(), String>> {
+            self.0.revoke(key_id, previous_account)
+        }
+    }
+
+    #[tokio::test]
+    async fn a_router_restarts_for_another_token_and_not_for_a_renewed_key() {
+        let api = MockK8s::default();
+        let cfg = test_cfg();
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        let cloud = |fail_with: Option<&str>| FakeCloudCreds {
+            next_expiry: Mutex::new(now + 3600),
+            minted: Mutex::new(vec![]),
+            revoked: Mutex::new(vec![]),
+            fail_with: fail_with.map(str::to_owned),
+        };
+        let uid = "550e8400-e29b-41d4-a716-446655440020";
+        let connector = json!({
+            "metadata": {"name": "cluster-router", "uid": uid},
+            "spec": {"cidrs": ["10.43.0.0/16"]}
+        });
+        let template = || {
+            api.deployments.lock().unwrap()
+                [&format!("/apis/apps/v1/namespaces/latchet-system/deployments/router-{uid}")]
+                ["spec"]["template"]
+                .clone()
+        };
+        let first = Reissued(cloud(None), "first");
+        assert!(reconcile(&api, &cfg, &first, &connector).await.is_ok());
+        let joined = template();
+
+        let secret = format!("/api/v1/namespaces/latchet-system/secrets/router-{uid}-join");
+        api.secrets.lock().unwrap().get_mut(&secret).unwrap()["metadata"]["annotations"]
+            ["latchet.dev/join-renew-at"] = json!("1");
+        assert!(reconcile(&api, &cfg, &first, &connector).await.is_ok());
+        assert_eq!(template(), joined);
+
+        // The router keeps its identity until there is a key for the new one.
+        let down = Reissued(cloud(Some("cloud API unavailable")), "second");
+        reconcile(&api, &cfg, &down, &connector).await;
+        assert_eq!(template(), joined);
+
+        let second = Reissued(cloud(None), "second");
+        assert!(reconcile(&api, &cfg, &second, &connector).await.is_ok());
+        assert_ne!(template(), joined);
+    }
+
+    #[tokio::test]
+    async fn a_cut_short_connector_list_removes_no_join_secret() {
+        /// Every page names itself as the next one.
+        struct Looping(MockK8s);
+        impl K8sApi for Looping {
+            fn request<'a>(
+                &'a self,
+                method: &'a str,
+                path: &'a str,
+                content_type: Option<&'a str>,
+                body: Option<&'a Value>,
+            ) -> BoxFuture<'a, Result<K8sResponse, String>> {
+                if path.starts_with("/connectors?") {
+                    return Box::pin(async {
+                        Ok(K8sResponse {
+                            status: 200,
+                            body: json!({"items": [], "metadata": {"continue": "again"}}),
+                        })
+                    });
+                }
+                self.0.request(method, path, content_type, body)
+            }
+        }
+        let api = Looping(MockK8s::default());
+        let secret = "/api/v1/namespaces/latchet-system/secrets/router-unread-join";
+        api.0.secrets.lock().unwrap().insert(
+            secret.to_owned(),
+            json!({"metadata": {"name": "router-unread-join",
+                "labels": {"latchet.dev/connector": "unread"},
+                "annotations": {"latchet.dev/cloud-key-id": "jk-unread"}}}),
+        );
+        let creds = FakeCloudCreds {
+            next_expiry: Mutex::new(0),
+            minted: Mutex::new(vec![]),
+            revoked: Mutex::new(vec![]),
+            fail_with: None,
+        };
+        pass(
+            &api,
+            &Reporter::default(),
+            &test_cfg(),
+            &creds,
+            "/connectors",
+        )
+        .await;
+        assert!(creds.revoked.lock().unwrap().is_empty());
+        assert!(api.0.secrets.lock().unwrap().contains_key(secret));
     }
 }
