@@ -13,7 +13,7 @@ use latchet_ffi::{
     latchet_accept, latchet_dial, latchet_expose, latchet_forward, latchet_listen,
     latchet_listener_free, latchet_mint_join_token, latchet_node_free, latchet_proxy,
     latchet_service_free, latchet_shutdown, latchet_status_json, latchet_stream_free,
-    latchet_stream_wait_closed, latchet_string_free, latchet_up, latchet_whois, LatchetListener,
+    latchet_stream_end, latchet_stream_wait_closed, latchet_string_free, latchet_up, latchet_whois, LatchetListener,
     LatchetNode, LatchetOptions, LatchetService, LatchetStream,
 };
 use libfuzzer_sys::fuzz_target;
@@ -111,6 +111,8 @@ fuzz_target!(|data: &[u8]| {
         let _ = latchet_shutdown(node, 1, &mut error);
         discard(&mut error);
         let _ = latchet_stream_wait_closed(stream, 1, &mut error);
+        discard(&mut error);
+        let _ = latchet_stream_end(stream, &mut error);
         discard(&mut error);
         let _ = latchet_up(&options, &mut created_node, &mut error);
         discard(&mut error);

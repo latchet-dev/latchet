@@ -679,7 +679,10 @@ pub enum Command {
         /// Install this release instead of the latest, which can be an older one.
         #[arg(long, value_name = "VERSION")]
         version: Option<String>,
-        /// Show the current version, target version, and install scope without updating.
+        /// Verify the target release manifest and signature without changing anything.
+        ///
+        /// Fails when this machine or release cannot update, and reports the install
+        /// scope and whether elevation is needed.
         #[arg(long)]
         dry_run: bool,
     },
@@ -6164,6 +6167,11 @@ fn status_lines_with_style(
     }
     lines.push(format!("{}version {}", label("map"), status.map_version));
     match status.shared_peers {
+        0 if status.peers == 0 && status.control.state == "registered" => lines.push(format!(
+            "{}0 {}",
+            label("peers"),
+            style.dim("(only nodes that a rule connects with this one are listed)")
+        )),
         0 => lines.push(format!("{}{}", label("peers"), status.peers)),
         shared => lines.push(format!(
             "{}{} ({shared} from other networks)",
@@ -10920,6 +10928,73 @@ mod tests {
     }
 
     #[test]
+    fn status_zero_peer_policy_hint_only_shows_when_registered_with_no_peers() {
+        let registered_zero = minimal_status_view(ControlView {
+            state: String::from("registered"),
+            attempt: None,
+            delay_ms: None,
+            code: None,
+            error: None,
+        });
+        let plain = status_lines_with_style(&registered_zero, None, Style::plain()).join("\n");
+        let styled = status_lines_with_style(&registered_zero, None, Style::styled()).join("\n");
+        assert!(
+            plain.contains("peers    0 (only nodes that a rule connects with this one are listed)"),
+            "{plain}"
+        );
+        assert!(
+            styled.contains(
+                "\x1b[2mpeers\x1b[0m    0 \x1b[2m(only nodes that a rule connects with this one are listed)\x1b[0m"
+            ),
+            "{styled}"
+        );
+        assert_eq!(strip_ansi(&styled), plain);
+
+        for state in ["connecting", "reconnecting", "failed"] {
+            let unregistered = minimal_status_view(ControlView {
+                state: String::from(state),
+                attempt: None,
+                delay_ms: None,
+                code: None,
+                error: None,
+            });
+            let lines = status_lines(&unregistered);
+            assert!(
+                lines.iter().any(|line| line == "peers    0"),
+                "state {state} should show bare 0 peers in {lines:?}"
+            );
+            assert!(
+                !lines.iter().any(|line| line.contains("a rule connects")),
+                "state {state} should not show policy hint in {lines:?}"
+            );
+        }
+
+        let mut with_peers = registered_zero.clone();
+        with_peers.peers = 2;
+        let lines = status_lines(&with_peers);
+        assert!(lines.iter().any(|line| line == "peers    2"), "{lines:?}");
+        assert!(
+            !lines.iter().any(|line| line.contains("a rule connects")),
+            "{lines:?}"
+        );
+
+        let mut with_shared = registered_zero;
+        with_shared.peers = 2;
+        with_shared.shared_peers = 1;
+        let lines = status_lines(&with_shared);
+        assert!(
+            lines
+                .iter()
+                .any(|line| line == "peers    2 (1 from other networks)"),
+            "{lines:?}"
+        );
+        assert!(
+            !lines.iter().any(|line| line.contains("a rule connects")),
+            "{lines:?}"
+        );
+    }
+
+    #[test]
     fn doctor_report_plain_and_styled_preserve_alignment() {
         let report = doctor::Report {
             ok: false,
@@ -12471,5 +12546,34 @@ mod tests {
                 dry_run: true,
             } if version == "0.2.8"
         ));
+    }
+
+    #[test]
+    fn update_help_describes_dry_run_verification_failure_and_elevation() {
+        let help = render_cli_help(&["latchet", "update", "--help"]);
+        let normalized = help.split_whitespace().collect::<Vec<_>>().join(" ");
+        assert!(help.contains("--dry-run"), "{help}");
+        assert!(
+            normalized.contains("Verify the target release manifest and signature"),
+            "expected release verification in --help:\n{help}"
+        );
+        assert!(
+            normalized.contains("Fails when this machine or release cannot update"),
+            "expected failure parity in --help:\n{help}"
+        );
+        assert!(
+            normalized.contains("whether elevation is needed"),
+            "expected elevation reporting in --help:\n{help}"
+        );
+
+        let short_help = render_cli_help(&["latchet", "update", "-h"]);
+        let short_normalized = short_help.split_whitespace().collect::<Vec<_>>().join(" ");
+        assert!(short_help.contains("--dry-run"), "{short_help}");
+        assert!(
+            short_normalized.contains(
+                "Verify the target release manifest and signature without changing anything"
+            ),
+            "expected concise summary in -h:\n{short_help}"
+        );
     }
 }

@@ -93,6 +93,10 @@ func (s *Stream) abort(code quic.StreamErrorCode) {
 	s.end(readOver | writeOver)
 }
 
+// Reset breaks the stream off, so the peer does not take what it has for the
+// whole.
+func (s *Stream) Reset() { s.abort(0) }
+
 // explain turns an error of the engine into one of the network.
 func (s *Stream) explain(err error) error {
 	if err == io.EOF {

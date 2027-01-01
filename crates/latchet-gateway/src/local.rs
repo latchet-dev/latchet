@@ -70,6 +70,13 @@ pub struct ClaimMode {
     pub seconds_left: u64,
 }
 
+/// Why one forward of a machine failed to open or connect.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ForwardError {
+    pub forward: Forward,
+    pub code: String,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ApprovedDevice {
     pub name: String,
@@ -92,6 +99,9 @@ pub struct ApprovedDevice {
     /// failed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub forward_error: Option<String>,
+    /// Per-forward bind or dial faults for this machine.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub forward_errors: Vec<ForwardError>,
     /// `joining`, `starting`, `ready` or `failed`.
     pub state: String,
     /// The error code of a device that is not served because of it.
@@ -174,7 +184,7 @@ impl Failure {
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Reply {
-    Ok(Answer),
+    Ok(Box<Answer>),
     Error(Failure),
 }
 
@@ -236,7 +246,7 @@ async fn connection(gateway: Arc<Gateway>, mut stream: sys::LocalStream) -> io::
     let reply = match serde_json::from_slice(&line) {
         // A change that started runs to its end even if the client leaves.
         Ok(command) => match run(&gateway, command).await {
-            Ok(answer) => Reply::Ok(answer),
+            Ok(answer) => Reply::Ok(Box::new(answer)),
             Err(failure) => Reply::Error(failure),
         },
         Err(_) => Reply::Error(Failure::invalid(
@@ -292,7 +302,7 @@ pub async fn call(state_dir: &Path, command: &Command) -> Result<Answer, Failure
         serde_json::from_slice::<Reply>(&line).map_err(io::Error::other)
     };
     match exchange.await.map_err(failed)? {
-        Reply::Ok(answer) => Ok(answer),
+        Reply::Ok(answer) => Ok(*answer),
         Reply::Error(failure) => Err(failure),
     }
 }

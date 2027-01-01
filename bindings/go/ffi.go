@@ -169,6 +169,17 @@ func ffiStreamWaitClosed(stream uint64, timeoutMS int32) *Error {
 	return nil
 }
 
+// ffiStreamEnd says how a stream ended: the descriptor reads end of file also
+// when the connection broke off.
+func ffiStreamEnd(stream uint64) *Error {
+	var object *C.char
+	status := C.latchet_stream_end(C.latchet_stream(stream), &object)
+	if status != C.LATCHET_OK {
+		return takeError(status, object)
+	}
+	return nil
+}
+
 // ffiStreamClose releases a stream handle and reports any internal failure.
 func ffiStreamClose(stream uint64) *Error {
 	var object *C.char

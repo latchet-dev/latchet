@@ -12,6 +12,7 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+use crate::cut::carry;
 use crate::node::Target;
 use latchet_proto::errors::{ErrorCode, ErrorObject};
 use tokio::sync::{watch, Semaphore};
@@ -141,13 +142,15 @@ async fn forward_loop(
                 tokio::spawn(async move {
                     let _permit = permit;
                     let mut remote = match crate::services::open_target(session.as_ref(),&peer,port).await {
-                        Ok(stream) => stream,
+                        Ok(stream) => stream.reset_unless_finished(),
                         Err(error) => {
                             debug!(%error, "unix forward: the dial failed");
                             return;
                         }
                     };
-                    let _ = tokio::io::copy_bidirectional(&mut local, &mut remote).await;
+                    // A Unix socket cannot be reset: when the peer breaks off,
+                    // the application still sees an ordinary end.
+                    let _ = carry(&mut remote, &mut local).await;
                 });
             }
         }

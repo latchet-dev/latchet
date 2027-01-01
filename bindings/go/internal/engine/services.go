@@ -82,14 +82,35 @@ type onlyWriter struct{ io.Writer }
 // acknowledged to the peer.
 const drainTime = time.Second
 
+// resetDelay is how long a broken connection stays open for what was sent before
+// the break: a reset discards what the other side has not received yet.
+const resetDelay = time.Second
+
+// closeSide closes a connection. Its other end gets an error unless it was told
+// that nothing more follows, or it would take what it has for the whole.
+func closeSide(c halfCloser, told bool) {
+	if !told {
+		switch c := c.(type) {
+		case interface{ Reset() }:
+			c.Reset()
+		case interface{ SetLinger(int) error }:
+			_ = c.SetLinger(0)
+		}
+	}
+	c.Close()
+}
+
 // splice carries bytes both ways until both directions are over. A direction
-// that breaks ends the other one too.
-func (n *Node) splice(a, b halfCloser) {
+// that breaks ends the other one too. A stopping node ends both after drain.
+func (n *Node) splice(a, b halfCloser, drain time.Duration) {
 	var broken sync.Once
+	var toldA, toldB atomic.Bool
+	ended := make(chan struct{})
 	end := func() {
 		broken.Do(func() {
-			a.Close()
-			b.Close()
+			close(ended)
+			closeSide(a, toldA.Load())
+			closeSide(b, toldB.Load())
 		})
 	}
 	// A side that neither reads nor sends blocks both directions, so neither
@@ -99,16 +120,23 @@ func (n *Node) splice(a, b halfCloser) {
 			stream.OnRevoked(end)
 		}
 	}
-	defer context.AfterFunc(n.ctx, func() { time.AfterFunc(drainTime, end) })()
-	pump := func(to, from halfCloser) {
+	defer context.AfterFunc(n.ctx, func() { time.AfterFunc(drain, end) })()
+	pump := func(to, from halfCloser, told *atomic.Bool) {
 		buffer := copyBuffers.Get().(*[copyBuffer]byte)
 		defer copyBuffers.Put(buffer)
 		// Hiding the other methods keeps the pooled buffer in use.
 		_, err := io.CopyBuffer(onlyWriter{to}, onlyReader{from}, buffer[:])
 		if err == nil {
-			err = to.CloseWrite()
+			if err = to.CloseWrite(); err == nil {
+				told.Store(true)
+			}
 		}
 		if err != nil {
+			select {
+			case <-ended:
+			case <-n.ctx.Done():
+			case <-time.After(resetDelay):
+			}
 			end()
 		} else if peer, ok := from.(interface{ OnBroken(func()) }); ok {
 			// The peer finished sending, so no read notices when it goes away.
@@ -119,9 +147,9 @@ func (n *Node) splice(a, b halfCloser) {
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
-		pump(a, b)
+		pump(a, b, &toldA)
 	}()
-	pump(b, a)
+	pump(b, a, &toldB)
 	<-done
 	a.Close()
 	b.Close()
@@ -334,7 +362,7 @@ func (n *Node) serveExposed(listener *Listener) {
 				release()
 			})
 			n.remember(source, addressKey(backend.RemoteAddr()), in.Peer)
-			n.splice(in.Stream, backend)
+			n.splice(in.Stream, backend, drainTime)
 		}) {
 			in.Stream.Close()
 			backend.Close()
@@ -433,7 +461,9 @@ func (l *localListener) Close() error {
 }
 
 // serveLocal runs a loopback listener with a bound on its connections.
-func (n *Node) serveLocal(listener net.Listener, limit int, serve func(*net.TCPConn)) (*localListener, *wire.Error) {
+// serve calls stop before it hands the connection to splice, which ends it by
+// itself.
+func (n *Node) serveLocal(listener net.Listener, limit int, serve func(conn *net.TCPConn, stop func() bool)) (*localListener, *wire.Error) {
 	l := &localListener{Listener: listener, node: n}
 	places := make(chan struct{}, limit)
 	accept := func() {
@@ -457,8 +487,10 @@ func (n *Node) serveLocal(listener net.Listener, limit int, serve func(*net.TCPC
 				defer func() { <-places }()
 				defer conn.Close()
 				// A stopping node does not wait for local programs.
-				defer context.AfterFunc(n.ctx, func() { conn.Close() })()
-				serve(conn.(*net.TCPConn))
+				local := conn.(*net.TCPConn)
+				stop := context.AfterFunc(n.ctx, func() { closeSide(local, false) })
+				defer stop()
+				serve(local, stop)
 			}) {
 				conn.Close()
 				<-places
@@ -483,12 +515,17 @@ func (n *Node) Forward(localPort uint16, target string, port uint16) (io.Closer,
 		}
 		return nil, 0, wire.Errorf(wire.CodeIoError, "Could not bind the local forward address: %v.", err)
 	}
-	l, failure := n.serveLocal(listener, forwardConnections, func(local *net.TCPConn) {
+	l, failure := n.serveLocal(listener, forwardConnections, func(local *net.TCPConn, stop func() bool) {
 		stream, err := n.Dial(n.ctx, target, port)
 		if err != nil {
+			closeSide(local, false)
 			return
 		}
-		n.splice(local, stream)
+		if stop() {
+			n.splice(local, stream, 0)
+		} else {
+			stream.Close()
+		}
 	})
 	if failure != nil {
 		return nil, 0, failure

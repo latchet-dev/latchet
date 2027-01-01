@@ -209,10 +209,10 @@ recorder() { # FIELD
 }
 
 # Gives the machine another network card, as a new one would have.
-other_card() {
+other_card() { # [MAC]
     lab_compose exec -T node_a2 sh -c "dev=\$(ip -o -4 addr show | awk '/$RECORDER\\// {print \$2}')
         gw=\$(ip route show default | awk '{print \$3}')
-        ip link set \$dev down && ip link set \$dev address $NEW_MAC && ip link set \$dev up
+        ip link set \$dev down && ip link set \$dev address ${1:-$NEW_MAC} && ip link set \$dev up
         [ -z \"\$gw\" ] || ip route replace default via \$gw"
     lab_compose exec -T node_a sh -c "ip neigh flush to $RECORDER"
 }
@@ -261,8 +261,18 @@ check reached echo "$(reaches echo 15432)"
 check no-error "" "$(recorder forward_error)"
 check port-without-rule cut "$(connect 15433)"
 check port-without-rule-said policy_denied "$(recorder forward_error)"
+check port-without-rule-forward "tcp:15433=db:5433 policy_denied" "$(recorder forward_errors.0.forward) $(recorder forward_errors.0.code)"
 check reached-again echo "$(connect 15432)"
-check error-gone "" "$(recorder forward_error)"
+check sibling-error-stays "policy_denied tcp:15433=db:5433 policy_denied" "$(recorder forward_error) $(recorder forward_errors.0.forward) $(recorder forward_errors.0.code)"
+
+# The first machine is back: what was said about the other one no longer holds.
+first_mac="$(lab_compose exec -T node_a2 sh -c "cat /sys/class/net/\$(ip -o -4 addr show | awk '/$RECORDER\// {print \$2}')/address" | tr -d '[:space:]')"
+other_card
+check swapped cut "$(connect 15432)"
+check swapped-said machine_changed "$(recorder forward_error)"
+other_card "$first_mac"
+check first-back cut "$(connect 15433)"
+check first-back-said policy_denied "$(recorder forward_error)"
 
 lab_compose exec -T node_a2 sh -c "ip addr add $STRANGER/24 dev \$(ip -o -4 addr show | awk '/$RECORDER\// {print \$2}')"
 check stranger cut "$(connect 15432 "$STRANGER")"

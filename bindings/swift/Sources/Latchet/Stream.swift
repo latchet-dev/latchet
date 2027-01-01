@@ -26,8 +26,12 @@ final class FdStream: @unchecked Sendable {
     private var failure: LatchetError?
     private var waiter: CheckedContinuation<Data?, Error>?
     private var waiterMax = 0
+    /// Asked at the end of the stream: a socket pair reads end of file also
+    /// when the connection broke off. It must not block.
+    private let brokenOff: @Sendable () -> LatchetError?
 
-    init(fd: Int32) {
+    init(fd: Int32, brokenOff: @escaping @Sendable () -> LatchetError? = { nil }) {
+        self.brokenOff = brokenOff
         _ = ignoreSigpipeOnce
         preventSigpipe(fd)
         self.fd = fd
@@ -184,6 +188,8 @@ final class FdStream: @unchecked Sendable {
                 if !closed { failure = LatchetError.io("The connection could not be read", errno: error) }
             } else if opBytes == 0 {
                 endOfStream = true
+                // Not after close(), which releases the handle that is asked.
+                if !closed { failure = brokenOff() }
             }
         }
         var wake: (CheckedContinuation<Data?, Error>, Result<Data?, Error>)?
@@ -209,8 +215,8 @@ final class FdStream: @unchecked Sendable {
 
 /// The bytes a connection delivers, as an `AsyncSequence` of chunks.
 ///
-/// The sequence ends when the peer half-closes or the connection ends, and
-/// throws if the connection fails. Cancelling the task that iterates it does
+/// The sequence ends when the peer half-closes, and throws if the connection
+/// fails or breaks off. Cancelling the task that iterates it does
 /// not interrupt a read in flight: close the socket to stop one.
 public struct ByteChunks: AsyncSequence {
     public typealias Element = Data
@@ -256,7 +262,17 @@ public final class LatchetSocket: @unchecked Sendable {
 
     init(native: NativeStream, peer: Peer, port: Int) {
         self.native = native
-        self.stream = FdStream(fd: native.fd)
+        let handle = native.stream
+        self.stream = FdStream(fd: native.fd) {
+            var error: UnsafeMutablePointer<CChar>?
+            let status = latchet_stream_end(handle, &error)
+            do {
+                try check(status, error)
+                return nil
+            } catch {
+                return error as? LatchetError
+            }
+        }
         self.peer = peer
         self.port = port
     }
@@ -268,7 +284,8 @@ public final class LatchetSocket: @unchecked Sendable {
     public var isClosed: Bool { stream.isClosed }
 
     /// The next bytes the peer sent, at most `max`; nil when the peer
-    /// half-closed or the connection ended. Only one read may wait at a time.
+    /// half-closed. It throws when the connection broke off first. Only one read
+    /// may wait at a time.
     public func read(upTo max: Int = 65536) async throws -> Data? {
         try await stream.read(upTo: max)
     }

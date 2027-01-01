@@ -4,6 +4,7 @@ use std::collections::HashSet;
 use std::io;
 use std::net::SocketAddr;
 use std::pin::Pin;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
 
@@ -76,6 +77,10 @@ pub struct TcpFlow {
     remote: SocketAddr,
     stream: DuplexStream,
     abort: mpsc::Sender<()>,
+    /// Set before the end of the stream when the application broke off.
+    cut: Arc<AtomicBool>,
+    /// The application was told that everything was sent.
+    finished: bool,
     handle: SocketHandle,
     wake: Arc<DirtyWake>,
 }
@@ -86,6 +91,7 @@ impl TcpFlow {
         remote: SocketAddr,
         stream: DuplexStream,
         abort: mpsc::Sender<()>,
+        cut: Arc<AtomicBool>,
         handle: SocketHandle,
         wake: Arc<DirtyWake>,
     ) -> Self {
@@ -94,6 +100,8 @@ impl TcpFlow {
             remote,
             stream,
             abort,
+            cut,
+            finished: false,
             handle,
             wake,
         }
@@ -132,15 +140,19 @@ impl TcpFlow {
     }
 
     /// Copies both ways between the application and `stream` until both ends
-    /// are done. A stream that was [lost](crate::is_lost) resets the
-    /// application's connection. Drop the flow after the call.
+    /// are done. The application's connection is reset when `stream` broke off
+    /// before its end, or was [lost](crate::is_lost). Drop the flow after the
+    /// call.
     pub async fn bridge<S>(&mut self, stream: &mut S) -> io::Result<()>
     where
-        S: AsyncRead + AsyncWrite + Unpin,
+        S: AsyncRead + AsyncWrite + Unpin + Send,
     {
         let reset = self.aborter();
-        let copied = tokio::io::copy_bidirectional(self, stream).await;
-        if copied.as_ref().is_err_and(crate::is_lost) {
+        let copied = latchet_core::cut::carry(stream, self).await;
+        if copied
+            .as_ref()
+            .is_err_and(|error| !self.finished || crate::is_lost(error))
+        {
             reset();
         }
         copied.map(drop)
@@ -162,7 +174,16 @@ impl AsyncRead for TcpFlow {
         cx: &mut Context<'_>,
         buf: &mut ReadBuf<'_>,
     ) -> Poll<io::Result<()>> {
-        Pin::new(&mut self.get_mut().stream).poll_read(cx, buf)
+        let this = self.get_mut();
+        let before = buf.filled().len();
+        let read = Pin::new(&mut this.stream).poll_read(cx, buf);
+        let ended = matches!(read, Poll::Ready(Ok(())))
+            && buf.filled().len() == before
+            && buf.remaining() > 0;
+        if ended && this.cut.load(Ordering::Acquire) {
+            return Poll::Ready(Err(io::ErrorKind::ConnectionReset.into()));
+        }
+        read
     }
 }
 
@@ -180,7 +201,9 @@ impl AsyncWrite for TcpFlow {
     }
 
     fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        Pin::new(&mut self.get_mut().stream).poll_shutdown(cx)
+        let this = self.get_mut();
+        this.finished = true;
+        Pin::new(&mut this.stream).poll_shutdown(cx)
     }
 }
 

@@ -2,6 +2,7 @@ package latchet
 
 import (
 	"fmt"
+	"io"
 	"net"
 	"sync"
 	"time"
@@ -55,8 +56,18 @@ func (c *Conn) Peer() Peer { return c.peer }
 // dialled connection, the local published port for an accepted one.
 func (c *Conn) Port() uint16 { return c.port }
 
-// Read implements io.Reader.
-func (c *Conn) Read(buffer []byte) (int, error) { return c.underlying.Read(buffer) }
+// Read implements io.Reader. A connection that broke off before the peer
+// finished sending ends with an error, not with io.EOF.
+func (c *Conn) Read(buffer []byte) (int, error) {
+	n, err := c.underlying.Read(buffer)
+	if err == io.EOF && c.stream != 0 {
+		// An invalid argument means Close released the handle meanwhile.
+		if failure := ffiStreamEnd(c.stream); failure != nil && failure.Status != int(statusInvalidArgument) {
+			return n, &net.OpError{Op: "read", Net: "latchet", Err: failure}
+		}
+	}
+	return n, err
+}
 
 // Write implements io.Writer.
 func (c *Conn) Write(buffer []byte) (int, error) { return c.underlying.Write(buffer) }

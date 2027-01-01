@@ -382,6 +382,53 @@ final class LabTests: XCTestCase {
         XCTAssertEqual(String(decoding: echoed, as: UTF8.self), "exposed")
     }
 
+    /// A published service sends a few bytes and then ends or breaks off. The
+    /// socket pair reads end of file both times.
+    func testBrokenConnectionIsNotAnEnd() async throws {
+        let (server, client) = try await LabNodes.shared.nodes()
+        let overlayPort = environmentInt("LATCHET_CUT_PORT", 9416)
+        let local = try PlainServer { connection in
+            // The node probes a published service without sending a byte.
+            guard let how = readByte(connection) else { return }
+            writeAll(connection, Data("part".utf8))
+            // Break off only when the reader has the bytes.
+            _ = readByte(connection)
+            if how == UInt8(ascii: "b") {
+                var option = linger(l_onoff: 1, l_linger: 0)
+                setsockopt(connection, SOL_SOCKET, SO_LINGER, &option, socklen_t(MemoryLayout<linger>.size))
+            }
+        }
+        defer { local.stop() }
+        try await server.expose(overlayPort: overlayPort, localAddress: "127.0.0.1:\(local.port)")
+        let name = try await server.status().name
+
+        for how in ["e", "b"] {
+            let socket = try await dialWithRetry(client, name, overlayPort)
+            defer { socket.close() }
+            try await socket.write(Data(how.utf8))
+            var got = Data()
+            while got.count < 4 {
+                let chunk = try await socket.read(upTo: 4 - got.count)
+                got.append(try XCTUnwrap(chunk, "the bytes before the end"))
+            }
+            XCTAssertEqual(String(decoding: got, as: UTF8.self), "part")
+            try await socket.write(Data("k".utf8))
+            if how == "e" {
+                let rest = try await socket.read()
+                XCTAssertNil(rest)
+                continue
+            }
+            for _ in 0..<2 {
+                do {
+                    let rest = try await socket.readToEnd()
+                    XCTFail("a broken connection ended after \(rest.count) more bytes")
+                } catch let error as LatchetError {
+                    XCTAssertEqual(error.code, "peer_unreachable")
+                }
+            }
+        }
+    }
+
     func testCancelledDialLeavesNothingBehind() async throws {
         let (_, client) = try await LabNodes.shared.nodes()
         let before = openDescriptors()
