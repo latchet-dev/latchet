@@ -10,10 +10,11 @@ then waits for a timeout that has backed off while the old route was dead, and
 keeps a round trip minimum and an MTU that the new one may not have. A
 congestion controller can now say that the route changed. The connection then
 forgets its estimates, as it does after a migration, and probes at once. Packets
-sent before count neither for the new estimates nor for the window.
+sent before count neither for the new estimates nor for the window, and not as
+lost on the new route.
 
---- a/src/congestion.rs	2027-01-01 11:29:07
-+++ b/src/congestion.rs	2027-01-01 12:41:16
+--- a/src/congestion.rs	2027-01-01 12:18:08
++++ b/src/congestion.rs	2027-01-01 14:33:42
 @@ -62,6 +62,17 @@
      /// The known MTU for the current network path has been updated
      fn on_mtu_update(&mut self, new_mtu: u16);
@@ -32,19 +33,19 @@ sent before count neither for the new estimates nor for the window.
      /// Number of ack-eliciting bytes that may be in flight
      fn window(&self) -> u64;
  
---- a/src/connection/mod.rs	2027-01-01 11:29:07
-+++ b/src/connection/mod.rs	2027-01-01 12:41:16
-@@ -477,6 +477,10 @@
+--- a/src/connection/mod.rs	2027-01-01 12:18:08
++++ b/src/connection/mod.rs	2027-01-01 14:33:42
+@@ -476,6 +476,10 @@
+             false => 1,
              true => max_datagrams,
          };
- 
++
 +        if self.state.is_established() && self.path.congestion.take_path_change(now) {
 +            self.rerouted(now);
 +        }
-+
+ 
          let mut num_datagrams = 0;
          // Position in `buf` of the first byte of the current UDP datagram. When coalescing QUIC
-         // packets, this can be earlier than the start of the current QUIC packet.
 @@ -1436,7 +1440,21 @@
      /// configuration in the [`TransportConfig`].
      pub fn path_changed(&mut self, now: Instant) {
@@ -120,19 +121,32 @@ sent before count neither for the new estimates nor for the window.
  
          // InPersistentCongestion: Determine if all packets in the time period before the newest
          // lost packet, including the edges, are marked lost. PTO computation must always
-@@ -1798,7 +1826,10 @@
+@@ -1776,8 +1804,6 @@
+         if let Some(largest_lost) = lost_packets.last().cloned() {
+             let old_bytes_in_flight = self.path.in_flight.bytes;
+             let largest_lost_sent = self.spaces[pn_space].sent_packets[&largest_lost].time_sent;
+-            self.stats.path.lost_packets += lost_packets.len() as u64;
+-            self.stats.path.lost_bytes += size_of_lost_packets;
+             trace!(
+                 "packets lost: {:?}, bytes lost: {}",
+                 lost_packets, size_of_lost_packets
+@@ -1798,8 +1824,14 @@
                      self.streams.retransmit(frame);
                  }
                  self.spaces[pn_space].pending |= info.retransmits;
 -                self.path.mtud.on_non_probe_lost(packet, info.size);
 +                if info.path_generation == self.path.generation() {
 +                    lost_on_path += u64::from(info.size);
++                    self.stats.path.lost_packets += 1;
 +                    self.path.mtud.on_non_probe_lost(packet, info.size);
 +                }
              }
++
++            self.stats.path.lost_bytes += lost_on_path;
  
              if self.path.mtud.black_hole_detected(now) {
-@@ -1818,7 +1849,7 @@
+                 self.stats.path.black_holes_detected += 1;
+@@ -1818,7 +1850,7 @@
                      now,
                      largest_lost_sent,
                      in_persistent_congestion,
@@ -141,8 +155,8 @@ sent before count neither for the new estimates nor for the window.
                  );
              }
          }
---- a/src/connection/paths.rs	2027-01-01 11:29:07
-+++ b/src/connection/paths.rs	2027-01-01 12:41:16
+--- a/src/connection/paths.rs	2027-01-01 12:18:08
++++ b/src/connection/paths.rs	2027-01-01 14:33:42
 @@ -154,6 +154,25 @@
          );
      }
@@ -169,8 +183,8 @@ sent before count neither for the new estimates nor for the window.
      /// Indicates whether we're a server that hasn't validated the peer's address and hasn't
      /// received enough data from the peer to permit sending `bytes_to_send` additional bytes
      pub(super) fn anti_amplification_blocked(&self, bytes_to_send: u64) -> bool {
---- a/src/tests/mod.rs	2027-01-01 11:29:07
-+++ b/src/tests/mod.rs	2027-01-01 12:41:16
+--- a/src/tests/mod.rs	2027-01-01 12:18:08
++++ b/src/tests/mod.rs	2027-01-01 14:33:42
 @@ -2,7 +2,10 @@
      convert::TryInto,
      iter, mem,
@@ -183,10 +197,13 @@ sent before count neither for the new estimates nor for the window.
  };
  
  use assert_matches::assert_matches;
-@@ -3051,6 +3054,114 @@
- }
- 
- #[test]
+@@ -3048,6 +3051,115 @@
+     assert!(client_stats.path.lost_packets >= 3);
+     assert!(client_stats.path.congestion_events >= 3);
+     assert_eq!(client_stats.path.black_holes_detected, 1);
++}
++
++#[test]
 +fn a_connection_told_about_a_new_route_does_not_wait_for_its_timeout() {
 +    /// Says once that the route changed when the flag is set
 +    #[derive(Clone)]
@@ -291,10 +308,8 @@ sent before count neither for the new estimates nor for the window.
 +        );
 +        // What the old route lost says nothing about the new one.
 +        assert_eq!(conn.stats().path.black_holes_detected, 0);
++        assert_eq!(conn.stats().path.lost_packets, 0);
 +    }
-+}
-+
-+#[test]
- fn mtud_probes_include_immediate_ack() {
-     let _guard = subscribe();
-     let mut pair = Pair::default();
+ }
+ 
+ #[test]

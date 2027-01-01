@@ -1804,8 +1804,6 @@ impl Connection {
         if let Some(largest_lost) = lost_packets.last().cloned() {
             let old_bytes_in_flight = self.path.in_flight.bytes;
             let largest_lost_sent = self.spaces[pn_space].sent_packets[&largest_lost].time_sent;
-            self.stats.path.lost_packets += lost_packets.len() as u64;
-            self.stats.path.lost_bytes += size_of_lost_packets;
             trace!(
                 "packets lost: {:?}, bytes lost: {}",
                 lost_packets, size_of_lost_packets
@@ -1828,9 +1826,12 @@ impl Connection {
                 self.spaces[pn_space].pending |= info.retransmits;
                 if info.path_generation == self.path.generation() {
                     lost_on_path += u64::from(info.size);
+                    self.stats.path.lost_packets += 1;
                     self.path.mtud.on_non_probe_lost(packet, info.size);
                 }
             }
+
+            self.stats.path.lost_bytes += lost_on_path;
 
             if self.path.mtud.black_hole_detected(now) {
                 self.stats.path.black_holes_detected += 1;

@@ -3158,6 +3158,7 @@ fn a_connection_told_about_a_new_route_does_not_wait_for_its_timeout() {
         );
         // What the old route lost says nothing about the new one.
         assert_eq!(conn.stats().path.black_holes_detected, 0);
+        assert_eq!(conn.stats().path.lost_packets, 0);
     }
 }
 
