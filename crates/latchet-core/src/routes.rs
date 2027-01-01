@@ -698,7 +698,9 @@ mod tests {
     #[test]
     fn a_device_behind_an_exit_node_opens_hundreds_of_connections_at_once() {
         let limiter = Arc::new(SourceLimiter::default());
-        let held: Vec<_> = (0..300).filter_map(|_| limiter.try_acquire(key(1))).collect();
+        let held: Vec<_> = (0..300)
+            .filter_map(|_| limiter.try_acquire(key(1)))
+            .collect();
         assert_eq!(held.len(), 300);
     }
 
