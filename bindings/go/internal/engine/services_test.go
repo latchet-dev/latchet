@@ -149,6 +149,34 @@ func (r refusing) Write([]byte) (int, error) {
 	return 0, &net.OpError{Op: "write", Err: r.with}
 }
 
+func TestNothingWaitsOnAConnectionThatWasReset(t *testing.T) {
+	if runtime.GOOS != "linux" && runtime.GOOS != "darwin" {
+		t.Skip("what waits is not known here")
+	}
+	client, server := tcpPair(t)
+	// The client has sent everything, and reads nothing.
+	client.CloseWrite()
+	if _, err := server.Read(make([]byte, 1)); err != io.EOF {
+		t.Fatal(err)
+	}
+	server.SetWriteDeadline(time.Now().Add(200 * time.Millisecond))
+	server.Write(make([]byte, 16<<20))
+	server.CloseWrite()
+	raw, err := server.SyscallConn()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if unacknowledged(raw) == 0 {
+		t.Fatal("a slow reader has received everything")
+	}
+	// Closing with unread bytes resets the connection.
+	client.Close()
+	time.Sleep(200 * time.Millisecond)
+	if left := unacknowledged(raw); left != 0 {
+		t.Fatalf("%d bytes wait on a reset connection", left)
+	}
+}
+
 func TestSpliceHandsOverTheAnswerAfterARefusedWrite(t *testing.T) {
 	for _, with := range []error{syscall.EPIPE, syscall.ECONNRESET} {
 		client, near := tcpPair(t)
