@@ -52,8 +52,9 @@ pub enum Command {
     Change {
         name: String,
         address: Option<IpAddr>,
+        /// An empty list takes them all away.
         #[serde(default)]
-        ports: Vec<u16>,
+        ports: Option<Vec<u16>>,
         /// An empty list takes them all away.
         #[serde(default)]
         forwards: Option<Vec<Forward>>,
@@ -219,7 +220,7 @@ async fn run(gateway: &Arc<Gateway>, command: Command) -> Result<Answer, Failure
             forwards,
         } => {
             gateway
-                .change(&name, address, &ports, forwards.as_deref())
+                .change(&name, address, ports.as_deref(), forwards.as_deref())
                 .await
         }
         Command::Forget { name } => gateway.forget(&name).await,
@@ -316,5 +317,49 @@ mod tests {
         ] {
             assert!(serde_json::from_str::<Command>(text).is_err(), "{text}");
         }
+    }
+
+    #[test]
+    fn change_ports_distinguishes_omitted_empty_and_present() {
+        let omitted: Command =
+            serde_json::from_str(r#"{"command":"change","name":"printer","address":null}"#)
+                .unwrap();
+        assert_eq!(
+            omitted,
+            Command::Change {
+                name: "printer".to_owned(),
+                address: None,
+                ports: None,
+                forwards: None,
+            }
+        );
+
+        let cleared: Command = serde_json::from_str(
+            r#"{"command":"change","name":"printer","address":null,"ports":[]}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            cleared,
+            Command::Change {
+                name: "printer".to_owned(),
+                address: None,
+                ports: Some(Vec::new()),
+                forwards: None,
+            }
+        );
+
+        let replaced: Command = serde_json::from_str(
+            r#"{"command":"change","name":"printer","address":null,"ports":[631]}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            replaced,
+            Command::Change {
+                name: "printer".to_owned(),
+                address: None,
+                ports: Some(vec![631]),
+                forwards: None,
+            }
+        );
     }
 }

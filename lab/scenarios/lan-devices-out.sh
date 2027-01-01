@@ -278,7 +278,8 @@ changed="$(gateway change recorder --forward tcp:15433=db:5433)"
 check changed '["tcp:15433=db:5433"]' "$(printf '%s' "$changed" | json_field changed.forwards)"
 check changed-cut cut "$(ends)"
 check changed-closed refused "$(reaches refused 15432)"
-gateway change recorder --no-forward >/dev/null
+check empty-refused invalid_argument "$(gateway change recorder --no-forward | json_field error.code)"
+gateway change recorder --publish tcp:80 --no-forward >/dev/null
 check none-left refused "$(reaches refused 15433)"
 
 lab_exec_detached node_a python3 -c '
@@ -288,7 +289,7 @@ time.sleep(600)'
 sleep 1
 check port-in-use port_in_use "$(gateway change recorder --forward tcp:15434=db:5432 | json_field error.code)"
 check port-in-use-nothing-changed "" "$(recorder forwards)"
-gateway change recorder --forward tcp:15432=db:5432 >/dev/null
+gateway change recorder --no-publish --forward tcp:15432=db:5432 >/dev/null
 check back echo "$(reaches echo 15432)"
 
 stop_gateway

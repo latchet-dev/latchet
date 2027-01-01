@@ -16,6 +16,7 @@ use latchet_gateway::gateway::{link_identity, Gateway};
 use latchet_gateway::limits::{MAX_HANDSHAKES, MAX_HANDSHAKES_PER_ADDRESS, MAX_RECORD_PLAINTEXT};
 use latchet_gateway::listen;
 use latchet_gateway::local::{self, Answer, ApprovedDevice, Command, Devices};
+use latchet_gateway::outbound::Forward;
 use latchet_gateway::store::{device_id, lan_key, Record, Status, Store};
 use latchet_gateway::sys;
 use latchet_gateway::tls::{server_config, Admission, ALPN};
@@ -999,7 +1000,7 @@ async fn a_machine_that_cannot_be_reached_from_here_is_not_added_or_served() {
     let change = |name: &str, address: &str| Command::Change {
         name: name.to_owned(),
         address: Some(address.parse().unwrap()),
-        ports: Vec::new(),
+        ports: None,
         forwards: None,
     };
     for (command, code) in [
@@ -1012,7 +1013,7 @@ async fn a_machine_that_cannot_be_reached_from_here_is_not_added_or_served() {
     let ports = |name: &str| Command::Change {
         name: name.to_owned(),
         address: None,
-        ports: vec![631],
+        ports: Some(vec![631]),
         forwards: None,
     };
     let unknown = local::call(&fixture.dir, &ports("nvr")).await;
@@ -1023,11 +1024,129 @@ async fn a_machine_that_cannot_be_reached_from_here_is_not_added_or_served() {
     assert_eq!(kept.devices[0].lan, Some(away));
     assert_eq!(fixture.devices().await.approved.len(), 1);
 
+    // Clearing the last published port on a publish-only machine is refused.
+    for command in [
+        Command::Change {
+            name: "printer".to_owned(),
+            address: None,
+            ports: Some(Vec::new()),
+            forwards: None,
+        },
+        Command::Change {
+            name: "printer".to_owned(),
+            address: None,
+            ports: Some(Vec::new()),
+            forwards: Some(Vec::new()),
+        },
+    ] {
+        let failure = local::call(&fixture.dir, &command).await.unwrap_err();
+        assert_eq!(failure.code, "invalid_argument", "{command:?}");
+        assert!(
+            failure.hint.contains("latchet-gateway forget"),
+            "{}",
+            failure.hint
+        );
+    }
+    let kept = Store::open(&fixture.dir).unwrap().recover().unwrap();
+    assert_eq!(kept.devices[0].ports, [631]);
+
     running.without_device_link();
     let claims = local::call(&fixture.dir, &Command::ClaimOpen { seconds: 60 }).await;
     assert_eq!(claims.unwrap_err().code, "not_listening");
     forget(&fixture, "printer").await;
     assert!(fixture.devices().await.approved.is_empty());
+    running.shutdown().await;
+}
+
+#[tokio::test]
+async fn change_clears_published_ports_on_dual_role_machine_and_rejects_empty() {
+    let control = FakeControl::start().await;
+    let dir = temporary("lan-no-publish");
+    sys::create_private_dir(&dir).unwrap();
+    control.member(&dir.join("parent"), "gateway");
+    let away: IpAddr = "192.0.2.9".parse().unwrap();
+    let forward: Forward = "tcp:15432=db:5432".parse().unwrap();
+    let store = Store::open(&dir).unwrap();
+    let id = device_id(&lan_key("recorder"));
+    let record = Record {
+        key: hex::encode(lan_key("recorder")),
+        name: "recorder".to_owned(),
+        tags: vec!["device".to_owned()],
+        ports: vec![80, 443],
+        status: Status::Active,
+        key_id: None,
+        address: None,
+        lan: Some(away),
+        forwards: vec![forward.clone()],
+        hardware: None,
+    };
+    store.save(&id, &record).unwrap();
+    control.member(&store.node_dir(&id), "recorder");
+    let (running, fixture) = serve(dir, Vec::new()).await;
+    running.start_parent(None).await.unwrap();
+    running.start_children();
+
+    // Clearing both ports and forwards at once is refused.
+    let both_empty = local::call(
+        &fixture.dir,
+        &Command::Change {
+            name: "recorder".to_owned(),
+            address: None,
+            ports: Some(Vec::new()),
+            forwards: Some(Vec::new()),
+        },
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(both_empty.code, "invalid_argument");
+    assert!(
+        both_empty.hint.contains("latchet-gateway forget"),
+        "{}",
+        both_empty.hint
+    );
+
+    // Clearing published ports on a dual-role machine succeeds and keeps forwards.
+    let answer = local::call(
+        &fixture.dir,
+        &Command::Change {
+            name: "recorder".to_owned(),
+            address: None,
+            ports: Some(Vec::new()),
+            forwards: None,
+        },
+    )
+    .await
+    .unwrap();
+    let Answer::Changed { changed } = answer else {
+        panic!("expected Changed answer");
+    };
+    assert!(changed.publish.is_empty());
+    assert_eq!(changed.forwards, vec![forward.clone()]);
+    let kept = Store::open(&fixture.dir).unwrap().recover().unwrap();
+    assert!(kept.devices[0].ports.is_empty());
+    assert_eq!(kept.devices[0].forwards, vec![forward.clone()]);
+
+    // Now that the machine is forward-only, clearing its forwards is refused.
+    let clear_forwards = local::call(
+        &fixture.dir,
+        &Command::Change {
+            name: "recorder".to_owned(),
+            address: None,
+            ports: None,
+            forwards: Some(Vec::new()),
+        },
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(clear_forwards.code, "invalid_argument");
+    assert!(
+        clear_forwards.hint.contains("latchet-gateway forget"),
+        "{}",
+        clear_forwards.hint
+    );
+    let kept = Store::open(&fixture.dir).unwrap().recover().unwrap();
+    assert_eq!(kept.devices[0].forwards, vec![forward]);
+
     running.shutdown().await;
 }
 
