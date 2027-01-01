@@ -1,4 +1,4 @@
-<!-- source-sha256: a2cac3ff53aece1a072ba4ee705c9b63e622151ce20ba9d58f1b9cdf4de4763b -->
+<!-- source-sha256: c9a96ce28a628e897efc72252dd3597f921745f760266d29cc8aa572fb7d9b42 -->
 # 更新记录
 
 每个版本对使用者有什么变化，新版本在前。升级可能改变哪些接口，见[哪些接口是稳定的](stability.md)。
@@ -21,13 +21,16 @@
 - `latchet login --name` 现在只是预先填好确认页上的名字，节点使用在那里确认的名字。以前 `--name` 会盖过它。
 - Kubernetes Operator 无法配置某个 Service 时，会在这个 Service 上写一条事件，说明原因和该检查什么，用 `kubectl describe service` 可以看到。
 - `latchet status` 在节点没有列出其他节点时会说明可能的原因。
-- Go SDK：`node.HTTPClient()` 和 `node.HTTPTransport()` 移到了 `latchet.dev/latchet/latchethttp` 包，不用 `net/http` 的程序不再链接它。请导入 `latchet.dev/latchet/latchethttp`，把 `node.HTTPClient()` 改为 `latchethttp.Client(node)`，把 `node.HTTPTransport()` 改为 `latchethttp.Transport(node)`。
 
 ### 修复
 
 - 访问规则里还写着已移除的节点时，其他规则可以正常修改了。以前必须把这些名字一次全部去掉。规则写了从来没有过的节点，仍然会被拒绝。
 - 连接中途断开时，另一端现在也会收到错误。以前另一端看到的是正常结束，可能把传了一半的内容当成完整的。发布的端口、转发、代理、路由节点、出口节点和 TUN 都已改正，Go、Swift、Kotlin SDK 的连接也一样。C 程序在读到文件结束后调用 `latchet_stream_end()`。
 - Go、Swift、Kotlin SDK 和 C 库：对方还在发送时关闭连接，自己已经写入的内容不会再丢掉结尾。
+
+### 升级前要知道
+
+- Go SDK：`node.HTTPClient()` 和 `node.HTTPTransport()` 移到了 `latchet.dev/latchet/latchethttp` 包，不用 `net/http` 的程序不再链接它。请导入 `latchet.dev/latchet/latchethttp`，把 `node.HTTPClient()` 改为 `latchethttp.Client(node)`，把 `node.HTTPTransport()` 改为 `latchethttp.Transport(node)`。
 
 ## 0.2.8（2026-12-31）
 

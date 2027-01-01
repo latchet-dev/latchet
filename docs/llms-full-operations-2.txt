@@ -40,11 +40,6 @@ What changed for users, newest release first. [What is stable](stability.md) say
 - When the Kubernetes operator cannot set up a Service, it writes an event on that
   Service with the reason and what to check: `kubectl describe service` shows it.
 - `latchet status` says why a node may list no peers.
-- Go SDK: `node.HTTPClient()` and `node.HTTPTransport()` moved to package
-  `latchet.dev/latchet/latchethttp` so programs that do not use `net/http` no
-  longer link it. Import `latchet.dev/latchet/latchethttp` and replace
-  `node.HTTPClient()` with `latchethttp.Client(node)` and
-  `node.HTTPTransport()` with `latchethttp.Transport(node)`.
 
 ### Fixed
 
@@ -60,6 +55,14 @@ What changed for users, newest release first. [What is stable](stability.md) say
 - Go, Swift and Kotlin SDKs, and the C library: a program that closes a
   connection while the other side is still sending no longer loses the end of
   what it wrote.
+
+### Before you upgrade
+
+- Go SDK: `node.HTTPClient()` and `node.HTTPTransport()` moved to package
+  `latchet.dev/latchet/latchethttp` so programs that do not use `net/http` no
+  longer link it. Import `latchet.dev/latchet/latchethttp` and replace
+  `node.HTTPClient()` with `latchethttp.Client(node)` and
+  `node.HTTPTransport()` with `latchethttp.Transport(node)`.
 
 ## 0.2.8 (2026-12-31)
 
