@@ -27,6 +27,9 @@ const LOSS_STEPS: u8 = 15;
 const WINS: u8 = 10;
 /// The same when the current path loses [`HEAVY_LOSS`] or more.
 const WINS_HEAVY_LOSS: u8 = 2;
+/// The same during a transfer: one that begins sends too much for some seconds,
+/// until it knows what the path carries.
+const WINS_BUSY: u8 = 4;
 /// Loss of a path that is barely usable.
 pub(super) const HEAVY_LOSS: f64 = 0.2;
 /// Packets that tell a loss of one percent from none.
@@ -163,7 +166,7 @@ struct Trial {
     rtt_ms: f64,
     /// The gain the probes promised, or `None` when the throughput is tried.
     gain_ms: Option<f64>,
-    /// Packets sent a second on the path before.
+    /// Packets delivered a second on the path before.
     rate: f64,
     /// Traffic did much worse on the path before than its probes promised.
     broke: bool,
@@ -393,8 +396,11 @@ impl Choice {
         let busy = rate + received as f64 / seconds > BUSY_RATE;
         let datagrams = quic.datagrams > before.datagrams;
         let lost = quic.lost_packets.saturating_sub(before.lost_packets);
-        self.halves[0].0 += sent;
-        self.halves[0].1 += lost;
+        let delivered = quic.delivered.saturating_sub(before.delivered) as f64 / seconds;
+        if !busy {
+            self.halves[0].0 += sent;
+            self.halves[0].1 += lost;
+        }
         self.steps = self.steps.saturating_add(1);
         // Sparse traffic needs longer until its loss can be told.
         if self.steps >= LOSS_STEPS && self.halves[0].0 >= HEAVY_LOSS_PACKETS / 2 {
@@ -417,9 +423,11 @@ impl Choice {
             return Some(trial.from);
         }
 
-        let mut loss = self.loss();
+        // A transfer may lose packets by sending too much, so its loss says
+        // nothing about the time after it.
+        let mut loss = if busy { 0.0 } else { self.loss() };
         let share = lost as f64 / sent.max(1) as f64;
-        if current.relay.is_some()
+        if (busy || current.relay.is_some())
             && (sent >= HEAVY_LOSS_PACKETS && share >= HEAVY_LOSS
                 || sent >= DEAD_LOSS_PACKETS && share >= 0.5)
         {
@@ -434,7 +442,7 @@ impl Choice {
             loss: loss.max(current.loss),
             rtt_ms: quic.rtt_us as f64 / 1000.0,
             gain_ms: None,
-            rate,
+            rate: delivered,
             broke: false,
         };
         let middle = current.rtts.middle();
@@ -490,9 +498,15 @@ impl Choice {
             self.wins = 0;
             return None;
         };
-        self.wins += 1;
-        let wins = if losing { WINS_HEAVY_LOSS } else { WINS };
-        if self.wins < wins {
+        self.wins = self.wins.saturating_add(1);
+        let wins = match (losing, busy) {
+            (true, true) => WINS_BUSY,
+            (true, false) => WINS_HEAVY_LOSS,
+            _ => WINS,
+        };
+        // Right after the route has changed there is nothing yet to compare the
+        // other path with.
+        if self.wins < wins || quic.rtt_us == 0 {
             return None;
         }
         self.moved(relay);
@@ -533,7 +547,7 @@ impl Trial {
         let sent = quic.sent_packets.saturating_sub(self.base.sent_packets);
         let lost = quic.lost_packets.saturating_sub(self.base.lost_packets);
         let loss = lost as f64 / sent.max(1) as f64;
-        if sent >= 20 && lost >= 3 && loss >= (self.loss * 2.0).max(0.15) {
+        if !busy && sent >= 20 && lost >= 3 && loss >= (self.loss * 2.0).max(0.15) {
             return Some(false);
         }
         if past < TRIAL_MIN {
@@ -544,9 +558,14 @@ impl Trial {
         if acks == 0 && before.data_frames > self.base.data_frames {
             return Some(false);
         }
+        let rate = acks as f64 / past.as_secs_f64();
         let Some(gain) = self.gain_ms else {
-            return Some(sent as f64 / past.as_secs_f64() > self.rate * 1.1);
+            return Some(rate > self.rate * 1.1);
         };
+        if busy && !self.broke {
+            // The queue of a transfer hides the round trip of the path.
+            return Some(rate >= self.rate * 0.9);
+        }
         let enough = acks >= TRIAL_ACKS && (self.loss == 0.0 || sent >= LOSS_PACKETS);
         if !enough && past < TRIAL_MAX {
             return None;
@@ -556,7 +575,7 @@ impl Trial {
         let loss = if lost >= 2 { loss } else { 0.0 };
         let before = score(self.rtt_ms, self.loss, datagrams, 0.0);
         let after = score(quic.rtt_us as f64 / 1000.0, loss, datagrams, 0.0);
-        Some(busy && !self.broke || acks < TRIAL_ACKS || after <= before - gain / 4.0)
+        Some(acks < TRIAL_ACKS || after <= before - gain / 4.0)
     }
 }
 
@@ -646,8 +665,8 @@ mod tests {
                     self.quic.sent_packets += 1;
                     let lost = self.random() < on.loss + on.hidden;
                     self.quic.lost_packets += u64::from(lost);
+                    self.quic.delivered += u64::from(!lost);
                 }
-                self.quic.delivered += rate as u64;
                 let queue = if wanted > on.rate { on.rtt } else { 0.0 };
                 let delay = if self.on.is_some() { self.delay } else { 0.0 };
                 self.quic.rtt_us = ((on.rtt + queue + delay) * 1000.0) as u64;
@@ -832,6 +851,52 @@ mod tests {
         let mut world = World::new();
         world.run(HOUR, path(120.0, 0.0), path(40.0, 0.0), 2000.0);
         assert!(world.moves.is_empty(), "{:?}", world.moves);
+    }
+
+    /// A transfer that begins sends too much until it knows what fits.
+    #[test]
+    fn the_first_seconds_of_a_transfer_do_not_end_the_use_of_a_path() {
+        let slow = Path {
+            rate: 300.0,
+            ..path(120.0, 0.0)
+        };
+        let good = path(40.0, 0.0);
+        let drops = Path {
+            hidden: 0.4,
+            ..good
+        };
+        for seconds in [2, 4, 6] {
+            let mut world = World::new();
+            world.run(300, slow, good, 30.0);
+            assert_eq!(world.moves.len(), 1);
+            for _ in 0..10 {
+                world.run(seconds, slow, drops, 3000.0);
+                // Also when the transfer ends with that.
+                world.run(20, slow, good, 30.0);
+            }
+            assert_eq!(world.moves.len(), 1, "{seconds} {:?}", world.moves);
+        }
+    }
+
+    #[test]
+    fn a_transfer_leaves_a_direct_path_that_drops_much_of_it() {
+        let bad = Path {
+            hidden: 0.3,
+            ..path(60.0, 0.0)
+        };
+        let mut world = World::new();
+        world.run(60, path(60.0, 0.0), path(70.0, 0.0), 30.0);
+        world.run(60, bad, path(70.0, 0.0), 2000.0);
+        assert!(world.on.is_some(), "{:?}", world.moves);
+        // A relay that carries much less is no way out.
+        let narrow = Path {
+            rate: 500.0,
+            ..path(70.0, 0.0)
+        };
+        let mut world = World::new();
+        world.run(60, path(60.0, 0.0), narrow, 30.0);
+        world.run(60, bad, narrow, 2000.0);
+        assert!(world.on.is_none(), "{:?}", world.moves);
     }
 
     #[test]
