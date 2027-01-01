@@ -35,6 +35,9 @@ What changed for users, newest release first. [What is stable](stability.md) say
   administrator rights (`needs_elevation` with `--json`).
 - Node.js: the addon for Windows x64 is now the package `latchet-windows-x64`,
   installed only there, so `latchet` is a smaller download everywhere.
+- A node now leaves a slow or lossy direct route to another node for a third node
+  of the network that relays clearly better, and returns when the direct route
+  is the better one again. Before, it kept any direct route that worked.
 - `latchet login --name` now fills in the name on the confirmation page, and the
   node gets the name confirmed there. Before, `--name` replaced it.
 - When the Kubernetes operator cannot set up a Service, it writes an event on that

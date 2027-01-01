@@ -2171,14 +2171,7 @@ impl Node {
             }));
             let session_stats = Arc::downgrade(&session);
             path.set_quic_stats_query(Arc::new(move |peer| {
-                let session = session_stats.upgrade()?;
-                let (rtt, sent_packets, lost_packets, acks_rx) = session.peer_quic_stats(peer)?;
-                Some(path::multihop::PeerQuicStats {
-                    rtt_us: u64::try_from(rtt.as_micros()).unwrap_or(u64::MAX),
-                    sent_packets,
-                    lost_packets,
-                    acks_rx,
-                })
+                session_stats.upgrade()?.peer_quic_stats(peer)
             }));
         }
         let power_mode = *lock(&self.inner.power_mode);

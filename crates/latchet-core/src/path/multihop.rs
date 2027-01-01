@@ -70,7 +70,7 @@ pub struct RelayMeasurement {
 }
 
 /// Live QUIC path counters sampled from the session layer.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct PeerQuicStats {
     /// Smoothed RTT reported by QUIC, in microseconds.
     pub rtt_us: u64,
@@ -80,6 +80,10 @@ pub struct PeerQuicStats {
     pub lost_packets: u64,
     /// Cumulative ACK frames received from the peer.
     pub acks_rx: u64,
+    /// Cumulative UDP datagrams received from the peer.
+    pub received_packets: u64,
+    /// Cumulative DATAGRAM frames sent.
+    pub datagrams: u64,
 }
 
 /// Per-peer input snapshot passed into [`MultihopRouter::evaluate`].
@@ -929,6 +933,7 @@ mod tests {
             sent_packets: 10,
             lost_packets: 0,
             acks_rx: 5,
+            ..Default::default()
         };
         router.evaluate(
             t_asym,
@@ -952,6 +957,7 @@ mod tests {
             sent_packets: 12,
             lost_packets: 2,
             acks_rx: 5,
+            ..Default::default()
         };
         let (has_flows, _) = router.evaluate(
             t_asym + Duration::from_millis(250) + STALL_TIMEOUT,
@@ -983,6 +989,7 @@ mod tests {
                     sent_packets: 10,
                     lost_packets: 0,
                     acks_rx: 4,
+                    ..Default::default()
                 }),
             )],
         );
@@ -1001,6 +1008,7 @@ mod tests {
                     sent_packets: 10,
                     lost_packets: 0,
                     acks_rx: 4,
+                    ..Default::default()
                 }),
             )],
         );
@@ -1019,6 +1027,7 @@ mod tests {
                     sent_packets: 12,
                     lost_packets: 0,
                     acks_rx: 6,
+                    ..Default::default()
                 }),
             )],
         );
@@ -1036,6 +1045,7 @@ mod tests {
                     sent_packets: 14,
                     lost_packets: 0,
                     acks_rx: 7,
+                    ..Default::default()
                 }),
             )],
         );

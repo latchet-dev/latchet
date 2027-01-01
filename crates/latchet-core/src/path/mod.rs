@@ -5,6 +5,7 @@
 //! (direct once verified, the peer's home relay otherwise), and delivers inbound
 //! packets to QUIC by authenticated peer key.
 
+mod choice;
 pub mod direct;
 pub mod multihop;
 pub mod nat_lifetime;
@@ -3241,6 +3242,9 @@ impl PathLayer {
                 }
                 self.socket().deliver_owned(from, payload);
             }
+            peer_relay::ClientAction::DirectDelivers { peer } => {
+                lock_unpoison(&self.direct).on_delivered(peer);
+            }
             peer_relay::ClientAction::DeliverCallme {
                 from,
                 source_hint,
@@ -3329,6 +3333,10 @@ impl PathLayer {
                 for inp in &mut inputs {
                     inp.direct_ready = matches!(direct.path_to(inp.peer), Some(PathKind::Direct));
                     inp.direct_rtt_ms = direct.rtt_ms(inp.peer).map(f64::from);
+                    if let Some((rtts, answers)) = direct.last_probes(inp.peer) {
+                        inp.direct_rtts = rtts;
+                        inp.direct_loss = answers.loss();
+                    }
                 }
             }
             if let Some(quic_query) = self
@@ -3340,8 +3348,8 @@ impl PathLayer {
                 let flows = self.flows.read().expect("flow query").clone();
                 for inp in &mut inputs {
                     inp.quic = quic_query(inp.peer.as_bytes());
-                    if inp.quic.is_some() && flows.as_ref().is_some_and(|f| !f(inp.peer.as_bytes()))
-                    {
+                    inp.idle = flows.as_ref().is_some_and(|f| !f(inp.peer.as_bytes()));
+                    if inp.quic.is_some() && inp.idle {
                         idle.push(inp.peer);
                     }
                 }

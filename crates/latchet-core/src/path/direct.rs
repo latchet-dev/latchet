@@ -37,6 +37,8 @@ use latchet_proto::path::{classify, Callme, Candidate, DatagramClass, Ping, Pong
 use ring::signature::{Ed25519KeyPair, UnparsedPublicKey, ED25519};
 use tracing::debug;
 
+use super::choice::{Answers, Rtts};
+
 /// Largest number of candidate addresses tracked for one node.
 ///
 /// The protocol bounds this for our own published set and for a peer's set in
@@ -428,6 +430,9 @@ struct CandidateState {
     status: CandidateStatus,
     /// Smoothed round trip time in milliseconds, once measured.
     srtt_ms: Option<u32>,
+    rtts: Rtts,
+    /// Probes since the address was verified.
+    answers: Answers,
     last_probe: Option<Instant>,
     last_rx: Option<Instant>,
     /// When a PONG last arrived on this candidate.
@@ -480,6 +485,8 @@ impl CandidateState {
             addr,
             status: CandidateStatus::Unknown,
             srtt_ms: None,
+            rtts: Rtts::default(),
+            answers: Answers::default(),
             last_probe: None,
             last_rx: None,
             last_pong_rx: None,
@@ -1727,13 +1734,22 @@ impl DirectPath {
 
     /// Smoothed round trip time of the selected direct path, in milliseconds.
     pub fn rtt_ms(&self, peer: NodeId) -> Option<u32> {
+        self.selected(peer)?.srtt_ms
+    }
+
+    /// The last probes of the selected direct path.
+    pub(super) fn last_probes(&self, peer: NodeId) -> Option<(Rtts, Answers)> {
+        let candidate = self.selected(peer)?;
+        Some((candidate.rtts, candidate.answers))
+    }
+
+    fn selected(&self, peer: NodeId) -> Option<&CandidateState> {
         let state = self.peers.get(&peer)?;
         let addr = state.selected?;
         state
             .candidates
             .iter()
             .find(|candidate| candidate.addr == addr)
-            .and_then(|candidate| candidate.srtt_ms)
     }
 
     /// Verified direct peer paths sorted deterministically by peer key,
@@ -1823,6 +1839,14 @@ impl DirectPath {
         state.direct_quic_tx_seen = state.direct_quic_tx;
         state.direct_quic_first_tx = None;
         state.direct_quic_second_tx = None;
+    }
+
+    /// The peer acknowledged QUIC that went over the selected path, although its
+    /// own packets take another one.
+    pub(super) fn on_delivered(&mut self, peer: NodeId) {
+        if let Some(state) = self.peers.get_mut(&peer) {
+            Self::reset_quic_progress(state);
+        }
     }
 
     /// Falls back to the relay when the selected direct path has gone silent
@@ -2150,6 +2174,13 @@ impl DirectPath {
         if candidate.status == CandidateStatus::Unknown {
             candidate.status = CandidateStatus::Probing;
         }
+        if let (Some(last), Some(_)) = (candidate.last_probe, candidate.verified_at) {
+            // One that was sent just now may still be answered.
+            if now.saturating_duration_since(last) >= Duration::from_secs(2) {
+                let answered = candidate.last_pong_rx.is_some_and(|pong| pong >= last);
+                candidate.answers.push(answered);
+            }
+        }
         candidate.last_probe = Some(now);
         state.pending.push(PendingProbe {
             tx_id,
@@ -2396,6 +2427,7 @@ impl DirectPath {
                     u32::try_from(smoothed).unwrap_or(u32::MAX)
                 }
             });
+            candidate.rtts.push(f64::from(sample));
             candidate.status = CandidateStatus::Verified;
             candidate.last_rx = Some(now);
             candidate.last_pong_rx = Some(now);
@@ -3489,6 +3521,36 @@ mod tests {
             machine.fallback_reason(peer_with_cand, after_suspect),
             Some(FallbackReason::DirectBlackhole)
         );
+    }
+
+    #[test]
+    fn acknowledged_quic_keeps_a_direct_path_the_peer_does_not_answer_on() {
+        let local = NodeId::from_bytes([10; 32]);
+        let mut machine = DirectPath::new(local, [20; 32]);
+        let mut now = Instant::now();
+        let map = make_test_netmap(local, 1, 1);
+        let peer = map.peers[0].key;
+        machine.on_netmap(now, &map);
+        let _ = machine.on_peer_active(now, peer);
+        {
+            let state = machine.peers.get_mut(&peer).expect("peer state");
+            state.candidates[0].status = CandidateStatus::Verified;
+            state.candidates[0].verified_at = Some(now);
+            state.candidates[0].last_rx = Some(now);
+        }
+        let _ = machine.tick(now);
+        for second in 0..12 {
+            now += Duration::from_secs(1);
+            let state = machine.peers.get_mut(&peer).expect("peer state");
+            state.candidates[0].last_rx = Some(now);
+            machine.on_direct_send(peer);
+            if second < 6 {
+                machine.on_delivered(peer);
+            }
+            let _ = machine.tick(now);
+            let direct = machine.path_to(peer) == Some(PathKind::Direct);
+            assert_eq!(direct, second < 9, "after {second} s");
+        }
     }
 
     fn make_test_netmap(local: NodeId, peer_count: usize, endpoints_per_peer: usize) -> Netmap {

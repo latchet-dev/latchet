@@ -2397,16 +2397,18 @@ impl SessionLayer {
             .is_some_and(|(_, state)| state.is_active())
     }
 
-    /// Current QUIC RTT, lost packet total, and received ACK count for a peer connection.
-    pub fn peer_quic_stats(&self, peer: &NodeKey) -> Option<(Duration, u64, u64, u64)> {
+    /// Current QUIC round trip and packet counts of the connection to a peer.
+    pub fn peer_quic_stats(&self, peer: &NodeKey) -> Option<crate::path::multihop::PeerQuicStats> {
         let (conn, _state) = self.inner.live_connection(peer)?;
         let stats = conn.connection().stats();
-        Some((
-            stats.path.rtt,
-            stats.path.sent_packets,
-            stats.path.lost_packets,
-            stats.frame_rx.acks,
-        ))
+        Some(crate::path::multihop::PeerQuicStats {
+            rtt_us: u64::try_from(stats.path.rtt.as_micros()).unwrap_or(u64::MAX),
+            sent_packets: stats.path.sent_packets,
+            lost_packets: stats.path.lost_packets,
+            acks_rx: stats.frame_rx.acks,
+            received_packets: stats.udp_rx.datagrams,
+            datagrams: stats.frame_tx.datagram,
+        })
     }
 
     /// Makes the connection to a peer measure its route again.

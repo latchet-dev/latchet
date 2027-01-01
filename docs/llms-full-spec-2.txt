@@ -1298,8 +1298,8 @@ Clients do NOT keep idle sessions open to every peer relay at all times. A
 client activates a peer-relay candidate `R` for peer `P` only when:
 
 * `P` has an active or dialing QUIC connection AND either (a) no verified direct
-  UDP path exists to `P`, or (b) the active direct or platform path is degraded
-  (high loss or high RTT); OR
+  UDP path exists to `P`, or (b) the direct path is being compared (section
+  7.3); OR
 * the client received an authorized `peer_relay_punch` (`kind: "wake"`) naming
   `R` and a visible peer `P`.
 
@@ -1321,7 +1321,10 @@ When no active QUIC connection uses `R` for 60 seconds, the client stops sending
 Each candidate path maintains smoothed RTT (`srtt_ms`, EWMA $\alpha = 1/4$) and
 packet loss percentage (`loss_pct` in `0.0..100.0`):
 
-* **Direct UDP:** measured via direct `PING`/`PONG` and live QUIC stats.
+* **Direct UDP:** measured via direct `PING`/`PONG` and live QUIC stats. The
+  last 9 round trips and whether each of the last 64 probes was answered are
+  kept, for a peer relay as well. With at least 8 probes and 2 of them lost, the
+  share `q` of lost probes gives the loss one way, `1 - sqrt(1 - q)`.
 * **Relayed end-to-end probes (peer relay and platform relay):**
   * To measure end-to-end RTT and 8-probe sliding-window `loss_pct` through a
     peer relay `R` (or platform relay `P_r`), the sender sends a signed path
@@ -1358,12 +1361,19 @@ packet loss percentage (`loss_pct` in `0.0..100.0`):
 Every healthy candidate path is scored by a single effective cost (lower wins):
 
 ~~~
-cost_ms = srtt_ms + (loss_pct * 50.0) + class_bias_ms
+p       = loss_pct / 100
+cost_ms = rtt_ms + rtt_ms * 8 * p / max(1 - 6 * p, 0.1) + datagrams + class_bias_ms
 ~~~
+
+`datagrams` is `2500 * p` while the connection carries QUIC datagrams, which are
+not sent again, and `0` otherwise. A lost stream packet costs round trips, so
+loss weighs more on a long path. The wait doubles each time the same data is
+lost, and small packets that get through hide part of the loss, which is why the
+cost rises steeply.
 
 | Path class | `class_bias_ms` | Rationale |
 |---|---:|---|
-| Direct UDP | `0` | Preferred whenever direct is healthy |
+| Direct UDP | `0` | The reference for the others |
 | Direct peer relay (`A <-> R <-> B`) | `5` | Small preference for direct on ties |
 | Chained peer relay (`A <-> R <-> P <-> B`) | `10` | Prefers direct peer relay over chained |
 | Platform relay UDP (single-hop or `0x2B`) | `15` | Prefers healthy local/edge peer relay over equal-RTT shared relay |
@@ -1374,7 +1384,39 @@ non-degraded path.
 
 ### 7.3 Anti-flapping and hysteresis
 
-To prevent route oscillation under jitter:
+**A direct path that works** is compared with the peer relays every 2 seconds
+while the connection is in use. Each end decides for the packets it sends, from
+probes of both paths, so both normally decide alike. The platform relay does not
+take part.
+
+* **Measuring:** relays are measured when the direct round trip is 20 ms or more
+  or the direct path loses packets: two at a time for 40 seconds each, then again
+  after a pause of 300 seconds, or sooner when the direct cost has grown by half.
+  Measurements for several peers begin at least 20 seconds apart, which leaves
+  most of the `peer_relay_wake` allowance (section 5.3) to peers without a direct
+  path.
+* **Changing:** the other path MUST be better in 10 comparisons in a row, in 2
+  when the current path loses 20% or more, by at least 10 ms, 20% of the current
+  cost, and the distance between the quartiles of either path's round trips. The
+  round trip of a path is the median of its probes. Above 200 packets a second
+  the traffic's own queue hides the round trip, and only a loss of 20% or more
+  counts.
+* **Trying:** the change is kept only if the real traffic confirms it. After 10
+  to 60 seconds QUIC's round trip and loss MUST show at least a quarter of the
+  promised gain, as the peer may still answer over the other path. A loss of 15%
+  or more, and more than twice the loss before, ends the trial at once.
+* **Waiting:** a path that was left, or failed its trial, is not tried again for
+  120 seconds. Each failed trial doubles that, up to 30 minutes. A path that was
+  left for a better one is free sooner if its cost falls to half.
+* **One-sided use:** while the two ends use different paths, each hears nothing
+  on its own. QUIC ACK progress then shows that the path works, for a direct path
+  as well as for a relay.
+* **Bulk transfers:** after 10 seconds of sending more than 200 packets a second
+  over a peer relay, the direct path is tried as well, and kept if it carries
+  over 10% more packets a second.
+
+**Without a working direct path**, peer relays and the platform relay are
+compared with each other. To prevent route oscillation under jitter:
 
 * **Confirmation samples:** A competing path MUST collect at least **3**
   completed probe samples (or `MIN_ACKS_FOR_SRTT = 3` QUIC ACKs) before it can
@@ -1410,7 +1452,9 @@ following occur on active peer relay `R`:
    Outbound QUIC packets are sent over `R` for the stall window (`2000 ms` on
    normal paths, scaling up to at most `5000 ms` on high-RTT cross-border
    chained paths where `srtt_ms > 667 ms`) with zero inbound packets from `P` on
-   `R` (or zero QUIC ACK progress while QUIC reports new packet losses). This
+   `R` and no QUIC ACK progress (or zero QUIC ACK progress while QUIC reports
+   new packet losses). The peer chooses its own path, so its ACKs may arrive over
+   another one and still prove that `R` delivers. This
    bounds the impact of a crashed, overloaded, or silently dropping malicious
    peer relay without false trips on high-RTT links.
 4. **Dual-send transition:** On failover from a suspect peer relay to a fallback

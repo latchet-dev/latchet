@@ -1,4 +1,4 @@
-<!-- source-sha256: 92cff8480559c615f534d646aab707f29da62476967b036eb6c8f336be8570e7 -->
+<!-- source-sha256: e28b74d1b486aff9158f7e1be6a3ac1c8dc735ff0507115729f599b38f5a8f56 -->
 # 更新记录
 
 每个版本对使用者有什么变化，新版本在前。升级可能改变哪些接口，见[哪些接口是稳定的](stability.md)。
@@ -18,6 +18,7 @@
 - 程序 `latchet-mcu-gateway` 改名为 `latchet-gateway`。原来的状态目录继续可用，除了 `--state-dir`，也可以用 `LATCHET_GATEWAY_STATE_DIR` 指定。
 - `latchet update --dry-run` 现在会校验发布签名，在真正升级会失败的地方同样报错，并说明升级是否需要 root（Windows 上是管理员权限），`--json` 里是 `needs_elevation`。
 - Node.js：Windows x64 的插件拆成单独的包 `latchet-windows-x64`，只在 Windows x64 上安装，`latchet` 在各个平台的下载都变小了。
+- 到另一个节点的直连很慢或经常丢包、经过网络里第三个节点转发明显更好时，节点现在会改走转发，直连恢复后再切回来。以前只要直连能通就一直用直连。
 - `latchet login --name` 现在只是预先填好确认页上的名字，节点使用在那里确认的名字。以前 `--name` 会盖过它。
 - Kubernetes Operator 无法配置某个 Service 时，会在这个 Service 上写一条事件，说明原因和该检查什么，用 `kubectl describe service` 可以看到。
 - `latchet status` 在节点没有列出其他节点时会说明可能的原因。
