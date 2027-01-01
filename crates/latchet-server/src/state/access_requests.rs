@@ -616,6 +616,17 @@ impl Server {
                 )
                 .with_hint("Ask an administrator to clear pending access requests."));
             }
+            // The second half of the places goes one to a node, so a few nodes
+            // with many requests cannot keep all the others from asking.
+            if node_pending > 0 && network_pending >= MAX_PENDING_ACCESS_REQUESTS_PER_NETWORK / 2 {
+                return Err(ErrorObject::new(
+                    ErrorCode::ResourceLimit,
+                    "This network has many pending access requests, so each node can have only one waiting.",
+                )
+                .with_hint(
+                    "Wait for an administrator to decide your existing request before submitting another.",
+                ));
+            }
 
             let seq = state.next_access_request_id.max(1);
             state.next_access_request_id = seq.saturating_add(1);
@@ -1367,6 +1378,41 @@ mod tests {
             .unwrap_err();
         assert_eq!(error.code, ErrorCode::IoError);
         assert_eq!(server.admin_list_access_requests(None).len(), 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_few_nodes_cannot_take_all_pending_places() {
+        let (dir, server, secret) = test_server("pending-share");
+        let busy = [0x41u8; 32];
+        let late = [0x42u8; 32];
+        register_node(&server, busy, "busy", &secret);
+        register_node(&server, late, "late", &secret);
+        let request = |port| RequestAccessParams {
+            target: "db".into(),
+            proto: Proto::Tcp,
+            port,
+            reason: "check".into(),
+        };
+        server
+            .request_access_at(busy, request(1), 1000)
+            .expect("first of the busy node");
+        {
+            let mut state = server.lock();
+            let mut other = state.access_requests[0].clone();
+            other.requester_id = NodeId::from_bytes([0x43; 32]);
+            while state.access_requests.len() < MAX_PENDING_ACCESS_REQUESTS_PER_NETWORK / 2 {
+                state.access_requests.push(other.clone());
+            }
+        }
+
+        let error = server
+            .request_access_at(busy, request(2), 1001)
+            .unwrap_err();
+        assert_eq!(error.code, ErrorCode::ResourceLimit);
+        server
+            .request_access_at(late, request(1), 1002)
+            .expect("a node with nothing waiting can still ask");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
