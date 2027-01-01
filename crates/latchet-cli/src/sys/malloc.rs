@@ -31,7 +31,7 @@ pub async fn release_when_idle() {
 
 #[cfg(all(target_os = "linux", target_env = "gnu"))]
 mod imp {
-    use std::os::raw::c_int;
+    use std::ffi::c_int;
     use std::time::Duration;
 
     // glibc's own symbols; no extra dependency is needed to name them.
