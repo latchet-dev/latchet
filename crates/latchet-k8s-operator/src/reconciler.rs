@@ -306,7 +306,12 @@ impl<A: K8sApi> Reconciler<A> {
                         .flatten()
                     {
                         self.events
-                            .check_pod(&*self.api, service_subject(&svc), &pod.object)
+                            .check_pod(
+                                &*self.api,
+                                service_subject(&svc),
+                                &pod.object,
+                                self.creds.kind() != "static-join-secret",
+                            )
                             .await;
                     }
                     for replica in &plans {
@@ -324,7 +329,47 @@ impl<A: K8sApi> Reconciler<A> {
                         }
                         if let Err(error) = result {
                             status_maps.remove(&replica.proxy_name);
-                            warn!(service=%svc.name,proxy=%replica.proxy_name,%error,"failed reconciling proxy");
+                            match error {
+                                ProxyReconcileError::Credential(error) => {
+                                    warn!(
+                                        service = %svc.name,
+                                        proxy = %replica.proxy_name,
+                                        %error,
+                                        "failed provisioning proxy credentials"
+                                    );
+                                    let detail = error.trim_end_matches('.');
+                                    let advice = if self.creds.kind() == "static-join-secret" {
+                                        format!(
+                                            "Check that the static join Secret in namespace {} exists and contains a valid join key.",
+                                            self.cfg.proxy_namespace
+                                        )
+                                    } else {
+                                        format!(
+                                            "Check the operator token in Secret {}/latchet-operator-cloud-token.",
+                                            self.cfg.proxy_namespace
+                                        )
+                                    };
+                                    let message = format!(
+                                        "Service {}/{}: could not provision join key: {detail}. {advice}",
+                                        svc.namespace, svc.name
+                                    );
+                                    self.report(&svc, "CredentialError", &message).await;
+                                }
+                                ProxyReconcileError::Apply(error) => {
+                                    warn!(
+                                        service = %svc.name,
+                                        proxy = %replica.proxy_name,
+                                        %error,
+                                        "failed reconciling proxy"
+                                    );
+                                    let detail = error.trim_end_matches('.');
+                                    let message = format!(
+                                        "Service {}/{}: could not reconcile proxy resources: {detail}. Check operator permissions and cluster status.",
+                                        svc.namespace, svc.name
+                                    );
+                                    self.report(&svc, "ReconcileFailed", &message).await;
+                                }
+                            }
                             summary.needs_fast_requeue = true;
                         }
                     }
@@ -399,12 +444,34 @@ impl<A: K8sApi> Reconciler<A> {
         &self,
         plan: &ServicePlan,
         summary: &mut ReconcileSummary,
-    ) -> Result<String, String> {
+    ) -> Result<String, ProxyReconcileError> {
         let names = ProxyResourceNames::for_proxy(&plan.proxy_name);
-        let ns = &self.cfg.proxy_namespace;
 
-        let (join_secret_name, join_secret_key, join_scope) =
-            self.ensure_join_secret(plan, &names, summary).await?;
+        let (join_secret_name, join_secret_key, join_scope) = self
+            .ensure_join_secret(plan, &names, summary)
+            .await
+            .map_err(ProxyReconcileError::Credential)?;
+
+        self.apply_proxy_resources(
+            plan,
+            &names,
+            &join_secret_name,
+            &join_secret_key,
+            join_scope,
+        )
+        .await
+        .map_err(ProxyReconcileError::Apply)
+    }
+
+    async fn apply_proxy_resources(
+        &self,
+        plan: &ServicePlan,
+        names: &ProxyResourceNames,
+        join_secret_name: &str,
+        join_secret_key: &str,
+        join_scope: Option<String>,
+    ) -> Result<String, String> {
+        let ns = &self.cfg.proxy_namespace;
 
         self.apply_object(
             &format!("/api/v1/namespaces/{ns}/serviceaccounts"),
@@ -462,7 +529,7 @@ impl<A: K8sApi> Reconciler<A> {
             .await?;
         }
 
-        let mut dep = build_deployment(&self.cfg, plan, &join_secret_name, &join_secret_key);
+        let mut dep = build_deployment(&self.cfg, plan, join_secret_name, join_secret_key);
         if let Some(group) = &plan.service_group {
             dep["spec"]["template"]["metadata"]["labels"]["latchet.dev/service-group"] =
                 json!(group.as_str());
@@ -1188,6 +1255,11 @@ fn expect_ok(resp: &crate::k8s::ApiResponse, method: &str, path: &str) -> Result
         "{method} {path} returned HTTP {} {msg}",
         resp.status
     ))
+}
+
+enum ProxyReconcileError {
+    Credential(String),
+    Apply(String),
 }
 
 #[derive(Debug, Clone)]
@@ -2135,5 +2207,248 @@ mod tests {
         api.insert(&at(&numbered), other);
         rec.reconcile_all().await.unwrap();
         assert!(api.get(&mine).is_some());
+    }
+
+    struct FailingCreds {
+        kind: &'static str,
+        error: String,
+    }
+
+    impl CredentialProvider for FailingCreds {
+        fn kind(&self) -> &'static str {
+            self.kind
+        }
+
+        fn provision<'a>(
+            &'a self,
+            _req: &'a ProxyIdentityRequest,
+        ) -> BoxFuture<'a, Result<ProxyJoinSource, String>> {
+            let err = self.error.clone();
+            Box::pin(async move { Err(err) })
+        }
+
+        fn revoke<'a>(
+            &'a self,
+            _key_id: &'a str,
+            _previous_account: bool,
+        ) -> BoxFuture<'a, Result<(), String>> {
+            Box::pin(async { Ok(()) })
+        }
+    }
+
+    #[tokio::test]
+    async fn service_credential_failure_emits_deduplicated_warning_event_in_cloud_mode() {
+        let api = Arc::new(FakeK8s::default());
+        api.insert(
+            "/api/v1/namespaces/default/services/hello-web",
+            json!({
+                "metadata": {
+                    "namespace": "default",
+                    "name": "hello-web",
+                    "uid": "uid-hello",
+                    "annotations": { "latchet.dev/expose": "true" },
+                    "finalizers": [crate::config::FINALIZER]
+                },
+                "spec": { "clusterIP": "10.43.0.10", "ports": [{"port": 80}] }
+            }),
+        );
+        let creds = Arc::new(FailingCreds {
+            kind: "hosted-cloud-token",
+            error: "cloud API returned HTTP 401: invalid operator token".to_owned(),
+        });
+        let rec = Reconciler::new(api.clone(), creds, test_cfg());
+
+        let first = rec.reconcile_all().await.unwrap();
+        assert!(first.needs_fast_requeue);
+        let second = rec.reconcile_all().await.unwrap();
+        assert!(second.needs_fast_requeue);
+
+        let events: Vec<Value> = api
+            .objects
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(path, _)| path.contains("/events/"))
+            .map(|(_, event)| event.clone())
+            .collect();
+        assert_eq!(events.len(), 1, "{events:?}");
+        assert_eq!(events[0]["reason"], "CredentialError");
+        assert_eq!(events[0]["type"], "Warning");
+        assert_eq!(events[0]["involvedObject"]["kind"], "Service");
+        assert_eq!(events[0]["involvedObject"]["name"], "hello-web");
+        let msg = events[0]["message"].as_str().unwrap();
+        assert!(
+            msg.contains("default/hello-web")
+                && msg.contains("invalid operator token")
+                && msg.contains("latchet-system/latchet-operator-cloud-token"),
+            "{msg}"
+        );
+    }
+
+    #[tokio::test]
+    async fn service_credential_failure_in_static_mode_mentions_static_secret_only() {
+        let api = Arc::new(FakeK8s::default());
+        api.insert(
+            "/api/v1/namespaces/default/services/hello-static",
+            json!({
+                "metadata": {
+                    "namespace": "default",
+                    "name": "hello-static",
+                    "uid": "uid-static",
+                    "annotations": { "latchet.dev/expose": "true" },
+                    "finalizers": [crate::config::FINALIZER]
+                },
+                "spec": { "clusterIP": "10.43.0.11", "ports": [{"port": 80}] }
+            }),
+        );
+        let creds = Arc::new(FailingCreds {
+            kind: "static-join-secret",
+            error: "join secret unreadable".to_owned(),
+        });
+        let rec = Reconciler::new(api.clone(), creds, test_cfg());
+        rec.reconcile_all().await.unwrap();
+
+        let events: Vec<Value> = api
+            .objects
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(path, _)| path.contains("/events/"))
+            .map(|(_, event)| event.clone())
+            .collect();
+        assert_eq!(events.len(), 1, "{events:?}");
+        assert_eq!(events[0]["reason"], "CredentialError");
+        let msg = events[0]["message"].as_str().unwrap();
+        assert!(
+            msg.contains("static join Secret")
+                && msg.contains("latchet-system")
+                && !msg.contains("latchet-operator-cloud-token"),
+            "{msg}"
+        );
+    }
+
+    #[tokio::test]
+    async fn service_apply_failure_emits_deduplicated_reconcile_failed_event() {
+        let api = Arc::new(FakeK8s::default());
+        api.insert(
+            "/api/v1/namespaces/default/services/web-apply",
+            json!({
+                "metadata": {
+                    "namespace": "default",
+                    "name": "web-apply",
+                    "uid": "uid-apply",
+                    "annotations": { "latchet.dev/expose": "true" },
+                    "finalizers": [crate::config::FINALIZER]
+                },
+                "spec": { "clusterIP": "10.43.0.12", "ports": [{"port": 80}] }
+            }),
+        );
+        let proxy = proxy_resource_name("default", "web-apply");
+        let names = ProxyResourceNames::for_proxy(&proxy);
+        api.fail_paths.lock().unwrap().insert(format!(
+            "/apis/apps/v1/namespaces/latchet-system/deployments/{}",
+            names.deployment
+        ));
+        let creds = StaticJoinKeyProvider::new("join".into(), "LATCHET_JOIN".into()).unwrap();
+        let rec = Reconciler::new(api.clone(), Arc::new(creds), test_cfg());
+
+        rec.reconcile_all().await.unwrap();
+        rec.reconcile_all().await.unwrap();
+
+        let events: Vec<Value> = api
+            .objects
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(path, _)| path.contains("/events/"))
+            .map(|(_, event)| event.clone())
+            .collect();
+        assert_eq!(events.len(), 1, "{events:?}");
+        assert_eq!(events[0]["reason"], "ReconcileFailed");
+        assert_eq!(events[0]["type"], "Warning");
+        assert_eq!(events[0]["involvedObject"]["name"], "web-apply");
+        let msg = events[0]["message"].as_str().unwrap();
+        assert!(msg.contains("default/web-apply"), "{msg}");
+    }
+
+    #[tokio::test]
+    async fn service_proxy_pod_join_failure_in_cloud_mode_advises_operator_token() {
+        let api = Arc::new(FakeK8s::default());
+        api.insert(
+            "/api/v1/namespaces/default/services/hello-pod",
+            json!({
+                "metadata": {
+                    "namespace": "default",
+                    "name": "hello-pod",
+                    "uid": "uid-pod",
+                    "annotations": { "latchet.dev/expose": "true" },
+                    "finalizers": [crate::config::FINALIZER]
+                },
+                "spec": { "clusterIP": "10.43.0.13", "ports": [{"port": 80}] }
+            }),
+        );
+        let proxy = proxy_resource_name("default", "hello-pod");
+        let names = ProxyResourceNames::for_proxy(&proxy);
+        api.insert(
+            &format!("/api/v1/namespaces/latchet-system/pods/{proxy}-abc"),
+            json!({
+                "metadata": {
+                    "namespace": "latchet-system",
+                    "name": format!("{proxy}-abc"),
+                    "uid": "pod-uid-1",
+                    "labels": {
+                        crate::config::LABEL_MANAGED_BY: crate::config::MANAGED_BY_VALUE,
+                        LABEL_PROXY: proxy,
+                    }
+                },
+                "spec": {
+                    "volumes": [{
+                        "name": "join",
+                        "secret": {
+                            "secretName": names.minted_join_secret,
+                            "items": [{"key": "LATCHET_JOIN"}]
+                        }
+                    }]
+                },
+                "status": {
+                    "containerStatuses": [{
+                        "name": "latchet",
+                        "ready": false,
+                        "state": { "waiting": { "reason": "CrashLoopBackOff" } },
+                        "lastState": {
+                            "terminated": {
+                                "message": "error: The join key was revoked.\ncode: key_revoked\n"
+                            }
+                        }
+                    }]
+                }
+            }),
+        );
+        let creds = Arc::new(FailingCreds {
+            kind: "hosted-cloud-token",
+            error: "cloud API returned HTTP 401".to_owned(),
+        });
+        let rec = Reconciler::new(api.clone(), creds, test_cfg());
+        rec.reconcile_all().await.unwrap();
+
+        let events: Vec<Value> = api
+            .objects
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(path, _)| path.contains("/events/"))
+            .map(|(_, event)| event.clone())
+            .collect();
+        let pod_event = events
+            .iter()
+            .find(|e| e["reason"] == "ProxyFailed")
+            .expect("expected ProxyFailed event");
+        let msg = pod_event["message"].as_str().unwrap();
+        assert!(
+            msg.contains("key_revoked")
+                && msg.contains("latchet-system/latchet-operator-cloud-token")
+                && msg.contains(&names.minted_join_secret),
+            "{msg}"
+        );
     }
 }

@@ -130,7 +130,13 @@ impl Reporter {
     }
 
     /// Reports why a proxy or router Pod of `subject` is not running.
-    pub async fn check_pod(&self, api: &impl K8sApi, subject: Subject<'_>, pod: &Value) {
+    pub async fn check_pod(
+        &self,
+        api: &impl K8sApi,
+        subject: Subject<'_>,
+        pod: &Value,
+        cloud_mode: bool,
+    ) {
         let meta = &pod["metadata"];
         if !meta["deletionTimestamp"].is_null() {
             return;
@@ -145,9 +151,21 @@ impl Reporter {
         let namespace = meta["namespace"].as_str().unwrap_or_default();
         let name = meta["name"].as_str().unwrap_or_default();
         let (secret, key) = join_secret(pod);
-        let check = format!(
-            "Check that Secret {namespace}/{secret} exists and its {key} is a valid join key."
-        );
+        let check = if cloud_mode {
+            if secret.is_empty() {
+                format!(
+                    "Check the operator token in Secret {namespace}/latchet-operator-cloud-token."
+                )
+            } else {
+                format!(
+                    "Check the operator token in Secret {namespace}/latchet-operator-cloud-token, or delete Secret {namespace}/{secret} so the operator mints a fresh join key."
+                )
+            }
+        } else {
+            format!(
+                "Check that Secret {namespace}/{secret} exists and its {key} is a valid join key."
+            )
+        };
 
         // The last lines of a failed proxy's log, copied into the Pod status.
         let failure = ["state", "lastState"]
@@ -158,7 +176,11 @@ impl Reporter {
                 Some((line("error: ")?, line("code: ")?))
             });
         if let Some((error, code)) = failure {
-            let advice = if code.contains("join") {
+            let key_refused = code.contains("join")
+                || code.contains("token")
+                || code.contains("revoked")
+                || code.contains("expired");
+            let advice = if key_refused {
                 check
             } else {
                 format!("Run kubectl -n {namespace} logs {name} --previous for details.")
@@ -314,7 +336,7 @@ mod tests {
             "status":{"containerStatuses":[{"name":"latchet","ready":false,
             "state":{"waiting":{"reason":"CrashLoopBackOff"}},
             "lastState":{"terminated":{"message":"error: The join key is not valid.\nhint: x\ncode: invalid_join_token\n"}}}]}});
-        reporter.check_pod(&api, SUBJECT, &rejected).await;
+        reporter.check_pod(&api, SUBJECT, &rejected, false).await;
         let router = json!({"metadata":{"namespace":"sys","name":"r","uid":"r1"},
             "spec":{"containers":[{"env":[{"name":"LATCHET_JOIN","valueFrom":{"secretKeyRef":{"name":"keys","key":"K"}}}]}]},
             "status":{"containerStatuses":[{"name":"latchet","ready":false,
@@ -323,19 +345,118 @@ mod tests {
             uid: "uid-2",
             ..SUBJECT
         };
-        reporter.check_pod(&api, other, &router).await;
+        reporter.check_pod(&api, other, &router, false).await;
         let events = api.0.lock().unwrap();
         let text: Vec<_> = events
             .iter()
             .map(|e| e["message"].as_str().unwrap())
             .collect();
         assert!(
-            text[0].contains("invalid_join_token") && text[0].contains("sys/keys"),
+            text[0].contains("invalid_join_token")
+                && text[0].contains(
+                    "Check that Secret sys/keys exists and its LATCHET_JOIN is a valid join key."
+                )
+                && !text[0].contains("latchet-operator-cloud-token"),
             "{text:?}"
         );
         assert!(
-            text[1].contains("secret \"keys\" not found") && text[1].contains("sys/keys"),
+            text[1].contains("secret \"keys\" not found")
+                && text[1]
+                    .contains("Check that Secret sys/keys exists and its K is a valid join key.")
+                && !text[1].contains("latchet-operator-cloud-token"),
             "{text:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn cloud_mode_pod_failures_point_to_operator_token_secret() {
+        let api = Events::default();
+        let reporter = Reporter::default();
+        let spec = json!({"volumes":[{"name":"join","secret":{"secretName":"latchet-svc-minted-join","items":[{"key":"LATCHET_JOIN"}]}}]});
+        for (idx, code) in [
+            "invalid_join_key",
+            "token_invalid",
+            "key_revoked",
+            "credential_expired",
+        ]
+        .iter()
+        .enumerate()
+        {
+            let pod = json!({"metadata":{"namespace":"latchet-system","name":"p","uid":format!("p{idx}")},"spec":spec,
+                "status":{"containerStatuses":[{"name":"latchet","ready":false,
+                "state":{"waiting":{"reason":"CrashLoopBackOff"}},
+                "lastState":{"terminated":{"message":format!("error: Refused.\ncode: {code}\n")}}}]}});
+            let subject = Subject {
+                uid: &format!("uid-{idx}"),
+                ..SUBJECT
+            };
+            reporter.check_pod(&api, subject, &pod, true).await;
+        }
+        let non_cred = json!({"metadata":{"namespace":"latchet-system","name":"p-net","uid":"p-net"},"spec":spec,
+            "status":{"containerStatuses":[{"name":"latchet","ready":false,
+            "state":{"waiting":{"reason":"CrashLoopBackOff"}},
+            "lastState":{"terminated":{"message":"error: Dial failed.\ncode: network_unreachable\n"}}}]}});
+        reporter
+            .check_pod(
+                &api,
+                Subject {
+                    uid: "uid-net",
+                    ..SUBJECT
+                },
+                &non_cred,
+                true,
+            )
+            .await;
+
+        let waiting = json!({"metadata":{"namespace":"latchet-system","name":"p-wait","uid":"p-wait"},"spec":spec,
+            "status":{"containerStatuses":[{"name":"latchet","ready":false,
+            "state":{"waiting":{"reason":"CreateContainerConfigError","message":"secret \"latchet-svc-minted-join\" not found"}}}]}});
+        reporter
+            .check_pod(
+                &api,
+                Subject {
+                    uid: "uid-wait",
+                    ..SUBJECT
+                },
+                &waiting,
+                true,
+            )
+            .await;
+
+        let events = api.0.lock().unwrap();
+        assert_eq!(events.len(), 6);
+        for (idx, code) in [
+            "invalid_join_key",
+            "token_invalid",
+            "key_revoked",
+            "credential_expired",
+        ]
+        .iter()
+        .enumerate()
+        {
+            assert_eq!(events[idx]["reason"], "ProxyFailed");
+            let msg = events[idx]["message"].as_str().unwrap();
+            assert!(
+                msg.contains(code)
+                    && msg.contains("latchet-system/latchet-operator-cloud-token")
+                    && msg.contains("delete Secret latchet-system/latchet-svc-minted-join"),
+                "{msg}"
+            );
+        }
+        assert_eq!(events[4]["reason"], "ProxyFailed");
+        let net_msg = events[4]["message"].as_str().unwrap();
+        assert!(
+            net_msg.contains("network_unreachable")
+                && net_msg.contains("kubectl -n latchet-system logs p-net --previous")
+                && !net_msg.contains("latchet-operator-cloud-token"),
+            "{net_msg}"
+        );
+        assert_eq!(events[5]["reason"], "ProxyNotStarting");
+        let wait_msg = events[5]["message"].as_str().unwrap();
+        assert!(
+            wait_msg.contains("latchet-system/latchet-operator-cloud-token")
+                && wait_msg.contains("delete Secret latchet-system/latchet-svc-minted-join"),
+            "{wait_msg}"
         );
     }
 }

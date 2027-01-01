@@ -136,7 +136,9 @@ async fn check(
         .iter()
         .flat_map(|r| r.body["items"].as_array().into_iter().flatten())
     {
-        events.check_pod(api, subject, pod).await;
+        events
+            .check_pod(api, subject, pod, creds.kind() != "static-join-secret")
+            .await;
     }
 }
 
@@ -420,6 +422,7 @@ mod tests {
     struct MockK8s {
         secrets: Mutex<BTreeMap<String, Value>>,
         deployments: Mutex<BTreeMap<String, Value>>,
+        pods: Mutex<Vec<Value>>,
         events: Mutex<Vec<Value>>,
         fail_secret_writes: Mutex<bool>,
     }
@@ -534,9 +537,10 @@ mod tests {
                     });
                 }
                 if base_path.ends_with("/pods") && method == "GET" {
+                    let items = self.pods.lock().unwrap().clone();
                     return Ok(K8sResponse {
                         status: 200,
-                        body: json!({"items": []}),
+                        body: json!({"items": items}),
                     });
                 }
                 Ok(K8sResponse {
@@ -910,6 +914,92 @@ mod tests {
             api.deployments.lock().unwrap()[&deploy_path]["metadata"]["annotations"]
                 ["latchet.dev/cloud-key-id"],
             json!("jk-conn-2")
+        );
+    }
+
+    #[tokio::test]
+    async fn connector_pod_join_failure_advice_matches_credential_mode() {
+        let cfg = test_cfg();
+        let uid = "550e8400-e29b-41d4-a716-446655440002";
+        let connector = json!({
+            "metadata": {"name": "cluster-router", "uid": uid},
+            "spec": {"cidrs": ["10.43.0.0/16"]}
+        });
+        let pod = |secret_name: &str| {
+            json!({
+                "metadata": {"namespace": "latchet-system", "name": "router-pod", "uid": "pod-1"},
+                "spec": {
+                    "containers": [{
+                        "name": "latchet",
+                        "env": [{
+                            "name": "LATCHET_JOIN",
+                            "valueFrom": {"secretKeyRef": {"name": secret_name, "key": "LATCHET_JOIN"}}
+                        }]
+                    }]
+                },
+                "status": {
+                    "containerStatuses": [{
+                        "name": "latchet",
+                        "ready": false,
+                        "state": {"waiting": {"reason": "CrashLoopBackOff"}},
+                        "lastState": {"terminated": {"message": "error: Key expired.\ncode: token_expired\n"}}
+                    }]
+                }
+            })
+        };
+
+        // Cloud mode directs operators to latchet-operator-cloud-token or deleting the minted Secret.
+        let cloud_api = MockK8s::default();
+        let minted_secret = format!("router-{uid}-join");
+        cloud_api.pods.lock().unwrap().push(pod(&minted_secret));
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        let cloud_creds = FakeCloudCreds {
+            next_expiry: Mutex::new(now + 3600),
+            minted: Mutex::new(vec![]),
+            revoked: Mutex::new(vec![]),
+            fail_with: None,
+        };
+        let cloud_events = Reporter::default();
+        check(&cloud_api, &cloud_events, &cfg, &cloud_creds, &connector).await;
+        {
+            let recorded = cloud_api.events.lock().unwrap();
+            assert_eq!(recorded.len(), 1);
+            assert_eq!(recorded[0]["reason"], "ProxyFailed");
+            let msg = recorded[0]["message"].as_str().unwrap();
+            assert!(
+                msg.contains("token_expired")
+                    && msg.contains("latchet-system/latchet-operator-cloud-token")
+                    && msg.contains(&format!("delete Secret latchet-system/{minted_secret}")),
+                "{msg}"
+            );
+        }
+
+        // Static mode preserves the static Secret and key advice.
+        let static_api = MockK8s::default();
+        static_api
+            .pods
+            .lock()
+            .unwrap()
+            .push(pod("latchet-operator-join"));
+        let static_creds =
+            StaticJoinKeyProvider::new("latchet-operator-join".into(), "LATCHET_JOIN".into())
+                .unwrap();
+        let static_events = Reporter::default();
+        check(&static_api, &static_events, &cfg, &static_creds, &connector).await;
+        let recorded = static_api.events.lock().unwrap();
+        assert_eq!(recorded.len(), 1);
+        assert_eq!(recorded[0]["reason"], "ProxyFailed");
+        let msg = recorded[0]["message"].as_str().unwrap();
+        assert!(
+            msg.contains("token_expired")
+                && msg.contains(
+                    "Check that Secret latchet-system/latchet-operator-join exists and its LATCHET_JOIN is a valid join key."
+                )
+                && !msg.contains("latchet-operator-cloud-token"),
+            "{msg}"
         );
     }
 }
