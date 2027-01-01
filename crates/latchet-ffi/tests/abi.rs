@@ -5,8 +5,7 @@
 //! needs a live network is covered by the lab scenarios; what is covered here
 //! is that a malformed call is reported instead of crashing.
 
-use std::ffi::{CStr, CString};
-use std::os::raw::c_char;
+use std::ffi::{c_char, CStr, CString};
 
 use latchet_ffi::{
     latchet_abi_version, latchet_accept, latchet_bind_udp, latchet_commit, latchet_dial,

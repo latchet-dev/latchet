@@ -16,11 +16,11 @@ pub fn raise_limit() -> Option<u64> {
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 mod imp {
     use super::WANTED;
-    use std::os::raw::c_int;
+    use std::ffi::c_int;
 
     /// `rlim_t`: a C `long` in glibc, 64 bits everywhere else.
     #[cfg(target_env = "gnu")]
-    type Count = std::os::raw::c_ulong;
+    type Count = std::ffi::c_ulong;
     #[cfg(not(target_env = "gnu"))]
     type Count = u64;
 

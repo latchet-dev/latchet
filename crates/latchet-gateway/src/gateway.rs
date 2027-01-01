@@ -29,7 +29,9 @@ use crate::code;
 use crate::guard::{HandshakeSlot, Handshakes, Sessions};
 use crate::lan;
 use crate::limits::*;
-use crate::local::{Answer, ApprovedDevice, ClaimMode, Devices, Failure, PendingDevice};
+use crate::local::{
+    Answer, ApprovedDevice, ClaimMode, Devices, Failure, ForwardError, PendingDevice,
+};
 use crate::outbound::{check_forwards, Forward};
 use crate::relay::{relay, PeerStream};
 use crate::request::{is_name, parse, Parsed, Request};
@@ -146,8 +148,10 @@ pub(crate) struct Device {
     pub(crate) changed: watch::Sender<()>,
     /// The connections a machine may still open through its forwards.
     pub(crate) outgoing: Arc<Semaphore>,
-    /// Why the last connection through a forward failed.
-    forward_fault: Mutex<Option<&'static str>>,
+    /// Why the last connection through each forward failed, keyed by listen port.
+    forward_faults: Mutex<HashMap<u16, &'static str>>,
+    /// Machine-level fault affecting all forwards (identity or state write error).
+    machine_fault: Mutex<Option<&'static str>>,
     /// The address in the record on disk, and when this run wrote it.
     address_written: Mutex<(Option<IpAddr>, Option<Instant>)>,
 }
@@ -168,7 +172,8 @@ impl Device {
             sessions: Sessions::default(),
             changed: watch::Sender::default(),
             outgoing: Arc::new(Semaphore::new(MACHINE_CONNECTIONS)),
-            forward_fault: Mutex::default(),
+            forward_faults: Mutex::default(),
+            machine_fault: Mutex::default(),
             waiters: Mutex::default(),
             claimed_at: Mutex::new(None),
         })
@@ -207,10 +212,32 @@ impl Device {
         lock(&self.record).hardware.as_deref() == Some(address)
     }
 
-    /// Returns whether `fault` is one, and another than before.
-    pub(crate) fn set_forward_fault(&self, fault: Option<&'static str>) -> bool {
-        let before = std::mem::replace(&mut *lock(&self.forward_fault), fault);
-        fault.is_some() && before != fault
+    /// Records a dial fault for one listen port. Returns whether it changed.
+    pub(crate) fn set_forward_fault(&self, listen: u16, fault: &'static str) -> bool {
+        let before = lock(&self.forward_faults).insert(listen, fault);
+        before != Some(fault)
+    }
+
+    /// Clears the dial fault for one listen port without affecting sibling forwards.
+    pub(crate) fn clear_forward_fault(&self, listen: u16) {
+        lock(&self.forward_faults).remove(&listen);
+    }
+
+    /// Records a machine-level fault. Returns whether it changed.
+    pub(crate) fn set_machine_fault(&self, fault: &'static str) -> bool {
+        let before = lock(&self.machine_fault).replace(fault);
+        before != Some(fault)
+    }
+
+    /// Clears any machine-level fault.
+    pub(crate) fn clear_machine_fault(&self) {
+        *lock(&self.machine_fault) = None;
+    }
+
+    /// Clears all per-forward and machine-level faults.
+    pub(crate) fn clear_all_forward_faults(&self) {
+        lock(&self.forward_faults).clear();
+        *lock(&self.machine_fault) = None;
     }
 
     /// How the local commands show this device. `gateway` is the device link
@@ -228,6 +255,7 @@ impl Device {
             forward_address: None,
             forwards: record.forwards,
             forward_error: None,
+            forward_errors: Vec::new(),
             state: state.to_owned(),
             error: error.map(str::to_owned),
         }
@@ -833,13 +861,30 @@ impl Gateway {
             return;
         };
         shown.forward_address = interfaces.and_then(|found| found.address_facing(machine));
-        let closed = shown.forward_address.and_then(|host| {
-            let listening = lock(&self.listening);
-            let mut ports = shown.forwards.iter().map(|forward| forward.listen);
-            ports.find_map(|port| *listening.get(&SocketAddr::new(host, port))?)
-        });
-        let fault = closed.or(*lock(&device.forward_fault));
-        shown.forward_error = fault.map(str::to_owned);
+        let listening = lock(&self.listening);
+        let dial_faults = lock(&device.forward_faults);
+        let mut forward_errors = Vec::new();
+        for forward in &shown.forwards {
+            let bind_fault = shown
+                .forward_address
+                .and_then(|host| *listening.get(&SocketAddr::new(host, forward.listen))?);
+            // Prefer an active bind fault over a prior dial fault because
+            // traffic cannot reach the dial path while the port is closed.
+            let code = bind_fault.or_else(|| dial_faults.get(&forward.listen).copied());
+            if let Some(code) = code {
+                forward_errors.push(ForwardError {
+                    forward: forward.clone(),
+                    code: code.to_owned(),
+                });
+            }
+        }
+        drop(dial_faults);
+        drop(listening);
+        let machine_fault = *lock(&device.machine_fault);
+        shown.forward_error = machine_fault
+            .map(str::to_owned)
+            .or_else(|| forward_errors.first().map(|entry| entry.code.clone()));
+        shown.forward_errors = forward_errors;
     }
 
     pub(crate) fn devices(&self) -> Answer {
@@ -1080,13 +1125,15 @@ impl Gateway {
         &self,
         name: &str,
         address: Option<IpAddr>,
-        ports: &[u16],
+        ports: Option<&[u16]>,
         forwards: Option<&[Forward]>,
     ) -> Result<Answer, Failure> {
         if let Some(address) = address {
             check_address(address)?;
         }
-        check_ports(ports)?;
+        if let Some(ports) = ports {
+            check_ports(ports)?;
+        }
         let before;
         let device = {
             let registry = self.registry();
@@ -1106,13 +1153,20 @@ impl Gateway {
             if record.status == Status::Joining {
                 return Err(busy());
             }
+            let next_ports = ports.unwrap_or(&record.ports);
+            let next_forwards = forwards.unwrap_or(&record.forwards);
+            if next_ports.is_empty() && next_forwards.is_empty() {
+                return Err(Failure::invalid(
+                    "A machine needs at least one published port or forward.",
+                    "Keep a port or forward, or run `latchet-gateway forget` to drop the machine.",
+                ));
+            }
             before = record.clone();
             let machine = address.or(record.lan);
             // A change of the published ports has nothing to do with them.
             if let (Some(machine), true) = (machine, address.is_some() || forwards.is_some()) {
-                let forwards = forwards.unwrap_or(&record.forwards);
-                check_forwards(machine, forwards)?;
-                self.check_listen(machine, forwards)?;
+                check_forwards(machine, next_forwards)?;
+                self.check_listen(machine, next_forwards)?;
             }
             record.lan = machine;
             if address.is_some() {
@@ -1122,7 +1176,7 @@ impl Gateway {
             if let Some(forwards) = forwards {
                 record.forwards = forwards.to_vec();
             }
-            if !ports.is_empty() {
+            if let Some(ports) = ports {
                 record.ports = ports.to_vec();
             }
             drop(record);
@@ -1139,7 +1193,7 @@ impl Gateway {
             self.forwards_changed.notify_one();
             return Err(Failure::io(error));
         }
-        device.set_forward_fault(None);
+        device.clear_all_forward_faults();
         device.changed.send_replace(());
         self.forwards_changed.notify_one();
         info!(device = %name, identity = %device.identity(), "machine changed");
@@ -2088,7 +2142,7 @@ mod tests {
                 make_record(spki, name, Some(addr), vec![forward.clone()]),
             );
             if name == "alpha" {
-                device.set_forward_fault(Some("unreachable"));
+                device.set_forward_fault(forward.listen, "unreachable");
             }
             gateway.registry().devices.insert(spki.to_vec(), device);
         }
@@ -2126,6 +2180,11 @@ mod tests {
         let gateway = Gateway::open(&dir).unwrap();
 
         let spki = b"lan-fault".to_vec();
+        let forward = Forward {
+            listen: 5432,
+            target: "db".to_owned(),
+            port: 5432,
+        };
         let record = Record {
             key: hex::encode(&spki),
             name: "sensor".to_owned(),
@@ -2135,15 +2194,11 @@ mod tests {
             key_id: None,
             address: None,
             lan: Some(IpAddr::from([192, 0, 2, 50])),
-            forwards: vec![Forward {
-                listen: 5432,
-                target: "db".to_owned(),
-                port: 5432,
-            }],
+            forwards: vec![forward.clone()],
             hardware: None,
         };
         let device = Device::new(spki.clone(), record);
-        device.set_forward_fault(Some("port_in_use"));
+        device.set_forward_fault(forward.listen, "port_in_use");
         gateway.registry().devices.insert(spki, device);
 
         let Answer::Devices(listed) = gateway.devices_with_interfaces(|| None) else {
@@ -2155,6 +2210,114 @@ mod tests {
         assert_eq!(shown.error, None);
         assert_eq!(shown.forward_address, None);
         assert_eq!(shown.forward_error.as_deref(), Some("port_in_use"));
+        assert_eq!(
+            shown.forward_errors,
+            vec![ForwardError {
+                forward,
+                code: "port_in_use".to_owned(),
+            }]
+        );
+
+        drop(gateway);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn clearing_one_forward_fault_preserves_sibling_faults() {
+        let dir = std::env::temp_dir().join(format!("mcu-fwd-faults-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let gateway = Gateway::open(&dir).unwrap();
+        let interfaces = Interfaces::read().ok();
+        let f1: Forward = "tcp:15432=db:5432".parse().unwrap();
+        let f2: Forward = "tcp:15433=db:5433".parse().unwrap();
+        let spki = b"recorder".to_vec();
+        let record = Record {
+            key: hex::encode(&spki),
+            name: "recorder".to_owned(),
+            tags: vec!["device".to_owned()],
+            ports: Vec::new(),
+            status: Status::Active,
+            key_id: None,
+            address: None,
+            lan: Some(IpAddr::from([127, 0, 0, 1])),
+            forwards: vec![f1.clone(), f2.clone()],
+            hardware: None,
+        };
+        let device = Device::new(spki, record);
+
+        assert!(device.set_forward_fault(15432, "not_found"));
+        assert!(!device.set_forward_fault(15432, "not_found"));
+        assert!(device.set_forward_fault(15433, "policy_denied"));
+
+        let mut shown = device.shown(&gateway.spki, "ready", None);
+        gateway.show_forwards(&device, &mut shown, interfaces.as_ref());
+        assert_eq!(
+            shown.forward_errors,
+            vec![
+                ForwardError {
+                    forward: f1.clone(),
+                    code: "not_found".to_owned(),
+                },
+                ForwardError {
+                    forward: f2.clone(),
+                    code: "policy_denied".to_owned(),
+                },
+            ]
+        );
+        assert_eq!(shown.forward_error.as_deref(), Some("not_found"));
+
+        // Clearing port 15432 keeps port 15433's fault intact.
+        device.clear_forward_fault(15432);
+        let mut shown = device.shown(&gateway.spki, "ready", None);
+        gateway.show_forwards(&device, &mut shown, interfaces.as_ref());
+        assert_eq!(
+            shown.forward_errors,
+            vec![ForwardError {
+                forward: f2.clone(),
+                code: "policy_denied".to_owned(),
+            }]
+        );
+        assert_eq!(shown.forward_error.as_deref(), Some("policy_denied"));
+
+        // A bind fault on the same listen port takes precedence over a dial fault.
+        if let Some(host) = shown.forward_address {
+            lock(&gateway.listening).insert(
+                SocketAddr::new(host, 15433),
+                Some(crate::outbound::PORT_IN_USE),
+            );
+            let mut shown = device.shown(&gateway.spki, "ready", None);
+            gateway.show_forwards(&device, &mut shown, interfaces.as_ref());
+            assert_eq!(
+                shown.forward_errors,
+                vec![ForwardError {
+                    forward: f2.clone(),
+                    code: crate::outbound::PORT_IN_USE.to_owned(),
+                }]
+            );
+            assert_eq!(
+                shown.forward_error.as_deref(),
+                Some(crate::outbound::PORT_IN_USE)
+            );
+            lock(&gateway.listening).clear();
+        }
+
+        // Machine fault populates forward_error without losing per-forward errors.
+        assert!(device.set_machine_fault(crate::outbound::MACHINE_CHANGED));
+        assert!(!device.set_machine_fault(crate::outbound::MACHINE_CHANGED));
+        let mut shown = device.shown(&gateway.spki, "ready", None);
+        gateway.show_forwards(&device, &mut shown, interfaces.as_ref());
+        assert_eq!(
+            shown.forward_error.as_deref(),
+            Some(crate::outbound::MACHINE_CHANGED)
+        );
+        assert_eq!(shown.forward_errors.len(), 1);
+
+        // Clearing all faults resets both per-forward and machine faults.
+        device.clear_all_forward_faults();
+        let mut shown = device.shown(&gateway.spki, "ready", None);
+        gateway.show_forwards(&device, &mut shown, interfaces.as_ref());
+        assert!(shown.forward_errors.is_empty());
+        assert_eq!(shown.forward_error, None);
 
         drop(gateway);
         let _ = std::fs::remove_dir_all(&dir);

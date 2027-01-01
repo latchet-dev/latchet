@@ -306,7 +306,12 @@ impl<A: K8sApi> Reconciler<A> {
                         .flatten()
                     {
                         self.events
-                            .check_pod(&*self.api, service_subject(&svc), &pod.object)
+                            .check_pod(
+                                &*self.api,
+                                service_subject(&svc),
+                                &pod.object,
+                                self.creds.kind() != "static-join-secret",
+                            )
                             .await;
                     }
                     for replica in &plans {
@@ -325,6 +330,20 @@ impl<A: K8sApi> Reconciler<A> {
                         if let Err(error) = result {
                             status_maps.remove(&replica.proxy_name);
                             warn!(service=%svc.name,proxy=%replica.proxy_name,%error,"failed reconciling proxy");
+                            let advice = if error.starts_with("cloud API returned HTTP 401")
+                                || error.starts_with("cloud API returned HTTP 403")
+                            {
+                                crate::events::CHECK_TOKEN
+                            } else {
+                                "Run kubectl logs on the operator for details."
+                            };
+                            let message = format!(
+                                "Service {}/{} could not be set up: {}. {advice}",
+                                svc.namespace,
+                                svc.name,
+                                error.trim_end_matches('.')
+                            );
+                            self.report(&svc, "ReconcileFailed", &message).await;
                             summary.needs_fast_requeue = true;
                         }
                     }
@@ -2135,5 +2154,70 @@ mod tests {
         api.insert(&at(&numbered), other);
         rec.reconcile_all().await.unwrap();
         assert!(api.get(&mine).is_some());
+    }
+
+    struct FailingCreds(&'static str);
+
+    impl CredentialProvider for FailingCreds {
+        fn kind(&self) -> &'static str {
+            "hosted-cloud-token"
+        }
+
+        fn provision<'a>(
+            &'a self,
+            _req: &'a ProxyIdentityRequest,
+        ) -> BoxFuture<'a, Result<ProxyJoinSource, String>> {
+            Box::pin(async { Err(self.0.to_owned()) })
+        }
+
+        fn revoke<'a>(
+            &'a self,
+            _key_id: &'a str,
+            _previous_account: bool,
+        ) -> BoxFuture<'a, Result<(), String>> {
+            Box::pin(async { Ok(()) })
+        }
+    }
+
+    #[tokio::test]
+    async fn a_service_that_cannot_be_set_up_says_why_once() {
+        for (error, names_token) in [
+            ("cloud API returned HTTP 401: invalid operator token", true),
+            ("GET /api/v1/secrets returned HTTP 403", false),
+        ] {
+            let api = Arc::new(FakeK8s::default());
+            api.insert(
+                "/api/v1/namespaces/default/services/hello-web",
+                json!({
+                    "metadata": {
+                        "namespace": "default",
+                        "name": "hello-web",
+                        "uid": "uid-hello",
+                        "annotations": { "latchet.dev/expose": "true" },
+                        "finalizers": [crate::config::FINALIZER]
+                    },
+                    "spec": { "clusterIP": "10.43.0.10", "ports": [{"port": 80}] }
+                }),
+            );
+            let rec = Reconciler::new(api.clone(), Arc::new(FailingCreds(error)), test_cfg());
+            for _ in 0..2 {
+                assert!(rec.reconcile_all().await.unwrap().needs_fast_requeue);
+            }
+            let objects = api.objects.lock().unwrap();
+            let events: Vec<_> = objects
+                .iter()
+                .filter(|(path, _)| path.contains("/events/"))
+                .map(|(_, event)| event)
+                .collect();
+            assert_eq!(events.len(), 1, "{events:?}");
+            assert_eq!(events[0]["reason"], "ReconcileFailed");
+            let message = events[0]["message"].as_str().unwrap();
+            assert!(message.contains(error), "{message}");
+            assert_eq!(
+                message.contains(crate::events::CHECK_TOKEN),
+                names_token,
+                "{message}"
+            );
+        }
     }
 }
