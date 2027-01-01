@@ -693,6 +693,15 @@ mod tests {
     /// The places are shared by the process, and so by tests that run at once.
     static RESOLUTIONS: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
+    /// A whole device goes online through an exit node: pages, updates and apps
+    /// open their connections at the same moment and keep many of them.
+    #[test]
+    fn a_device_behind_an_exit_node_opens_hundreds_of_connections_at_once() {
+        let limiter = Arc::new(SourceLimiter::default());
+        let held: Vec<_> = (0..300).filter_map(|_| limiter.try_acquire(key(1))).collect();
+        assert_eq!(held.len(), 300);
+    }
+
     #[tokio::test]
     async fn host_name_resolution_is_bounded() {
         let _alone = RESOLUTIONS.lock().await;
