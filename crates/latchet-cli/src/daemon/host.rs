@@ -1534,6 +1534,7 @@ impl Host {
                     tun_bridge::exit::ExitMode::Off,
                     latchet_core::state::ExitNodePreference::Off,
                     false,
+                    Vec::new(),
                 )
                 .await?;
             for unit in self.units() {
@@ -1622,9 +1623,10 @@ impl Host {
             }
         }
         let exit_before = self.inner.networks.current().exit_network();
+        let controls = self.open_controls();
         self.inner.networks.set_exit(id);
         let on = machine
-            .set_exit_node(target, mode, pref, through.is_some())
+            .set_exit_node(target, mode, pref, through.is_some(), controls)
             .await;
         if on.is_err() {
             self.inner.networks.set_exit(exit_before.or(Some(NO_EXIT)));
@@ -1647,7 +1649,28 @@ impl Host {
                 list.save(&machine.state_dir)?;
             }
         }
+        if on.is_err() && !self.inner.single && !machine.exit.wanted() {
+            Joined::forget_exit(&machine.state_dir)?;
+        }
         on
+    }
+
+    /// The servers the networks are connected to without a proxy or another
+    /// network.
+    fn open_controls(&self) -> Vec<SocketAddr> {
+        use latchet_core::egress;
+        let units = self.units();
+        let open = units.iter().filter_map(|unit| {
+            let node = &unit.inner.node;
+            let location = StateLocation::directory(node.state_dir()?.to_path_buf());
+            let saved = latchet_core::state::load(&location).ok()??;
+            let at = egress::connected_control(saved.node_id)?;
+            let endpoint = saved.control_reached.unwrap_or(saved.control);
+            let (host, port) = endpoint.rsplit_once(':')?;
+            let address = SocketAddr::new(at, port.parse().ok()?);
+            (!egress::is_proxied(host) && !egress::is_carried(address)).then_some(address)
+        });
+        open.collect()
     }
 
     fn follow_exit(&self) {
