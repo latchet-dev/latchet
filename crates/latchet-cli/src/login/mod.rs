@@ -1183,6 +1183,9 @@ fn service_login_lines(
     if service_started {
         lines.push(format!("Started {label}."));
         lines.push(String::from("Check status with: latchet status"));
+        lines.push(String::from(
+            "Peers are hidden by default until a policy rule allows traffic.",
+        ));
     } else {
         let start_cmd = service_start_command(scope, state_dir);
         let title = match scope {
@@ -1820,11 +1823,17 @@ mod tests {
         assert!(started_text.contains("/var/lib/latchet"), "{started_text}");
         assert!(started_text.contains("Started the Latchet system service"));
         assert!(started_text.contains("latchet status"));
+        assert!(
+            started_text
+                .contains("Peers are hidden by default until a policy rule allows traffic."),
+            "{started_text}"
+        );
 
         let stopped_lines = service_login_lines("laptop", sys_dir, InstalledScope::System, false);
         let stopped_text = stopped_lines.join("\n");
         assert!(stopped_text.contains("/var/lib/latchet"), "{stopped_text}");
         assert!(stopped_text.contains(&sys::state_dir::system_start_command()));
+        assert!(!stopped_text.contains("policy rule"), "{stopped_text}");
 
         let started_json = service_saved_json(&g, "laptop", sys_dir, InstalledScope::System, true);
         assert_eq!(started_json["login"], "saved");

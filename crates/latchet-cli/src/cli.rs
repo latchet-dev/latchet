@@ -6164,6 +6164,11 @@ fn status_lines_with_style(
     }
     lines.push(format!("{}version {}", label("map"), status.map_version));
     match status.shared_peers {
+        0 if status.peers == 0 && status.control.state == "registered" => lines.push(format!(
+            "{}0 {}",
+            label("peers"),
+            style.dim("(no other nodes visible yet; policy hides unallowed peers)")
+        )),
         0 => lines.push(format!("{}{}", label("peers"), status.peers)),
         shared => lines.push(format!(
             "{}{} ({shared} from other networks)",
@@ -6607,7 +6612,7 @@ fn format_services(services: &ServicesView, style: Style) -> String {
             out,
             "{}{}",
             label("peer ports"),
-            style.dim("none are published by a visible peer")
+            style.dim("none published by a visible peer (policy hides unallowed peers by default)")
         );
     } else {
         for peer in &services.peers {
@@ -10920,6 +10925,73 @@ mod tests {
     }
 
     #[test]
+    fn status_zero_peer_policy_hint_only_shows_when_registered_with_no_peers() {
+        let registered_zero = minimal_status_view(ControlView {
+            state: String::from("registered"),
+            attempt: None,
+            delay_ms: None,
+            code: None,
+            error: None,
+        });
+        let plain = status_lines_with_style(&registered_zero, None, Style::plain()).join("\n");
+        let styled = status_lines_with_style(&registered_zero, None, Style::styled()).join("\n");
+        assert!(
+            plain.contains("peers    0 (no other nodes visible yet; policy hides unallowed peers)"),
+            "{plain}"
+        );
+        assert!(
+            styled.contains(
+                "\x1b[2mpeers\x1b[0m    0 \x1b[2m(no other nodes visible yet; policy hides unallowed peers)\x1b[0m"
+            ),
+            "{styled}"
+        );
+        assert_eq!(strip_ansi(&styled), plain);
+
+        for state in ["connecting", "reconnecting", "failed"] {
+            let unregistered = minimal_status_view(ControlView {
+                state: String::from(state),
+                attempt: None,
+                delay_ms: None,
+                code: None,
+                error: None,
+            });
+            let lines = status_lines(&unregistered);
+            assert!(
+                lines.iter().any(|line| line == "peers    0"),
+                "state {state} should show bare 0 peers in {lines:?}"
+            );
+            assert!(
+                !lines.iter().any(|line| line.contains("policy hides")),
+                "state {state} should not show policy hint in {lines:?}"
+            );
+        }
+
+        let mut with_peers = registered_zero.clone();
+        with_peers.peers = 2;
+        let lines = status_lines(&with_peers);
+        assert!(lines.iter().any(|line| line == "peers    2"), "{lines:?}");
+        assert!(
+            !lines.iter().any(|line| line.contains("policy hides")),
+            "{lines:?}"
+        );
+
+        let mut with_shared = registered_zero;
+        with_shared.peers = 2;
+        with_shared.shared_peers = 1;
+        let lines = status_lines(&with_shared);
+        assert!(
+            lines
+                .iter()
+                .any(|line| line == "peers    2 (1 from other networks)"),
+            "{lines:?}"
+        );
+        assert!(
+            !lines.iter().any(|line| line.contains("policy hides")),
+            "{lines:?}"
+        );
+    }
+
+    #[test]
     fn doctor_report_plain_and_styled_preserve_alignment() {
         let report = doctor::Report {
             ok: false,
@@ -11052,7 +11124,12 @@ mod tests {
         let styled_services = format_services(&services, Style::styled());
         assert!(!plain_services.contains("\x1b["), "{plain_services}");
         assert!(styled_services.contains("\x1b[1mpublished\x1b[0m  \x1b[2mno ports\x1b[0m"));
-        assert!(styled_services.contains("\x1b[1mpeer ports\x1b[0m "));
+        assert!(styled_services.contains(
+            "\x1b[1mpeer ports\x1b[0m \x1b[2mnone published by a visible peer (policy hides unallowed peers by default)\x1b[0m"
+        ));
+        assert!(plain_services.contains(
+            "peer ports none published by a visible peer (policy hides unallowed peers by default)"
+        ));
         assert_eq!(strip_ansi(&styled_services), plain_services);
     }
 
