@@ -247,7 +247,9 @@ pub enum ClientAction {
     DeliverQuic { from: PeerKey, payload: Vec<u8> },
     /// The peer acknowledges what the direct path carries while its own packets
     /// take a peer relay, so silence on the direct path does not mean it is dead.
-    DirectDelivers { peer: NodeId },
+    /// Without `heard` it has nothing to acknowledge, as only acknowledgements
+    /// were sent, and silence is no news at all.
+    DirectDelivers { peer: NodeId, heard: bool },
     /// Forward a signed `CALLME` arriving inside a peer-relay `RECV` to `DirectPath`.
     DeliverCallme {
         from: NodeId,
@@ -589,8 +591,8 @@ struct PeerState {
     platform_quic: PathMetrics,
     /// Compares a direct path that works with the peer relays.
     choice: Choice,
-    /// Packets the peer had acknowledged at the last tick.
-    delivered: u64,
+    /// The packets the peer has acknowledged, and the data sent by then.
+    acked: (u64, u64),
 }
 
 impl PeerState {
@@ -603,7 +605,7 @@ impl PeerState {
             active: None,
             platform_quic: PathMetrics::default(),
             choice: Choice::default(),
-            delivered: 0,
+            acked: (0, 0),
         }
     }
 }
@@ -1582,13 +1584,20 @@ impl PeerRelayManager {
             }
 
             let ps = &mut self.peers[pidx];
-            let delivered = input.quic.map_or(0, |quic| quic.delivered);
-            if std::mem::replace(&mut ps.delivered, delivered) < delivered
+            let quic = input.quic.unwrap_or_default();
+            let heard = ps.acked.0 < quic.delivered;
+            if ps.acked.0 != quic.delivered {
+                ps.acked = (quic.delivered, quic.data_frames);
+            }
+            // While the last packets sent took both ways, `heard` tells nothing.
+            let heard = heard && ps.failover_dual_until.is_none();
+            let waits = quic.data_frames > ps.acked.1;
+            if input.quic.is_some()
                 && input.direct_ready
                 && ps.active.is_none()
-                && ps.failover_dual_until.is_none()
+                && (heard || !waits)
             {
-                push_action(&mut actions, ClientAction::DirectDelivers { peer });
+                push_action(&mut actions, ClientAction::DirectDelivers { peer, heard });
             }
 
             let mut eligible_buf = [NodeId::from_bytes([0u8; 32]); 8];
@@ -2981,7 +2990,12 @@ mod tests {
             ..PeerEvalInput::new(nid(&peer_b))
         }];
         let a0 = mgr.tick(t0, &base_in, &[]);
-        assert!(a0.is_empty(), "healthy direct path must stay lazy");
+        let lazy = |actions: &[ClientAction]| {
+            actions
+                .iter()
+                .all(|action| matches!(action, ClientAction::DirectDelivers { .. }))
+        };
+        assert!(lazy(&a0), "healthy direct path must stay lazy");
         assert!(mgr.relay(&nid(&relay)).unwrap().is_idle());
 
         // Now direct path suffers 30% QUIC loss over 40 sent packets.
@@ -3002,7 +3016,7 @@ mod tests {
         mgr.tick(t0 + Duration::from_millis(2_250), &lossy_in, &[]);
         let a1 = mgr.tick(t0 + Duration::from_millis(2_500), &lossy_in, &[]);
         assert!(
-            !a1.is_empty(),
+            !lazy(&a1),
             "degraded (>=20% loss) direct path must activate peer relay"
         );
         assert!(matches!(
@@ -3073,12 +3087,16 @@ mod tests {
         let now = t0 + Duration::from_secs(26);
         one_sided[0].quic.as_mut().unwrap().delivered += 1;
         let delivers = |actions: Vec<ClientAction>| {
-            actions
-                .iter()
-                .any(|action| matches!(action, ClientAction::DirectDelivers { .. }))
+            actions.iter().find_map(|action| match action {
+                ClientAction::DirectDelivers { heard, .. } => Some(*heard),
+                _ => None,
+            })
         };
-        assert!(delivers(mgr.tick(now, &one_sided, &[])));
-        assert!(!delivers(mgr.tick(now, &one_sided, &[])));
+        assert_eq!(delivers(mgr.tick(now, &one_sided, &[])), Some(true));
+        // Only acknowledgements are sent, and then data that is not answered.
+        assert_eq!(delivers(mgr.tick(now, &one_sided, &[])), Some(false));
+        one_sided[0].quic.as_mut().unwrap().data_frames += 1;
+        assert_eq!(delivers(mgr.tick(now, &one_sided, &[])), None);
 
         // The peer is still visible, but the last QUIC connection has closed.
         let idle = t0 + Duration::from_secs(90);

@@ -1864,9 +1864,14 @@ impl DirectPath {
     }
 
     /// The peer acknowledged QUIC that went over the selected path, although its
-    /// own packets take another one.
-    pub(super) fn on_delivered(&mut self, now: Instant, peer: NodeId) {
+    /// own packets take another one. Without `heard` it had nothing to
+    /// acknowledge: that hides no black hole, but it is no sign of life either.
+    pub(super) fn on_delivered(&mut self, now: Instant, peer: NodeId, heard: bool) {
         if let Some(state) = self.peers.get_mut(&peer) {
+            if !heard {
+                Self::reset_quic_progress(state);
+                return;
+            }
             // Small packets also take the relay while the path is in doubt, and
             // their acknowledgements arrive a little later.
             let copied = state
@@ -3583,7 +3588,7 @@ mod tests {
             now += Duration::from_secs(1);
             machine.on_direct_send(peer);
             if second < 6 {
-                machine.on_delivered(now, peer);
+                machine.on_delivered(now, peer, true);
             } else {
                 let state = machine.peers.get_mut(&peer).expect("peer state");
                 state.candidates[0].last_rx = Some(now);
@@ -3635,6 +3640,42 @@ mod tests {
         }
     }
 
+    /// Only acknowledgements are sent over the direct path while the peer's
+    /// packets take a relay. They are never acknowledged themselves.
+    #[test]
+    fn a_direct_path_that_carries_only_acknowledgements_stays() {
+        for answered in [true, false] {
+            let local = NodeId::from_bytes([10; 32]);
+            let mut machine = DirectPath::new(local, [20; 32]);
+            let start = Instant::now();
+            let map = make_test_netmap(local, 1, 1);
+            let peer = map.peers[0].key;
+            machine.on_netmap(start, &map);
+            let _ = machine.on_peer_active(start, peer);
+            {
+                let state = machine.peers.get_mut(&peer).expect("peer state");
+                state.candidates[0].status = CandidateStatus::Verified;
+                state.candidates[0].verified_at = Some(start);
+                state.candidates[0].last_rx = Some(start);
+            }
+            let left = (1..240).find(|quarter| {
+                let now = start + Duration::from_millis(250 * quarter);
+                machine.on_direct_send(peer);
+                machine.on_delivered(now, peer, false);
+                let sent = machine.tick(now);
+                if answered && sent.iter().any(|o| matches!(o, Outbound::Direct { .. })) {
+                    let state = machine.peers.get_mut(&peer).expect("peer state");
+                    state.candidates[0].last_rx = Some(now);
+                    state.candidates[0].last_pong_rx = Some(now);
+                }
+                machine.path_to(peer) != Some(PathKind::Direct)
+            });
+            // Probes still find a path that is dead.
+            assert_eq!(left.is_none(), answered, "{left:?}");
+            assert!(left.is_none_or(|quarter| quarter <= 36), "{left:?}");
+        }
+    }
+
     /// The peer moved to a network without a direct way and asks for probes
     /// every five seconds. Small packets that also take the relay are
     /// acknowledged, which says nothing about the direct path.
@@ -3668,7 +3709,7 @@ mod tests {
                 .and_then(|target| target.1)
                 .is_some_and(copied)
             {
-                machine.on_delivered(now, peer);
+                machine.on_delivered(now, peer, true);
             }
             let _ = machine.tick(now);
             machine.path_to(peer) != Some(PathKind::Direct)

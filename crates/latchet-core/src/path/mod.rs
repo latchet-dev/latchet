@@ -3242,8 +3242,8 @@ impl PathLayer {
                 }
                 self.socket().deliver_owned(from, payload);
             }
-            peer_relay::ClientAction::DirectDelivers { peer } => {
-                lock_unpoison(&self.direct).on_delivered(std::time::Instant::now(), peer);
+            peer_relay::ClientAction::DirectDelivers { peer, heard } => {
+                lock_unpoison(&self.direct).on_delivered(std::time::Instant::now(), peer, heard);
             }
             peer_relay::ClientAction::DeliverCallme {
                 from,

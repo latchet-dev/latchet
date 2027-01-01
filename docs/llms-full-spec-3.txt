@@ -695,7 +695,8 @@ take part.
   promise, the direct path waits 30 seconds at most.
 * **One-sided use:** while the two ends use different paths, each hears nothing
   on its own. QUIC ACK progress then shows that the path works, for a direct path
-  as well as for a relay.
+  as well as for a relay. An end that sends only ACKs is owed no answer: then
+  nothing tells against the path, and only its probes tell whether it is alive.
 * **Bulk transfers:** after 10 seconds of sending more than 200 packets a second
   over a peer relay, the direct path is tried as well, and kept if it carries
   over 10% more packets a second.
