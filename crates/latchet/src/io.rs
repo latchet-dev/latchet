@@ -87,6 +87,12 @@ impl fmt::Debug for TcpStream {
     }
 }
 
+impl latchet_core::cut::Carried for TcpStream {
+    fn undelivered(&mut self) -> latchet_core::cut::Undelivered {
+        self.inner.undelivered()
+    }
+}
+
 impl AsyncRead for TcpStream {
     fn poll_read(
         mut self: Pin<&mut Self>,

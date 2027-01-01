@@ -44,6 +44,8 @@ const SEND_FLAGS: libc::c_int = libc::MSG_NOSIGNAL;
 #[cfg(target_vendor = "apple")]
 const SEND_FLAGS: libc::c_int = 0;
 
+impl latchet_core::cut::Carried for RustEnd {}
+
 impl AsyncRead for RustEnd {
     fn poll_read(
         mut self: Pin<&mut Self>,
@@ -62,8 +64,9 @@ impl AsyncRead for RustEnd {
 }
 
 impl AsyncWrite for RustEnd {
-    /// When the caller takes no more, this only notes it and stays pending: an
-    /// error would end the copy with bytes of the caller still on their way.
+    /// When the caller takes no more, this notes it and discards the rest. An
+    /// error would end the copy with bytes of the caller still on their way, and
+    /// a peer that cannot finish its answer may never come to read them.
     fn poll_write(
         self: Pin<&mut Self>,
         cx: &mut Context<'_>,
@@ -94,7 +97,7 @@ impl AsyncWrite for RustEnd {
                     ) =>
                 {
                     self.ending.left.store(true, Ordering::Relaxed);
-                    return Poll::Pending;
+                    return Poll::Ready(Ok(buf.len()));
                 }
                 result => return Poll::Ready(result),
             }
@@ -243,10 +246,7 @@ mod tests {
         // SAFETY: the caller end is owned by this test from here on.
         drop(unsafe { std::os::unix::net::UnixStream::from_raw_fd(caller) });
         let ending = library.ending();
-        let late = library.write_all(b"late");
-        tokio::time::timeout(std::time::Duration::from_millis(100), late)
-            .await
-            .expect_err("no reader");
+        library.write_all(b"late").await.expect("discarded");
         assert!(ending.left.load(Ordering::Relaxed));
     }
 }

@@ -5,6 +5,8 @@ import (
 	"io"
 	"net"
 	"net/netip"
+	"runtime"
+	"syscall"
 	"testing"
 	"time"
 
@@ -101,6 +103,70 @@ func TestSpliceDeliversWhatCameBeforeABreak(t *testing.T) {
 	got, err := io.ReadAll(service)
 	if len(got) != len(sent) || err == nil {
 		t.Fatalf("%d of %d bytes, then %v", len(got), len(sent), err)
+	}
+}
+
+// A reader that is slower than any fixed delay still gets everything.
+func TestSpliceWaitsForASlowReaderAfterABreak(t *testing.T) {
+	if runtime.GOOS != "linux" && runtime.GOOS != "darwin" {
+		t.Skip("the system does not tell what the other end has received")
+	}
+	client, near := tcpPair(t)
+	far, service := tcpPair(t)
+	_ = service.SetReadBuffer(16 << 10)
+	_ = far.SetWriteBuffer(1 << 20)
+	go (&Node{ctx: context.Background()}).splice(near, far, drainTime)
+	sent := make([]byte, 300<<10)
+	if _, err := client.Write(sent); err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(200 * time.Millisecond)
+	_ = client.SetLinger(0)
+	client.Close()
+	total, block := 0, make([]byte, 8<<10)
+	for {
+		time.Sleep(60 * time.Millisecond)
+		n, err := service.Read(block)
+		total += n
+		if err == io.EOF || err != nil && total != len(sent) {
+			t.Fatalf("%d of %d bytes, then %v", total, len(sent), err)
+		}
+		if err != nil {
+			return
+		}
+	}
+}
+
+// refusing takes no data, and the write that failed took the error with it.
+type refusing struct {
+	*net.TCPConn
+	with    error
+	refused chan struct{}
+}
+
+func (r refusing) Write([]byte) (int, error) {
+	close(r.refused)
+	return 0, &net.OpError{Op: "write", Err: r.with}
+}
+
+func TestSpliceHandsOverTheAnswerAfterARefusedWrite(t *testing.T) {
+	for _, with := range []error{syscall.EPIPE, syscall.ECONNRESET} {
+		client, near := tcpPair(t)
+		far, service := tcpPair(t)
+		_, _ = io.WriteString(client, "request")
+		_, _ = io.WriteString(service, "denied")
+		refused := make(chan struct{})
+		go (&Node{ctx: context.Background()}).splice(near, refusing{far, with, refused}, drainTime)
+		<-refused
+		service.CloseWrite()
+		_ = client.SetReadDeadline(time.Now().Add(10 * time.Second))
+		got := make([]byte, 6)
+		if _, err := io.ReadFull(client, got); err != nil || string(got) != "denied" {
+			t.Fatalf("%q, %v", got, err)
+		}
+		if _, err := client.Read(got); (err == io.EOF) != (with == syscall.EPIPE) {
+			t.Fatalf("after %v the client got %v", with, err)
+		}
 	}
 }
 

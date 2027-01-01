@@ -41,7 +41,6 @@ use latchet_tun::{
     Config as StackConfig, Event, HostSources, IpPacketIo, LocalBlock, Resets, Stack, StackUpdate,
     TcpFlow, UdpFlow,
 };
-use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::sync::{mpsc, watch};
 use tokio::task::{JoinHandle, JoinSet};
 use tracing::{debug, info, warn};
@@ -138,9 +137,7 @@ type ReadyStreams = Arc<
 pub type PeerFuture<T> = Pin<Box<dyn Future<Output = io::Result<T>> + Send + 'static>>;
 
 /// A bidirectional byte stream to one peer.
-pub trait PeerStream: AsyncRead + AsyncWrite + Send + Unpin {}
-
-impl<T: AsyncRead + AsyncWrite + Send + Unpin> PeerStream for T {}
+pub use latchet_core::cut::Carried as PeerStream;
 
 /// The two bounded pipes of one UDP flow.
 ///
@@ -3376,7 +3373,7 @@ mod tests {
         IpAddress, IpProtocol, Ipv4Packet, Ipv4Repr, TcpControl, TcpPacket, TcpRepr, TcpSeqNumber,
         UdpPacket,
     };
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
     /// The adapter address of the first candidate block.
     const LOCAL_APP: Ipv4Addr = Ipv4Addr::new(100, 127, 1, 1);
@@ -4808,6 +4805,8 @@ mod tests {
 
     /// A stream whose connection to the node is lost.
     struct Lost;
+
+    impl PeerStream for Lost {}
 
     impl tokio::io::AsyncRead for Lost {
         fn poll_read(

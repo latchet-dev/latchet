@@ -7003,10 +7003,12 @@ fn format_exit_nodes_text(list: &ExitNodeListView) -> String {
     out.push_str(&format!("selection {selection}\n"));
     if list.exit_nodes.is_empty() {
         if list.mode == "pinned" {
-            let traffic = if list.routing_installed {
-                "public traffic stays blocked"
-            } else {
-                "public traffic goes out directly"
+            let traffic = match &list.ipv6_leak {
+                _ if !list.routing_installed => String::from("public traffic goes out directly"),
+                None => String::from("public traffic stays blocked"),
+                Some(interface) => format!(
+                    "public IPv4 traffic stays blocked, but public IPv6 traffic still leaves through {interface}"
+                ),
             };
             let network = list
                 .hint_network
@@ -12128,6 +12130,16 @@ mod tests {
         assert!(
             rendered_pinned.contains("latchet set exit-node auto"),
             "{rendered_pinned}"
+        );
+
+        let leaking = format_exit_nodes_text(&ExitNodeListView {
+            ipv6_leak: Some(String::from("en0")),
+            ..empty_pinned.clone()
+        });
+        assert!(
+            leaking.contains("public IPv6 traffic still leaves through en0")
+                && !leaking.contains("public traffic stays blocked"),
+            "{leaking}"
         );
 
         let not_routed = format_exit_nodes_text(&ExitNodeListView {

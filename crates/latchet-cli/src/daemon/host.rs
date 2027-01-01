@@ -1282,7 +1282,11 @@ impl Host {
                         tun_bridge::exit::ExitOutcome::default(),
                     )
                 };
-                value(view::exit_node_list_view(&unit.inner.node, &mode, &outcome))
+                let mut list = view::exit_node_list_view(&unit.inner.node, &mode, &outcome);
+                if outcome.installed {
+                    list.ipv6_leak = machine.ipv6_leak().await;
+                }
+                value(list)
             }
             Method::Set => self.set(&decode(params)?, named.as_deref()).await,
             Method::Status => {

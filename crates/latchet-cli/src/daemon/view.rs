@@ -400,6 +400,10 @@ pub struct ExitNodeListView {
     /// Whether the routing to an exit node is in place on this machine.
     #[serde(default)]
     pub routing_installed: bool,
+    /// The interface public IPv6 traffic leaves through outside the exit node
+    /// while that routing is in place.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ipv6_leak: Option<String>,
     /// The network to name in suggested commands, when there is a choice.
     #[serde(skip)]
     pub hint_network: Option<String>,
@@ -412,6 +416,7 @@ impl Default for ExitNodeListView {
             pinned: None,
             exit_nodes: Vec::new(),
             routing_installed: false,
+            ipv6_leak: None,
             hint_network: None,
         }
     }
@@ -504,6 +509,7 @@ pub fn exit_node_list_view(
         pinned,
         exit_nodes,
         routing_installed: outcome.installed,
+        ipv6_leak: None,
         hint_network: None,
     }
 }
