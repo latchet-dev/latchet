@@ -122,9 +122,24 @@ fn listen_code(error: &io::Error) -> &'static str {
     }
 }
 
+/// Whether `code` is a local listener bind fault rather than a dial fault.
+pub fn is_bind_fault(code: &str) -> bool {
+    matches!(code, PORT_IN_USE | LISTEN_FAILED)
+}
+
+/// Whether `code` applies to the machine as a whole rather than one forward.
+pub fn is_machine_fault(code: &str) -> bool {
+    matches!(code, MACHINE_CHANGED | MACHINE_UNKNOWN | IO_ERROR)
+}
+
 /// What is wrong with a forward and what to do about it, for a code that is not
 /// one of a node.
-pub fn explain(code: &str, name: &str, address: IpAddr) -> Option<String> {
+pub fn explain(
+    code: &str,
+    name: &str,
+    address: IpAddr,
+    forward: Option<&Forward>,
+) -> Option<String> {
     match code {
         MACHINE_CHANGED => Some(format!(
             "Another machine answers at {address} now, so it gets no access. If you replaced {name}, run `latchet-gateway change {name} --address {address}`."
@@ -136,17 +151,31 @@ pub fn explain(code: &str, name: &str, address: IpAddr) -> Option<String> {
             "The gateway could not write its state. Check that the disk is not full and that the gateway may write to its state directory."
                 .to_owned(),
         ),
-        "not_found" | "policy_denied" => Some(format!(
-            "No access rule lets {name} reach the target, or no node has that name. Check the name, and allow the access for {name}."
-        )),
-        PORT_IN_USE => Some(
-            "Another program on this host uses the port. Stop it, or give the forward another port."
+        "not_found" | "policy_denied" => Some(match forward {
+            Some(forward) => format!(
+                "No access rule lets {name} reach {}:{}, or no node is named {}. Check the name, and allow the access for {name}.",
+                forward.target, forward.port, forward.target
+            ),
+            None => format!(
+                "No access rule lets {name} reach the target, or no node has that name. Check the name, and allow the access for {name}."
+            ),
+        }),
+        PORT_IN_USE => Some(match forward {
+            Some(forward) => format!(
+                "Another program on this host uses port {}. Stop it, or give the forward another port.",
+                forward.listen
+            ),
+            None => "Another program on this host uses the port. Stop it, or give the forward another port."
                 .to_owned(),
-        ),
-        LISTEN_FAILED => Some(
-            "The gateway may not listen on the port. Ports below 1024 need root; choose a higher one."
+        }),
+        LISTEN_FAILED => Some(match forward {
+            Some(forward) => format!(
+                "The gateway may not listen on port {}. Ports below 1024 need root; choose a higher one.",
+                forward.listen
+            ),
+            None => "The gateway may not listen on the port. Ports below 1024 need root; choose a higher one."
                 .to_owned(),
-        ),
+        }),
         _ => None,
     }
 }
@@ -335,7 +364,7 @@ impl Gateway {
         let hardware = match self.known_machine(device, source).await {
             Ok(hardware) => hardware,
             Err(code) => {
-                device.set_forward_fault(Some(code));
+                device.set_machine_fault(code);
                 return;
             }
         };
@@ -370,7 +399,7 @@ impl Gateway {
             return false;
         }
         let Some(node) = lock(&device.kept.node).clone() else {
-            device.set_forward_fault(Some("peer_unreachable"));
+            device.set_forward_fault(forward.listen, "peer_unreachable");
             return false;
         };
         let target = Target::from(forward.target.as_str());
@@ -379,13 +408,14 @@ impl Gateway {
             .dial_tcp_target(&target, forward.port);
         let code = match tokio::time::timeout(DIAL_TIMEOUT, dial).await {
             Ok(Ok(peer)) => {
-                device.set_forward_fault(None);
+                device.clear_forward_fault(forward.listen);
+                device.clear_machine_fault();
                 return relay(stream, PeerStream::new(peer), socket).await;
             }
             Ok(Err(error)) => error.code.as_str(),
             Err(_) => "peer_unreachable",
         };
-        if device.set_forward_fault(Some(code)) {
+        if device.set_forward_fault(forward.listen, code) {
             info!(device = %device.name(), %forward, code, "a machine could not reach its target");
         }
         false
@@ -411,7 +441,7 @@ impl Gateway {
             match &record.hardware {
                 Some(known) if *known == seen => return Ok(seen),
                 Some(known) => {
-                    if device.set_forward_fault(Some(MACHINE_CHANGED)) {
+                    if device.set_machine_fault(MACHINE_CHANGED) {
                         warn!(device = %record.name, %source, %known, %seen, code = MACHINE_CHANGED, "another machine has the address, so it gets no access");
                     }
                     return Err(MACHINE_CHANGED);

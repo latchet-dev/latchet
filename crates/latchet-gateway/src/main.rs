@@ -187,20 +187,52 @@ fn hint(error: ErrorCode) -> &'static str {
     }
 }
 
+fn format_forward_line(host: &str, forward: &Forward) -> String {
+    format!(
+        "{host}:{} leads to {}:{}",
+        forward.listen, forward.target, forward.port
+    )
+}
+
 /// Where a machine has to connect to for its forwards, one line for each.
 fn format_forwards(device: &ApprovedDevice) -> String {
     let mut out = String::new();
+    let host = device
+        .forward_address
+        .map_or_else(|| "this host".to_owned(), |address| address.to_string());
     for forward in &device.forwards {
-        let host = device
-            .forward_address
-            .map_or_else(|| "this host".to_owned(), |address| address.to_string());
-        let _ = writeln!(
-            out,
-            "{host}:{} leads to {}:{}",
-            forward.listen, forward.target, forward.port
-        );
+        let _ = writeln!(out, "{}", format_forward_line(&host, forward));
     }
     out
+}
+
+fn format_forward_fault(
+    code: &str,
+    name: &str,
+    address: IpAddr,
+    forward: Option<&Forward>,
+) -> String {
+    let why = match (
+        outbound::explain(code, name, address, forward),
+        ErrorCode::parse(code),
+    ) {
+        (Some(why), _) => why,
+        (None, Some(error)) => format!("{} {}", error.default_message(), hint(error)),
+        (None, None) => String::new(),
+    };
+    let lead = if outbound::is_bind_fault(code) {
+        match forward {
+            Some(forward) => format!("Port {} could not be opened ({code}).", forward.listen),
+            None => format!("A port could not be opened ({code})."),
+        }
+    } else {
+        format!("A connection failed ({code}).")
+    };
+    if why.is_empty() {
+        lead
+    } else {
+        format!("{lead} {why}")
+    }
 }
 
 fn format_devices(devices: &local::Devices) -> String {
@@ -261,21 +293,28 @@ fn format_devices(devices: &local::Devices) -> String {
                 let (message, hint) = refused.explain(address);
                 let _ = writeln!(out, "    {message} {hint}");
             }
-            for line in format_forwards(device).lines() {
-                let _ = writeln!(out, "    {line}");
+            let host = device
+                .forward_address
+                .map_or_else(|| "this host".to_owned(), |address| address.to_string());
+            for forward in &device.forwards {
+                let _ = writeln!(out, "    {}", format_forward_line(&host, forward));
+                if let Some(address) = device.address {
+                    if let Some(entry) = device
+                        .forward_errors
+                        .iter()
+                        .find(|entry| entry.forward == *forward)
+                    {
+                        let line =
+                            format_forward_fault(&entry.code, &device.name, address, Some(forward));
+                        let _ = writeln!(out, "      {line}");
+                    }
+                }
             }
             if let (Some(code), Some(address)) = (&device.forward_error, device.address) {
-                let why = match (
-                    outbound::explain(code, &device.name, address),
-                    ErrorCode::parse(code),
-                ) {
-                    (Some(why), _) => why,
-                    (None, Some(error)) => {
-                        format!("{} {}", error.default_message(), hint(error))
-                    }
-                    (None, None) => String::new(),
-                };
-                let _ = writeln!(out, "    A connection failed ({code}). {why}");
+                if device.forward_errors.is_empty() || outbound::is_machine_fault(code) {
+                    let line = format_forward_fault(code, &device.name, address, None);
+                    let _ = writeln!(out, "    {line}");
+                }
             }
         }
     }
@@ -584,7 +623,7 @@ mod tests {
     use std::ffi::OsString;
     use std::sync::Mutex;
 
-    use latchet_gateway::local::{ApprovedDevice, ClaimMode, Devices};
+    use latchet_gateway::local::{ApprovedDevice, ClaimMode, Devices, ForwardError};
 
     use super::*;
 
@@ -631,6 +670,7 @@ mod tests {
             forward_address: None,
             forwards: Vec::new(),
             forward_error: None,
+            forward_errors: Vec::new(),
             state: state.to_owned(),
             error: error.map(str::to_owned),
         }
@@ -889,6 +929,116 @@ mod tests {
         assert!(
             unknown_text.contains("failed (future_device_err)\nWaiting:"),
             "{unknown_text}"
+        );
+    }
+
+    #[test]
+    fn format_devices_renders_per_forward_bind_and_dial_faults() {
+        let healthy: Forward = "tcp:15432=db:5432".parse().unwrap();
+        let bind_failed: Forward = "tcp:15433=cache:6379".parse().unwrap();
+        let dial_failed: Forward = "tcp:15434=api:8443".parse().unwrap();
+        let mut recorder = sample_device("recorder", vec![], "ready", None);
+        recorder.fingerprint = None;
+        recorder.code = None;
+        recorder.address = Some(IpAddr::from([10, 0, 1, 23]));
+        recorder.forward_address = Some(IpAddr::from([10, 0, 1, 1]));
+        recorder.forwards = vec![healthy.clone(), bind_failed.clone(), dial_failed.clone()];
+        recorder.forward_error = Some(outbound::PORT_IN_USE.to_owned());
+        recorder.forward_errors = vec![
+            ForwardError {
+                forward: bind_failed.clone(),
+                code: outbound::PORT_IN_USE.to_owned(),
+            },
+            ForwardError {
+                forward: dial_failed.clone(),
+                code: "policy_denied".to_owned(),
+            },
+        ];
+
+        let text = format_devices(&Devices {
+            claim_mode: None,
+            gateway_error: None,
+            approved: vec![recorder],
+            pending: vec![],
+        });
+
+        assert!(
+            text.contains(
+                "    10.0.1.1:15432 leads to db:5432\n    10.0.1.1:15433 leads to cache:6379\n"
+            ),
+            "{text}"
+        );
+        assert!(
+            text.contains(
+                "      Port 15433 could not be opened (port_in_use). Another program on this host uses port 15433."
+            ),
+            "{text}"
+        );
+        assert!(
+            text.contains(
+                "    10.0.1.1:15434 leads to api:8443\n      A connection failed (policy_denied). No access rule lets recorder reach api:8443, or no node is named api."
+            ),
+            "{text}"
+        );
+        // Backwards-compatible forward_error is not duplicated as a device-level line.
+        assert_eq!(text.matches("port_in_use").count(), 1, "{text}");
+    }
+
+    #[test]
+    fn format_devices_renders_machine_fault_and_legacy_fallback() {
+        let f1: Forward = "tcp:80=web:8080".parse().unwrap();
+        let mut with_machine_fault = sample_device("recorder", vec![], "ready", None);
+        with_machine_fault.fingerprint = None;
+        with_machine_fault.code = None;
+        with_machine_fault.address = Some(IpAddr::from([10, 0, 1, 23]));
+        with_machine_fault.forward_address = Some(IpAddr::from([10, 0, 1, 1]));
+        with_machine_fault.forwards = vec![f1.clone()];
+        with_machine_fault.forward_error = Some(outbound::MACHINE_CHANGED.to_owned());
+        with_machine_fault.forward_errors = vec![ForwardError {
+            forward: f1.clone(),
+            code: outbound::LISTEN_FAILED.to_owned(),
+        }];
+
+        let text = format_devices(&Devices {
+            claim_mode: None,
+            gateway_error: None,
+            approved: vec![with_machine_fault],
+            pending: vec![],
+        });
+        assert!(
+            text.contains(
+                "      Port 80 could not be opened (listen_failed). The gateway may not listen on port 80."
+            ),
+            "{text}"
+        );
+        assert!(
+            text.contains(
+                "    A connection failed (machine_changed). Another machine answers at 10.0.1.23 now"
+            ),
+            "{text}"
+        );
+
+        // Older gateway daemon omits forward_errors and only sets forward_error.
+        let mut legacy = sample_device("legacy-box", vec![], "ready", None);
+        legacy.fingerprint = None;
+        legacy.code = None;
+        legacy.address = Some(IpAddr::from([10, 0, 1, 24]));
+        legacy.forward_address = Some(IpAddr::from([10, 0, 1, 1]));
+        legacy.forwards = vec![f1];
+        legacy.forward_error = Some(outbound::PORT_IN_USE.to_owned());
+        legacy.forward_errors = Vec::new();
+
+        let legacy_text = format_devices(&Devices {
+            claim_mode: None,
+            gateway_error: None,
+            approved: vec![legacy],
+            pending: vec![],
+        });
+        assert!(
+            legacy_text.contains(
+                "    A port could not be opened (port_in_use). Another program on this host uses the port."
+            ),
+            "{legacy_text}"
         );
     }
 }
