@@ -9,7 +9,7 @@ use crate::{
         ensure_join_secret, CredentialProvider, EnsuredJoinSecret, JoinSecretTarget,
         ProxyIdentityRequest,
     },
-    events::{timestamp, Reporter, Subject},
+    events::{timestamp, PodFailure, Reporter, Subject},
     k8s::{encode_query_value, K8sApi, K8sClient},
     workloads,
 };
@@ -742,23 +742,15 @@ async fn check_injected_pod(
     cred_error: &Mutex<Option<String>>,
 ) {
     let meta = &pod["metadata"];
-    if !meta["deletionTimestamp"].is_null() {
-        return;
-    }
-    let Some(uid) = meta["uid"]
-        .as_str()
-        .filter(|s| s.len() == 36 && s.bytes().all(|b| b.is_ascii_hexdigit() || b == b'-'))
-    else {
-        return;
-    };
-    let Some(name) = meta["name"].as_str().filter(|s| s.len() <= 253) else {
+    let (Some(uid), Some(name)) = (
+        meta["uid"]
+            .as_str()
+            .filter(|s| s.len() == 36 && s.bytes().all(|b| b.is_ascii_hexdigit() || b == b'-')),
+        meta["name"].as_str().filter(|s| s.len() <= 253),
+    ) else {
         return;
     };
-    let Some(status) = pod["status"]["containerStatuses"]
-        .as_array()
-        .and_then(|all| all.iter().find(|c| c["name"] == "latchet"))
-        .filter(|c| c["ready"] != true)
-    else {
+    let Some(failure) = crate::events::inspect_latchet_pod(pod) else {
         return;
     };
     let subject = Subject {
@@ -768,59 +760,38 @@ async fn check_injected_pod(
         name,
         uid,
     };
+    let secret = format!("{ns}/{SIDECAR_SECRET_NAME}");
     let action = if cloud_mode {
-        format!(
-            "Check the operator token in latchet-operator-cloud-token (or delete Secret {ns}/{SIDECAR_SECRET_NAME} so the operator mints a fresh key), then recreate the Pod."
-        )
+        format!("Check the operator token in latchet-operator-cloud-token (or delete Secret {secret} so the operator mints a fresh key), then recreate the Pod.")
     } else {
         format!(
-            "Replace LATCHET_JOIN in Secret {ns}/{SIDECAR_SECRET_NAME} with a valid join key, then recreate the Pod."
+            "Replace LATCHET_JOIN in Secret {secret} with a valid join key, then recreate the Pod."
         )
     };
-    let failure = ["state", "lastState"]
-        .iter()
-        .filter_map(|s| status[s]["terminated"]["message"].as_str())
-        .find_map(|log| {
-            let line = |prefix| log.lines().rev().find_map(|l| l.strip_prefix(prefix));
-            Some((line("error: ")?, line("code: ")?))
-        });
-    if let Some((error, code)) = failure {
-        let key_refused = code.contains("join")
-            || code.contains("token")
-            || code.contains("revoked")
-            || code.contains("expired");
-        if key_refused {
+    let (reason, message) = match failure {
+        PodFailure::Terminated { error, code, key_refused: true } => {
             let extra = cred_error
                 .lock()
                 .ok()
                 .and_then(|g| g.clone())
-                .map(|err| {
-                    format!(" Operator also could not rotate {ns}/{SIDECAR_SECRET_NAME}: {err}")
-                })
+                .map(|err| format!(" Operator also could not rotate {secret}: {err}"))
                 .unwrap_or_default();
-            let message = format!(
-                "The Latchet sidecar in Pod {ns}/{name} could not join: {error} ({code}). The join key in Secret {ns}/{SIDECAR_SECRET_NAME} was refused.{extra} {action}"
-            );
-            events
-                .warn(api, subject, "SidecarKeyRefused", &message)
-                .await;
-        } else {
-            let message = format!(
-                "The Latchet sidecar in Pod {ns}/{name} stopped: {error} ({code}). Run kubectl -n {ns} logs {name} -c latchet --previous for details."
-            );
-            events.warn(api, subject, "SidecarFailed", &message).await;
+            (
+                "SidecarKeyRefused",
+                format!("The Latchet sidecar in Pod {ns}/{name} could not join: {error} ({code}). The join key in Secret {secret} was refused.{extra} {action}"),
+            )
         }
-        return;
-    }
-    let waiting = &status["state"]["waiting"];
-    if waiting["reason"].as_str() == Some("CreateContainerConfigError") {
-        let why = waiting["message"].as_str().unwrap_or("configuration error");
-        let message =
-            format!("The Latchet sidecar in Pod {ns}/{name} cannot start: {why}. {action}");
-        events
-            .warn(api, subject, "SidecarNotStarting", &message)
-            .await;
-    }
+        PodFailure::Terminated { error, code, key_refused: false } => (
+            "SidecarFailed",
+            format!("The Latchet sidecar in Pod {ns}/{name} stopped: {error} ({code}). Run kubectl -n {ns} logs {name} -c latchet --previous for details."),
+        ),
+        PodFailure::ConfigError { message: why } => (
+            "SidecarNotStarting",
+            format!("The Latchet sidecar in Pod {ns}/{name} cannot start: {why}. {action}"),
+        ),
+        PodFailure::ContainerCreating => return,
+    };
+    events.warn(api, subject, reason, &message).await;
 }
 
 /// How long a Pod without its sidecar counts as reported.

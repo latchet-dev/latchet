@@ -131,72 +131,96 @@ impl Reporter {
 
     /// Reports why a proxy or router Pod of `subject` is not running.
     pub async fn check_pod(&self, api: &impl K8sApi, subject: Subject<'_>, pod: &Value) {
-        let meta = &pod["metadata"];
-        if !meta["deletionTimestamp"].is_null() {
-            return;
-        }
-        let Some(status) = pod["status"]["containerStatuses"]
-            .as_array()
-            .and_then(|all| all.iter().find(|c| c["name"] == "latchet"))
-            .filter(|c| c["ready"] != true)
-        else {
+        let Some(failure) = inspect_latchet_pod(pod) else {
             return;
         };
-        let namespace = meta["namespace"].as_str().unwrap_or_default();
+        let meta = &pod["metadata"];
+        let ns = meta["namespace"].as_str().unwrap_or_default();
         let name = meta["name"].as_str().unwrap_or_default();
         let (secret, key) = join_secret(pod);
-        let check = format!(
-            "Check that Secret {namespace}/{secret} exists and its {key} is a valid join key."
-        );
-
-        // The last lines of a failed proxy's log, copied into the Pod status.
-        let failure = ["state", "lastState"]
-            .iter()
-            .filter_map(|s| status[s]["terminated"]["message"].as_str())
-            .find_map(|log| {
-                let line = |prefix| log.lines().rev().find_map(|l| l.strip_prefix(prefix));
-                Some((line("error: ")?, line("code: ")?))
-            });
-        if let Some((error, code)) = failure {
-            let advice = if code.contains("join") {
-                check
-            } else {
-                format!("Run kubectl -n {namespace} logs {name} --previous for details.")
-            };
-            let message = format!(
-                "The proxy for {} {}/{} stopped: {error} ({code}) {advice}",
-                subject.kind, subject.namespace, subject.name
-            );
-            self.warn(api, subject, "ProxyFailed", &message).await;
-            return;
-        }
-
-        let waiting = &status["state"]["waiting"];
-        let why = match waiting["reason"].as_str() {
-            Some("CreateContainerConfigError") => {
-                waiting["message"].as_str().unwrap_or("configuration error")
-            }
-            Some("ContainerCreating") => {
-                let uid = meta["uid"].as_str().unwrap_or(name).to_owned();
-                let since = {
-                    let mut seen = self.seen();
-                    let entry = seen.waiting.entry(uid).or_insert((Instant::now(), true));
-                    entry.1 = true;
-                    entry.0
+        let (kind, s_ns, s_name) = (subject.kind, subject.namespace, subject.name);
+        let check =
+            format!("Check that Secret {ns}/{secret} exists and its {key} is a valid join key.");
+        let why = match failure {
+            PodFailure::Terminated {
+                error,
+                code,
+                key_refused,
+            } => {
+                let advice = if key_refused {
+                    check
+                } else {
+                    format!("Run kubectl -n {ns} logs {name} --previous for details.")
                 };
-                if since.elapsed() < START_GRACE {
+                let msg = format!(
+                    "The proxy for {kind} {s_ns}/{s_name} stopped: {error} ({code}) {advice}"
+                );
+                self.warn(api, subject, "ProxyFailed", &msg).await;
+                return;
+            }
+            PodFailure::ConfigError { message } => message,
+            PodFailure::ContainerCreating => {
+                let uid = meta["uid"].as_str().unwrap_or(name).to_owned();
+                let mut seen = self.seen();
+                let entry = seen.waiting.entry(uid).or_insert((Instant::now(), true));
+                entry.1 = true;
+                if entry.0.elapsed() < START_GRACE {
                     return;
                 }
                 "it has been waiting for more than a minute"
             }
-            _ => return,
         };
-        let message = format!(
-            "Proxy Pod {namespace}/{name} for {} {}/{} cannot start: {why}. {check}",
-            subject.kind, subject.namespace, subject.name
+        let msg = format!(
+            "Proxy Pod {ns}/{name} for {kind} {s_ns}/{s_name} cannot start: {why}. {check}"
         );
-        self.warn(api, subject, "ProxyNotStarting", &message).await;
+        self.warn(api, subject, "ProxyNotStarting", &msg).await;
     }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum PodFailure<'a> {
+    Terminated {
+        error: &'a str,
+        code: &'a str,
+        key_refused: bool,
+    },
+    ConfigError {
+        message: &'a str,
+    },
+    ContainerCreating,
+}
+
+fn is_key_refused_code(c: &str) -> bool {
+    c.contains("join") || c.contains("token") || c.contains("revoked") || c.contains("expired")
+}
+
+/// Inspects an unready `latchet` container's Pod status for a reportable failure.
+pub(crate) fn inspect_latchet_pod(pod: &Value) -> Option<PodFailure<'_>> {
+    let status = pod["metadata"]["deletionTimestamp"]
+        .is_null()
+        .then(|| pod["status"]["containerStatuses"].as_array())??
+        .iter()
+        .find(|c| c["name"] == "latchet" && c["ready"] != true)?;
+    let w = &status["state"]["waiting"];
+    ["state", "lastState"]
+        .into_iter()
+        .filter_map(|s| status[s]["terminated"]["message"].as_str())
+        .find_map(|log| {
+            let line = |p| log.lines().rev().find_map(|l| l.strip_prefix(p));
+            let (error, code) = (line("error: ")?, line("code: ")?);
+            Some(PodFailure::Terminated {
+                error,
+                code,
+                key_refused: is_key_refused_code(code),
+            })
+        })
+        .or_else(|| match w["reason"].as_str() {
+            Some("CreateContainerConfigError") => Some(PodFailure::ConfigError {
+                message: w["message"].as_str().unwrap_or("configuration error"),
+            }),
+            Some("ContainerCreating") => Some(PodFailure::ContainerCreating),
+            _ => None,
+        })
 }
 
 /// The Secret and key a proxy Pod reads its join key from.
@@ -336,6 +360,159 @@ mod tests {
         assert!(
             text[1].contains("secret \"keys\" not found") && text[1].contains("sys/keys"),
             "{text:?}"
+        );
+    }
+
+    #[test]
+    fn inspects_latchet_pod_failures() {
+        let deleting = json!({
+            "metadata": {"deletionTimestamp": "2027-01-01T00:00:00Z"},
+            "status": {"containerStatuses": [{"name": "latchet", "ready": false,
+                "state": {"waiting": {"reason": "ContainerCreating"}}}]}
+        });
+        assert_eq!(inspect_latchet_pod(&deleting), None);
+
+        let ready = json!({
+            "metadata": {},
+            "status": {"containerStatuses": [{"name": "latchet", "ready": true,
+                "lastState": {"terminated": {"message": "error: old\ncode: revoked_key\n"}}}]}
+        });
+        assert_eq!(inspect_latchet_pod(&ready), None);
+
+        let terminated = json!({
+            "metadata": {},
+            "status": {"containerStatuses": [{"name": "latchet", "ready": false,
+                "state": {"terminated": {
+                    "message": "error: first\ncode: other\nerror: latest failure\ncode: token_expired\n"
+                }}}]}
+        });
+        assert_eq!(
+            inspect_latchet_pod(&terminated),
+            Some(PodFailure::Terminated {
+                error: "latest failure",
+                code: "token_expired",
+                key_refused: true,
+            })
+        );
+
+        let non_cred = json!({
+            "metadata": {},
+            "status": {"containerStatuses": [{"name": "latchet", "ready": false,
+                "lastState": {"terminated": {
+                    "message": "error: dial failed\ncode: connection_refused\n"
+                }}}]}
+        });
+        assert_eq!(
+            inspect_latchet_pod(&non_cred),
+            Some(PodFailure::Terminated {
+                error: "dial failed",
+                code: "connection_refused",
+                key_refused: false,
+            })
+        );
+
+        let config_default = json!({
+            "metadata": {},
+            "status": {"containerStatuses": [{"name": "latchet", "ready": false,
+                "state": {"waiting": {"reason": "CreateContainerConfigError"}}}]}
+        });
+        assert_eq!(
+            inspect_latchet_pod(&config_default),
+            Some(PodFailure::ConfigError {
+                message: "configuration error",
+            })
+        );
+
+        let creating = json!({
+            "metadata": {},
+            "status": {"containerStatuses": [{"name": "latchet", "ready": false,
+                "state": {"waiting": {"reason": "ContainerCreating"}}}]}
+        });
+        assert_eq!(
+            inspect_latchet_pod(&creating),
+            Some(PodFailure::ContainerCreating)
+        );
+
+        let other_waiting = json!({
+            "metadata": {},
+            "status": {"containerStatuses": [{"name": "latchet", "ready": false,
+                "state": {"waiting": {"reason": "ImagePullBackOff"}}}]}
+        });
+        assert_eq!(inspect_latchet_pod(&other_waiting), None);
+    }
+
+    #[tokio::test]
+    async fn emits_secret_guidance_for_token_revoked_and_expired_codes() {
+        let api = Events::default();
+        let reporter = Reporter::default();
+        let spec = json!({
+            "volumes": [{"name": "join", "secret": {"secretName": "keys", "items": [{"key": "LATCHET_JOIN"}]}}]
+        });
+
+        for (i, code) in ["bad_token", "key_revoked", "credential_expired"]
+            .iter()
+            .enumerate()
+        {
+            let pod = json!({
+                "metadata": {"namespace": "sys", "name": format!("p-{i}"), "uid": format!("p-{i}")},
+                "spec": spec,
+                "status": {"containerStatuses": [{"name": "latchet", "ready": false,
+                    "lastState": {"terminated": {
+                        "message": format!("error: rejected\ncode: {code}\n")
+                    }}}]}
+            });
+            let subject = Subject {
+                uid: if i == 0 {
+                    "u-token"
+                } else if i == 1 {
+                    "u-revoked"
+                } else {
+                    "u-expired"
+                },
+                ..SUBJECT
+            };
+            reporter.check_pod(&api, subject, &pod).await;
+        }
+
+        let generic = json!({
+            "metadata": {"namespace": "sys", "name": "p-net", "uid": "p-net"},
+            "spec": spec,
+            "status": {"containerStatuses": [{"name": "latchet", "ready": false,
+                "lastState": {"terminated": {
+                    "message": "error: dial timeout\ncode: network_unreachable\n"
+                }}}]}
+        });
+        reporter
+            .check_pod(
+                &api,
+                Subject {
+                    uid: "u-net",
+                    ..SUBJECT
+                },
+                &generic,
+            )
+            .await;
+
+        let events = api.0.lock().unwrap();
+        assert_eq!(events.len(), 4);
+        for (idx, code) in ["bad_token", "key_revoked", "credential_expired"]
+            .iter()
+            .enumerate()
+        {
+            assert_eq!(events[idx]["reason"], "ProxyFailed");
+            let msg = events[idx]["message"].as_str().unwrap();
+            assert!(
+                msg.contains(code)
+                    && msg.contains("Secret sys/keys")
+                    && msg.contains("LATCHET_JOIN"),
+                "{msg}"
+            );
+        }
+        let net_msg = events[3]["message"].as_str().unwrap();
+        assert!(
+            net_msg.contains("network_unreachable")
+                && net_msg.contains("kubectl -n sys logs p-net --previous"),
+            "{net_msg}"
         );
     }
 }
