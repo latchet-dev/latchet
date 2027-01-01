@@ -120,32 +120,23 @@ pub struct JoinSecretTarget<'a> {
     pub fallback_previous_path: Option<&'a str>,
 }
 
-/// Result of [`ensure_join_secret`].
+/// How a workload gets its join key. The options are `None` for the shared
+/// Secret of static join-key mode.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub enum EnsuredJoinSecret {
-    /// Static join-key mode: mount an existing pre-created Secret.
-    Shared {
-        /// Secret name in the proxy namespace.
-        secret_name: String,
-        /// Key inside the Secret holding the join token.
-        key: String,
-    },
-    /// Hosted Cloud mode: a minted Secret was reused or freshly written.
-    Minted {
-        /// Secret name in the target namespace.
-        secret_name: String,
-        /// Key inside the Secret holding the join token (`LATCHET_JOIN`).
-        key: String,
-        /// Cloud join key ID currently stored in the Secret, if any.
-        key_id: Option<String>,
-        /// Issuer scope identifier recorded on the Secret.
-        issuer: String,
-        /// Unix timestamp when this key should be renewed.
-        renew_at: Option<u64>,
-        /// Why a renewal or revocation has to be retried. The stored key is
-        /// still good to use.
-        error: Option<String>,
-    },
+pub struct Join {
+    /// Secret name in the target namespace.
+    pub secret: String,
+    /// Key inside the Secret holding the join token.
+    pub key: String,
+    /// Cloud key ID in the Secret and the issuer scope it was minted in.
+    pub cloud: Option<(String, String)>,
+    /// What the minted key is for.
+    pub scope: Option<String>,
+    /// Unix timestamp when this key should be renewed.
+    pub renew_at: Option<u64>,
+    /// Why a renewal or revocation has to be retried. The stored key is still
+    /// good to use.
+    pub error: Option<String>,
 }
 
 /// Ensures a workload's join-key Secret exists and is up to date.
@@ -158,12 +149,18 @@ pub async fn ensure_join_secret(
     creds: &dyn CredentialProvider,
     req: &ProxyIdentityRequest,
     target: JoinSecretTarget<'_>,
-) -> Result<EnsuredJoinSecret, String> {
+) -> Result<Join, String> {
+    let shared = |secret, key| Join {
+        secret,
+        key,
+        cloud: None,
+        scope: None,
+        renew_at: None,
+        error: None,
+    };
     if creds.kind() == "static-join-secret" {
         return match creds.provision(req).await? {
-            ProxyJoinSource::SharedSecret { secret_name, key } => {
-                Ok(EnsuredJoinSecret::Shared { secret_name, key })
-            }
+            ProxyJoinSource::SharedSecret { secret_name, key } => Ok(shared(secret_name, key)),
             ProxyJoinSource::MintedKey { .. } => {
                 Err("static credential provider unexpectedly returned a minted key".to_owned())
             }
@@ -177,19 +174,24 @@ pub async fn ensure_join_secret(
     let mut existed = false;
     // The stored key, while it can keep a workload running.
     let mut stored = None;
-    let carry_on = |key_id: Option<String>, error: String| -> Result<_, String> {
+    let minted = |key_id: Option<String>, renew_at, error| Join {
+        secret: target.secret_name.to_owned(),
+        key: "LATCHET_JOIN".to_owned(),
+        cloud: key_id.map(|id| (id, issuer.clone())),
+        scope: Some(target.scope.to_owned()),
+        renew_at,
+        error,
+    };
+    // After a failure the stored key, if there is one to go on with, is kept.
+    let carry_on = |stored: Option<Option<String>>, error: String| -> Result<Join, String> {
+        let Some(key_id) = stored else {
+            return Err(error);
+        };
         let now = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map_err(|e| e.to_string())?
             .as_secs();
-        Ok(EnsuredJoinSecret::Minted {
-            secret_name: target.secret_name.to_owned(),
-            key: "LATCHET_JOIN".to_owned(),
-            key_id,
-            issuer: issuer.clone(),
-            renew_at: Some(now + RETRY_SECS),
-            error: Some(error),
-        })
+        Ok(minted(key_id, Some(now + RETRY_SECS), Some(error)))
     };
 
     let existing = api.request("GET", &secret_path, None, None).await?;
@@ -226,21 +228,11 @@ pub async fn ensure_join_secret(
         // A new Secret has room for one superseded key, so nothing is minted
         // while an older one still waits for revocation.
         if let Err(err) = revoke_previous_secret_key(api, creds, &secret_path, annotations).await {
-            return match stored {
-                Some(key_id) => carry_on(key_id, err),
-                None => Err(err),
-            };
+            return carry_on(stored, err);
         }
         let renew_at = secret_renew_at(annotations);
         if usable && renew_at.is_some_and(|r| now < r) {
-            return Ok(EnsuredJoinSecret::Minted {
-                secret_name: target.secret_name.to_owned(),
-                key: "LATCHET_JOIN".to_owned(),
-                key_id: stored_key_id.map(str::to_owned),
-                issuer,
-                renew_at,
-                error: None,
-            });
+            return Ok(minted(stored_key_id.map(str::to_owned), renew_at, None));
         }
         if !key_revoked {
             previous =
@@ -271,17 +263,10 @@ pub async fn ensure_join_secret(
 
     let source = match creds.provision(req).await {
         Ok(source) => source,
-        Err(err) => {
-            return match stored {
-                Some(key_id) => carry_on(key_id, err),
-                None => Err(err),
-            }
-        }
+        Err(err) => return carry_on(stored, err),
     };
     match source {
-        ProxyJoinSource::SharedSecret { secret_name, key } => {
-            Ok(EnsuredJoinSecret::Shared { secret_name, key })
-        }
+        ProxyJoinSource::SharedSecret { secret_name, key } => Ok(shared(secret_name, key)),
         ProxyJoinSource::MintedKey {
             token,
             key_id,
@@ -352,16 +337,9 @@ pub async fn ensure_join_secret(
             )
             .await
             {
-                return carry_on(key_id, err);
+                return carry_on(Some(key_id), err);
             }
-            Ok(EnsuredJoinSecret::Minted {
-                secret_name: target.secret_name.to_owned(),
-                key: "LATCHET_JOIN".to_owned(),
-                key_id,
-                issuer,
-                renew_at,
-                error: None,
-            })
+            Ok(minted(key_id, renew_at, None))
         }
     }
 }
@@ -1752,11 +1730,7 @@ mod tests {
         }
     }
 
-    async fn ensure(
-        api: &SecretTestK8s,
-        creds: &Outage,
-        scope: &str,
-    ) -> Result<EnsuredJoinSecret, String> {
+    async fn ensure(api: &SecretTestK8s, creds: &Outage, scope: &str) -> Result<Join, String> {
         let req = ProxyIdentityRequest::for_sidecar("prod", "outage", vec![]);
         let target = JoinSecretTarget {
             namespace: creds.namespace,

@@ -5,10 +5,7 @@
 //! enforce isolation. Admission is limited to opted-in creates in one namespace.
 use crate::{
     config::{OperatorConfig, LABEL_MANAGED_BY, LABEL_ROLE, MANAGED_BY_VALUE},
-    credentials::{
-        ensure_join_secret, CredentialProvider, EnsuredJoinSecret, JoinSecretTarget,
-        ProxyIdentityRequest,
-    },
+    credentials::{ensure_join_secret, CredentialProvider, JoinSecretTarget, ProxyIdentityRequest},
     events::{timestamp, Reporter, Subject},
     k8s::{encode_query_value, K8sApi, K8sClient},
     workloads,
@@ -675,9 +672,11 @@ async fn sync_sidecar_secret(
     // The operator may not write other objects in the application namespace, so
     // the record of the current key sits beside the operator.
     let record = format!("latchet-sidecar-key-{ns}");
-    let records = format!("/api/v1/namespaces/{}/configmaps", cfg.proxy_namespace);
-    let record_path = format!("{records}/{record}");
-    match ensure_join_secret(
+    let record_path = format!(
+        "/api/v1/namespaces/{}/configmaps/{record}",
+        cfg.proxy_namespace
+    );
+    let join = ensure_join_secret(
         api,
         creds,
         &req,
@@ -694,56 +693,30 @@ async fn sync_sidecar_secret(
             fallback_previous_path: Some(&record_path),
         },
     )
-    .await?
-    {
-        EnsuredJoinSecret::Shared { .. } => Ok((Duration::from_secs(60), None)),
-        EnsuredJoinSecret::Minted {
-            key_id,
-            issuer,
-            renew_at,
-            error,
-            ..
-        } => {
-            if let Some(id) = key_id {
-                let body = json!({"apiVersion":"v1","kind":"ConfigMap","metadata":{
-                    "name": record,
-                    "namespace": cfg.proxy_namespace,
-                    "labels": {LABEL_MANAGED_BY: MANAGED_BY_VALUE, LABEL_ROLE: "sidecar-key"},
-                    "annotations": {"latchet.dev/cloud-key-id": id, "latchet.dev/issuer": issuer},
-                }});
-                if !record_key(api, &records, &record_path, &body).await {
-                    tracing::warn!(
-                        namespace = %ns,
-                        "Cannot record the sidecar key ID. Deleting the Secret would leave that key valid."
-                    );
-                }
-            }
-            let now = SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .map_err(|e| e.to_string())?
-                .as_secs();
-            let wait = renew_at
-                .map(|r| r.saturating_sub(now).clamp(5, 60))
-                .unwrap_or(60);
-            Ok((Duration::from_secs(wait), error))
+    .await?;
+    if let Some((id, issuer)) = join.cloud {
+        let body = json!({"apiVersion":"v1","kind":"ConfigMap","metadata":{
+            "name": record,
+            "namespace": cfg.proxy_namespace,
+            "labels": {LABEL_MANAGED_BY: MANAGED_BY_VALUE, LABEL_ROLE: "sidecar-key"},
+            "annotations": {"latchet.dev/cloud-key-id": id, "latchet.dev/issuer": issuer},
+        }});
+        if !workloads::apply(api, &record_path, "latchet-sidecar", &body).await {
+            tracing::warn!(
+                namespace = %ns,
+                "Cannot record the sidecar key ID. Deleting the Secret would leave that key valid."
+            );
         }
     }
-}
-
-async fn record_key(api: &impl K8sApi, collection: &str, path: &str, body: &Value) -> bool {
-    let Ok(found) = api.request("GET", path, None, None).await else {
-        return false;
-    };
-    let wanted = &body["metadata"]["annotations"];
-    let (method, url, kind) = match found.status {
-        200 if &found.body["metadata"]["annotations"] == wanted => return true,
-        200 => ("PATCH", path, "application/merge-patch+json"),
-        404 => ("POST", collection, "application/json"),
-        _ => return false,
-    };
-    api.request(method, url, Some(kind), Some(body))
-        .await
-        .is_ok_and(|r| (200..300).contains(&r.status))
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_err(|e| e.to_string())?
+        .as_secs();
+    let wait = join
+        .renew_at
+        .map(|r| r.saturating_sub(now).clamp(5, 60))
+        .unwrap_or(60);
+    Ok((Duration::from_secs(wait), join.error))
 }
 
 async fn skip_reason(
@@ -1435,6 +1408,7 @@ mod tests {
                 body: Option<&'a Value>,
             ) -> BoxFuture<'a, Result<ApiResponse, String>> {
                 Box::pin(async move {
+                    let path = path.split('?').next().unwrap_or(path);
                     let mut objects = self.0.lock().unwrap();
                     let (status, body) = match (method, body) {
                         ("GET", _) => match objects.get(path) {

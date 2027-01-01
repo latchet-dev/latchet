@@ -14,8 +14,8 @@ use crate::config::{
 
 const ANN_SPEC_HASH: &str = "latchet.dev/spec-hash";
 use crate::credentials::{
-    ensure_join_secret, revoke_previous_secret_key, CredentialProvider, EnsuredJoinSecret,
-    JoinSecretTarget, ProxyIdentityRequest,
+    ensure_join_secret, revoke_previous_secret_key, CredentialProvider, Join, JoinSecretTarget,
+    ProxyIdentityRequest,
 };
 use crate::events::{Reporter, Subject};
 use crate::k8s::{encode_query_value, K8sApi};
@@ -634,7 +634,7 @@ impl<A: K8sApi> Reconciler<A> {
         plan: &ServicePlan,
         names: &ProxyResourceNames,
         summary: &mut ReconcileSummary,
-    ) -> Result<ProxyJoin, String> {
+    ) -> Result<Join, String> {
         let req = ProxyIdentityRequest::from_plan(&self.cfg.cluster_name, plan);
         let issuer = self.creds.scope_id()?;
         let scope = json!([
@@ -649,7 +649,7 @@ impl<A: K8sApi> Reconciler<A> {
             req.requested_tags
         ])
         .to_string();
-        match ensure_join_secret(
+        let join = ensure_join_secret(
             &*self.api,
             self.creds.as_ref(),
             &req,
@@ -666,52 +666,30 @@ impl<A: K8sApi> Reconciler<A> {
                 )),
             },
         )
-        .await?
-        {
-            EnsuredJoinSecret::Shared { secret_name, key } => Ok(ProxyJoin {
-                secret: secret_name,
-                key,
-                scope: None,
-                cloud: None,
-            }),
-            EnsuredJoinSecret::Minted {
-                secret_name,
-                key,
-                key_id,
-                issuer,
-                renew_at,
-                error,
-            } => {
-                if let Some(deadline) = renew_at {
-                    summary.schedule_renewal(deadline);
-                }
-                if let Some(error) = error {
-                    let message = format!(
-                        "Service {}/{}: could not renew its join key: {}. The current key stays in use. {}",
-                        plan.namespace,
-                        plan.name,
-                        error.trim_end_matches('.'),
-                        credential_advice(&error)
-                    );
-                    let subject = Subject {
-                        api_version: "v1",
-                        kind: "Service",
-                        namespace: &plan.namespace,
-                        name: &plan.name,
-                        uid: &plan.uid,
-                    };
-                    self.events
-                        .warn(&*self.api, subject, "JoinKeyRenewalFailed", &message)
-                        .await;
-                }
-                Ok(ProxyJoin {
-                    secret: secret_name,
-                    key,
-                    scope: Some(scope),
-                    cloud: key_id.map(|id| (id, issuer)),
-                })
-            }
+        .await?;
+        if let Some(deadline) = join.renew_at {
+            summary.schedule_renewal(deadline);
         }
+        if let Some(error) = &join.error {
+            let message = format!(
+                "Service {}/{}: could not renew its join key: {}. The current key stays in use. {}",
+                plan.namespace,
+                plan.name,
+                error.trim_end_matches('.'),
+                credential_advice(error)
+            );
+            let subject = Subject {
+                api_version: "v1",
+                kind: "Service",
+                namespace: &plan.namespace,
+                name: &plan.name,
+                uid: &plan.uid,
+            };
+            self.events
+                .warn(&*self.api, subject, "JoinKeyRenewalFailed", &message)
+                .await;
+        }
+        Ok(join)
     }
 
     /// Tears down one proxy Deployment and its child objects.
@@ -1264,15 +1242,6 @@ fn stamp_spec_hash(value: &mut Value, hash: &str) {
             map.insert(ANN_SPEC_HASH.to_owned(), Value::String(hash.to_owned()));
         }
     }
-}
-
-/// How a proxy Deployment gets its join key.
-struct ProxyJoin {
-    secret: String,
-    key: String,
-    scope: Option<String>,
-    /// Cloud key ID and issuer.
-    cloud: Option<(String, String)>,
 }
 
 fn credential_advice(error: &str) -> &'static str {

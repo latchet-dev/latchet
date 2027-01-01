@@ -2,8 +2,8 @@
 use crate::{
     config::{OperatorConfig, LABEL_MANAGED_BY, LABEL_ROLE, MANAGED_BY_VALUE},
     credentials::{
-        ensure_join_secret, revoke_previous_secret_key, CredentialProvider, EnsuredJoinSecret,
-        JoinSecretTarget, ProxyIdentityRequest,
+        ensure_join_secret, revoke_previous_secret_key, CredentialProvider, Join, JoinSecretTarget,
+        ProxyIdentityRequest,
     },
     events::{Reporter, Subject},
     k8s::{encode_query_value, K8sApi, K8sClient},
@@ -239,11 +239,12 @@ async fn reconcile(
                 }
                 None => (None, None),
             };
-            ConnectorJoin {
+            Join {
                 secret: format!("router-{uid}-join"),
                 key: "LATCHET_JOIN".to_owned(),
                 cloud,
                 scope,
+                renew_at: None,
                 error: None,
             }
         }
@@ -289,6 +290,7 @@ async fn reconcile(
     let policy_ready = apply(
         api,
         &format!("/apis/networking.k8s.io/v1/namespaces/{ns}/networkpolicies/{id}"),
+        CONNECTOR_MANAGER,
         &policy,
     )
     .await;
@@ -307,21 +309,12 @@ async fn reconcile(
     let updated = apply(
         api,
         &format!("/apis/apps/v1/namespaces/{ns}/deployments/{id}"),
+        CONNECTOR_MANAGER,
         &deployment,
     )
     .await;
     outcome.apply_failed = !(updated && policy_ready);
     outcome
-}
-
-/// How a router Deployment gets its join key.
-struct ConnectorJoin {
-    secret: String,
-    key: String,
-    /// Cloud key ID and issuer.
-    cloud: Option<(String, String)>,
-    scope: Option<String>,
-    error: Option<String>,
 }
 
 /// Cloud key ID with its issuer, and join scope.
@@ -355,7 +348,7 @@ async fn ensure_connector_secret(
     creds: &dyn CredentialProvider,
     name: &str,
     uid: &str,
-) -> Result<ConnectorJoin, String> {
+) -> Result<Join, String> {
     let req =
         ProxyIdentityRequest::for_connector(&cfg.cluster_name, &cfg.proxy_namespace, name, uid);
     let issuer = creds.scope_id()?;
@@ -375,7 +368,7 @@ async fn ensure_connector_secret(
         "/apis/apps/v1/namespaces/{}/deployments/router-{uid}",
         cfg.proxy_namespace
     );
-    match ensure_join_secret(
+    ensure_join_secret(
         api,
         creds,
         &req,
@@ -393,30 +386,7 @@ async fn ensure_connector_secret(
             fallback_previous_path: Some(&deploy_path),
         },
     )
-    .await?
-    {
-        EnsuredJoinSecret::Shared { secret_name, key } => Ok(ConnectorJoin {
-            secret: secret_name,
-            key,
-            cloud: None,
-            scope: None,
-            error: None,
-        }),
-        EnsuredJoinSecret::Minted {
-            secret_name,
-            key,
-            key_id,
-            issuer,
-            error,
-            ..
-        } => Ok(ConnectorJoin {
-            secret: secret_name,
-            key,
-            cloud: key_id.map(|id| (id, issuer)),
-            scope: Some(scope),
-            error,
-        }),
-    }
+    .await
 }
 
 async fn cleanup_orphaned_connector_secrets(
@@ -467,8 +437,11 @@ async fn cleanup_orphaned_connector_secrets(
     }
 }
 
-async fn apply(api: &impl K8sApi, path: &str, body: &Value) -> bool {
-    let path = format!("{path}?fieldManager=latchet-connector");
+/// The field manager of what a Connector owns.
+const CONNECTOR_MANAGER: &str = "latchet-connector";
+
+pub(crate) async fn apply(api: &impl K8sApi, path: &str, manager: &str, body: &Value) -> bool {
+    let path = format!("{path}?fieldManager={manager}");
     api.request(
         "PATCH",
         &path,
