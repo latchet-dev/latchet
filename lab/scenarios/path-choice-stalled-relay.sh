@@ -3,6 +3,7 @@
 # A peer relay in use stops carrying larger packets but still answers probes.
 # The direct path takes over within seconds and no request fails.
 # Usage: lab/scenarios/path-choice-stalled-relay.sh
+# shellcheck disable=SC2034 # SCENARIO and step are read by pc_finish
 set -euo pipefail
 source "$(dirname "$0")/../lib.sh"
 source "$LAB_DIR/tun-lib.sh"

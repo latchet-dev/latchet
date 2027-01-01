@@ -3,6 +3,7 @@
 # Traffic begins on a relay of the server before the direct path comes up. What
 # was lost on the way there does not drive it to a peer relay that is longer.
 # Usage: lab/scenarios/path-choice-new-direct.sh
+# shellcheck disable=SC2034 # SCENARIO and step are read by pc_finish
 set -euo pipefail
 source "$(dirname "$0")/../lib.sh"
 source "$LAB_DIR/tun-lib.sh"

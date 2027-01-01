@@ -3,6 +3,7 @@
 # A peer relay that answers small probes well but loses larger packets is left
 # again within seconds, and not tried again soon.
 # Usage: lab/scenarios/path-choice-lossy-relay.sh
+# shellcheck disable=SC2034 # SCENARIO and step are read by pc_finish
 set -euo pipefail
 source "$(dirname "$0")/../lib.sh"
 source "$LAB_DIR/tun-lib.sh"

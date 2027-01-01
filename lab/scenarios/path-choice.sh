@@ -3,6 +3,7 @@
 # A direct path that works is left for a much shorter peer relay, kept there,
 # and taken again once it is the shorter one.
 # Usage: lab/scenarios/path-choice.sh
+# shellcheck disable=SC2034 # SCENARIO and step are read by pc_finish
 set -euo pipefail
 source "$(dirname "$0")/../lib.sh"
 source "$LAB_DIR/tun-lib.sh"
