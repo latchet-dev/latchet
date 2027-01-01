@@ -2163,6 +2163,12 @@ impl Node {
                     .upgrade()
                     .is_some_and(|session| session.has_active_flow(peer))
             }));
+            let session_routes = Arc::downgrade(&session);
+            path.set_route_hook(Arc::new(move |peer| {
+                if let Some(session) = session_routes.upgrade() {
+                    session.route_changed(peer);
+                }
+            }));
             let session_stats = Arc::downgrade(&session);
             path.set_quic_stats_query(Arc::new(move |peer| {
                 let session = session_stats.upgrade()?;

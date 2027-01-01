@@ -167,6 +167,13 @@ pub struct PowerStatus {
 /// Answers whether the connection to a peer carries a flow.
 pub type FlowQuery = Arc<dyn Fn(&PeerKey) -> bool + Send + Sync>;
 
+/// The path to a peer, the address of a direct one, and the relay a route
+/// through two relays enters at.
+type Route = (PathKind, Option<EndpointAddr>, Option<RelayId>);
+
+/// Called when packets to a connected peer take another route.
+pub type RouteHook = Arc<dyn Fn(&PeerKey) + Send + Sync>;
+
 /// Queries live QUIC RTT and loss/ACK counters for one peer connection.
 pub type QuicStatsQuery = Arc<dyn Fn(&PeerKey) -> Option<multihop::PeerQuicStats> + Send + Sync>;
 
@@ -466,6 +473,10 @@ pub struct PathLayer {
     flows: RwLock<Option<FlowQuery>>,
     /// Queries QUIC RTT and loss/ACK counters for active multihop monitoring.
     quic_stats: RwLock<Option<QuicStatsQuery>>,
+    /// Tells the session layer that packets to a peer take another route.
+    route_hook: RwLock<Option<RouteHook>>,
+    /// The route to each connected peer when it was last looked at.
+    routes: Mutex<HashMap<PeerKey, Route>>,
     /// Multihop selection state machine and per-flow counters.
     multihop: multihop::MultihopRouter,
     /// True when the applied map entitles the node and lists eligible offers.
@@ -1090,6 +1101,8 @@ impl PathLayer {
             nat: Mutex::new(NatState::default()),
             flows: RwLock::new(None),
             quic_stats: RwLock::new(None),
+            route_hook: RwLock::new(None),
+            routes: Mutex::new(HashMap::new()),
             multihop: multihop::MultihopRouter::new(),
             multihop_active_map: AtomicBool::new(false),
             multihop_has_flows: AtomicBool::new(false),
@@ -1147,6 +1160,54 @@ impl PathLayer {
     /// Installs the query that reports live QUIC RTT and loss/ACK counters per peer.
     pub fn set_quic_stats_query(&self, query: QuicStatsQuery) {
         *self.quic_stats.write().expect("quic stats query") = Some(query);
+    }
+
+    /// Installs what to call when packets to a connected peer take another route.
+    pub fn set_route_hook(&self, hook: RouteHook) {
+        *self.route_hook.write().expect("route hook") = Some(hook);
+    }
+
+    /// Compares the routes to the connected peers with the last time.
+    fn notice_routes(&self) {
+        let Some(hook) = self.route_hook.read().expect("route hook").clone() else {
+            return;
+        };
+        let peers: Vec<PeerKey> = lock_unpoison(&self.connected).keys().copied().collect();
+        let mut changed = Vec::new();
+        let now: Vec<(PeerKey, Route)> = peers
+            .iter()
+            .filter_map(|peer| {
+                let kind = self.path_info(*peer)?.kind;
+                let address = (kind == PathKind::Direct)
+                    .then(|| NodeId::from_slice(peer).ok())
+                    .flatten()
+                    .and_then(|node| lock_unpoison(&self.direct).direct_datagram_target(node));
+                let entry = matches!(kind, PathKind::Relay(_))
+                    .then(|| {
+                        let peers = lock_unpoison(&self.peers);
+                        let route = peers.get(peer)?.multihop.as_ref()?;
+                        Some(route.entry_relay.clone())
+                    })
+                    .flatten();
+                Some((*peer, (kind, address, entry)))
+            })
+            .collect();
+        {
+            let connected = lock_unpoison(&self.connected);
+            let mut routes = lock_unpoison(&self.routes);
+            routes.retain(|peer, _| connected.contains_key(peer));
+            for (peer, route) in now {
+                if routes
+                    .insert(peer, route.clone())
+                    .is_some_and(|before| before != route)
+                {
+                    changed.push(peer);
+                }
+            }
+        }
+        for peer in changed {
+            hook(&peer);
+        }
     }
 
     /// Snapshot of multihop selection and failover counters.
@@ -2430,6 +2491,7 @@ impl PathLayer {
             {
                 self.evaluate_peer_relay(now);
             }
+            self.notice_routes();
             if last_candidates.elapsed() >= CANDIDATE_REFRESH {
                 last_candidates = std::time::Instant::now();
                 self.refresh_candidates().await;

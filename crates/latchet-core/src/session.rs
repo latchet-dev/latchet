@@ -2409,6 +2409,13 @@ impl SessionLayer {
         ))
     }
 
+    /// Makes the connection to a peer measure its route from the beginning.
+    pub(crate) fn route_changed(&self, peer: &NodeKey) {
+        if let Some((conn, _state)) = self.inner.live_connection(peer) {
+            crate::transport::bbr::route_changed(conn.connection());
+        }
+    }
+
     /// Detailed QUIC path statistics for on-demand probe reads.
     #[cfg(feature = "transport-probe")]
     pub fn peer_transport_stats(&self, peer: &NodeKey) -> Option<PeerTransportStats> {

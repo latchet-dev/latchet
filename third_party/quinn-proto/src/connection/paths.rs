@@ -154,6 +154,25 @@ impl PathData {
         );
     }
 
+    /// Forgets what was measured on the route so far, after the congestion controller did the same
+    ///
+    /// Packets sent before belong to an earlier `generation`. They no longer count as in flight.
+    pub(super) fn rerouted(&mut self, generation: u64, now: Instant, config: &TransportConfig) {
+        self.rtt = RttEstimator::new(config.initial_rtt);
+        self.mtud.reset(config.get_initial_mtu(), config.min_mtu);
+        self.congestion.on_mtu_update(self.mtud.current_mtu());
+        self.pacing = Pacer::new(
+            self.rtt.get(),
+            self.congestion.initial_window(),
+            self.current_mtu(),
+            now,
+        );
+        self.first_packet_after_rtt_sample = None;
+        self.in_flight = InFlight::new();
+        self.first_packet = None;
+        self.generation = generation;
+    }
+
     /// Indicates whether we're a server that hasn't validated the peer's address and hasn't
     /// received enough data from the peer to permit sending `bytes_to_send` additional bytes
     pub(super) fn anti_amplification_blocked(&self, bytes_to_send: u64) -> bool {

@@ -2,7 +2,10 @@ use std::{
     convert::TryInto,
     iter, mem,
     net::{Ipv4Addr, Ipv6Addr, SocketAddr},
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
 };
 
 use assert_matches::assert_matches;
@@ -3048,6 +3051,114 @@ fn blackhole_after_mtu_change_repairs_itself() {
     assert!(client_stats.path.lost_packets >= 3);
     assert!(client_stats.path.congestion_events >= 3);
     assert_eq!(client_stats.path.black_holes_detected, 1);
+}
+
+#[test]
+fn a_connection_told_about_a_new_route_does_not_wait_for_its_timeout() {
+    /// Says once that the route changed when the flag is set
+    #[derive(Clone)]
+    struct Told(crate::congestion::NewReno, Arc<AtomicBool>);
+
+    impl crate::congestion::Controller for Told {
+        fn on_congestion_event(
+            &mut self,
+            now: Instant,
+            sent: Instant,
+            persistent: bool,
+            lost: u64,
+        ) {
+            self.0.on_congestion_event(now, sent, persistent, lost);
+        }
+
+        fn on_mtu_update(&mut self, new_mtu: u16) {
+            self.0.on_mtu_update(new_mtu);
+        }
+
+        fn take_path_change(&mut self, _now: Instant) -> bool {
+            self.1.swap(false, Ordering::Relaxed)
+        }
+
+        fn window(&self) -> u64 {
+            self.0.window()
+        }
+
+        fn clone_box(&self) -> Box<dyn crate::congestion::Controller> {
+            Box::new(self.clone())
+        }
+
+        fn initial_window(&self) -> u64 {
+            self.0.initial_window()
+        }
+
+        fn into_any(self: Box<Self>) -> Box<dyn std::any::Any> {
+            self
+        }
+    }
+
+    struct ToldConfig(Arc<AtomicBool>);
+
+    impl crate::congestion::ControllerFactory for ToldConfig {
+        fn build(
+            self: Arc<Self>,
+            now: Instant,
+            current_mtu: u16,
+        ) -> Box<dyn crate::congestion::Controller> {
+            let inner = crate::congestion::NewReno::new(Default::default(), now, current_mtu);
+            Box::new(Told(inner, self.0.clone()))
+        }
+    }
+
+    let _guard = subscribe();
+    for told in [true, false] {
+        let changed = Arc::new(AtomicBool::new(false));
+        let mut transport = TransportConfig::default();
+        transport.congestion_controller_factory(Arc::new(ToldConfig(changed.clone())));
+        let mut client = client_config();
+        client.transport_config(Arc::new(transport));
+
+        let mut pair = Pair::default();
+        pair.mtu = 1500;
+        pair.latency = Duration::from_millis(10);
+        let (client_ch, server_ch) = pair.connect_with(client);
+        pair.drive();
+        assert_eq!(pair.client_conn_mut(client_ch).path_mtu(), 1452);
+
+        // The old route takes nothing any more, and the timeout backs off.
+        pair.mtu = 0;
+        let s = pair.client_streams(client_ch).open(Dir::Uni).unwrap();
+        pair.client_send(client_ch, s).write(&[42; 20_000]).unwrap();
+        let start = pair.time;
+        while pair.time < start + Duration::from_secs(4) {
+            pair.step();
+        }
+        pair.drive_client();
+
+        // The new one is longer and takes smaller packets.
+        pair.mtu = 1300;
+        pair.latency = Duration::from_millis(50);
+        changed.store(told, Ordering::Relaxed);
+        let start = pair.time;
+        while pair.time < start + Duration::from_millis(500) {
+            pair.step();
+        }
+        if !told {
+            assert!(pair.server_streams(server_ch).accept(Dir::Uni).is_none());
+            continue;
+        }
+        assert!(!changed.load(Ordering::Relaxed));
+        let buf = stream_chunks(pair.server_recv(server_ch, s));
+        assert_eq!(buf.len(), 20_000);
+
+        let conn = pair.client_conn_mut(client_ch);
+        assert!(conn.rtt() >= Duration::from_millis(100), "{:?}", conn.rtt());
+        assert!(
+            (1200..=1252).contains(&conn.path_mtu()),
+            "{}",
+            conn.path_mtu()
+        );
+        // What the old route lost says nothing about the new one.
+        assert_eq!(conn.stats().path.black_holes_detected, 0);
+    }
 }
 
 #[test]

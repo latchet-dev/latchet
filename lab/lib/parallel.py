@@ -99,7 +99,8 @@ TOPOLOGIES = [
     ("abe", "node_b2", "expose-all"),
     ("ad", "",
         "direct-forged-liveness direct-upload-loss exit-icmp exit-traceroute full-tunnel "
-        "full-tunnel-ipv6 hole-punch mtu-partial-blackhole router-runtime"),
+        "full-tunnel-ipv6 hole-punch mtu-partial-blackhole route-change-upload "
+        "router-runtime"),
     ("ad", "node_a2", "node-sharing relay-dnat"),
     ("ad", "node_ds router_ds", "nat-asymmetric"),
     ("ade", "", "pmtu-df policed-upload"),
