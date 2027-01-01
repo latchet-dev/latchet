@@ -6330,14 +6330,16 @@ impl Server {
             .runtimes
             .get(&caller)
             .is_some_and(|rt| rt.direct_peers.iter().any(|path| path.peer == params.peer));
-        // Asking again keeps the place for longer, at both ends.
+        // Asking again keeps the place, and while the relay is in use also the
+        // one that the caller got from `peer`.
         for end in [caller, params.peer] {
             if let Some(rt) = hub
                 .runtimes
                 .get_mut(&end)
+                .filter(|rt| end == params.peer || params.in_use || !direct)
                 .filter(|rt| rt.wake_relays.contains_key(&params.relay))
             {
-                rt.wake(params.relay, direct, now_inst);
+                rt.wake(params.relay, direct, params.in_use, now_inst);
             }
         }
 
@@ -6350,7 +6352,7 @@ impl Server {
                 .is_some_and(|rt| rt.assigned_relays.contains(&params.relay))
         {
             if let Some(peer_rt) = hub.runtimes.get_mut(&params.peer) {
-                if !peer_rt.wake(params.relay, direct, now_inst) {
+                if !peer_rt.wake(params.relay, direct, params.in_use, now_inst) {
                     return Err(ErrorObject::from_code(ErrorCode::RateLimited));
                 }
             }
@@ -14248,6 +14250,7 @@ mod tests {
                 relay,
                 peer: id(1),
                 nonce: "AAAAAAAAAAAAAAAAAAAAAA".into(),
+                in_use: false,
             };
             server.peer_relay_wake(node_key(from), params)
         };
@@ -14272,6 +14275,38 @@ mod tests {
         report(NODES, None);
         wake(NODES, relay).unwrap();
         assert!(assigned(1).contains(&relay));
+        // Measurements from both ends do not add up, and use counts for both.
+        let pinned = |i: u32, end: u64| {
+            let mut hub = server.peer_relay.lock().unwrap();
+            let rt = hub.runtimes.get_mut(&id(i)).unwrap();
+            let at = Instant::now() + Duration::from_secs(end);
+            rt.wake_relays.clear();
+            rt.wake_relays.insert(relay, at);
+        };
+        let left = |i: u32| {
+            let hub = server.peer_relay.lock().unwrap();
+            let until = hub.runtimes[&id(i)].wake_relays[&relay];
+            until.saturating_duration_since(Instant::now()).as_secs()
+        };
+        report(NODES, Some(1));
+        let ask = |in_use: bool| {
+            let params = PeerRelayWakeParams {
+                relay,
+                peer: id(1),
+                nonce: "AAAAAAAAAAAAAAAAAAAAAA".into(),
+                in_use,
+            };
+            server.peer_relay_wake(node_key(NODES), params).unwrap();
+            (left(NODES), left(1))
+        };
+        pinned(NODES, 100);
+        pinned(1, 0);
+        for _ in 0..2 {
+            let (own, peer) = ask(false);
+            assert!(own <= 100 && (290..=300).contains(&peer), "{own} {peer}");
+        }
+        let (own, peer) = ask(true);
+        assert!(own >= 1190 && (1190..=1200).contains(&peer), "{own} {peer}");
         drop(server);
         fs::remove_dir_all(directory).unwrap();
     }

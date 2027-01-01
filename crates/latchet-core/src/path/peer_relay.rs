@@ -52,9 +52,10 @@ pub const DIRECT_PUNCH_DELAY: Duration = Duration::from_millis(300);
 pub const CHAINED_FALLBACK_DELAY: Duration = Duration::from_secs(1);
 /// Wake grace window after sending `peer_relay_wake`: `PEER_GONE` does not trigger cooldown (§7.1).
 pub const WAKE_GRACE_WINDOW: Duration = Duration::from_secs(3);
-/// How often the server is asked to keep the peer on the relay in use. It keeps it
-/// there for a multiple of this.
+/// How often the server is asked to keep the peer on the relay in use, and, without
+/// a direct path, on the others. It keeps it there for a multiple of this.
 const KEEP_INTERVAL: Duration = Duration::from_secs(240);
+const KEEP_UNUSED_INTERVAL: Duration = Duration::from_secs(1200);
 /// Probe retry spacing while waiting for the peer to attach during wake grace (§7.1).
 pub const WAKE_PROBE_INTERVAL: Duration = Duration::from_millis(500);
 /// Steady-state probe interval on active/competing relayed paths.
@@ -245,6 +246,7 @@ pub enum ClientAction {
         relay: NodeId,
         peer: NodeId,
         nonce: Nonce,
+        in_use: bool,
     },
     /// Deliver an authenticated inner QUIC packet to `PeerSocket`.
     DeliverQuic { from: PeerKey, payload: Vec<u8> },
@@ -459,7 +461,9 @@ pub struct PathMetrics {
     quic_baseline: Option<PeerQuicStats>,
     /// Relayed `PING`s that may still be answered, and when one last was.
     ping_answers: (f64, Option<Instant>),
-    /// The server did not wake the peer for this relay when last asked.
+    /// When the server was last asked to wake the peer for this relay, and
+    /// whether it did not.
+    woken: Option<Instant>,
     wake_refused: bool,
 }
 
@@ -1111,6 +1115,7 @@ impl PeerRelayManager {
                     relay: relay_key,
                     peer,
                     nonce: hello_nonce,
+                    in_use: false,
                 },
             );
             woken = true;
@@ -1130,7 +1135,9 @@ impl PeerRelayManager {
             r.last_used = now;
         }
         if woken {
-            metrics_entry(&mut self.metrics, (relay_key, peer)).wake_refused = false;
+            let m = metrics_entry(&mut self.metrics, (relay_key, peer));
+            m.woken = Some(now);
+            m.wake_refused = false;
         }
     }
 
@@ -1685,9 +1692,14 @@ impl PeerRelayManager {
                     // A shared session can already be ready before this peer joins it.
                     // Without a direct path the peer is asked for again. One that
                     // is only measured gets its next turn.
+                    let again = |m: &PathMetrics| {
+                        m.wake_refused
+                            || m.woken
+                                .is_some_and(|at| elapsed_ge(now, at, KEEP_UNUSED_INTERVAL))
+                    };
                     if self.relay(&r).is_some_and(RelayEntry::is_idle)
                         || self.metric(r, peer).is_none_or(|m| {
-                            m.wake_refused && !input.direct_ready
+                            !input.direct_ready && !input.idle && again(m)
                                 || m.last_probe_sent
                                     .is_none_or(|at| elapsed_ge(now, at, IDLE_SESSION_TIMEOUT))
                         })
@@ -1697,22 +1709,25 @@ impl PeerRelayManager {
                 }
             }
 
-            if let Some(active) = self.peers[pidx].active.as_mut().filter(|active| {
-                !input.idle
-                    && active
-                        .kept_at
-                        .is_none_or(|at| elapsed_ge(now, at, KEEP_INTERVAL))
-            }) {
-                // Without a direct path the peer was only just woken.
-                let asked = active.kept_at.is_some() || input.direct_ready;
-                active.kept_at = Some(now);
-                if asked {
+            if let Some(mut active) = self.peers[pidx].active.filter(|_| !input.idle) {
+                let relay = active.relay_key;
+                // A measurement keeps the peer there for a short time only.
+                let kept = active.kept_at.or_else(|| {
+                    self.metric(relay, peer)
+                        .filter(|_| !input.direct_ready)
+                        .and_then(|m| m.woken)
+                });
+                if kept.is_none_or(|at| elapsed_ge(now, at, KEEP_INTERVAL)) {
+                    active.kept_at = Some(now);
+                    self.peers[pidx].active = Some(active);
+                    metrics_entry(&mut self.metrics, (relay, peer)).woken = Some(now);
                     push_action(
                         &mut actions,
                         ClientAction::ControlWake {
-                            relay: active.relay_key,
+                            relay,
                             peer,
                             nonce: random_nonce(),
+                            in_use: true,
                         },
                     );
                 }
@@ -1843,6 +1858,7 @@ impl PeerRelayManager {
                                             relay: relay_key,
                                             peer: target_peer,
                                             nonce: hs.nonce,
+                                            in_use: false,
                                         },
                                     );
                                     punch_sent = true;
@@ -3669,6 +3685,25 @@ mod tests {
         }
         // At once, and then no more often than every 15 seconds.
         assert_eq!(asked, [1, 1, 0, 1, 1, 0]);
+    }
+
+    /// The peer stays on a relay that may be needed at any time.
+    #[test]
+    fn a_relay_that_waits_for_its_turn_is_asked_for_now_and_then() {
+        let mut world = Relayed::new(1, 1);
+        let mut input = world.input(0, 120.0);
+        input.direct_ready = false;
+        input.platform_ready = true;
+        input.platform_rtt_ms = Some(30.0);
+        let start = Instant::now();
+        let asked = wakes(&mut world, &mut input, start, 3500);
+        assert_eq!(asked, [0, 1200, 2400]);
+        // It is taken a long time after the last request.
+        input.platform_rtt_ms = Some(400.0);
+        let later = start + Duration::from_secs(3500);
+        let asked = wakes(&mut world, &mut input, later, 90);
+        assert!(world.mgr.has_active_peer_relay(*input.peer.as_bytes()));
+        assert_eq!(asked.len(), 1, "{asked:?}");
     }
 
     #[test]

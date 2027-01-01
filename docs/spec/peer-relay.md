@@ -365,6 +365,7 @@ Parameters (strict):
 | `relay` | string | required | 64 lowercase hex NodeId of a peer relay currently assigned to the caller |
 | `peer` | string | required | 64 lowercase hex NodeId of a peer in the caller's current `peers[]` |
 | `nonce` | string | required | 32 lowercase hex chars (16-byte `HELLO` nonce for `R`'s stateless `CHALLENGE`) |
+| `in_use` | bool | optional, default `false` | The caller sends to `peer` over `relay`, and does not only measure it. Sent only when `true`, so a server that does not know it only refuses these requests |
 
 Behaviour:
 
@@ -381,13 +382,14 @@ Behaviour:
   `peer` adding `relay` with a fresh `peer-relay-ticket/1` (within the 8-entry
   `relays[]` ceiling), and then sends `peer_relay_punch` (kind `"wake"`) to
   `peer`. The added entry stays for one hour after the last request for it.
-* If the caller itself last reported a direct path to `peer` (section 5.2), it
-  only measures `relay`: the entry stays for 5 minutes, or for 20 minutes after
-  the caller has asked again while it was there. It gives way to one of a pair
-  without a direct path, and when all places are taken, the server returns
-  `rate_limited` instead of adding it. What `peer` reported does not count, as it
-  may notice later that the direct path is gone.
-* A request also prolongs an added entry for `relay` in the caller's own list.
+* If the caller itself last reported a direct path to `peer` (section 5.2), the
+  entry stays for 5 minutes, which is less than the time between two measurements,
+  or for 20 minutes if `in_use` is set. It gives way to one of a pair without a
+  direct path, and when all places are taken, the server returns `rate_limited`
+  instead of adding it. What `peer` reported does not count, as it may notice
+  later that the direct path is gone.
+* A request with `in_use`, or from a caller without a direct path to `peer`, also
+  prolongs an added entry for `relay` in the caller's own list.
 * The server sends `peer_relay_punch` (kind `"punch"`) to `relay` (if `relay`
   is online and hosting) and `peer_relay_punch` (kind `"wake"`) to `peer` (if
   `peer` is online and `peer_relay_capable`).
@@ -586,9 +588,10 @@ non-peer-relay-capable for that control connection and stops attempting peer
 relays for `P`. If it returns `rate_limited` and there is no direct path to `P`,
 the client asks again after 15 seconds.
 
-While the client sends to `P` over `R`, it repeats the request every 4 minutes, so
-that the server keeps `P` on `R` (section 5.3). These requests do not start the
-wake grace window.
+When the client begins to send to `P` over `R`, and then every 4 minutes, it sends
+the request with `in_use`, so that the server keeps `P` on `R` (section 5.3). These
+requests do not start the wake grace window. Without a direct path to `P` it
+repeats the request every 20 minutes for relays that it does not use.
 
 When no active QUIC connection uses `R` for 60 seconds, the client stops sending
 `KEEPALIVE` to `R` and lets the session expire naturally.
@@ -687,10 +690,11 @@ take part.
   promised gain, as the peer may still answer over the other path. The loss before
   is the larger of what the traffic and the probes saw, as little traffic shows
   none. A loss of 15%
-  or more, and more than twice the loss before, ends the trial at once, and so
-  does data that nobody has acknowledged after 10 seconds. Without enough traffic
-  to judge by the change is kept. During a bulk transfer it is kept if the new
-  path delivers at least 90% of the packets a second that the old one did.
+  or more, and more than twice the loss before, ends the trial at once unless a
+  bulk transfer is running, and so does data that nobody has acknowledged after 10 seconds. Without enough traffic
+  to judge by the change is kept. If a bulk transfer was sent over the old path and
+  one is running now, the change is kept if the new path delivers, at its best, at
+  least 90% of the packets a second that the old one did.
 * **After the trial:** the cost of a peer relay counts the larger of the probes'
   round trip and QUIC's, as a relay can tell probes from traffic. A relay that
   then costs more than three times what its probes promise counts as failed when

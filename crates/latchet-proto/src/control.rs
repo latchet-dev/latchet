@@ -1830,6 +1830,9 @@ pub struct PeerRelayWakeParams {
     pub peer: NodeId,
     /// 32 lowercase hex chars (16-byte `HELLO` nonce for stateless `CHALLENGE`).
     pub nonce: String,
+    /// The caller sends to `peer` over `relay`, and does not only measure it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub in_use: bool,
 }
 
 impl PeerRelayWakeParams {

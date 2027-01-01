@@ -977,6 +977,7 @@ pub(crate) fn encode_peer_relay_wake_nonce_params(
     relay: NodeId,
     peer: NodeId,
     nonce: latchet_proto::relay::Nonce,
+    in_use: bool,
 ) -> Result<Box<RawValue>, ErrorObject> {
     let mut json = String::with_capacity(180);
     json.push_str("{\"relay\":\"");
@@ -985,7 +986,7 @@ pub(crate) fn encode_peer_relay_wake_nonce_params(
     push_hex(&mut json, peer.as_bytes());
     json.push_str("\",\"nonce\":\"");
     push_hex(&mut json, &nonce);
-    json.push_str("\"}");
+    json.push_str(if in_use { "\",\"in_use\":true}" } else { "\"}" });
     raw_json_params(json)
 }
 

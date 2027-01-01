@@ -394,8 +394,10 @@ impl EarlyDatagrams {
     }
 }
 
+/// One `peer_relay_wake` request: relay, peer, nonce, and whether the relay is in use.
+pub type PeerRelayWake = (NodeId, NodeId, Nonce, bool);
 /// Shared wake queue for `peer_relay_wake` requests.
-pub type PeerRelayWakeQueue = Arc<Mutex<Vec<(NodeId, NodeId, Nonce)>>>;
+pub type PeerRelayWakeQueue = Arc<Mutex<Vec<PeerRelayWake>>>;
 
 fn lock_unpoison<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
@@ -2705,11 +2707,7 @@ impl PathLayer {
     }
 
     /// Installs the shared wake queue + notify channel used to forward `peer_relay_wake` requests.
-    pub fn set_peer_relay_wake_sink(
-        &self,
-        queue: Arc<Mutex<Vec<(NodeId, NodeId, Nonce)>>>,
-        notify: mpsc::Sender<()>,
-    ) {
+    pub fn set_peer_relay_wake_sink(&self, queue: PeerRelayWakeQueue, notify: mpsc::Sender<()>) {
         *self.peer_relay_wake.write().expect("peer relay wake") = Some((queue, notify));
     }
 
@@ -3222,7 +3220,12 @@ impl PathLayer {
             } => {
                 let _ = self.send_via_platform_relay_id(&platform_relay, peer_relay, &bytes, false);
             }
-            peer_relay::ClientAction::ControlWake { relay, peer, nonce } => {
+            peer_relay::ClientAction::ControlWake {
+                relay,
+                peer,
+                nonce,
+                in_use,
+            } => {
                 if let Some((queue, notify)) = self
                     .peer_relay_wake
                     .read()
@@ -3230,10 +3233,14 @@ impl PathLayer {
                     .as_ref()
                 {
                     let mut q = queue.lock().expect("peer relay wake queue");
-                    if q.len() < 16 {
-                        q.push((relay, peer, nonce));
+                    let full = q.len() >= 16;
+                    if !full {
+                        q.push((relay, peer, nonce, in_use));
                     }
                     drop(q);
+                    if full {
+                        self.on_peer_relay_wake_refused(relay, peer);
+                    }
                     let _ = notify.try_send(());
                 }
             }

@@ -851,7 +851,7 @@ struct Inner {
     /// True when `publish_loop` should forget its last sent `report_paths` snapshot (reconnect).
     paths_report_reset: AtomicBool,
     /// Shared queue of pending `peer_relay_wake` requests from `PathLayer` (wakes `dirty_services`).
-    peer_relay_wakes: Arc<Mutex<Vec<(NodeId, NodeId, latchet_proto::relay::Nonce)>>>,
+    peer_relay_wakes: path::PeerRelayWakeQueue,
     /// Optional daemon peer-relay host hook installed before or after `start_network`.
     #[cfg(feature = "daemon")]
     peer_relay_host: RwLock<Option<Arc<dyn path::peer_relay::PeerRelayHost>>>,
@@ -4339,8 +4339,9 @@ fn collect_publish_batch(
     }
     let wakes = std::mem::take(&mut *lock(&inner.peer_relay_wakes));
     if pr_supported {
-        for (relay, peer, nonce) in wakes {
-            if let Ok(raw) = crate::control::encode_peer_relay_wake_nonce_params(relay, peer, nonce)
+        for (relay, peer, nonce, in_use) in wakes {
+            if let Ok(raw) =
+                crate::control::encode_peer_relay_wake_nonce_params(relay, peer, nonce, in_use)
             {
                 batch.push((Method::PeerRelayWake, raw, Some((relay, peer))));
             }
