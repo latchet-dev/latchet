@@ -28,11 +28,13 @@ use super::{
 
 /// Operator notice attached to `RegisterResult` when another active session
 /// already holds the same node key. Never revokes any node.
-const DUPLICATE_KEY_NOTICE: &str = "Duplicate node key detected: another active process is already connected with this key. Stop the duplicate daemon or wipe one state directory and rejoin.";
+const DUPLICATE_KEY_NOTICE: &str = "Possible duplicate node key: another connection with this key was still active. If this device did not just reconnect, stop the other daemon or wipe one state directory and rejoin.";
 
 /// An existing same-host session that sent traffic within this window is
 /// treated as live rather than a stale half-open handover socket.
-const DUPLICATE_ACTIVITY_WINDOW: Duration = Duration::from_secs(30);
+/// A little more than the interval at which a connected node pings: a session
+/// that has been silent for longer is one that a lost network left behind.
+const DUPLICATE_ACTIVITY_WINDOW: Duration = Duration::from_secs(35);
 
 /// A per-connection protocol state.
 pub(super) struct Session {
@@ -638,9 +640,7 @@ impl<H: Handler> ControlServer<H> {
                         let duplicate_peer = sessions
                             .iter()
                             .find(|existing| {
-                                existing.peer_ip != session.peer.ip()
-                                    || existing.hostname != hostname
-                                    || existing.last_activity.elapsed() < DUPLICATE_ACTIVITY_WINDOW
+                                existing.last_activity.elapsed() < DUPLICATE_ACTIVITY_WINDOW
                             })
                             .map(|existing| (existing.peer_ip, existing.hostname.clone()));
                         sessions.push(ActiveSession {
@@ -681,7 +681,7 @@ impl<H: Handler> ControlServer<H> {
                         existing_peer = %existing_peer,
                         existing_hostname = %existing_hostname,
                         active_connections = active_count,
-                        "duplicate node key detected: another active control session already holds this key"
+                        "possible duplicate node key: another control session with this key was active just now"
                     );
                     if result.notice.is_none() {
                         result.notice = Some(DUPLICATE_KEY_NOTICE.to_owned());
@@ -762,13 +762,13 @@ impl<H: Handler> ControlServer<H> {
                 if let Some(active) = sessions.iter_mut().find(|s| s.id == session.session_id) {
                     active.last_activity = Instant::now();
                 }
-                if sessions.len() > 1 && !session.duplicate_warned {
+                if outlived_newer(sessions, session.session_id) && !session.duplicate_warned {
                     session.duplicate_warned = true;
                     warn!(
                         node = %short_key(&session.key),
                         peer = %session.peer,
                         active_connections = sessions.len(),
-                        "duplicate node key detected: concurrent control sessions are both actively sending requests"
+                        "duplicate node key detected: a control session is still sending requests after a newer one registered"
                     );
                 }
             }
@@ -1555,6 +1555,16 @@ async fn recv_peer_relay(
 
 /// Whether a register request carries a join key, read before its parameters
 /// are checked so the rate limit can be applied first.
+/// Whether `id` spoke although a session that registered after it is open, which
+/// shows that it is alive and not what a lost network left behind. The sessions
+/// are in the order they registered.
+fn outlived_newer(sessions: &[ActiveSession], id: u64) -> bool {
+    sessions
+        .iter()
+        .position(|session| session.id == id)
+        .is_some_and(|at| at + 1 < sessions.len())
+}
+
 fn carries_join_secret(params: &serde_json::Value) -> bool {
     !matches!(
         params.get("join_secret"),
@@ -1645,5 +1655,25 @@ mod delegation_limit_tests {
             map.entries.is_empty(),
             "all entries must be evicted once their buckets refill to full capacity"
         );
+    }
+}
+
+#[cfg(test)]
+mod duplicate_key_tests {
+    use super::{outlived_newer, ActiveSession, Instant};
+
+    #[test]
+    fn only_an_older_session_that_speaks_shows_a_duplicate() {
+        let session = |id| ActiveSession {
+            id,
+            peer_ip: std::net::Ipv4Addr::LOCALHOST.into(),
+            hostname: String::new(),
+            last_activity: Instant::now(),
+        };
+        // In the order they registered, whatever order they were accepted in.
+        let sessions = [session(2), session(1)];
+        assert!(outlived_newer(&sessions, 2));
+        assert!(!outlived_newer(&sessions, 1));
+        assert!(!outlived_newer(&sessions[..1], 2));
     }
 }
