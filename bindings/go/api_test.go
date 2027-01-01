@@ -419,6 +419,74 @@ func TestUDPClosedAndDeadline(t *testing.T) {
 	if _, _, err := open.RecvFrom(); !errors.Is(err, os.ErrDeadlineExceeded) {
 		t.Fatalf("expected os.ErrDeadlineExceeded, got %v", err)
 	}
+
+	openSocket := &UDPSocket{node: &Node{}, handle: unknownHandle}
+	if err := openSocket.SetReadDeadline(time.Now().Add(-time.Second)); err != nil {
+		t.Fatalf("setting the socket deadline: %v", err)
+	}
+	if _, err := openSocket.Recv(); !errors.Is(err, os.ErrDeadlineExceeded) {
+		t.Fatalf("expected os.ErrDeadlineExceeded from UDPSocket.Recv, got %v", err)
+	}
+}
+
+func TestReadDeadlineState(t *testing.T) {
+	maxMillis := int32(maxTimeout.Milliseconds())
+
+	var state readDeadlineState
+	if timeout, expired := state.callTimeout(); timeout != maxMillis || expired {
+		t.Fatalf("zero deadline = (%d, %v), want (%d, false)", timeout, expired, maxMillis)
+	}
+	if state.expired() {
+		t.Fatal("zero deadline must not be expired")
+	}
+
+	state.set(time.Now().Add(-time.Second))
+	if timeout, expired := state.callTimeout(); timeout != 0 || !expired {
+		t.Fatalf("expired deadline = (%d, %v), want (0, true)", timeout, expired)
+	}
+	if !state.expired() {
+		t.Fatal("past deadline must be expired")
+	}
+
+	// A zero time clears a previously expired deadline.
+	state.set(time.Time{})
+	if timeout, expired := state.callTimeout(); timeout != maxMillis || expired {
+		t.Fatalf("cleared deadline = (%d, %v), want (%d, false)", timeout, expired, maxMillis)
+	}
+	if state.expired() {
+		t.Fatal("cleared deadline must not be expired")
+	}
+
+	// A positive sub-millisecond remaining duration rounds up to 1 ms.
+	var rounded bool
+	for range 50 {
+		deadline := time.Now().Add(500 * time.Microsecond)
+		state.set(deadline)
+		timeout, expired := state.callTimeout()
+		if expired {
+			if time.Now().Before(deadline) {
+				t.Fatal("sub-millisecond deadline reported expired before deadline elapsed")
+			}
+			continue
+		}
+		if timeout != 1 {
+			t.Fatalf("sub-millisecond deadline timeout = %d, want 1", timeout)
+		}
+		rounded = true
+		break
+	}
+	if !rounded {
+		t.Fatal("could not observe sub-millisecond deadline before expiry")
+	}
+
+	// A deadline beyond maxTimeout clamps to the ABI maximum.
+	state.set(time.Now().Add(maxTimeout + time.Hour))
+	if timeout, expired := state.callTimeout(); timeout != maxMillis || expired {
+		t.Fatalf("clamped deadline = (%d, %v), want (%d, false)", timeout, expired, maxMillis)
+	}
+	if state.expired() {
+		t.Fatal("future deadline must not be expired")
+	}
 }
 
 func TestErrorText(t *testing.T) {
