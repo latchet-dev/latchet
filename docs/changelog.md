@@ -74,6 +74,15 @@ What changed for users, newest release first. [What is stable](stability.md) say
   open connections continue as soon as the route has changed and get up to the
   speed of the new one. Before, they could wait several seconds more and stay
   slow when the new route was longer.
+- With an exit node on and an outbound proxy set, `latchet doctor` reaches the
+  proxy past the exit node, as the node does (macOS and Windows).
+- `latchet logout` of a stopped node goes through the outbound proxy set in the
+  environment. Behind such a proxy the node stayed listed on the server.
+- A device that reconnects after an outage is less often reported as a duplicate
+  node key.
+- With several networks, `latchet forward list` and `latchet expose list` show
+  what is saved for a network that is not connected, and `latchet status` says
+  when a network removed this device.
 
 ## 0.2.8 (2026-12-31)
 
