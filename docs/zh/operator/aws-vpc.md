@@ -1,4 +1,4 @@
-<!-- source-sha256: cf271b7ea76c0e3f4f5dc75bf77b863eaf50fc824f5523d4cc2fcd0ecebf3509 -->
+<!-- source-sha256: 6c2bb1936b2f45ab27545243d5fa1e83f2da347c4791c0709d126895d7f46988 -->
 # 接入 AWS VPC
 
 在 VPC 里放一个小的 Latchet 节点，其他节点就能访问那里的私有地址，比如 RDS 数据库或内部 API。这个节点叫路由节点。它不开任何入站端口，VPC 也不会暴露到公网。只有你批准的策略路由允许时，节点才能访问 VPC 里的地址。
@@ -141,6 +141,89 @@ psql -h 127.0.0.1 -p 15432 -U app mydb
 主机名由路由节点自己解析，用的是实例的解析器。在 VPC 里它就是 Amazon 提供的解析器，所以关联到该 VPC 的私有托管区能在那里解析。名字要匹配 `targets` 里的某一项，例如 `*.eu-west-1.rds.amazonaws.com`。在你自己的机器上，路由的主机名只有 TUN 模式加 `--dns` 才会解析。否则用 SDK、`latchet forward add --via` 或本地代理，它们都会把名字交给路由节点。路由节点解析不了的名字就用不了。
 
 要移除路由节点，运行 `terraform destroy`，再到**节点**页删除这个节点并删除路由。
+
+## 使用 Latchet Terraform Provider 声明式配置
+
+如果想在同一个 Terraform 或 OpenTofu 配置里同时管理 Latchet 网络、加入密钥、策略路由和 AWS 路由节点，不用再到网页控制台手动操作，可以把 [`latchet` Terraform Provider](https://github.com/latchet-dev/latchet/tree/main/packaging/terraform/terraform-provider-latchet) 和 `aws-router` 模块配合使用。
+
+先把 `LATCHET_API_TOKEN` 设为带有 `read`、`networks:manage`、`keys:create` 和 `policy:write` 权限范围的组织访问令牌，再应用下面的配置：
+
+```hcl
+terraform {
+  required_version = ">= 1.5"
+
+  required_providers {
+    aws = {
+      source  = "hashicorp/aws"
+      version = "~> 5.0"
+    }
+    latchet = {
+      source  = "latchet-dev/latchet"
+      version = "~> 0.1"
+    }
+  }
+}
+
+provider "latchet" {
+  # 从环境变量读取 LATCHET_API_TOKEN 和可选的 LATCHET_API_BASE_URL。
+  org_id = "org-0123456789abcdef"
+}
+
+resource "latchet_network" "prod" {
+  name = "prod"
+}
+
+resource "latchet_join_key" "vpc_router" {
+  network_id       = latchet_network.prod.id
+  label            = "aws-vpc-router"
+  reusable         = true
+  tags             = ["router", "aws"]
+  expires_in_hours = 720
+}
+
+resource "aws_secretsmanager_secret" "latchet_join" {
+  name = "latchet-join-prod"
+}
+
+resource "aws_secretsmanager_secret_version" "latchet_join" {
+  secret_id     = aws_secretsmanager_secret.latchet_join.id
+  secret_string = latchet_join_key.vpc_router.key
+}
+
+module "latchet_router" {
+  source = "github.com/latchet-dev/latchet//packaging/terraform/aws-router"
+
+  vpc_id              = "vpc-0123456789abcdef0"
+  subnet_ids          = ["subnet-0123456789abcdef0"]
+  join_key_secret_arn = aws_secretsmanager_secret.latchet_join.arn
+  name                = "vpc-router"
+
+  depends_on = [aws_secretsmanager_secret_version.latchet_join]
+}
+
+resource "latchet_policy" "prod" {
+  network_id = latchet_network.prod.id
+  policy = jsonencode({
+    version = 1
+    rules   = []
+    routes = [
+      {
+        name    = "route-vpc-router"
+        via     = "node:vpc-router"
+        targets = ["10.0.12.0/24"]
+        ports   = ["tcp:5432"]
+        src     = ["tag:engineers"]
+      }
+    ]
+  })
+}
+
+output "router_security_group_id" {
+  value = module.latchet_router.security_group_id
+}
+```
+
+`latchet_join_key.vpc_router.key` 标记为敏感字段，且接口只在创建时返回一次，Terraform 状态文件应保持加密。运行 `terraform destroy` 会一并移除 AWS 路由节点、secret、策略、加入密钥和网络。
 
 ## 自建服务器
 

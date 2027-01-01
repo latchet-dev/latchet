@@ -180,6 +180,97 @@ cannot resolve does not work.
 To remove the router, run `terraform destroy`, then remove the node under
 **Nodes** and delete the route.
 
+## Declarative setup with the Latchet Terraform provider
+
+To manage the Latchet network, join key, policy route, and AWS router in one
+Terraform or OpenTofu configuration without manual steps in the web panel, pair
+the [`latchet` Terraform provider](https://github.com/latchet-dev/latchet/tree/main/packaging/terraform/terraform-provider-latchet)
+with the `aws-router` module.
+
+Set `LATCHET_API_TOKEN` to an organization bearer token with `read`,
+`networks:manage`, `keys:create`, and `policy:write` scopes, then apply the
+configuration below:
+
+```hcl
+terraform {
+  required_version = ">= 1.5"
+
+  required_providers {
+    aws = {
+      source  = "hashicorp/aws"
+      version = "~> 5.0"
+    }
+    latchet = {
+      source  = "latchet-dev/latchet"
+      version = "~> 0.1"
+    }
+  }
+}
+
+provider "latchet" {
+  # Reads LATCHET_API_TOKEN and optional LATCHET_API_BASE_URL from the environment.
+  org_id = "org-0123456789abcdef"
+}
+
+resource "latchet_network" "prod" {
+  name = "prod"
+}
+
+resource "latchet_join_key" "vpc_router" {
+  network_id    = latchet_network.prod.id
+  label         = "aws-vpc-router"
+  reusable      = true
+  tags          = ["router", "aws"]
+  expires_in_hours = 720
+}
+
+resource "aws_secretsmanager_secret" "latchet_join" {
+  name = "latchet-join-prod"
+}
+
+resource "aws_secretsmanager_secret_version" "latchet_join" {
+  secret_id     = aws_secretsmanager_secret.latchet_join.id
+  secret_string = latchet_join_key.vpc_router.key
+}
+
+module "latchet_router" {
+  source = "github.com/latchet-dev/latchet//packaging/terraform/aws-router"
+
+  vpc_id              = "vpc-0123456789abcdef0"
+  subnet_ids          = ["subnet-0123456789abcdef0"]
+  join_key_secret_arn = aws_secretsmanager_secret.latchet_join.arn
+  name                = "vpc-router"
+
+  depends_on = [aws_secretsmanager_secret_version.latchet_join]
+}
+
+resource "latchet_policy" "prod" {
+  network_id = latchet_network.prod.id
+  policy = jsonencode({
+    version = 1
+    rules   = []
+    routes = [
+      {
+        name    = "route-vpc-router"
+        via     = "node:vpc-router"
+        targets = ["10.0.12.0/24"]
+        ports   = ["tcp:5432"]
+        src     = ["tag:engineers"]
+      }
+    ]
+  })
+}
+
+output "router_security_group_id" {
+  value = module.latchet_router.security_group_id
+}
+```
+
+`latchet_join_key.vpc_router.key` is marked sensitive and is returned by the API
+only on creation, so keep your Terraform state encrypted. Running
+`terraform destroy` removes the AWS router, secret, policy, join key, and
+network together.
+
 ## Self-hosted
 
 Create the join key on your own server with

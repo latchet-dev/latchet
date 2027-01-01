@@ -19,6 +19,11 @@ What changed for users, newest release first. [What is stable](stability.md) say
   makes and renews the join keys of Connectors and Pod sidecars when you install
   it with an operator token.
 - `latchet exit-node list` covers every network this machine is in.
+- The Terraform and OpenTofu provider (`terraform-provider-latchet` in
+  `packaging/terraform/terraform-provider-latchet`) manages Latchet Cloud
+  networks, policies, join keys, DNS suffixes and names, nodes, ingress routes
+  and custom domains, audit webhooks, and OIDC trust rules declaratively
+  alongside modules such as the [AWS VPC router](operator/aws-vpc.md#declarative-setup-with-the-latchet-terraform-provider).
 
 ### Changed
 

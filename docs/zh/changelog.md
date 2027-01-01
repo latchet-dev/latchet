@@ -1,4 +1,4 @@
-<!-- source-sha256: 91d102a698af899546fe26b09479c45c49c0a9b8b9029a7a88a26ae485947fe6 -->
+<!-- source-sha256: 08ccfc83e810731d76a2a897713a432de55de6cc61cf8ab84aa1e9b6c0b0d1b6 -->
 # 更新记录
 
 每个版本对使用者有什么变化，新版本在前。升级可能改变哪些接口，见[哪些接口是稳定的](stability.md)。
@@ -12,6 +12,7 @@
 - [MCU 网关](operator/gateway.md#单片机)可以用在 <https://app.latchet.dev> 上的网络。加入密钥可以允许离线后仍保留的子节点。
 - 用 Operator 令牌安装时，[Kubernetes Operator](operator/kubernetes-operator.md) 会自动为 Connector 和 Pod sidecar 创建并续期加入密钥。
 - `latchet exit-node list` 会列出这台机器加入的每个网络。
+- 新增 Terraform 与 OpenTofu Provider（`packaging/terraform/terraform-provider-latchet` 中的 `terraform-provider-latchet`），可声明式管理 Latchet Cloud 的网络、策略、加入密钥、DNS 后缀与名称、节点、入口路由与自定义域名、审计 Webhook 和 OIDC 信任规则，并可与 [AWS VPC 路由模块](operator/aws-vpc.md#使用-latchet-terraform-provider-声明式配置) 配合使用。
 
 ### 变化
 
