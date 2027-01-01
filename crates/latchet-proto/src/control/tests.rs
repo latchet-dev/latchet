@@ -1228,10 +1228,26 @@ fn peer_relay_methods_and_params_validate_strictly() {
     .is_err());
 
     let valid_nonce = "0123456789abcdef0123456789abcdef".to_owned();
+    for in_use in [false, true] {
+        let wake = PeerRelayWakeParams {
+            relay: k1,
+            peer: k2,
+            nonce: valid_nonce.clone(),
+            in_use,
+        };
+        let json = serde_json::to_string(&wake).unwrap();
+        // Servers that do not know the member refuse it.
+        assert_eq!(json.contains("in_use"), in_use);
+        assert_eq!(
+            serde_json::from_str::<PeerRelayWakeParams>(&json).unwrap(),
+            wake
+        );
+    }
     assert!(PeerRelayWakeParams {
         relay: k1,
         peer: k2,
         nonce: valid_nonce.clone(),
+        in_use: false,
     }
     .validate()
     .is_ok());
@@ -1239,6 +1255,7 @@ fn peer_relay_methods_and_params_validate_strictly() {
         relay: k1,
         peer: k1,
         nonce: valid_nonce,
+        in_use: false,
     }
     .validate()
     .is_err());
@@ -1246,6 +1263,7 @@ fn peer_relay_methods_and_params_validate_strictly() {
         relay: k1,
         peer: k2,
         nonce: "0123456789ABCDEF0123456789abcdef".to_owned(),
+        in_use: false,
     }
     .validate()
     .is_err());

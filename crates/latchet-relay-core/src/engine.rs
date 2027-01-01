@@ -72,6 +72,10 @@ pub enum EngineAction {
     },
 }
 
+/// How long a session of a peer relay has to be without a connection before it
+/// gives up its place to another node.
+const UNUSED_SESSION_MS: u64 = 60_000;
+
 /// Outcome of handling one inbound relay message, including any evicted sessions
 /// whose transport queues the caller may need to close.
 #[derive(Debug)]
@@ -425,6 +429,8 @@ impl<O> ForwardEngine<O> {
             return (EngineAction::Nothing, [None, None]);
         }
         let payload_len = payload.len() as u64;
+        // QUIC sets this bit; probes and the other messages of a path do not.
+        let carries = payload.first().is_some_and(|&first| first >= 0x40);
         let (node, net) = {
             let Some(session) = self.sessions.get_mut(&key) else {
                 return (EngineAction::Nothing, [None, None]);
@@ -466,6 +472,13 @@ impl<O> ForwardEngine<O> {
         if self.sessions.get(&dst_key).is_none() {
             return (self.peer_gone(key, dst, nonce, now_ms), [None, None]);
         }
+        if carries {
+            for end in [&key, &dst_key] {
+                if let Some(session) = self.sessions.get_mut(end) {
+                    session.carry(now_ms);
+                }
+            }
+        }
 
         // Rewrite SEND header into RECV header in place without copying the payload.
         let frame = &mut buffer[NONCE_LEN..];
@@ -503,6 +516,18 @@ impl<O> ForwardEngine<O> {
                 return (self.auth_ok(grant.node, nonce, observed), [None, None]);
             }
         }
+        // The few places of a peer relay would fill up with nodes that only
+        // measure it.
+        let known = self.sessions.key_of(grant.net, grant.node).is_some()
+            || self.sessions.get(&key).is_some();
+        let unused = if self.forbid_chained_to_chained
+            && !known
+            && self.sessions.len() >= self.limits.max_sessions
+        {
+            self.sessions.remove_unused(now_ms, UNUSED_SESSION_MS)
+        } else {
+            None
+        };
         let live_in_net = self.sessions.count_in_net(grant.net)
             - usize::from(
                 self.sessions.key_of(grant.net, grant.node).is_some()
@@ -512,7 +537,10 @@ impl<O> ForwardEngine<O> {
                         .is_some_and(|session| session.net() == grant.net),
             );
         if !self.networks.allow_session(grant.net, live_in_net, now_ms) {
-            return (auth_error(nonce, AuthErrCode::RateLimited), [None, None]);
+            return (
+                auth_error(nonce, AuthErrCode::RateLimited),
+                [unused.map(Box::new), None],
+            );
         }
         let mut session = Session::new(
             grant.node,
@@ -525,7 +553,10 @@ impl<O> ForwardEngine<O> {
         session.set_multihop(grant.mh, grant.cp);
         match self.sessions.insert(key, session) {
             Inserted::Full => (auth_error(nonce, AuthErrCode::RateLimited), [None, None]),
-            Inserted::Ok(removed) => (self.auth_ok(grant.node, nonce, observed), removed),
+            Inserted::Ok([roamed, displaced]) => (
+                self.auth_ok(grant.node, nonce, observed),
+                [roamed.or(unused.map(Box::new)), displaced],
+            ),
         }
     }
 
@@ -647,6 +678,18 @@ mod tests {
         relay_id: NodeId,
         key: SourceKey,
     ) -> Vec<u8> {
+        auth_client_at(engine, server, client, net, relay_id, key, 20)
+    }
+
+    fn auth_client_at(
+        engine: &mut ForwardEngine<()>,
+        server: &Ed25519KeyPair,
+        client: &Ed25519KeyPair,
+        net: NetworkId,
+        relay_id: NodeId,
+        key: SourceKey,
+        now_ms: u64,
+    ) -> Vec<u8> {
         let mut hello = RelayMessage::Hello(Hello {
             nonce: [1; 16],
             node: nid(client),
@@ -654,7 +697,7 @@ mod tests {
         .encode()
         .unwrap();
         let EngineAction::Reply(ch_bytes) = engine
-            .handle_in_place(key, &mut hello, 10, NOW, || ())
+            .handle_in_place(key, &mut hello, now_ms - 10, NOW, || ())
             .action
         else {
             panic!("expected CHALLENGE");
@@ -685,7 +728,7 @@ mod tests {
         .unwrap();
         let sent = auth.clone();
         let EngineAction::Reply(ok_bytes) = engine
-            .handle_in_place(key, &mut auth, 20, NOW, || ())
+            .handle_in_place(key, &mut auth, now_ms, NOW, || ())
             .action
         else {
             panic!("expected AUTH_OK");
@@ -695,6 +738,59 @@ mod tests {
             RelayMessage::AuthOk(_)
         ));
         sent
+    }
+
+    #[test]
+    fn a_full_peer_relay_gives_an_unused_place_to_a_new_node() {
+        let server = kp(0x51);
+        let net = NetworkId::from_bytes([0x31; 16]);
+        let relay_id = nid(&kp(0x52));
+        let mut limits = ForwardLimits::peer_relay_default();
+        limits.max_sessions = 3;
+        limits.network_max_sessions = 3;
+        let mut engine = ForwardEngine::<()>::new_peer_relay(
+            vec![nid(&server)],
+            net,
+            relay_id,
+            &[0x52; 32],
+            limits,
+        )
+        .unwrap();
+        let key = |i: u8| SourceKey::Udp(SocketAddr::from((Ipv4Addr::new(198, 51, 100, i), 40001)));
+        for i in 1..=3 {
+            auth_client(&mut engine, &server, &kp(0x60 + i), net, relay_id, key(i));
+        }
+        let mut send = |from: u8, to: u8, first: u8| {
+            let mut message = RelayMessage::Send(RelaySend {
+                nonce: [3; 16],
+                dst: nid(&kp(0x60 + to)),
+                payload: vec![first; 64],
+            })
+            .encode()
+            .unwrap();
+            engine
+                .handle_in_place(key(from), &mut message, 50_000, NOW, || ())
+                .action
+        };
+        assert!(matches!(
+            send(1, 2, 0x40),
+            EngineAction::ForwardSlice { .. }
+        ));
+        assert!(matches!(
+            send(3, 2, 0x01),
+            EngineAction::ForwardSlice { .. }
+        ));
+        auth_client_at(
+            &mut engine,
+            &server,
+            &kp(0x64),
+            net,
+            relay_id,
+            key(4),
+            61_000,
+        );
+        let stays = |i: u8| engine.sessions().get(&key(i)).is_some();
+        assert!(stays(1) && stays(2) && !stays(3) && stays(4));
     }
 
     #[test]

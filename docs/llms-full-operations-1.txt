@@ -988,6 +988,9 @@ Compromising a node that hosts peer relaying gives an attacker:
   duration, plus the ticket fields (`node`, `net`, `relay`, `exp`). It does NOT
   see platform ticket claims (`aud`, `mh`, `cp`), application plaintext, node
   names, tags, published ports, or policy rules.
+  Nodes that reach each other directly also measure a peer relay now and then,
+  and use it when it is clearly better, so it sees that such pairs exist and
+  when they talk, and it can attract their flows by answering probes quickly.
 - **Reduced peer-graph hiding for relayed flows.** Normally a compromised node
   learns only about peers that share a policy rule or route with it. When a
   peer relay forwards for two nodes `A` and `B` with which it has no policy
@@ -998,7 +1001,8 @@ Compromising a node that hosts peer relaying gives an attacker:
   `latchet set relay off` and admin exclusion switches only narrow).
 - **Denial of service on its own relay path.** Dropping, delaying, reordering,
   or corrupting ciphertext, emitting spurious `PEER_GONE`, or refusing `AUTH`.
-  Clients detect stalls within 2 to 5 seconds (`clamp(max(2 s, 3 * srtt), 2 s, 5 s)`),
+  Clients notice within 2 to 5 seconds (`clamp(max(2 s, 3 * srtt), 2 s, 5 s)`)
+  that the peer acknowledges nothing, whatever else the relay sends,
   fail over automatically to direct UDP, another peer relay, or a platform relay,
   and place the host in exponential cooldown (30 s to 600 s).
 - **Misrouting within its session table.** Delivering a packet to the wrong

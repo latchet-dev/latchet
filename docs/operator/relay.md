@@ -87,8 +87,9 @@ not change.
 ## Peer relays (daemon-hosted)
 
 Online `latchet` daemons automatically help relay end-to-end encrypted traffic
-between peers in the same network when direct UDP fails or a peer-relay path
-has lower latency and loss than a platform relay. Peer relays reuse the daemon's
+between peers in the same network when direct UDP fails, or when the way through
+them is clearly faster or loses fewer packets than the direct one. Peers keep
+measuring both and go back when that changes. Peer relays reuse the daemon's
 existing UDP socket and grant no application access. The daemon gives its own
 traffic priority. Up to 64 sessions share spare bandwidth without a fixed cap.
 The daemon drops relayed packets under congestion. Embedded SDK nodes are client-only and never host peer relays.

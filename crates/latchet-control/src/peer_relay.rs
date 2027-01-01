@@ -73,21 +73,63 @@ pub struct RuntimeNodeState {
     pub last_candidates: Vec<CandidatePlan>,
     /// On-demand wake additions `(relay_id -> expires_at)`, capped at 4 extra.
     pub wake_relays: HashMap<NodeId, Instant>,
+    /// Assigned relays that carry traffic, and until when they stay if others
+    /// become shorter. They take no place from `wake_relays`.
+    pub used_relays: HashMap<NodeId, Instant>,
     /// When tickets were last issued for this node.
     pub tickets_issued_at: Option<Instant>,
 }
 
 impl RuntimeNodeState {
-    /// Keep at most four extra, most recently requested relays.
-    pub fn wake(&mut self, relay: NodeId, now: Instant) {
+    /// Keep at most four extra relays. A pair that also has a `direct` path
+    /// only takes a free place, and gives it up to a pair that has none. It
+    /// keeps the place for longer when the relay is `in_use` and not only
+    /// measured. Returns whether the relay got one.
+    pub fn wake(&mut self, relay: NodeId, direct: bool, in_use: bool, now: Instant) -> bool {
         self.wake_relays.retain(|_, exp| *exp > now);
-        self.wake_relays.insert(relay, now + WAKE_RELAY_TTL);
-        if self.wake_relays.len() > MAX_PEER_RELAYS_EVENT - MAX_PEER_RELAYS_PROACTIVE {
-            if let Some((&old, _)) = self.wake_relays.iter().min_by_key(|(_, exp)| **exp) {
-                self.wake_relays.remove(&old);
-            }
+        let most = MAX_PEER_RELAYS_EVENT - MAX_PEER_RELAYS_PROACTIVE;
+        if direct && self.wake_relays.len() >= most && !self.wake_relays.contains_key(&relay) {
+            return false;
+        }
+        hold(
+            &mut self.wake_relays,
+            most,
+            relay,
+            now + ttl(direct, in_use),
+        )
+    }
+
+    /// Keeps a relay that is in use while it is assigned anyway.
+    pub fn keep(&mut self, relay: NodeId, direct: bool, now: Instant) {
+        self.used_relays.retain(|_, exp| *exp > now);
+        let until = now + ttl(direct, true);
+        hold(&mut self.used_relays, MAX_PEER_RELAYS_EVENT, relay, until);
+    }
+}
+
+fn ttl(direct: bool, in_use: bool) -> Duration {
+    match (direct, in_use) {
+        (true, false) => WAKE_RELAY_TTL,
+        (true, true) => WAKE_RELAY_TTL * 4,
+        (false, false) => WAKE_RELAY_TTL * 5,
+        (false, true) => WAKE_RELAY_TTL * 12,
+    }
+}
+
+/// Holds `relay` until then. The first of more than `most` to expire has to go,
+/// which may be the new one. Returns whether it stayed.
+fn hold(relays: &mut HashMap<NodeId, Instant>, most: usize, relay: NodeId, until: Instant) -> bool {
+    let held = relays.entry(relay).or_insert(until);
+    *held = until.max(*held);
+    if relays.len() > most {
+        let first = relays
+            .iter()
+            .min_by_key(|(key, exp)| (**exp, **key == relay));
+        if let Some(old) = first.map(|(key, _)| *key) {
+            relays.remove(&old);
         }
     }
+    relays.contains_key(&relay)
 }
 
 /// Extracted valid unicast UDP addresses for a peer-relay host (`1..=4`, unique),
@@ -534,7 +576,10 @@ impl RelayIndex {
                     break;
                 }
             }
-            for (&r, &exp) in &rt.wake_relays {
+            // What is in use is held for longer than what is only measured.
+            let mut added: Vec<_> = rt.wake_relays.iter().chain(&rt.used_relays).collect();
+            added.sort_unstable_by(|a, b| b.1.cmp(a.1).then(a.0.cmp(b.0)));
+            for (&r, &exp) in added {
                 if exp > now
                     && r != client
                     && self.hosts.contains(&position(net, r))
@@ -676,7 +721,11 @@ pub fn assignment_changed(
 /// Default TTL for peer-relay tickets when not overridden by server configuration.
 pub const DEFAULT_TICKET_TTL: Duration = Duration::from_secs(DEFAULT_PEER_RELAY_TICKET_TTL_SECS);
 
-/// How long an on-demand wake relay addition stays pinned in a woken peer's list.
+/// How long an on-demand wake relay addition that is only measured stays pinned in
+/// a woken peer's list. The next measurement begins later than that. One in use
+/// stays four times as long. Without a direct path it is five times, and twelve
+/// times in use, so that the relays a pair keeps ready do not push out the one
+/// that it or another pair uses.
 pub const WAKE_RELAY_TTL: Duration = Duration::from_secs(300);
 
 /// Key used to deduplicate wake rate limits per `(caller, relay, peer)`.
@@ -957,5 +1006,69 @@ mod tests {
         // 1800 - 600 = 1200, 1800 / 2 = 900 -> max is 1200.
         assert_eq!(ticket_refresh_interval_secs(600), 300);
         assert_eq!(ticket_refresh_interval_secs(60), 30);
+    }
+
+    #[test]
+    fn measurements_do_not_push_out_a_relay_in_use() {
+        let id = |i: u8| NodeId::from_bytes([i; 32]);
+        let minute = Duration::from_secs(60);
+        let now = Instant::now();
+        let mut hub = RuntimeNodeState::default();
+        // One used without a direct path, one used beside it, and two measured.
+        assert!(hub.wake(id(1), false, true, now));
+        assert!(hub.wake(id(2), true, true, now));
+        for at in (4..60).step_by(4) {
+            let now = now + minute * at;
+            for i in [1, 2] {
+                assert!(hub.wake(id(i), i == 2, true, now));
+            }
+            for i in [3, 4] {
+                assert!(hub.wake(id(i + at as u8), true, false, now), "{i} {at}");
+            }
+            assert!(!hub.wake(id(100), true, false, now));
+            assert!(!hub.wake(id(100), true, true, now));
+            // A pair without a direct path takes the place of a measurement.
+            assert!(hub.wake(id(200), false, false, now));
+            assert_eq!(hub.wake_relays.len(), 4);
+            for i in [1, 2, 200] {
+                assert!(hub.wake_relays.contains_key(&id(i)), "{i} {at}");
+            }
+            hub.wake_relays.remove(&id(200));
+            hub.wake_relays
+                .retain(|relay, _| [1, 2].contains(&relay.as_bytes()[0]));
+        }
+        // Nor do the relays that a pair without a direct path keeps ready.
+        let mut ready = hub.clone();
+        for at in (56..120).step_by(4) {
+            let now = now + minute * at;
+            assert!(ready.wake(id(1), false, true, now));
+            if at % 20 == 0 {
+                for i in [10, 11, 12, 13] {
+                    assert!(ready.wake(id(i), false, false, now + minute * 2));
+                }
+            }
+            assert!(ready.wake_relays.contains_key(&id(1)), "{at}");
+        }
+        // The places are free again once nobody asks for them.
+        let later = now + minute * 56;
+        for (wait, left) in [(19, 2), (21, 1), (61, 0)] {
+            let mut hub = hub.clone();
+            hub.wake_relays
+                .retain(|_, exp| *exp > later + minute * wait);
+            assert_eq!(hub.wake_relays.len(), left, "{wait}");
+        }
+    }
+
+    #[test]
+    fn a_relay_that_gets_no_place_is_refused() {
+        let id = |i: u8| NodeId::from_bytes([i; 32]);
+        let now = Instant::now();
+        let mut hub = RuntimeNodeState::default();
+        for i in 1..5 {
+            assert!(hub.wake(id(i), false, true, now));
+        }
+        assert!(!hub.wake(id(5), false, false, now));
+        assert_eq!(hub.wake_relays.len(), 4);
+        assert!(hub.wake(id(5), false, true, now));
     }
 }

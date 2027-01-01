@@ -2923,6 +2923,7 @@ mod tests {
                     relay: NodeId::from_bytes(host),
                     peer: NodeId::from_bytes(old_node),
                     nonce: "00112233445566778899aabbccddeeff".to_owned(),
+                    in_use: false,
                 },
             )
             .unwrap_err();
@@ -2936,6 +2937,7 @@ mod tests {
                     relay: NodeId::from_bytes(host),
                     peer: NodeId::from_bytes(beta),
                     nonce: "00112233445566778899aabbccddeeff".to_owned(),
+                    in_use: false,
                 },
             )
             .unwrap();

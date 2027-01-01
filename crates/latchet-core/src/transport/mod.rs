@@ -15,10 +15,7 @@
 //! session layer above it only ever sees `PeerConn` and never the path layer,
 //! so the path layer can change without touching stream handling.
 
-#[cfg(feature = "transport-probe")]
 pub(crate) mod bbr;
-#[cfg(not(feature = "transport-probe"))]
-mod bbr;
 pub mod udp;
 
 use std::collections::HashMap;

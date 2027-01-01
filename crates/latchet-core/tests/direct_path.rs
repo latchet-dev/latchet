@@ -540,7 +540,12 @@ fn direct_path_falls_back_to_the_relay_after_silence() {
     assert_eq!(me.state.path_to(peer.id), Some(PathKind::Direct));
 
     // Silence for the dead-path window sends the traffic back to the relay.
-    let _ = me.state.tick(now + ms(1000) + DIRECT_DEAD_AFTER);
+    // Two probes that go unanswered confirm it.
+    let mut at = now + ms(1500);
+    while at < now + ms(1000) + DIRECT_DEAD_AFTER {
+        at += ms(250);
+        let _ = me.state.tick(at);
+    }
     assert_ne!(me.state.path_to(peer.id), Some(PathKind::Direct));
     assert_eq!(path_label(&me.state, peer.id), "relay:r1");
 }

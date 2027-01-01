@@ -70,16 +70,28 @@ pub struct RelayMeasurement {
 }
 
 /// Live QUIC path counters sampled from the session layer.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct PeerQuicStats {
-    /// Smoothed RTT reported by QUIC, in microseconds.
+    /// Smoothed RTT reported by QUIC, in microseconds; 0 until the route in use
+    /// is measured.
     pub rtt_us: u64,
+    /// Cumulative packets the peer acknowledged that went over the route in use
+    /// at that time. ACK frames alone prove nothing: one is repeated with other
+    /// data while nothing new arrives.
+    pub delivered: u64,
+    /// Cumulative frames with data sent, which the peer has to acknowledge.
+    /// Probes do not count, as they may get lost on a path that works.
+    pub data_frames: u64,
     /// Cumulative QUIC packets sent on this path.
     pub sent_packets: u64,
     /// Cumulative QUIC packets declared lost.
     pub lost_packets: u64,
     /// Cumulative ACK frames received from the peer.
     pub acks_rx: u64,
+    /// Cumulative UDP datagrams received from the peer.
+    pub received_packets: u64,
+    /// Cumulative DATAGRAM frames sent.
+    pub datagrams: u64,
 }
 
 /// Per-peer input snapshot passed into [`MultihopRouter::evaluate`].
@@ -361,7 +373,8 @@ impl MultihopRouter {
             // Track ordinary path QUIC SRTT and finish any pending ordinary benchmark.
             if entry.active.is_none() {
                 if let Some(quic) = input.quic {
-                    if !input.direct_active && quic.acks_rx >= MIN_ACKS_FOR_SRTT {
+                    if !input.direct_active && quic.acks_rx >= MIN_ACKS_FOR_SRTT && quic.rtt_us > 0
+                    {
                         entry.ordinary_quic_rtt_us = Some(quic.rtt_us);
                     }
                     if let Some(probe) = entry.pending_probe {
@@ -566,7 +579,7 @@ fn evaluate_active_peer(
         }
 
         // Signal 3: QUIC smoothed RTT degrades worse than ordinary path.
-        if quic.acks_rx >= flow.enter_acks.saturating_add(MIN_ACKS_FOR_SRTT) {
+        if quic.acks_rx >= flow.enter_acks.saturating_add(MIN_ACKS_FOR_SRTT) && quic.rtt_us > 0 {
             let min_mh = flow
                 .min_mh_rtt_us
                 .map_or(quic.rtt_us, |prev| prev.min(quic.rtt_us));
@@ -929,6 +942,7 @@ mod tests {
             sent_packets: 10,
             lost_packets: 0,
             acks_rx: 5,
+            ..Default::default()
         };
         router.evaluate(
             t_asym,
@@ -952,6 +966,7 @@ mod tests {
             sent_packets: 12,
             lost_packets: 2,
             acks_rx: 5,
+            ..Default::default()
         };
         let (has_flows, _) = router.evaluate(
             t_asym + Duration::from_millis(250) + STALL_TIMEOUT,
@@ -983,6 +998,7 @@ mod tests {
                     sent_packets: 10,
                     lost_packets: 0,
                     acks_rx: 4,
+                    ..Default::default()
                 }),
             )],
         );
@@ -1001,6 +1017,7 @@ mod tests {
                     sent_packets: 10,
                     lost_packets: 0,
                     acks_rx: 4,
+                    ..Default::default()
                 }),
             )],
         );
@@ -1019,6 +1036,7 @@ mod tests {
                     sent_packets: 12,
                     lost_packets: 0,
                     acks_rx: 6,
+                    ..Default::default()
                 }),
             )],
         );
@@ -1036,6 +1054,7 @@ mod tests {
                     sent_packets: 14,
                     lost_packets: 0,
                     acks_rx: 7,
+                    ..Default::default()
                 }),
             )],
         );

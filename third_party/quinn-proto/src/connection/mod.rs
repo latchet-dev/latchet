@@ -477,6 +477,10 @@ impl Connection {
             true => max_datagrams,
         };
 
+        if self.state.is_established() && self.path.congestion.take_path_change(now) {
+            self.rerouted(now);
+        }
+
         let mut num_datagrams = 0;
         // Position in `buf` of the first byte of the current UDP datagram. When coalescing QUIC
         // packets, this can be earlier than the start of the current QUIC packet.
@@ -1439,6 +1443,20 @@ impl Connection {
         self.datagrams().drop_oversized();
     }
 
+    /// Starts over on another route between the same addresses
+    fn rerouted(&mut self, now: Instant) {
+        self.path_counter = self.path_counter.wrapping_add(1);
+        self.path.rerouted(self.path_counter, now, &self.config);
+        self.datagrams().drop_oversized();
+        self.pto_count = 0;
+        let data = &mut self.spaces[SpaceId::Data];
+        if data.has_in_flight() {
+            // What is on the old route may be lost. An answer to these tells.
+            data.loss_probes = data.loss_probes.max(2);
+        }
+        self.set_loss_detection_timer(now);
+    }
+
     /// Modify the number of remotely initiated streams that may be concurrently open
     ///
     /// No streams may be opened by the peer unless fewer than `count` are already open. Large
@@ -1511,8 +1529,14 @@ impl Connection {
         }
 
         let mut ack_eliciting_acked = false;
+        // A packet from an earlier route says nothing about the round trip and MTU of this one.
+        let mut largest_on_path = true;
         for packet in newly_acked.elts() {
             if let Some(info) = self.spaces[space].take(packet) {
+                let on_path = info.path_generation == self.path.generation();
+                if packet == ack.largest {
+                    largest_on_path = on_path;
+                }
                 if let Some(acked) = info.largest_acked {
                     // Assume ACKs for all packets below the largest acknowledged in `packet` have
                     // been received. This can cause the peer to spuriously retransmit if some of
@@ -1524,7 +1548,7 @@ impl Connection {
                 ack_eliciting_acked |= info.ack_eliciting;
 
                 // Notify MTU discovery that a packet was acked, because it might be an MTU probe
-                let mtu_updated = self.path.mtud.on_acked(space, packet, info.size);
+                let mtu_updated = on_path && self.path.mtud.on_acked(space, packet, info.size);
                 if mtu_updated {
                     self.path
                         .congestion
@@ -1545,7 +1569,7 @@ impl Connection {
             self.spaces[space].largest_acked_packet,
         );
 
-        if new_largest && ack_eliciting_acked {
+        if new_largest && ack_eliciting_acked && largest_on_path {
             let ack_delay = if space != SpaceId::Data {
                 Duration::from_micros(0)
             } else {
@@ -1622,7 +1646,10 @@ impl Connection {
     // high-latency handshakes
     fn on_packet_acked(&mut self, now: Instant, info: SentPacket) {
         self.remove_in_flight(&info);
-        if info.ack_eliciting && self.path.challenge.is_none() {
+        if info.ack_eliciting
+            && self.path.challenge.is_none()
+            && info.path_generation == self.path.generation()
+        {
             // Only pass ACKs to the congestion controller if we are not validating the current
             // path, so as to ignore any ACKs from older paths still coming in.
             self.path.congestion.on_ack(
@@ -1709,6 +1736,7 @@ impl Connection {
         let largest_acked_packet = self.spaces[pn_space].largest_acked_packet.unwrap();
         let packet_threshold = self.config.packet_threshold as u64;
         let mut size_of_lost_packets = 0u64;
+        let mut lost_on_path = 0u64;
 
         // InPersistentCongestion: Determine if all packets in the time period before the newest
         // lost packet, including the edges, are marked lost. PTO computation must always
@@ -1776,8 +1804,6 @@ impl Connection {
         if let Some(largest_lost) = lost_packets.last().cloned() {
             let old_bytes_in_flight = self.path.in_flight.bytes;
             let largest_lost_sent = self.spaces[pn_space].sent_packets[&largest_lost].time_sent;
-            self.stats.path.lost_packets += lost_packets.len() as u64;
-            self.stats.path.lost_bytes += size_of_lost_packets;
             trace!(
                 "packets lost: {:?}, bytes lost: {}",
                 lost_packets, size_of_lost_packets
@@ -1798,8 +1824,14 @@ impl Connection {
                     self.streams.retransmit(frame);
                 }
                 self.spaces[pn_space].pending |= info.retransmits;
-                self.path.mtud.on_non_probe_lost(packet, info.size);
+                if info.path_generation == self.path.generation() {
+                    lost_on_path += u64::from(info.size);
+                    self.stats.path.lost_packets += 1;
+                    self.path.mtud.on_non_probe_lost(packet, info.size);
+                }
             }
+
+            self.stats.path.lost_bytes += lost_on_path;
 
             if self.path.mtud.black_hole_detected(now) {
                 self.stats.path.black_holes_detected += 1;
@@ -1818,7 +1850,7 @@ impl Connection {
                     now,
                     largest_lost_sent,
                     in_persistent_congestion,
-                    size_of_lost_packets,
+                    lost_on_path,
                 );
             }
         }

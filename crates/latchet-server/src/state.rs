@@ -6324,6 +6324,28 @@ impl Server {
             return Err(ErrorObject::from_code(ErrorCode::Unsupported));
         }
 
+        // Only the caller's own report counts: the other end may not have
+        // noticed yet that the direct path is gone.
+        let direct = hub
+            .runtimes
+            .get(&caller)
+            .is_some_and(|rt| rt.direct_peers.iter().any(|path| path.peer == params.peer));
+        // Asking again keeps the place, and while the relay is in use also the
+        // one that the caller got from `peer`.
+        for end in [caller, params.peer] {
+            if end == caller && direct && !params.in_use {
+                continue;
+            }
+            let Some(rt) = hub.runtimes.get_mut(&end) else {
+                continue;
+            };
+            if rt.wake_relays.contains_key(&params.relay) {
+                rt.wake(params.relay, direct, params.in_use, now_inst);
+            } else if params.in_use && rt.assigned_relays.contains(&params.relay) {
+                rt.keep(params.relay, direct, now_inst);
+            }
+        }
+
         // If target peer doesn't hold `relay` yet, add it as an on-demand wake
         // entry and push an updated peer_relays event BEFORE sending "wake".
         if peer_online
@@ -6333,7 +6355,9 @@ impl Server {
                 .is_some_and(|rt| rt.assigned_relays.contains(&params.relay))
         {
             if let Some(peer_rt) = hub.runtimes.get_mut(&params.peer) {
-                peer_rt.wake(params.relay, now_inst);
+                if !peer_rt.wake(params.relay, direct, params.in_use, now_inst) {
+                    return Err(ErrorObject::from_code(ErrorCode::RateLimited));
+                }
             }
             let PeerRelayHub {
                 index, runtimes, ..
@@ -6370,6 +6394,13 @@ impl Server {
                         PushEvent::PeerRelays(Box::new(event)),
                     );
                 }
+            }
+            let held = hub
+                .runtimes
+                .get(&params.peer)
+                .is_some_and(|rt| rt.assigned_relays.contains(&params.relay));
+            if !held {
+                return Err(ErrorObject::from_code(ErrorCode::RateLimited));
             }
         }
 
@@ -14182,6 +14213,180 @@ mod tests {
             assert!(server.is_peer_relay_hosting(id));
         });
         assert!(server.is_peer_relay_hosting(id));
+        fs::remove_dir_all(directory).unwrap();
+    }
+
+    /// The other end notices later that the direct path is gone.
+    #[test]
+    fn a_node_that_lost_its_direct_path_gets_a_place_from_a_measurement() {
+        use latchet_proto::control::DirectPeerPath;
+        const NODES: u32 = 30;
+        let (directory, server) = loaded_server("wake-after-direct", NODES);
+        let addr: SocketAddr = "198.51.100.10:40000".parse().unwrap();
+        for index in 1..=NODES {
+            let endpoints = SetEndpointsParams {
+                candidates: vec![Endpoint {
+                    kind: latchet_proto::netmap::EndpointKind::Host,
+                    addr: EndpointAddr::parse(&format!("198.51.100.{index}:50000")).unwrap(),
+                }],
+                home_relay: None,
+            };
+            server.set_endpoints(node_key(index), &endpoints).unwrap();
+            let relay = SetPeerRelayParams {
+                capable: true,
+                offer_host: true,
+            };
+            server.set_peer_relay(node_key(index), relay, addr).unwrap();
+        }
+        server.reconcile_peer_relays(false);
+        let id = |i: u32| NodeId::from_bytes(node_key(i));
+        let report = |from: u32, to: Option<u32>| {
+            let direct_peers = to.map(|to| DirectPeerPath {
+                peer: id(to),
+                rtt_ms: 120,
+            });
+            let params = ReportPathsParams {
+                direct_peers: direct_peers.into_iter().collect(),
+                udp_relay_ok: true,
+            };
+            server.report_paths(node_key(from), params).unwrap();
+        };
+        let assigned = |i: u32| {
+            let hub = server.peer_relay.lock().unwrap();
+            hub.runtimes[&id(i)].assigned_relays.clone()
+        };
+        let wake = |from: u32, relay: NodeId| {
+            let params = PeerRelayWakeParams {
+                relay,
+                peer: id(1),
+                nonce: "AAAAAAAAAAAAAAAAAAAAAA".into(),
+                in_use: false,
+            };
+            server.peer_relay_wake(node_key(from), params)
+        };
+        for from in 2..=NODES {
+            report(from, Some(1));
+        }
+        report(1, Some(NODES));
+        for from in 2..NODES {
+            for relay in assigned(from) {
+                if relay != id(1) {
+                    let _ = wake(from, relay);
+                }
+            }
+        }
+        let has = assigned(1);
+        let mut free = assigned(NODES).into_iter();
+        let relay = free
+            .find(|relay| *relay != id(1) && !has.contains(relay))
+            .unwrap();
+        let refused = wake(NODES, relay).unwrap_err();
+        assert_eq!(refused.code, ErrorCode::RateLimited);
+        report(NODES, None);
+        wake(NODES, relay).unwrap();
+        assert!(assigned(1).contains(&relay));
+        // Measurements from both ends do not add up, and use counts for both.
+        let pinned = |i: u32, end: u64| {
+            let mut hub = server.peer_relay.lock().unwrap();
+            let rt = hub.runtimes.get_mut(&id(i)).unwrap();
+            let at = Instant::now() + Duration::from_secs(end);
+            rt.wake_relays.clear();
+            rt.wake_relays.insert(relay, at);
+        };
+        let left = |i: u32| {
+            let hub = server.peer_relay.lock().unwrap();
+            let until = hub.runtimes[&id(i)].wake_relays[&relay];
+            until.saturating_duration_since(Instant::now()).as_secs()
+        };
+        report(NODES, Some(1));
+        let ask = |in_use: bool| {
+            let params = PeerRelayWakeParams {
+                relay,
+                peer: id(1),
+                nonce: "AAAAAAAAAAAAAAAAAAAAAA".into(),
+                in_use,
+            };
+            server.peer_relay_wake(node_key(NODES), params).unwrap();
+            (left(NODES), left(1))
+        };
+        pinned(NODES, 100);
+        pinned(1, 0);
+        for _ in 0..2 {
+            let (own, peer) = ask(false);
+            assert!(own <= 100 && (290..=300).contains(&peer), "{own} {peer}");
+        }
+        let (own, peer) = ask(true);
+        assert!(own >= 1190 && (1190..=1200).contains(&peer), "{own} {peer}");
+        drop(server);
+        fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn a_relay_in_use_stays_when_others_become_shorter() {
+        use latchet_proto::control::DirectPeerPath;
+        const NODES: u32 = 12;
+        let (directory, server) = loaded_server("relay-in-use", NODES);
+        let addr: SocketAddr = "198.51.100.10:40000".parse().unwrap();
+        for index in 1..=NODES {
+            let endpoints = SetEndpointsParams {
+                candidates: vec![Endpoint {
+                    kind: latchet_proto::netmap::EndpointKind::Host,
+                    addr: EndpointAddr::parse(&format!("198.51.100.{index}:50000")).unwrap(),
+                }],
+                home_relay: None,
+            };
+            server.set_endpoints(node_key(index), &endpoints).unwrap();
+            let relay = SetPeerRelayParams {
+                capable: true,
+                offer_host: true,
+            };
+            server.set_peer_relay(node_key(index), relay, addr).unwrap();
+        }
+        server.reconcile_peer_relays(false);
+        let id = |i: u32| NodeId::from_bytes(node_key(i));
+        let report = |from: u32, rtt_ms: u16| {
+            let params = ReportPathsParams {
+                direct_peers: [1, 2]
+                    .map(|i| DirectPeerPath {
+                        peer: id(i),
+                        rtt_ms,
+                    })
+                    .into(),
+                udp_relay_ok: true,
+            };
+            server.report_paths(node_key(from), params).unwrap();
+        };
+        let assigned = |i: u32, relay: u32| {
+            let hub = server.peer_relay.lock().unwrap();
+            hub.runtimes[&id(i)].assigned_relays.contains(&id(relay))
+        };
+        for (relay, in_use) in [(5, false), (6, true)] {
+            report(relay, 20);
+            assert!(assigned(1, relay) && assigned(2, relay));
+            let params = PeerRelayWakeParams {
+                relay: id(relay),
+                peer: id(2),
+                nonce: "AAAAAAAAAAAAAAAAAAAAAA".into(),
+                in_use,
+            };
+            server.peer_relay_wake(node_key(1), params).unwrap();
+        }
+        // Relays that are only measured do not take its place.
+        for end in [1, 2] {
+            let mut hub = server.peer_relay.lock().unwrap();
+            let runtime = hub.runtimes.get_mut(&id(end)).unwrap();
+            for relay in [3, 4, 11, 12] {
+                assert!(runtime.wake(id(relay), true, false, Instant::now()));
+            }
+        }
+        for from in 7..=10 {
+            report(from, 5);
+        }
+        for end in [1, 2] {
+            assert!(!assigned(end, 5), "{end}");
+            assert!(assigned(end, 6), "{end}");
+        }
+        drop(server);
         fs::remove_dir_all(directory).unwrap();
     }
 
