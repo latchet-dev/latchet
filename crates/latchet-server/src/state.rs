@@ -1260,6 +1260,8 @@ pub struct Server {
     on_before_child_audit_io: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
     /// The verifiable approval log of this data directory.
     audit: Mutex<crate::audit::AuditLog>,
+    /// Size of that log, for checks made while `state` is held.
+    audit_fill: Arc<crate::audit::LogFill>,
     /// Reused buffer for encoding the state file.
     ///
     /// The state is written every couple of seconds on a busy control plane.
@@ -1450,6 +1452,7 @@ impl Server {
             self_ref: self_ref.clone(),
             data_dir: data_dir.to_path_buf(),
             keys: Arc::new(keys),
+            audit_fill: audit.fill(),
             audit: Mutex::new(audit),
             state: Mutex::new(state),
             published_map_version: AtomicU64::new(version),
@@ -3089,9 +3092,7 @@ impl Server {
             // Room for the entry of its admission and for the one of its
             // removal, so that a full log never stands in the way of the latter.
             if join_key.persistent_child {
-                self.audit
-                    .lock()
-                    .expect("audit log")
+                self.audit_fill
                     .check_child_room(reserved_entries(state) + 2)
                     .inspect_err(|_| self.warn_children_refused())?;
             }
@@ -15559,6 +15560,38 @@ mod tests {
             .lock()
             .expect("child audit hook") = None;
         assert_eq!(verified_child_events(&server, &directory).len(), 6);
+        let _ = fs::remove_dir_all(&directory);
+    }
+
+    #[test]
+    fn a_persistent_child_join_does_not_wait_for_the_log_under_the_state_lock() {
+        let (directory, server) = gateway_with("child-join-busy-log", &[]);
+        let secret = child_secret(&server);
+        let writing = server.audit.lock().expect("audit log");
+        let joining = {
+            let server = Arc::clone(&server);
+            std::thread::spawn(move || {
+                register_node(&server, 2, "sensor-a", secret.as_str());
+            })
+        };
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        // The join itself waits for its entry, but the node is committed and
+        // the state is free for other requests.
+        while !server.state.try_lock().is_ok_and(|state| {
+            state
+                .nodes
+                .iter()
+                .any(|node| node.name.as_str() == "sensor-a")
+        }) {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the join holds the server state while it waits for the approval log"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        drop(writing);
+        joining.join().expect("join");
+        assert_eq!(verified_child_events(&server, &directory).len(), 1);
         let _ = fs::remove_dir_all(&directory);
     }
 
