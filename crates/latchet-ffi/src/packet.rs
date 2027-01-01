@@ -719,6 +719,8 @@ struct Device {
     reserved: Mutex<Vec<(NetworkId, PathBuf)>>,
     /// The network whose exit node is on, or none, as the host last said.
     exit: Mutex<Option<Option<NetworkId>>>,
+    /// Control channel to the running packet stack, when started.
+    dns_updates: Mutex<Option<mpsc::Sender<StackUpdate>>>,
 }
 
 impl Device {
@@ -731,7 +733,15 @@ impl Device {
             revision: Mutex::default(),
             reserved: Mutex::default(),
             exit: Mutex::default(),
+            dns_updates: Mutex::default(),
         }
+    }
+
+    fn set_dns_updates(&self, updates: mpsc::Sender<StackUpdate>) {
+        *self
+            .dns_updates
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(updates);
     }
 
     fn reserved(&self) -> std::sync::MutexGuard<'_, Vec<(NetworkId, PathBuf)>> {
@@ -829,6 +839,14 @@ impl Device {
             None => ExitUse::Off,
         });
         self.refresh(true);
+        if let Some(updates) = self
+            .dns_updates
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .as_ref()
+        {
+            let _ = updates.try_send(StackUpdate::DeferDns(exit.is_some()));
+        }
         true
     }
 
@@ -1355,6 +1373,9 @@ fn start_interface(
         write,
     };
     let started = state.start(|| {
+        let mut stack = stack;
+        stack.set_defer_dns(device.networks.view().exit_active());
+        device.set_dns_updates(updates.clone());
         let packet_task = runtime.spawn(async move {
             // The loop ends when the host detaches: the inbound queue closes and
             // the stack reads end of file, or the stack reports a device error.
@@ -2267,6 +2288,7 @@ async fn pump_flows(
 ) {
     let mut flows = JoinSet::new();
     let pings = Arc::new(Semaphore::new(PING_LIMIT));
+    let dns_slots = Arc::new(Semaphore::new(64));
     let names = &device.names;
     let resolver = std::net::SocketAddr::from((names.block.dns(), latchet_tun::dns::PORT));
     loop {
@@ -2278,7 +2300,57 @@ async fn pump_flows(
                 exit.borrow_and_update();
                 match event {
                     Some(Event::Tcp(flow)) if flow.remote_addr() == resolver => {
-                        flows.spawn(crate::sys::serve_dns(flow, device.responder.clone()));
+                        let dev = Arc::clone(&device);
+                        let exit_rx = exit.clone();
+                        let forwarder: crate::sys::ExitDnsForwarder = Arc::new(move |query| {
+                            let pinned = *exit_rx.borrow();
+                            exit_dns_forward(&dev, pinned, query)
+                        });
+                        flows.spawn(crate::sys::serve_dns(
+                            flow,
+                            device.responder.clone(),
+                            forwarder,
+                        ));
+                    }
+                    Some(Event::Dns { src, src_port, query }) => {
+                        let pinned = *exit.borrow();
+                        let Some(forward) = exit_dns_forward(&device, pinned, query.clone()) else {
+                            if let Some(reply) = latchet_tun::dns::servfail_reply(&query) {
+                                if let Some(packet) = latchet_tun::stack::udp_dns_reply(
+                                    names.block.dns(),
+                                    src,
+                                    src_port,
+                                    &reply,
+                                ) {
+                                    let _ = updates.try_send(StackUpdate::Packet(packet));
+                                }
+                            }
+                            continue;
+                        };
+                        let Ok(permit) = dns_slots.clone().try_acquire_owned() else {
+                            continue;
+                        };
+                        let updates = updates.clone();
+                        let dns_addr = names.block.dns();
+                        flows.spawn(async move {
+                            let _permit = permit;
+                            let wire = match tokio::time::timeout(
+                                std::time::Duration::from_secs(5),
+                                forward,
+                            )
+                            .await
+                            {
+                                Ok(Some(answer)) => Some(answer),
+                                _ => latchet_tun::dns::servfail_reply(&query),
+                            };
+                            if let Some(wire) = wire {
+                                if let Some(packet) = latchet_tun::stack::udp_dns_reply(
+                                    dns_addr, src, src_port, &wire,
+                                ) {
+                                    let _ = updates.send(StackUpdate::Packet(packet)).await;
+                                }
+                            }
+                        });
                     }
                     Some(Event::Tcp(flow)) => match way_to(&state, &device, flow.remote_addr().ip()) {
                         Some(way) => {
@@ -2320,6 +2392,53 @@ async fn pump_flows(
         }
     }
     flows.shutdown().await;
+}
+
+/// Forwards a raw DNS query to the active exit router over `STREAM_DNS_QUERY_VIA`,
+/// returning `None` when exit mode is not active.
+fn exit_dns_forward(
+    device: &Device,
+    pinned: Option<ProtoNodeId>,
+    query: Vec<u8>,
+) -> Option<crate::sys::ExitDnsFuture> {
+    let view = device.networks.view();
+    let node = view.exit_node()?;
+    let routers = exit_dns_routers(&node, pinned);
+    Some(Box::pin(async move {
+        if routers.is_empty() {
+            return None;
+        }
+        node.dns_query_via_routers(&routers, query).await.ok()
+    }))
+}
+
+fn exit_dns_routers(node: &CoreNode, pinned: Option<ProtoNodeId>) -> Vec<ProtoNodeId> {
+    let Some(map) = node.netmap() else {
+        return Vec::new();
+    };
+    let routes = map.self_node.routes_out.as_deref().unwrap_or_default();
+    if let Some(pinned) = pinned {
+        let approved = routes.iter().any(|route| {
+            latchet_proto::routes::is_exit_route(&route.targets)
+                && (route.via == pinned || route.standby.contains(&pinned))
+        });
+        return if approved { vec![pinned] } else { Vec::new() };
+    }
+    let mut routers = Vec::new();
+    for route in routes {
+        if !latchet_proto::routes::is_exit_route(&route.targets) {
+            continue;
+        }
+        if !routers.contains(&route.via) {
+            routers.push(route.via);
+        }
+        for &standby in &route.standby {
+            if !routers.contains(&standby) {
+                routers.push(standby);
+            }
+        }
+    }
+    routers
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

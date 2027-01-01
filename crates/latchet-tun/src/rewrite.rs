@@ -290,6 +290,24 @@ pub trait RewriteHost: Send + Sync + 'static {
     fn serve_udp(&self, _destination: SocketAddr, _payload: &[u8]) -> Option<Vec<u8>> {
         None
     }
+
+    /// Asynchronously forwards a UDP DNS query that `serve_udp` refused
+    /// (typically to an active exit node over `STREAM_DNS_QUERY_VIA`).
+    ///
+    /// Returning `None` sends the synchronous `REFUSED` reply from `serve_udp`.
+    fn forward_dns(
+        &self,
+        _destination: SocketAddr,
+        _payload: Vec<u8>,
+    ) -> Option<PeerFuture<Vec<u8>>> {
+        None
+    }
+
+    /// Serves one TCP connection in this process (for example DNS-over-TCP to
+    /// the reserved DNS address), or returns `None` to resolve and dial a peer.
+    fn serve_tcp(&self, _destination: SocketAddr) -> Option<PeerFuture<Box<dyn PeerStream>>> {
+        None
+    }
 }
 
 /// Limits and addresses of one rewrite terminator.
@@ -503,6 +521,8 @@ enum Message {
         slot: (IpAddr, u8),
         reply: Option<Vec<u8>>,
     },
+    /// An asynchronously forwarded DNS query finished.
+    DnsReply { packet: Vec<u8> },
 }
 
 /// The system-stack termination engine.
@@ -516,6 +536,8 @@ pub struct RewriteTerminator {
     message_tx: mpsc::Sender<Message>,
     /// Messages a flow task could not queue because the queue was full.
     dropped_messages: Arc<AtomicU64>,
+    /// Concurrency cap on asynchronously forwarded UDP DNS queries.
+    dns_in_flight: Arc<tokio::sync::Semaphore>,
     /// app endpoint -> remote endpoint -> flow.
     tcp: HashMap<(SocketAddr, SocketAddr), TcpFlow>,
     /// Fake identity and app port -> flow key, for the kernel's packets.
@@ -559,6 +581,7 @@ impl RewriteTerminator {
             messages,
             message_tx,
             dropped_messages: Arc::new(AtomicU64::new(0)),
+            dns_in_flight: Arc::new(tokio::sync::Semaphore::new(64)),
             tcp: HashMap::new(),
             tcp_by_identity: HashMap::new(),
             used_identities: HashSet::new(),
@@ -883,6 +906,9 @@ impl RewriteTerminator {
                     self.queue(reply);
                 }
             }
+            Message::DnsReply { packet } => {
+                self.queue(packet);
+            }
             Message::UdpDone { app, remote } => {
                 if self.udp.remove(&(app, remote)).is_some() {
                     self.clear_expiry_if_empty();
@@ -1072,14 +1098,22 @@ impl RewriteTerminator {
             }
             return;
         }
-        let Some(target) = self
-            .host
-            .resolve(header.destination(), dst.port(), Proto::Tcp)
-        else {
-            if let Some(reset) = header.tcp_reset(tcp, 0) {
-                self.queue(reset);
+        let local_tcp = self.host.serve_tcp(dst);
+        let target = if local_tcp.is_none() {
+            match self
+                .host
+                .resolve(header.destination(), dst.port(), Proto::Tcp)
+            {
+                Some(target) => Some(target),
+                None => {
+                    if let Some(reset) = header.tcp_reset(tcp, 0) {
+                        self.queue(reset);
+                    }
+                    return;
+                }
             }
-            return;
+        } else {
+            None
         };
         let Some(fake_ip) = self.allocate_identity_for(header) else {
             self.dropped = self.dropped.saturating_add(1);
@@ -1126,11 +1160,14 @@ impl RewriteTerminator {
             self.dropped = self.dropped.saturating_add(1);
             return;
         };
-        let is_exit = target.is_exit();
+        let is_exit = target.as_ref().is_some_and(RewriteTarget::is_exit);
         let reset = header.tcp_reset(tcp, 0);
         // The host picks the node here and not in the task: by then the name
         // behind the address can belong to another network.
-        let dial = host.dial_tcp(target, port);
+        let dial = match local_tcp {
+            Some(dial) => dial,
+            None => host.dial_tcp(target.expect("resolved target"), port),
+        };
         runtime.spawn(async move {
             let listener = match tokio::net::TcpListener::from_std(listener) {
                 Ok(listener) => listener,
@@ -1324,6 +1361,32 @@ impl RewriteTerminator {
             return;
         }
         if let Some(reply) = self.host.serve_udp(dst, &datagram) {
+            if crate::dns::is_refused(&reply) {
+                if let Some(forward) = self.host.forward_dns(dst, datagram.clone()) {
+                    if let Ok(permit) = Arc::clone(&self.dns_in_flight).try_acquire_owned() {
+                        let tx = self.message_tx.clone();
+                        let dropped = Arc::clone(&self.dropped_messages);
+                        self.runtime.spawn(async move {
+                            let _permit = permit;
+                            let wire = match tokio::time::timeout(
+                                std::time::Duration::from_secs(5),
+                                forward,
+                            )
+                            .await
+                            {
+                                Ok(Ok(answer)) => Some(answer),
+                                _ => crate::dns::servfail_reply(&datagram),
+                            };
+                            if let Some(wire) = wire {
+                                if let Some(packet) = build_udp_packet(dst, src, &wire) {
+                                    try_send_message(&tx, &dropped, Message::DnsReply { packet });
+                                }
+                            }
+                        });
+                        return;
+                    }
+                }
+            }
             if let Some(packet) = build_udp_packet(dst, src, &reply) {
                 self.queue(packet);
             }

@@ -280,6 +280,7 @@ impl Attached {
             let (records, set) = tun_names::apply(&self.names, &view);
             self.names
                 .switch(&self.networks, &view, &self.responder, records);
+            self.bridge.set_defer_dns(view.exit_active());
             self.name_sync.update(set);
             if self.names.has_ipv6() {
                 latchet_core::routes::set_own_ipv6(view.own_ipv6());
@@ -689,6 +690,11 @@ impl PeerNetwork for NodePeerNetwork {
                 .map_err(io_failure)?;
             Ok(pipes_for(socket))
         })
+    }
+
+    fn dns_query_exit(&self, query: Vec<u8>) -> Option<PeerFuture<Vec<u8>>> {
+        let pinned = *self.pinned.borrow();
+        super::system::dns_query_exit_for(&self.networks, pinned, query)
     }
 }
 

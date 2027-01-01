@@ -1780,11 +1780,16 @@ instead (see [The proxy address](reference/cli.md#the-proxy-address)).
 
 - A router node started with `--router` (see [Recipe: deploy a router node](reference/recipe-router.md)).
 - A policy route to it whose targets contain `0.0.0.0/0`, whose `ports` list the
-  ports you want (for example `tcp:80`, `tcp:443`, `udp:53`) and whose `src`
-  names this machine. An exit route widens access, so a person must approve it
-  under **Access** in the panel (https://app.latchet.dev). Private, loopback,
-  link-local, multicast and shared-address (`100.64.0.0/10`) ranges stay refused
-  under an exit route.
+  ports you want (for example `tcp:80`, `tcp:443`) and whose `src`
+  names this machine. DNS queries are forwarded over the authenticated QUIC
+  session to the exit node's own OS resolver automatically, so `udp:53` and
+  `tcp:53` do not need to be added to `ports`. An exit route widens access, so
+  a person must approve it under **Access** in the panel
+  (https://app.latchet.dev). Private, loopback, link-local, multicast and
+  shared-address (`100.64.0.0/10`) ranges stay refused under an exit route, and
+  DNS answers pointing only to private/special ranges or local-only suffixes
+  (`.lan`, `.local`, `.home.arpa`, single-label names) return `NXDOMAIN` unless
+  a separate non-exit route allows them.
 - Root on this machine, for TUN mode.
 
 ## Steps

@@ -1085,6 +1085,58 @@ pub fn resolved_icmp_in_range(routes: &[RouteIn], src: NodeId, ip: Ipv4Addr) -> 
     any_covers_ip(&collect_in_icmp(routes, src), ip)
 }
 
+/// Checks whether a router may resolve raw DNS queries (`STREAM_DNS_QUERY_VIA`)
+/// on behalf of `src`.
+///
+/// Any approved exit route covering `src` authorizes exit-node DNS resolution,
+/// regardless of its port allowlist (so exit routes that allow only `tcp:80`
+/// and `tcp:443` resolve public names without requiring `udp:53` or `tcp:53`).
+pub fn check_dns_exit(routes: &[RouteIn], src: NodeId) -> Result<(), RouteRefusal> {
+    let has_exit = routes
+        .iter()
+        .any(|route| route.src.contains(&src) && is_exit_route(&route.targets));
+    if has_exit {
+        Ok(())
+    } else {
+        Err(RouteRefusal::NoRoute)
+    }
+}
+
+/// True when an explicit non-exit route for `src` covers `ip`.
+///
+/// Used by exit-node DNS filtering so answers pointing into `PRIVATE_RANGES` or
+/// `SPECIAL_RANGES` are refused as `NXDOMAIN` unless a non-exit route explicitly
+/// grants `src` access to that address range.
+pub fn allows_private_or_special_ip_non_exit(
+    routes: &[RouteIn],
+    src: NodeId,
+    ip: Ipv4Addr,
+) -> bool {
+    routes.iter().any(|route| {
+        if !route.src.contains(&src) || is_exit_route(&route.targets) {
+            return false;
+        }
+        if is_special(ip) {
+            explicitly_names(&route.targets, ip, SPECIAL_RANGES)
+        } else {
+            route.targets.iter().any(|target| target.contains_ip(ip))
+        }
+    })
+}
+
+/// True when an explicit non-exit route for `src` names `host`.
+pub fn allows_host_non_exit(routes: &[RouteIn], src: NodeId, host: &str) -> bool {
+    routes.iter().any(|route| {
+        if !route.src.contains(&src) || is_exit_route(&route.targets) {
+            return false;
+        }
+        route.targets.iter().any(|target| match target {
+            RouteTarget::Host(pattern) => pattern.matches(host),
+            _ => false,
+        })
+    })
+}
+
 /// True when the existing targets cover every wanted target.
 ///
 /// The control plane uses it to decide whether a changed route widens what was

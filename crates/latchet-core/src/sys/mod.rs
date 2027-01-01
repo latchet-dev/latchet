@@ -96,7 +96,7 @@ mod unix;
 #[cfg(all(unix, feature = "daemon"))]
 pub(crate) use unix::leads_to_guests;
 #[cfg(all(unix, feature = "daemon"))]
-pub(crate) use unix::{bind_to_interface, set_socket_mark, BINDS_TO_INTERFACE};
+pub(crate) use unix::{bind_to_interface, set_socket_mark, system_nameservers, BINDS_TO_INTERFACE};
 #[cfg(unix)]
 pub use unix::{
     create_private_dir, file_mode, replace_private, sync_parent, write_atomic_private,
@@ -121,7 +121,9 @@ impl<T: std::os::windows::io::AsSocket> Markable for T {}
 #[allow(unsafe_code)]
 mod windows;
 #[cfg(all(windows, feature = "daemon"))]
-pub(crate) use windows::{bind_to_interface, set_socket_mark, BINDS_TO_INTERFACE};
+pub(crate) use windows::{
+    bind_to_interface, set_socket_mark, system_nameservers, BINDS_TO_INTERFACE,
+};
 /// Whether an interface leads only to containers and virtual machines of this
 /// host. Another switch than the ones Windows makes for them can be joined to a
 /// network card.

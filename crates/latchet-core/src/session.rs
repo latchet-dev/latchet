@@ -1751,6 +1751,9 @@ struct Inner {
     /// See [MAX_ICMP_ECHOES].
     #[cfg(feature = "daemon")]
     icmp_echoes: Arc<Semaphore>,
+    /// Global concurrency cap on forwarded exit-node DNS queries.
+    #[cfg(feature = "daemon")]
+    dns_queries: Arc<Semaphore>,
     events: Arc<EventSink>,
     udp_drop_reporter: Arc<OnceLock<UdpDropReporter>>,
     opened_connections: AtomicU64,
@@ -1785,6 +1788,9 @@ struct Inner {
     /// Per-source admission of routed ICMP echo requests (20/s per source).
     #[cfg(feature = "daemon")]
     icmp_limiter: OnceLock<Arc<SourceLimiter>>,
+    /// Per-source admission of forwarded exit-node DNS queries.
+    #[cfg(feature = "daemon")]
+    dns_limiter: OnceLock<Arc<SourceLimiter>>,
     /// The cross-organization gate, present only on a connector running the
     /// cross-organization mode. The policy route stays in force beside it.
     #[cfg(feature = "cross-org")]
@@ -2013,6 +2019,10 @@ impl SessionLayer {
                 opening_streams: Arc::new(Semaphore::new(MAX_OPENING_STREAMS)),
                 #[cfg(feature = "daemon")]
                 icmp_echoes: Arc::new(Semaphore::new(MAX_ICMP_ECHOES)),
+                #[cfg(feature = "daemon")]
+                dns_queries: Arc::new(Semaphore::new(
+                    latchet_proto::limits::MAX_DNS_QUERIES_CONCURRENT,
+                )),
                 streams: Arc::new(StreamRegistry::default()),
                 events,
                 udp_drop_reporter: Arc::default(),
@@ -2031,6 +2041,8 @@ impl SessionLayer {
                 router_limiter: OnceLock::new(),
                 #[cfg(feature = "daemon")]
                 icmp_limiter: OnceLock::new(),
+                #[cfg(feature = "daemon")]
+                dns_limiter: OnceLock::new(),
                 #[cfg(feature = "cross-org")]
                 cross_org: RwLock::new(None),
                 stopping: AtomicBool::new(false),
@@ -2339,6 +2351,17 @@ impl SessionLayer {
         self.inner
             .icmp_probe_via(router, target, id, seq, ttl, payload)
             .await
+    }
+
+    /// Forwards one raw DNS query to an exit router's OS resolver over
+    /// `STREAM_DNS_QUERY_VIA`, failing over across `routers` in order.
+    #[cfg(feature = "routed-icmp")]
+    pub async fn dns_query_via_routers(
+        &self,
+        routers: &[NodeId],
+        query: Vec<u8>,
+    ) -> Result<Vec<u8>, SessionError> {
+        self.inner.dns_query_via_routers(routers, query).await
     }
 
     /// What the layer knows about the connection to 'peer'.
@@ -4430,6 +4453,76 @@ impl Inner {
         }
     }
 
+    #[cfg(feature = "routed-icmp")]
+    async fn dns_query_via_routers(
+        self: &Arc<Self>,
+        routers: &[NodeId],
+        query: Vec<u8>,
+    ) -> Result<Vec<u8>, SessionError> {
+        let order = self.order_routers(routers.to_vec());
+        self.via_failover(order, |router| {
+            self.dns_query_via_one(router, query.clone())
+        })
+        .await
+    }
+
+    #[cfg(feature = "routed-icmp")]
+    async fn dns_query_via_one(
+        self: &Arc<Self>,
+        router_node: NodeId,
+        query: Vec<u8>,
+    ) -> Result<Vec<u8>, SessionError> {
+        if self.refuses_new_work() || self.is_paused() {
+            return Err(SessionError::Closed);
+        }
+        if query.len() < latchet_proto::session::MIN_DNS_MESSAGE_LEN
+            || query.len() > latchet_proto::limits::MAX_DNS_QUERY_LEN
+        {
+            return Err(SessionError::Protocol("DNS query length out of range"));
+        }
+        let via = *router_node.as_bytes();
+        let Some(entry) = self.netmap.peer(&via) else {
+            return Err(SessionError::PeerUnknown(router_node));
+        };
+        let routes = self.routes_out();
+        if !routes.iter().any(|route| {
+            (route.via == router_node || route.standby.contains(&router_node))
+                && latchet_proto::routes::is_exit_route(&route.targets)
+        }) {
+            return Err(SessionError::Denied);
+        }
+        if entry.paused {
+            return Err(SessionError::PeerPaused(router_node));
+        }
+        let request = latchet_proto::session::DnsQueryRequest { query }
+            .encode()
+            .map_err(|_| SessionError::Protocol("DNS query request encoding failed"))?;
+        let header = StreamHeader::DnsQueryVia.encode();
+        let (conn, _state, _dial_guard) = self.connection(via).await?;
+        let (mut send, mut recv) = conn
+            .open_bi()
+            .await
+            .map_err(|_| SessionError::Unreachable)?;
+        if send.write_all(&header).await.is_err()
+            || send.write_all(&request).await.is_err()
+            || send.finish().is_err()
+        {
+            return Err(SessionError::Unreachable);
+        }
+        let raw = recv
+            .read_to_end(latchet_proto::session::MAX_DNS_QUERY_REPLY_LEN + 1)
+            .await
+            .map_err(|_| SessionError::Unreachable)?;
+        let reply = latchet_proto::session::DnsQueryReply::decode(&raw)
+            .map_err(|_| SessionError::Protocol("malformed DNS query reply"))?;
+        match reply {
+            latchet_proto::session::DnsQueryReply::Answer { response } => Ok(response),
+            latchet_proto::session::DnsQueryReply::Refused { status } => {
+                Err(SessionError::from(status))
+            }
+        }
+    }
+
     fn path_info(&self, peer: NodeId) -> Option<SessionPath> {
         let key = *peer.as_bytes();
         let (conn, _state) = self.live_connection(&key)?;
@@ -4493,6 +4586,15 @@ impl Inner {
                 #[cfg(not(feature = "daemon"))]
                 {
                     let _ = (conn, target, recv);
+                    answer_status(&mut send, StreamStatus::PortNotPublished).await;
+                }
+            }
+            StreamHeader::DnsQueryVia => {
+                #[cfg(feature = "daemon")]
+                self.accept_dns_via(conn, (send, recv)).await;
+                #[cfg(not(feature = "daemon"))]
+                {
+                    let _ = (conn, recv);
                     answer_status(&mut send, StreamStatus::PortNotPublished).await;
                 }
             }
@@ -5054,6 +5156,100 @@ impl Inner {
             | Err(_) => latchet_proto::session::IcmpEchoReply::Refused {
                 status: StreamStatus::TargetUnreachable,
             },
+        };
+        if let Ok(encoded) = reply.encode() {
+            if answer(&mut send, &encoded).await {
+                let _ = send.finish();
+            }
+        }
+    }
+
+    /// Serves one forwarded raw DNS query on an exit router node.
+    #[cfg(feature = "daemon")]
+    async fn accept_dns_via(
+        self: &Arc<Self>,
+        conn: PeerConn,
+        (mut send, mut recv): (SendStream, RecvStream),
+    ) {
+        let request = tokio::time::timeout(STREAM_OPEN_TIMEOUT, read_dns_request(&mut recv)).await;
+        let Ok(Some(request)) = request else {
+            let _ = send.reset(VarInt::from_u32(STREAM_ERROR_MALFORMED_HEADER));
+            return;
+        };
+
+        let peer = conn.peer();
+        let peer_id = NodeId::from_bytes(peer);
+        if self
+            .router_ranges
+            .get()
+            .is_some_and(|ranges| !ranges.iter().any(|range| range.prefix() == 0))
+        {
+            answer_status(&mut send, StreamStatus::PolicyDenied).await;
+            return;
+        }
+        if !self.router_enabled.load(Ordering::Acquire) {
+            answer_status(&mut send, StreamStatus::PortNotPublished).await;
+            return;
+        }
+        #[cfg(feature = "cross-org")]
+        if read(&self.cross_org).is_some() {
+            answer_status(&mut send, StreamStatus::PolicyDenied).await;
+            return;
+        }
+        let limiter = self.dns_limiter.get_or_init(|| {
+            Arc::new(SourceLimiter::new(
+                latchet_proto::limits::MAX_DNS_QUERIES_CONCURRENT_PER_SOURCE,
+                latchet_proto::limits::MAX_DNS_QUERIES_PER_SOURCE_PER_SEC,
+            ))
+        });
+        let permit = limiter
+            .try_acquire(peer_id)
+            .zip(Arc::clone(&self.dns_queries).try_acquire_owned().ok())
+            .zip(self.local_socket());
+        let Some(_permit) = permit else {
+            debug!(peer = %ShortPeer(&peer), "a routed DNS query exceeded the limit of its source or of this node");
+            answer_status(&mut send, StreamStatus::TargetUnreachable).await;
+            return;
+        };
+        let routes = self.routes_in();
+        if let Err(reason) = latchet_proto::routes::check_dns_exit(&routes, peer_id) {
+            debug!(
+                peer = %ShortPeer(&peer),
+                route = reason.as_str(),
+                "routed DNS query refused by policy"
+            );
+            answer_status(&mut send, StreamStatus::PolicyDenied).await;
+            return;
+        }
+        let Some(question) = crate::dns_exit::parse_dns_question(&request.query) else {
+            let _ = send.reset(VarInt::from_u32(STREAM_ERROR_MALFORMED_HEADER));
+            return;
+        };
+
+        let reply = if crate::dns_exit::is_local_only_name(&question.name)
+            && !latchet_proto::routes::allows_host_non_exit(&routes, peer_id, &question.name)
+        {
+            match crate::dns_exit::synthesize_nxdomain(&request.query) {
+                Some(response) => latchet_proto::session::DnsQueryReply::Answer { response },
+                None => latchet_proto::session::DnsQueryReply::Refused {
+                    status: StreamStatus::PolicyDenied,
+                },
+            }
+        } else {
+            match crate::dns_exit::resolve_raw(&request.query).await {
+                Some(raw_response) => {
+                    let filtered = crate::dns_exit::filter_response_addresses(
+                        &routes,
+                        peer_id,
+                        &request.query,
+                        raw_response,
+                    );
+                    latchet_proto::session::DnsQueryReply::Answer { response: filtered }
+                }
+                None => latchet_proto::session::DnsQueryReply::Refused {
+                    status: StreamStatus::TargetUnreachable,
+                },
+            }
         };
         if let Ok(encoded) = reply.encode() {
             if answer(&mut send, &encoded).await {
@@ -6238,6 +6434,7 @@ async fn read_header(recv: &mut RecvStream) -> Result<StreamHeader, Option<u32>>
             }
             2 + length
         }
+        latchet_proto::session::STREAM_DNS_QUERY_VIA => 1,
         PING_TYPE => {
             if recv
                 .read_exact(&mut header[1..PING_HEADER_LEN])
@@ -6277,6 +6474,28 @@ async fn read_icmp_request(
         return None;
     }
     latchet_proto::session::IcmpEchoRequest::decode(&raw).ok()
+}
+
+/// Reads the body of a `STREAM_DNS_QUERY_VIA` stream; `None` when malformed.
+#[cfg(feature = "daemon")]
+async fn read_dns_request(
+    recv: &mut RecvStream,
+) -> Option<latchet_proto::session::DnsQueryRequest> {
+    let mut len_buf = [0u8; 2];
+    recv.read_exact(&mut len_buf).await.ok()?;
+    let query_len = u16::from_be_bytes(len_buf) as usize;
+    if !(latchet_proto::session::MIN_DNS_MESSAGE_LEN..=latchet_proto::limits::MAX_DNS_QUERY_LEN)
+        .contains(&query_len)
+    {
+        return None;
+    }
+    let mut raw = vec![0u8; 2 + query_len];
+    raw[..2].copy_from_slice(&len_buf);
+    recv.read_exact(&mut raw[2..]).await.ok()?;
+    if has_buffered_byte(recv).await {
+        return None;
+    }
+    latchet_proto::session::DnsQueryRequest::decode(&raw).ok()
 }
 
 /// Writes an answer. A peer can withhold the room for it, so it does not wait

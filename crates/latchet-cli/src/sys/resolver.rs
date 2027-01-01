@@ -170,8 +170,14 @@ impl ResolvedLink {
             self.device.clone(),
             resolver.to_string(),
         ])?;
-        let mut list: Vec<String> = Vec::with_capacity(domains.route.len() + domains.search.len());
-        let room = MAX_LINK_DOMAINS.saturating_sub(domains.search.len());
+        let mut list: Vec<String> = Vec::with_capacity(
+            domains.route.len() + domains.search.len() + usize::from(domains.all_domains),
+        );
+        if domains.all_domains {
+            list.push(String::from("~."));
+        }
+        let room = MAX_LINK_DOMAINS
+            .saturating_sub(domains.search.len() + usize::from(domains.all_domains));
         for domain in valid_domains(&domains.route).into_iter().take(room) {
             let routed = format!("~{domain}");
             if !list.contains(&routed) {
@@ -840,10 +846,15 @@ impl NetworkManagerLink {
 
     /// Points the device at the answerer and routes the domains to it.
     pub fn write(&self, resolver: Ipv4Addr, domains: &Domains) -> io::Result<bool> {
-        let mut search: Vec<String> = valid_domains(&domains.route)
-            .into_iter()
-            .map(|domain| format!("~{domain}"))
-            .collect();
+        let mut search: Vec<String> = Vec::with_capacity(
+            domains.route.len() + domains.search.len() + usize::from(domains.all_domains),
+        );
+        if domains.all_domains {
+            search.push(String::from("~."));
+        }
+        for domain in valid_domains(&domains.route) {
+            search.push(format!("~{domain}"));
+        }
         for domain in valid_domains(&domains.search) {
             if !search.contains(domain) {
                 search.push(domain.clone());
@@ -1243,6 +1254,7 @@ mod tests {
         Domains {
             search: vec![domains[0].to_owned()],
             route: domains.iter().map(|domain| (*domain).to_owned()).collect(),
+            all_domains: false,
         }
     }
 
@@ -1730,6 +1742,7 @@ mod tests {
         Domains {
             search: strings(search),
             route: strings(route),
+            all_domains: false,
         }
     }
 
@@ -2134,6 +2147,7 @@ mod tests {
                 String::from("latchet.internal"),
                 String::from("127.100.in-addr.arpa"),
             ],
+            all_domains: false,
         };
         let files = ResolverDir::new(&dir);
         files
@@ -2162,5 +2176,67 @@ mod tests {
         assert!(files.conflicts(&routed).is_empty());
         files.revert().expect("revert");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn resolved_and_network_manager_promote_and_revert_all_domains_for_exit_mode() {
+        let mut exit_domains = domains(&["latchet.internal"], &["latchet.internal"]);
+        exit_domains.all_domains = true;
+        let split_domains = domains(&["latchet.internal"], &["latchet.internal"]);
+        let dns = Ipv4Addr::new(100, 127, 255, 53);
+
+        // systemd-resolved: promotes with ~. and reverts cleanly without ~.
+        let rec = Arc::new(RecordingRunner::default());
+        let link = ResolvedLink::new("resolvectl", "latchet0", rec.clone());
+        link.write(dns, &exit_domains).expect("exit write");
+        let exit_calls = rec.calls();
+        let domain_cmd = exit_calls
+            .iter()
+            .find(|(_, args)| args.first().map(String::as_str) == Some("domain"))
+            .expect("domain call");
+        assert!(domain_cmd.1.iter().any(|arg| arg == "~."), "{domain_cmd:?}");
+
+        let rec2 = Arc::new(RecordingRunner::default());
+        let link2 = ResolvedLink::new("resolvectl", "latchet0", rec2.clone());
+        link2.write(dns, &split_domains).expect("split write");
+        let split_calls = rec2.calls();
+        let domain_cmd = split_calls
+            .iter()
+            .find(|(_, args)| args.first().map(String::as_str) == Some("domain"))
+            .expect("domain call");
+        assert!(
+            !domain_cmd.1.iter().any(|arg| arg == "~."),
+            "{domain_cmd:?}"
+        );
+        assert!(
+            domain_cmd.1.iter().any(|arg| arg == "~latchet.internal"),
+            "{domain_cmd:?}"
+        );
+
+        // NetworkManager: promotes ipv4.dns-search with ~. and reverts cleanly
+        let nm_rec = Arc::new(RecordingRunner::default());
+        let nm = NetworkManagerLink {
+            nmcli: PathBuf::from("nmcli"),
+            device: String::from("latchet0"),
+            runner: nm_rec.clone(),
+        };
+        nm.write(dns, &exit_domains).expect("nm exit write");
+        let nm_exit = nm_rec.calls();
+        assert!(
+            nm_exit[0].1.iter().any(|arg| arg.contains("~.")),
+            "{nm_exit:?}"
+        );
+        let nm_rec2 = Arc::new(RecordingRunner::default());
+        let nm2 = NetworkManagerLink {
+            nmcli: PathBuf::from("nmcli"),
+            device: String::from("latchet0"),
+            runner: nm_rec2.clone(),
+        };
+        nm2.write(dns, &split_domains).expect("nm split write");
+        let nm_split = nm_rec2.calls();
+        assert!(
+            !nm_split[0].1.iter().any(|arg| arg.contains("~.")),
+            "{nm_split:?}"
+        );
     }
 }

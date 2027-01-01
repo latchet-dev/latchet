@@ -1157,6 +1157,40 @@ impl RewriteHost for NodeRewriteHost {
         }
         responder.answer(payload, latchet_tun::now_ms())
     }
+
+    fn forward_dns(
+        &self,
+        destination: SocketAddr,
+        payload: Vec<u8>,
+    ) -> Option<PeerFuture<Vec<u8>>> {
+        let answerer = lock_responder(&self.responder).address();
+        if !is_dns_destination(answerer, destination) {
+            return None;
+        }
+        let pinned = *self.pinned.borrow();
+        dns_query_exit_for(&self.networks, pinned, payload)
+    }
+
+    fn serve_tcp(&self, destination: SocketAddr) -> Option<PeerFuture<Box<dyn PeerStream>>> {
+        let answerer = lock_responder(&self.responder).address();
+        if !is_dns_destination(answerer, destination) {
+            return None;
+        }
+        let responder = Arc::clone(&self.responder);
+        let networks = Arc::clone(&self.networks);
+        let pinned = self.pinned.clone();
+        Some(Box::pin(async move {
+            let (client, server) = tokio::io::duplex(8192);
+            tokio::spawn(async move {
+                crate::tun::serve_tcp_dns_stream(server, responder, move |query| {
+                    let pinned = *pinned.borrow();
+                    dns_query_exit_for(&networks, pinned, query)
+                })
+                .await;
+            });
+            Ok(Box::new(client) as Box<dyn PeerStream>)
+        }))
+    }
 }
 
 /// True for a datagram sent to the answerer's own address on the DNS port;
@@ -1356,6 +1390,58 @@ pub(super) fn probe_routed_for(
 
 fn io_failure(error: ErrorObject) -> io::Error {
     io::Error::other(error)
+}
+
+/// Forwards a raw DNS query to the active exit node over `STREAM_DNS_QUERY_VIA`,
+/// returning `None` when exit mode is not active.
+pub(super) fn dns_query_exit_for(
+    networks: &Networks,
+    pinned: Option<latchet_proto::identity::NodeId>,
+    query: Vec<u8>,
+) -> Option<PeerFuture<Vec<u8>>> {
+    let view = networks.view();
+    let node = view.exit_node()?;
+    let routers = exit_dns_routers(&node, pinned);
+    Some(Box::pin(async move {
+        if routers.is_empty() {
+            return Err(io::Error::other("no active exit router for DNS forwarding"));
+        }
+        node.dns_query_via_routers(&routers, query)
+            .await
+            .map_err(io_failure)
+    }))
+}
+
+fn exit_dns_routers(
+    node: &Node,
+    pinned: Option<latchet_proto::identity::NodeId>,
+) -> Vec<latchet_proto::identity::NodeId> {
+    let Some(map) = node.netmap() else {
+        return Vec::new();
+    };
+    let routes = map.self_node.routes_out.as_deref().unwrap_or_default();
+    if let Some(pinned) = pinned {
+        let approved = routes.iter().any(|route| {
+            latchet_proto::routes::is_exit_route(&route.targets)
+                && (route.via == pinned || route.standby.contains(&pinned))
+        });
+        return if approved { vec![pinned] } else { Vec::new() };
+    }
+    let mut routers = Vec::new();
+    for route in routes {
+        if !latchet_proto::routes::is_exit_route(&route.targets) {
+            continue;
+        }
+        if !routers.contains(&route.via) {
+            routers.push(route.via);
+        }
+        for &standby in &route.standby {
+            if !routers.contains(&standby) {
+                routers.push(standby);
+            }
+        }
+    }
+    routers
 }
 
 #[cfg(test)]

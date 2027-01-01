@@ -24,6 +24,10 @@ What changed for users, newest release first. [What is stable](stability.md) say
   makes and renews the join keys of Connectors and Pod sidecars when you install
   it with an operator token.
 - `latchet exit-node list` covers every network this machine is in.
+- Exit-node mode now forwards non-mesh DNS queries (UDP and TCP) over the
+  authenticated peer QUIC session (`STREAM_DNS_QUERY_VIA`) to the exit node's
+  own OS resolver, preventing local DNS leaks across desktop and mobile without
+  requiring `udp:53`/`tcp:53` in exit route policies.
 
 ### Changed
 

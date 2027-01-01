@@ -251,6 +251,10 @@ pub trait PeerNetwork: Send + Sync + 'static {
     ) -> Option<PeerFuture<latchet_tun::RoutedProbeReply>> {
         None
     }
+    /// Forwards a raw DNS query to the active exit node over `STREAM_DNS_QUERY_VIA`.
+    fn dns_query_exit(&self, _query: Vec<u8>) -> Option<PeerFuture<Vec<u8>>> {
+        None
+    }
 }
 
 /// The result of running one command.
@@ -2179,6 +2183,8 @@ pub struct TunBridge {
     files: Arc<Mutex<NameFiles>>,
     /// The stack's answerer, shared with the extra DNS listeners.
     responder: Arc<Mutex<Responder>>,
+    /// Control channel to the running packet stack.
+    dns_updates: mpsc::Sender<StackUpdate>,
     runner: Arc<dyn CommandRunner>,
     shutdown: watch::Sender<bool>,
     closed: watch::Receiver<bool>,
@@ -2377,6 +2383,11 @@ impl TunBridge {
     /// What the DNS answerer is connected to, when it is.
     pub fn dns_connection(&self) -> Option<&'static str> {
         lock_files(&self.files).resolver_kind()
+    }
+
+    /// Enables or disables deferring refused UDP DNS queries for exit-node forwarding.
+    pub fn set_defer_dns(&self, defer: bool) {
+        let _ = self.dns_updates.try_send(StackUpdate::DeferDns(defer));
     }
 
     /// The local address block of the bridge.
@@ -2664,6 +2675,7 @@ async fn start_with_io_and_resolver<IO: IpPacketIo + 'static>(
         closed_tx,
         mapping,
         icmp_updates,
+        Arc::clone(&responder),
         block,
     ));
     let bridge = TunBridge {
@@ -2674,6 +2686,7 @@ async fn start_with_io_and_resolver<IO: IpPacketIo + 'static>(
         fixed_routes: Mutex::new(fixed_routes),
         files,
         responder,
+        dns_updates,
         runner,
         shutdown,
         closed,
@@ -2873,7 +2886,66 @@ async fn dispatch_routed_traceroute(
     });
 }
 
+/// Serves DNS-over-TCP (RFC 1035 §4.2.2) on `stream`: answers mesh names
+/// locally from `responder` and forwards refused queries via `forward`.
+pub(crate) async fn serve_tcp_dns_stream<S, F>(
+    mut stream: S,
+    responder: Arc<Mutex<Responder>>,
+    forward: F,
+) where
+    S: AsyncRead + AsyncWrite + Unpin,
+    F: Fn(Vec<u8>) -> Option<PeerFuture<Vec<u8>>>,
+{
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    const MAX_QUERIES_PER_CONN: usize = 8;
+    const IDLE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+
+    for _ in 0..MAX_QUERIES_PER_CONN {
+        let mut len_buf = [0u8; 2];
+        let Ok(Ok(_)) = tokio::time::timeout(IDLE_TIMEOUT, stream.read_exact(&mut len_buf)).await
+        else {
+            break;
+        };
+        let len = u16::from_be_bytes(len_buf) as usize;
+        if !(latchet_proto::session::MIN_DNS_MESSAGE_LEN..=latchet_proto::limits::MAX_DNS_QUERY_LEN)
+            .contains(&len)
+        {
+            break;
+        }
+        let mut query = vec![0u8; len];
+        let Ok(Ok(_)) = tokio::time::timeout(IDLE_TIMEOUT, stream.read_exact(&mut query)).await
+        else {
+            break;
+        };
+        let local = latchet_tun::lock_responder(&responder).answer(&query, latchet_tun::now_ms());
+        let reply = match local {
+            Some(ref r) if !latchet_tun::dns::is_refused(r) => local,
+            local_refused => match forward(query.clone()) {
+                Some(fut) => match tokio::time::timeout(IDLE_TIMEOUT, fut).await {
+                    Ok(Ok(answer)) => Some(answer),
+                    _ => latchet_tun::dns::servfail_reply(&query),
+                },
+                None => local_refused,
+            },
+        };
+        let Some(reply) = reply else {
+            break;
+        };
+        let Ok(reply_len) = u16::try_from(reply.len()) else {
+            break;
+        };
+        if stream.write_all(&reply_len.to_be_bytes()).await.is_err()
+            || stream.write_all(&reply).await.is_err()
+        {
+            break;
+        }
+    }
+    let _ = stream.shutdown().await;
+}
+
 /// Turns new flows into network streams and associations until shutdown.
+#[allow(clippy::too_many_arguments)]
 async fn supervise_flows(
     mut events: mpsc::Receiver<Event>,
     network: Arc<dyn PeerNetwork>,
@@ -2881,24 +2953,82 @@ async fn supervise_flows(
     closed: watch::Sender<bool>,
     mapping: Option<Arc<MappingTable>>,
     updates: mpsc::Sender<StackUpdate>,
+    responder: Arc<Mutex<Responder>>,
     block: LocalBlock,
 ) {
     let mut flows = JoinSet::new();
     let pings = Arc::new(PingSlots::default());
+    let dns_slots = Arc::new(tokio::sync::Semaphore::new(64));
     let ready: ReadyStreams = Arc::new(std::sync::Mutex::new(HashMap::new()));
     loop {
         tokio::select! {
             event = events.recv() => match event {
                 Some(Event::Tcp(flow)) => {
-                    flows.spawn(run_tcp_flow(
-                        flow,
-                        Arc::clone(&network),
-                        mapping.clone(),
-                        Arc::clone(&ready),
-                    ));
+                    if flow.remote_addr()
+                        == SocketAddr::new(IpAddr::V4(block.dns()), latchet_tun::dns::PORT)
+                    {
+                        let responder = Arc::clone(&responder);
+                        let network = Arc::clone(&network);
+                        flows.spawn(async move {
+                            serve_tcp_dns_stream(flow, responder, move |query| {
+                                network.dns_query_exit(query)
+                            })
+                            .await;
+                        });
+                    } else {
+                        flows.spawn(run_tcp_flow(
+                            flow,
+                            Arc::clone(&network),
+                            mapping.clone(),
+                            Arc::clone(&ready),
+                        ));
+                    }
                 }
                 Some(Event::Udp(flow)) => {
                     flows.spawn(run_udp_flow(flow, Arc::clone(&network), mapping.clone()));
+                }
+                Some(Event::Dns {
+                    src,
+                    src_port,
+                    query,
+                }) => {
+                    let Some(forward) = network.dns_query_exit(query.clone()) else {
+                        if let Some(reply) = latchet_tun::dns::servfail_reply(&query) {
+                            if let Some(packet) = latchet_tun::stack::udp_dns_reply(
+                                block.dns(),
+                                src,
+                                src_port,
+                                &reply,
+                            ) {
+                                let _ = updates.try_send(StackUpdate::Packet(packet));
+                            }
+                        }
+                        continue;
+                    };
+                    let Ok(permit) = Arc::clone(&dns_slots).try_acquire_owned() else {
+                        continue;
+                    };
+                    let updates = updates.clone();
+                    let dns_addr = block.dns();
+                    flows.spawn(async move {
+                        let _permit = permit;
+                        let wire = match tokio::time::timeout(
+                            std::time::Duration::from_secs(5),
+                            forward,
+                        )
+                        .await
+                        {
+                            Ok(Ok(answer)) => Some(answer),
+                            _ => latchet_tun::dns::servfail_reply(&query),
+                        };
+                        if let Some(wire) = wire {
+                            if let Some(packet) =
+                                latchet_tun::stack::udp_dns_reply(dns_addr, src, src_port, &wire)
+                            {
+                                let _ = updates.send(StackUpdate::Packet(packet)).await;
+                            }
+                        }
+                    });
                 }
                 Some(Event::TcpConnect {
                     app,
@@ -3535,6 +3665,7 @@ mod tests {
         let domains = Domains {
             search: vec![String::from("latchet.internal")],
             route: Vec::new(),
+            all_domains: false,
         };
         let first = ResolvBlock::new(&path).with_instance("aaaaaaaa");
         let second = ResolvBlock::new(&path).with_instance("bbbbbbbb");
@@ -3885,6 +4016,7 @@ mod tests {
         let suffixes = Domains {
             search: vec![String::from("latchet.internal")],
             route: Vec::new(),
+            all_domains: false,
         };
         assert!(block
             .write(Ipv4Addr::new(100, 127, 255, 53), &suffixes)
@@ -3921,6 +4053,7 @@ mod tests {
                 &Domains {
                     search: vec![String::from("latchet.internal")],
                     route: Vec::new(),
+                    all_domains: false,
                 },
             )
             .expect("write");
@@ -3947,6 +4080,7 @@ mod tests {
                 &Domains {
                     search: vec![String::from("latchet.internal")],
                     route: Vec::new(),
+                    all_domains: false,
                 },
             )
             .expect("write");
@@ -3958,6 +4092,7 @@ mod tests {
                 &Domains {
                     search: vec![String::from("other.internal")],
                     route: Vec::new(),
+                    all_domains: false,
                 },
             )
             .expect("second write");
@@ -3987,6 +4122,7 @@ mod tests {
         Domains {
             search: vec![String::from("latchet.internal")],
             route: vec![String::from("latchet.internal")],
+            all_domains: false,
         }
     }
 
@@ -5553,6 +5689,7 @@ options edns0
                 domains: Domains {
                     search: vec![String::from("latchet.internal")],
                     route: vec![String::from("latchet.internal")],
+                    all_domains: false,
                 },
                 ..Default::default()
             })

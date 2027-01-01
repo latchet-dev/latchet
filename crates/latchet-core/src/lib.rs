@@ -26,6 +26,9 @@ pub mod cut;
 pub mod dataplane;
 #[doc(hidden)]
 pub mod discovery;
+#[cfg(feature = "daemon")]
+#[doc(hidden)]
+pub mod dns_exit;
 #[doc(hidden)]
 pub mod egress;
 mod foreign;

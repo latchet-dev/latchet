@@ -43,6 +43,7 @@ Each bidirectional stream opens with a header up to `259` bytes (`1 + 2 + 1 +
 | `0x04` | `TCP_CONNECT_VIA` | `port` u16 big-endian, `len` u8, target `len` bytes | status byte (`0x00` -> raw bytes) |
 | `0x05` | `UDP_ASSOC_VIA` | `port` u16 big-endian, `len` u8, target `len` bytes | status byte (`0x00` -> varint `flow_id`) |
 | `0x06` | `ICMP_ECHO_VIA` | `len` u8, target `len` bytes, `id` u16, `seq` u16, `ttl` u8, `payload_len` u16 (`<= 1024`), `payload` | status/tag byte (`0x00`: `rtt_us` u32, `payload_len` u16, `payload`; `0x05`: `hop` IPv4[4], `rtt_us` u32) |
+| `0x07` | `DNS_QUERY_VIA` | `query_len` u16 (`12..=4096`), `query` (raw DNS wire message) | status byte (`0x00`: `resp_len` u16 (`12..=4096`), `response` raw DNS wire message) |
 | `0x10` | reserved | none (`1` byte total) | status `0x04` `unsupported`, close |
 | any other | unknown | — | reset stream with `0x01` `unknown_stream_type` |
 
@@ -132,7 +133,32 @@ source, sending an unprivileged ICMP echo (1 s timeout):
 * **`0x03` / `0x01` / `0x02` / `0x04`:** timeout/unreachable, denied, router
   off, or OS refuses unprivileged ICMP / TTL error delivery.
 
-### 4.7 Reserved (`0x10`)
+### 4.7 `DNS_QUERY_VIA` (`0x07`)
+
+Forwards one raw DNS wire query (`12..=4096` bytes, length-prefixed with a
+big-endian `u16`) to an exit node's own OS-configured nameservers over the
+authenticated peer QUIC session.
+
+* **Authorization:** Permitted whenever the requesting peer holds an approved
+  exit route (`0.0.0.0/0` or `>= 50%` of IPv4 space) through this router;
+  `udp:53` or `tcp:53` does not need to be listed in `route.ports`.
+* **Resolution and preservation:** The exit node discovers its OS nameservers
+  dynamically (excluding its own TUN/overlay addresses and local DNS listeners
+  to prevent loops), forwards over UDP with TCP retry when the `TC` bit is set,
+  and preserves all DNS record types (`A`, `AAAA`, `CNAME`, `TXT`, `SRV`, `MX`,
+  `HTTPS`, etc.) and upstream TTLs.
+* **Privacy and LAN isolation:** Local-only names (single-label names, `.lan`,
+  `.local`, `.home.arpa`) and answers resolving exclusively to private or
+  special-use ranges return a deterministic `NXDOMAIN` response unless an
+  explicit non-exit route grants access to that host or range.
+* **Limits:** At most `100` queries/s and `32` concurrent queries per source
+  peer, and `128` concurrent queries globally per exit node (excess requests
+  reply with status `0x03`).
+* **Reply `0x00`:** `resp_len` (`u16`, `12..=4096`), followed by the raw DNS
+  wire response. Non-`0x00` status bytes (`0x01` policy denied, `0x02` router
+  role off, `0x03` limit/upstream unreachable) close the stream immediately.
+
+### 4.8 Reserved (`0x10`)
 
 One-byte header answered with status `0x04` `unsupported` and immediate close.
 

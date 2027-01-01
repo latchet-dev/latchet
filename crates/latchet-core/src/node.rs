@@ -2595,6 +2595,21 @@ impl Node {
             .map_err(session_error)
     }
 
+    /// Forwards one raw DNS query to an exit router's OS resolver over
+    /// `STREAM_DNS_QUERY_VIA`, failing over across `routers` in order.
+    #[cfg(feature = "routed-icmp")]
+    pub async fn dns_query_via_routers(
+        &self,
+        routers: &[NodeId],
+        query: Vec<u8>,
+    ) -> Result<Vec<u8>, ErrorObject> {
+        let session = self.session()?;
+        session
+            .dns_query_via_routers(routers, query)
+            .await
+            .map_err(session_error)
+    }
+
     #[cfg(feature = "routed-icmp")]
     #[inline(never)]
     async fn icmp_echo_via_target(

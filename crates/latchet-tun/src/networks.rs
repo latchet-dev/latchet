@@ -469,6 +469,8 @@ pub struct View {
     /// The place of the network whose exit nodes may carry this machine's
     /// traffic.
     exit: usize,
+    /// True when exit mode is currently active for the selected exit network.
+    exit_active: bool,
     ownership: Ownership,
 }
 
@@ -494,6 +496,7 @@ impl View {
         };
         Self {
             exit,
+            exit_active: used,
             entries,
             ownership: Ownership::resolve_with_exit(&claims, used.then_some(exit)),
         }
@@ -584,6 +587,16 @@ impl View {
     /// The network whose exit nodes may carry this machine's traffic.
     pub fn exit_network(&self) -> Option<NetworkId> {
         self.entries.get(self.exit).map(|entry| entry.member.id)
+    }
+
+    /// True when exit mode is currently active.
+    pub fn exit_active(&self) -> bool {
+        self.exit_active
+    }
+
+    /// The node of the active exit network, when exit mode is active.
+    pub fn exit_node(&self) -> Option<Node> {
+        self.exit_active.then(|| self.node(self.exit)).flatten()
     }
 
     /// The node of a network, by its place in the join order.

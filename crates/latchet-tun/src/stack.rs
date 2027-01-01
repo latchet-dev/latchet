@@ -80,6 +80,16 @@ pub enum Event {
         /// sequence and payload.
         packet: Vec<u8>,
     },
+    /// A UDP DNS query to the reserved DNS address refused by the local mesh
+    /// responder while exit-node DNS forwarding is enabled.
+    Dns {
+        /// Source IPv4 address of the local application.
+        src: Ipv4Addr,
+        /// Source UDP port of the local application.
+        src_port: u16,
+        /// Raw DNS wire query payload.
+        query: Vec<u8>,
+    },
 }
 
 struct PendingHandshake {
@@ -177,6 +187,7 @@ pub struct Stack {
     udp_flows: VecDeque<UdpFlow>,
     icmp_out: VecDeque<Vec<u8>>,
     icmp_events: VecDeque<(IpAddr, u8, Vec<u8>)>,
+    dns_events: VecDeque<(Ipv4Addr, u16, Vec<u8>)>,
     probe_events: VecDeque<(IpAddr, u8, u8, Vec<u8>)>,
     tcp_connect_events: VecDeque<(SocketAddr, SocketAddr, Vec<u8>)>,
     deferred_syn: HashMap<(SocketAddr, SocketAddr), Vec<u8>>,
@@ -184,6 +195,7 @@ pub struct Stack {
     defer_icmp: bool,
     defer_routed_icmp: bool,
     defer_tcp: bool,
+    defer_dns: bool,
     dns: Option<DnsState>,
     sources: Option<HostSources>,
     wake: Arc<DirtyWake>,
@@ -278,6 +290,7 @@ impl Stack {
             udp_flows: VecDeque::new(),
             icmp_out: VecDeque::new(),
             icmp_events: VecDeque::new(),
+            dns_events: VecDeque::new(),
             probe_events: VecDeque::new(),
             tcp_connect_events: VecDeque::new(),
             deferred_syn: HashMap::new(),
@@ -285,6 +298,7 @@ impl Stack {
             defer_icmp: false,
             defer_routed_icmp: false,
             defer_tcp: false,
+            defer_dns: false,
             dns,
             sources: None,
             wake: Arc::new(DirtyWake::new()),
@@ -415,7 +429,15 @@ impl Stack {
                         }
                         let reply = state.responder().packet_answer(udp.payload(), now_ms);
                         if let Some(reply) = reply {
-                            if state.out.len() < self.config.max_queued_packets {
+                            if self.defer_dns && dns::is_refused(&reply) {
+                                if self.dns_events.len() < self.config.max_queued_packets {
+                                    self.dns_events.push_back((
+                                        src,
+                                        udp.src_port(),
+                                        udp.payload().to_vec(),
+                                    ));
+                                }
+                            } else if state.out.len() < self.config.max_queued_packets {
                                 if let Some(packet) = udp_reply(dst, src, udp.src_port(), &reply) {
                                     state.out.push_back(packet);
                                 }
@@ -614,7 +636,9 @@ impl Stack {
                     return;
                 }
                 if tcp.syn() && !tcp.ack() {
-                    if self.defer_tcp && !self.admitted_syn.contains(&key) {
+                    let is_dns_tcp = matches!(dst, IpAddr::V4(v4) if self.dns_address() == Some(v4))
+                        && tcp.dst_port() == dns::PORT;
+                    if self.defer_tcp && !is_dns_tcp && !self.admitted_syn.contains(&key) {
                         if !self.deferred_syn.contains_key(&key)
                             && self.deferred_syn.len() < self.config.max_pending_handshakes
                         {
@@ -738,9 +762,19 @@ impl Stack {
         self.icmp_events.pop_front()
     }
 
+    /// Takes one deferred UDP DNS query for exit-node forwarding.
+    pub fn take_dns_event(&mut self) -> Option<(Ipv4Addr, u16, Vec<u8>)> {
+        self.dns_events.pop_front()
+    }
+
     /// Defers echo requests to [take_icmp_event] instead of answering locally.
     pub fn set_defer_icmp(&mut self, defer: bool) {
         self.defer_icmp = defer;
+    }
+
+    /// Defers refused UDP DNS queries to [take_dns_event] for exit-node forwarding.
+    pub fn set_defer_dns(&mut self, defer: bool) {
+        self.defer_dns = defer;
     }
 
     /// Defers only the echo requests that leave the network's own addresses, so
@@ -1231,6 +1265,8 @@ pub enum StackUpdate {
         /// Overlay peer endpoint.
         remote: SocketAddr,
     },
+    /// Enable or disable deferring refused UDP DNS queries to [Event::Dns].
+    DeferDns(bool),
 }
 
 /// Runs the stack over a packet interface, reporting new flows.
@@ -1305,6 +1341,13 @@ async fn run_from<IO: crate::IpPacketIo>(
                 packet,
             });
         }
+        while let Some((src, src_port, query)) = stack.take_dns_event() {
+            let _ = events.try_send(Event::Dns {
+                src,
+                src_port,
+                query,
+            });
+        }
         while let Some((app, remote, packet)) = stack.take_tcp_connect_event() {
             let _ = events.try_send(Event::TcpConnect {
                 app,
@@ -1349,6 +1392,7 @@ async fn run_from<IO: crate::IpPacketIo>(
                     Some(StackUpdate::TcpFailed { app, remote }) => {
                         stack.reject_tcp(app, remote)
                     }
+                    Some(StackUpdate::DeferDns(defer)) => stack.set_defer_dns(defer),
                     None => {}
                 }
             }
@@ -1383,6 +1427,16 @@ async fn next_update(updates: &mut Option<mpsc::Receiver<StackUpdate>>) -> Optio
 ///
 /// The payload is a DNS message the answerer produced, so it is bounded by the
 /// DNS limit and the result always fits the smallest allowed MTU.
+/// Builds a complete IPv4/UDP DNS reply packet from `src:53` to `dst:dst_port`.
+pub fn udp_dns_reply(
+    src: Ipv4Addr,
+    dst: Ipv4Addr,
+    dst_port: u16,
+    payload: &[u8],
+) -> Option<Vec<u8>> {
+    udp_reply(src, dst, dst_port, payload)
+}
+
 fn udp_reply(src: Ipv4Addr, dst: Ipv4Addr, dst_port: u16, payload: &[u8]) -> Option<Vec<u8>> {
     let payload_len = 8usize.checked_add(payload.len())?;
     let repr = Ipv4Repr {

@@ -1,4 +1,4 @@
-<!-- source-sha256: 91d102a698af899546fe26b09479c45c49c0a9b8b9029a7a88a26ae485947fe6 -->
+<!-- source-sha256: cba6ca5c850bddf8ddbe4cc7db875202f9f813ea3bd28573ddcee7855214a992 -->
 # 更新记录
 
 每个版本对使用者有什么变化，新版本在前。升级可能改变哪些接口，见[哪些接口是稳定的](stability.md)。
@@ -12,6 +12,7 @@
 - [MCU 网关](operator/gateway.md#单片机)可以用在 <https://app.latchet.dev> 上的网络。加入密钥可以允许离线后仍保留的子节点。
 - 用 Operator 令牌安装时，[Kubernetes Operator](operator/kubernetes-operator.md) 会自动为 Connector 和 Pod sidecar 创建并续期加入密钥。
 - `latchet exit-node list` 会列出这台机器加入的每个网络。
+- 出口节点模式现在会通过已认证的节点间 QUIC 会话（`STREAM_DNS_QUERY_VIA`）将非网格域名的 DNS 查询（UDP 和 TCP）转发到出口节点自身的系统解析器，在桌面端和移动端避免本地 DNS 泄漏，也无需在出口路由策略里额外放行 `udp:53` 或 `tcp:53`。
 
 ### 变化
 

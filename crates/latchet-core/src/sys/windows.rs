@@ -847,6 +847,100 @@ pub fn send_icmp_probe(
     })
 }
 
+/// Discovers the host OS's configured DNS nameservers on Windows via
+/// `GetAdaptersAddresses`.
+#[cfg(feature = "daemon")]
+pub(crate) fn system_nameservers() -> Vec<std::net::IpAddr> {
+    use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+    use windows_sys::Win32::Foundation::ERROR_BUFFER_OVERFLOW;
+    use windows_sys::Win32::NetworkManagement::IpHelper::{
+        GetAdaptersAddresses, GAA_FLAG_SKIP_ANYCAST, GAA_FLAG_SKIP_FRIENDLY_NAME,
+        GAA_FLAG_SKIP_MULTICAST, GAA_FLAG_SKIP_UNICAST, IP_ADAPTER_ADDRESSES_LH,
+    };
+    use windows_sys::Win32::NetworkManagement::Ndis::IfOperStatusUp;
+    use windows_sys::Win32::Networking::WinSock::{AF_INET, AF_INET6, SOCKADDR_IN, SOCKADDR_IN6};
+
+    let flags = GAA_FLAG_SKIP_UNICAST
+        | GAA_FLAG_SKIP_ANYCAST
+        | GAA_FLAG_SKIP_MULTICAST
+        | GAA_FLAG_SKIP_FRIENDLY_NAME;
+    let mut size: u32 = 16 * 1024;
+    let mut buf = vec![0u8; size as usize];
+    // SAFETY: `buf` is writable for `size` bytes and `size` is updated with
+    // the required length if the initial buffer is too small.
+    let mut rc = unsafe {
+        GetAdaptersAddresses(
+            AF_UNSPEC as u32,
+            flags,
+            std::ptr::null_mut(),
+            buf.as_mut_ptr().cast::<IP_ADAPTER_ADDRESSES_LH>(),
+            &mut size,
+        )
+    };
+    if rc == ERROR_BUFFER_OVERFLOW && size <= 1024 * 1024 {
+        buf.resize(size as usize, 0);
+        // SAFETY: `buf` was resized to `size` bytes as requested by Windows.
+        rc = unsafe {
+            GetAdaptersAddresses(
+                AF_UNSPEC as u32,
+                flags,
+                std::ptr::null_mut(),
+                buf.as_mut_ptr().cast::<IP_ADAPTER_ADDRESSES_LH>(),
+                &mut size,
+            )
+        };
+    }
+    if rc != NO_ERROR {
+        return Vec::new();
+    }
+
+    let mut servers = Vec::new();
+    let mut adapter = buf.as_ptr().cast::<IP_ADAPTER_ADDRESSES_LH>();
+    while !adapter.is_null() {
+        // SAFETY: `adapter` walks the valid linked list populated inside `buf`.
+        let current = unsafe { &*adapter };
+        if current.OperStatus == IfOperStatusUp {
+            let mut dns = current.FirstDnsServerAddress;
+            while !dns.is_null() {
+                // SAFETY: `dns` walks the valid DNS server linked list inside `buf`.
+                let entry = unsafe { &*dns };
+                let sa = entry.Address.lpSockaddr;
+                if !sa.is_null() {
+                    // SAFETY: `sa` points to a valid sockaddr of length `iSockaddrLength`.
+                    let family = unsafe { (*sa).sa_family };
+                    let ip = if family == AF_INET
+                        && entry.Address.iSockaddrLength as usize >= size_of::<SOCKADDR_IN>()
+                    {
+                        // SAFETY: `sa` is a valid `SOCKADDR_IN` of sufficient length.
+                        let sin = unsafe { &*(sa.cast::<SOCKADDR_IN>()) };
+                        // SAFETY: `S_addr` is valid for an IPv4 sockaddr.
+                        let raw = unsafe { sin.sin_addr.S_un.S_addr };
+                        Some(IpAddr::V4(Ipv4Addr::from(raw.to_ne_bytes())))
+                    } else if family == AF_INET6
+                        && entry.Address.iSockaddrLength as usize >= size_of::<SOCKADDR_IN6>()
+                    {
+                        // SAFETY: `sa` is a valid `SOCKADDR_IN6` of sufficient length.
+                        let sin6 = unsafe { &*(sa.cast::<SOCKADDR_IN6>()) };
+                        // SAFETY: `Byte` is valid for an IPv6 sockaddr.
+                        let bytes = unsafe { sin6.sin6_addr.u.Byte };
+                        Some(IpAddr::V6(Ipv6Addr::from(bytes)))
+                    } else {
+                        None
+                    };
+                    if let Some(ip) = ip {
+                        if !servers.contains(&ip) {
+                            servers.push(ip);
+                        }
+                    }
+                }
+                dns = entry.Next;
+            }
+        }
+        adapter = current.Next;
+    }
+    servers
+}
+
 /// Creates a protected directory and repairs the DACL of an existing one.
 pub fn create_private_dir(path: &Path) -> io::Result<()> {
     let path = std::path::absolute(path)?;

@@ -269,6 +269,9 @@ pub(crate) fn quote(text: &str) -> String {
 /// and as a suffix for everything below it.
 fn namespaces(domains: &Domains) -> Vec<String> {
     let mut out = Vec::new();
+    if domains.all_domains {
+        out.push(String::from("."));
+    }
     for domain in domains
         .route
         .iter()
@@ -518,6 +521,7 @@ mod tests {
                 String::from("latchet.internal"),
                 String::from("64.100.in-addr.arpa"),
             ],
+            all_domains: false,
         }
     }
 
@@ -544,6 +548,7 @@ mod tests {
                 String::from("bad'name"),
                 String::from("a b"),
             ],
+            all_domains: false,
         };
         let script = write_script("latchet0", "", Ipv4Addr::new(100, 127, 255, 53), &hostile);
         assert!(!script.contains("Remove-Item"));
@@ -698,6 +703,7 @@ mod tests {
         let big = Domains {
             search: vec![String::from("latchet.internal")],
             route,
+            all_domains: false,
         };
         let recorder = Arc::new(Recorder::default());
         let rules = NrptRules::new("latchet0", "powershell.exe", recorder.clone());
@@ -810,5 +816,18 @@ mod tests {
             .write(Ipv4Addr::new(100, 127, 255, 53), &domains())
             .expect("write");
         assert!(rules.conflicts().is_empty());
+    }
+
+    #[test]
+    fn exit_mode_adds_catch_all_root_namespace_and_reverts_when_disabled() {
+        let mut exit_domains = domains();
+        exit_domains.all_domains = true;
+        let dns = Ipv4Addr::new(100, 127, 255, 53);
+
+        let exit_script = write_script("latchet0", "", dns, &exit_domains);
+        assert!(exit_script.contains("$names = @('.',"), "{exit_script}");
+
+        let split_script = write_script("latchet0", "", dns, &domains());
+        assert!(!split_script.contains("$names = @('.',"), "{split_script}");
     }
 }

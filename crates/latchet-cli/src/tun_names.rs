@@ -274,10 +274,12 @@ pub fn apply(names: &LocalNames, view: &View) -> (Records, NameSet) {
     names.apply(view, |pinned, ip6, records| {
         let block = names.block();
         let plan = hosts_plan(view, block, pinned, ip6);
+        let mut domains = records.domains();
+        domains.all_domains = view.exit_active();
         NameSet {
             block: Some(block),
             hosts: plan.entries,
-            domains: records.domains(),
+            domains,
             own_name: plan
                 .local
                 .first()

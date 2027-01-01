@@ -1138,6 +1138,7 @@ mod tests {
         let domains = latchet_tun::dns::Domains {
             search: vec![String::from("corp.example")],
             route: vec![String::from("corp.example")],
+            all_domains: false,
         };
         let answerer = Ipv4Addr::new(100, 127, 255, 53);
         let files = |name: &str| EditedFiles {

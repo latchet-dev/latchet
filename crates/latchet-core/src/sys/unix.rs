@@ -560,6 +560,77 @@ fn parse_dgram_icmp_reply(packet: &[u8], expected_seq: u16) -> Option<Vec<u8>> {
     Some(payload.to_vec())
 }
 
+/// Discovers the host OS's configured DNS nameservers from `/etc/resolv.conf`
+/// (and `scutil --dns` on macOS if `/etc/resolv.conf` lists none).
+#[cfg(feature = "daemon")]
+pub(crate) fn system_nameservers() -> Vec<std::net::IpAddr> {
+    use std::io::Read;
+    let mut text = String::new();
+    if std::fs::File::open("/etc/resolv.conf")
+        .and_then(|file| file.take(16 * 1024).read_to_string(&mut text))
+        .is_ok()
+    {
+        let servers = parse_resolv_conf_nameservers(&text);
+        if !servers.is_empty() {
+            return servers;
+        }
+    }
+    #[cfg(target_os = "macos")]
+    {
+        if let Ok(output) = std::process::Command::new("scutil").arg("--dns").output() {
+            if output.status.success() {
+                let text = String::from_utf8_lossy(&output.stdout);
+                return parse_scutil_dns_nameservers(&text);
+            }
+        }
+    }
+    Vec::new()
+}
+
+#[cfg(feature = "daemon")]
+fn parse_resolv_conf_nameservers(text: &str) -> Vec<std::net::IpAddr> {
+    let mut servers = Vec::new();
+    for line in text.lines().take(256) {
+        let trimmed = line.split(['#', ';']).next().unwrap_or("").trim();
+        let mut parts = trimmed.split_whitespace();
+        if parts.next() != Some("nameserver") {
+            continue;
+        }
+        let Some(raw) = parts.next() else {
+            continue;
+        };
+        // Strip IPv6 zone identifier (e.g. `fe80::1%eth0`) before parsing.
+        let addr_str = raw.split('%').next().unwrap_or(raw);
+        if let Ok(ip) = addr_str.parse::<std::net::IpAddr>() {
+            if !servers.contains(&ip) {
+                servers.push(ip);
+            }
+        }
+    }
+    servers
+}
+
+#[cfg(all(target_os = "macos", feature = "daemon"))]
+fn parse_scutil_dns_nameservers(text: &str) -> Vec<std::net::IpAddr> {
+    let mut servers = Vec::new();
+    for line in text.lines().take(1024) {
+        let trimmed = line.trim();
+        if !trimmed.starts_with("nameserver[") {
+            continue;
+        }
+        let Some((_, value)) = trimmed.split_once(':') else {
+            continue;
+        };
+        let addr_str = value.trim().split('%').next().unwrap_or("");
+        if let Ok(ip) = addr_str.parse::<std::net::IpAddr>() {
+            if !servers.contains(&ip) {
+                servers.push(ip);
+            }
+        }
+    }
+    servers
+}
+
 #[cfg(test)]
 mod icmp_tests {
     use super::*;

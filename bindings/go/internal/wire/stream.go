@@ -16,6 +16,7 @@ const (
 	StreamTCPVia StreamType = 0x04
 	StreamUDPVia StreamType = 0x05
 	StreamICMP   StreamType = 0x06
+	StreamDNS    StreamType = 0x07
 	// StreamL3 is reserved: a node answers it with StatusUnsupported.
 	StreamL3 StreamType = 0x10
 )
@@ -86,7 +87,7 @@ func HeaderSize(data []byte) int {
 		return 3
 	case StreamPing:
 		return 9
-	case StreamL3:
+	case StreamDNS, StreamL3:
 		return 1
 	case StreamTCPVia, StreamUDPVia:
 		length = 4
@@ -113,7 +114,7 @@ func DecodeStreamHeader(data []byte) (StreamHeader, int, error) {
 		if h.Port == 0 {
 			r.fail(errValue)
 		}
-	case StreamICMP, StreamL3:
+	case StreamICMP, StreamDNS, StreamL3:
 	default:
 		r.fail(ErrUnknownStream)
 	}

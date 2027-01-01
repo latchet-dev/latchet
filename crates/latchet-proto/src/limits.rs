@@ -143,6 +143,21 @@ pub const MAX_ICMP_ECHO_PER_SOURCE_PER_SEC: u32 = 20;
 /// Maximum concurrent routed ICMP echo requests in flight per source on a router.
 pub const MAX_ICMP_ECHO_CONCURRENT_PER_SOURCE: usize = 20;
 
+/// Largest raw DNS wire query accepted on a `STREAM_DNS_QUERY_VIA` stream, in bytes.
+pub const MAX_DNS_QUERY_LEN: usize = 4096;
+
+/// Largest raw DNS wire response returned on a `STREAM_DNS_QUERY_VIA` stream, in bytes.
+pub const MAX_DNS_RESPONSE_LEN: usize = 4096;
+
+/// Maximum routed DNS queries one source node may send to an exit node per second.
+pub const MAX_DNS_QUERIES_PER_SOURCE_PER_SEC: u32 = 100;
+
+/// Maximum concurrent routed DNS queries in flight per source on an exit node.
+pub const MAX_DNS_QUERIES_CONCURRENT_PER_SOURCE: usize = 32;
+
+/// Maximum concurrent routed DNS queries in flight across all sources on an exit node.
+pub const MAX_DNS_QUERIES_CONCURRENT: usize = 128;
+
 /// Largest reassembled network map event, in bytes.
 ///
 /// A map that does not fit one control frame is delivered as `netmap_part`

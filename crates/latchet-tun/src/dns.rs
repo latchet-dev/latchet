@@ -73,10 +73,23 @@ const POINTER: u8 = 0xc0;
 const MAX_POINTER_JUMPS: usize = 16;
 const RCODE_NOERROR: u8 = 0;
 const RCODE_FORMERR: u8 = 1;
-const RCODE_SERVFAIL: u8 = 2;
+/// DNS response code `SERVFAIL` (2).
+pub const RCODE_SERVFAIL: u8 = 2;
 const RCODE_NXDOMAIN: u8 = 3;
 const RCODE_NOTIMP: u8 = 4;
-const RCODE_REFUSED: u8 = 5;
+/// DNS response code `REFUSED` (5).
+pub const RCODE_REFUSED: u8 = 5;
+
+/// True when `reply` is a DNS wire message whose RCODE is `REFUSED`.
+pub fn is_refused(reply: &[u8]) -> bool {
+    reply.len() >= HEADER_LEN && (reply[3] & 0x0f) == RCODE_REFUSED
+}
+
+/// Builds a DNS `SERVFAIL` reply matching `query`'s transaction ID and question.
+pub fn servfail_reply(query: &[u8]) -> Option<Vec<u8>> {
+    let parsed = parse_query(query).ok()?;
+    encode(&parsed, RCODE_SERVFAIL, Answer::None)
+}
 
 /// Why a query could not be parsed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -408,6 +421,9 @@ pub struct Domains {
     pub search: Vec<String>,
     /// Domains whose queries go to the answerer, search domains included.
     pub route: Vec<String>,
+    /// True when exit-node mode is active and the system resolver should route
+    /// all domains (not only mesh suffixes) to Latchet's reserved DNS address.
+    pub all_domains: bool,
 }
 
 impl Records {

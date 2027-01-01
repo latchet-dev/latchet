@@ -7,7 +7,7 @@
 use crate::codec::{CodecError, Reader};
 use crate::errors::ErrorCode;
 #[cfg(feature = "daemon")]
-use crate::limits::MAX_ICMP_ECHO_PAYLOAD;
+use crate::limits::{MAX_DNS_QUERY_LEN, MAX_DNS_RESPONSE_LEN, MAX_ICMP_ECHO_PAYLOAD};
 use crate::limits::{MAX_UDP_FLOWS, MAX_UDP_PAYLOAD, MAX_VIA_TARGET_LEN};
 use crate::routes::ViaTarget;
 use crate::varint;
@@ -24,6 +24,8 @@ pub const STREAM_TCP_CONNECT_VIA: u8 = 0x04;
 pub const STREAM_UDP_ASSOC_VIA: u8 = 0x05;
 /// Stream type of an ICMP echo request routed through another node.
 pub const STREAM_ICMP_ECHO_VIA: u8 = 0x06;
+/// Stream type of a raw DNS query routed through an exit node.
+pub const STREAM_DNS_QUERY_VIA: u8 = 0x07;
 /// Stream type reserved for L3 tunnelling; version 1 rejects it.
 pub const STREAM_RESERVED_L3: u8 = 0x10;
 
@@ -36,6 +38,16 @@ pub const MAX_ICMP_ECHO_REPLY_LEN: usize = 1 + 4 + 2 + MAX_ICMP_ECHO_PAYLOAD;
 /// Tag byte inside [IcmpEchoReply] indicating an intermediate router replied ICMP Time Exceeded.
 #[cfg(feature = "daemon")]
 pub const ICMP_ECHO_REPLY_TIME_EXCEEDED: u8 = 0x05;
+
+/// Smallest valid raw DNS message, in bytes (12-byte header).
+#[cfg(feature = "daemon")]
+pub const MIN_DNS_MESSAGE_LEN: usize = 12;
+/// Largest encoded routed DNS query request body, in bytes (`len || query`).
+#[cfg(feature = "daemon")]
+pub const MAX_DNS_QUERY_REQUEST_LEN: usize = 2 + MAX_DNS_QUERY_LEN;
+/// Largest encoded routed DNS query reply, in bytes (`status || len || response`).
+#[cfg(feature = "daemon")]
+pub const MAX_DNS_QUERY_REPLY_LEN: usize = 1 + 2 + MAX_DNS_RESPONSE_LEN;
 
 /// Number of random bytes a PING stream carries.
 pub const PING_NONCE_LEN: usize = 8;
@@ -87,6 +99,8 @@ pub enum StreamType {
     UdpAssocVia,
     /// An ICMP echo request to an external target routed through another node.
     IcmpEchoVia,
+    /// A raw DNS query resolved by an exit node's own OS resolver.
+    DnsQueryVia,
     /// A cheap session ping.
     Ping,
     /// The reserved L3 type, answered with status 4.
@@ -103,6 +117,7 @@ impl StreamType {
             StreamType::TcpConnectVia => STREAM_TCP_CONNECT_VIA,
             StreamType::UdpAssocVia => STREAM_UDP_ASSOC_VIA,
             StreamType::IcmpEchoVia => STREAM_ICMP_ECHO_VIA,
+            StreamType::DnsQueryVia => STREAM_DNS_QUERY_VIA,
             StreamType::ReservedL3 => STREAM_RESERVED_L3,
         }
     }
@@ -116,6 +131,7 @@ impl StreamType {
             STREAM_TCP_CONNECT_VIA => Some(StreamType::TcpConnectVia),
             STREAM_UDP_ASSOC_VIA => Some(StreamType::UdpAssocVia),
             STREAM_ICMP_ECHO_VIA => Some(StreamType::IcmpEchoVia),
+            STREAM_DNS_QUERY_VIA => Some(StreamType::DnsQueryVia),
             STREAM_RESERVED_L3 => Some(StreamType::ReservedL3),
             _ => None,
         }
@@ -159,6 +175,8 @@ pub enum StreamHeader {
         /// Target address or host name, never a wildcard.
         target: ViaTarget,
     },
+    /// DNS_QUERY_VIA through an exit node's own OS resolver.
+    DnsQueryVia,
     /// The reserved L3 stream type.
     ReservedL3,
 }
@@ -173,6 +191,7 @@ impl StreamHeader {
             StreamHeader::TcpConnectVia { .. } => StreamType::TcpConnectVia,
             StreamHeader::UdpAssocVia { .. } => StreamType::UdpAssocVia,
             StreamHeader::IcmpEchoVia { .. } => StreamType::IcmpEchoVia,
+            StreamHeader::DnsQueryVia => StreamType::DnsQueryVia,
             StreamHeader::ReservedL3 => StreamType::ReservedL3,
         }
     }
@@ -185,7 +204,7 @@ impl StreamHeader {
             | StreamHeader::UdpAssocVia { target, .. } => 4 + target.as_text().len(),
             StreamHeader::IcmpEchoVia { target } => 2 + target.as_text().len(),
             StreamHeader::Ping { .. } => 9,
-            StreamHeader::ReservedL3 => 1,
+            StreamHeader::DnsQueryVia | StreamHeader::ReservedL3 => 1,
         }
     }
 
@@ -210,7 +229,7 @@ impl StreamHeader {
                 out.extend_from_slice(text.as_bytes());
             }
             StreamHeader::Ping { nonce } => out.extend_from_slice(nonce),
-            StreamHeader::ReservedL3 => {}
+            StreamHeader::DnsQueryVia | StreamHeader::ReservedL3 => {}
         }
         out
     }
@@ -244,6 +263,7 @@ impl StreamHeader {
             STREAM_ICMP_ECHO_VIA => StreamHeader::IcmpEchoVia {
                 target: decode_via_target(&mut reader)?,
             },
+            STREAM_DNS_QUERY_VIA => StreamHeader::DnsQueryVia,
             STREAM_RESERVED_L3 => StreamHeader::ReservedL3,
             other => return Err(CodecError::UnknownType(other)),
         };
@@ -587,6 +607,142 @@ impl IcmpEchoReply {
     }
 }
 
+/// Request body sent immediately after a [StreamHeader::DnsQueryVia] header.
+#[cfg(feature = "daemon")]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DnsQueryRequest {
+    /// Raw DNS wire query message, `MIN_DNS_MESSAGE_LEN..=MAX_DNS_QUERY_LEN` bytes.
+    pub query: Vec<u8>,
+}
+
+#[cfg(feature = "daemon")]
+impl DnsQueryRequest {
+    /// Encodes `query_len || query` in big-endian byte order.
+    pub fn encode(&self) -> Result<Vec<u8>, CodecError> {
+        if self.query.len() < MIN_DNS_MESSAGE_LEN {
+            return Err(CodecError::Invalid(
+                "dns query is shorter than a DNS header",
+            ));
+        }
+        if self.query.len() > MAX_DNS_QUERY_LEN {
+            return Err(CodecError::LimitExceeded {
+                limit: MAX_DNS_QUERY_LEN,
+                actual: self.query.len(),
+            });
+        }
+        let mut out = Vec::with_capacity(2 + self.query.len());
+        out.extend_from_slice(&(self.query.len() as u16).to_be_bytes());
+        out.extend_from_slice(&self.query);
+        Ok(out)
+    }
+
+    /// Decodes one request body, rejecting undersized, oversized, and trailing bytes.
+    pub fn decode(bytes: &[u8]) -> Result<Self, CodecError> {
+        if bytes.len() > MAX_DNS_QUERY_REQUEST_LEN {
+            return Err(CodecError::LimitExceeded {
+                limit: MAX_DNS_QUERY_REQUEST_LEN,
+                actual: bytes.len(),
+            });
+        }
+        let mut reader = Reader::new(bytes);
+        let length = reader.u16_be()? as usize;
+        if length < MIN_DNS_MESSAGE_LEN {
+            return Err(CodecError::Invalid(
+                "dns query is shorter than a DNS header",
+            ));
+        }
+        let query = reader.take_limited(length, MAX_DNS_QUERY_LEN)?.to_vec();
+        if reader.remaining() != 0 {
+            return Err(CodecError::TrailingBytes(reader.remaining()));
+        }
+        Ok(Self { query })
+    }
+}
+
+/// The reply to a `DNS_QUERY_VIA` stream.
+#[cfg(feature = "daemon")]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DnsQueryReply {
+    /// The exit node resolved the query and returned a raw DNS wire response.
+    Answer {
+        /// Raw DNS wire response, `MIN_DNS_MESSAGE_LEN..=MAX_DNS_RESPONSE_LEN` bytes.
+        response: Vec<u8>,
+    },
+    /// The request was refused, unsupported, or failed to resolve.
+    Refused {
+        /// Non-zero stream status explaining why no DNS response was returned.
+        status: StreamStatus,
+    },
+}
+
+#[cfg(feature = "daemon")]
+impl DnsQueryReply {
+    /// Encodes the reply:
+    /// - `0x00 || response_len || response` for a DNS answer;
+    /// - one non-zero status byte for refusal/timeout/unsupported.
+    pub fn encode(&self) -> Result<Vec<u8>, CodecError> {
+        match self {
+            DnsQueryReply::Answer { response } => {
+                if response.len() < MIN_DNS_MESSAGE_LEN {
+                    return Err(CodecError::Invalid(
+                        "dns response is shorter than a DNS header",
+                    ));
+                }
+                if response.len() > MAX_DNS_RESPONSE_LEN {
+                    return Err(CodecError::LimitExceeded {
+                        limit: MAX_DNS_RESPONSE_LEN,
+                        actual: response.len(),
+                    });
+                }
+                let mut out = Vec::with_capacity(3 + response.len());
+                out.push(StreamStatus::Success.as_byte());
+                out.extend_from_slice(&(response.len() as u16).to_be_bytes());
+                out.extend_from_slice(response);
+                Ok(out)
+            }
+            DnsQueryReply::Refused { status } => {
+                if status.is_success() {
+                    return Err(CodecError::Invalid(
+                        "a refused DNS query reply cannot use the success status",
+                    ));
+                }
+                Ok(vec![status.as_byte()])
+            }
+        }
+    }
+
+    /// Decodes the reply, rejecting undersized, oversized, and trailing bytes.
+    pub fn decode(bytes: &[u8]) -> Result<Self, CodecError> {
+        if bytes.len() > MAX_DNS_QUERY_REPLY_LEN {
+            return Err(CodecError::LimitExceeded {
+                limit: MAX_DNS_QUERY_REPLY_LEN,
+                actual: bytes.len(),
+            });
+        }
+        let mut reader = Reader::new(bytes);
+        let status = reader.u8()?;
+        if status == StreamStatus::Success.as_byte() {
+            let length = reader.u16_be()? as usize;
+            if length < MIN_DNS_MESSAGE_LEN {
+                return Err(CodecError::Invalid(
+                    "dns response is shorter than a DNS header",
+                ));
+            }
+            let response = reader.take_limited(length, MAX_DNS_RESPONSE_LEN)?.to_vec();
+            if reader.remaining() != 0 {
+                return Err(CodecError::TrailingBytes(reader.remaining()));
+            }
+            return Ok(DnsQueryReply::Answer { response });
+        }
+        if reader.remaining() != 0 {
+            return Err(CodecError::TrailingBytes(reader.remaining()));
+        }
+        Ok(DnsQueryReply::Refused {
+            status: StreamStatus::from_byte(status),
+        })
+    }
+}
+
 /// One fragment of a UDP packet that does not fit in one QUIC DATAGRAM.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct UdpFragment {
@@ -775,8 +931,8 @@ mod tests {
     #[test]
     fn stream_header_rejects_unknown_types_and_bad_lengths() {
         assert_eq!(
-            StreamHeader::decode(&[0x07]).unwrap_err(),
-            CodecError::UnknownType(0x07)
+            StreamHeader::decode(&[0x08]).unwrap_err(),
+            CodecError::UnknownType(0x08)
         );
         assert_eq!(
             StreamHeader::decode(&[0x11, 0, 0]).unwrap_err(),

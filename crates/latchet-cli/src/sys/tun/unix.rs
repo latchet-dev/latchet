@@ -646,6 +646,7 @@ mod tests {
         let domains = latchet_tun::dns::Domains {
             search: vec![String::from("latchet.internal")],
             route: Vec::new(),
+            all_domains: false,
         };
         let answerer = Ipv4Addr::new(100, 127, 255, 53);
 
@@ -716,7 +717,8 @@ mod tests {
                 Ipv4Addr::new(100, 127, 255, 53),
                 &latchet_tun::dns::Domains {
                     search: vec![String::from("latchet.internal")],
-                    route: Vec::new()
+                    route: Vec::new(),
+                    all_domains: false,
                 }
             )
             .expect("write"));
