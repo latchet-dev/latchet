@@ -271,8 +271,10 @@ the pre-authentication defense in `latchet-relay`):
    `"latchet-relay-auth" || cookie[16] || local_node_id[32] || nonce[16]`; else
    record an auth failure and reply `AUTH_ERR(0x05 node_sig_invalid)`.
 9. Session capacity (`max_sessions`) permits admission (re-authenticating an
-   existing session does not consume a new slot); else reply
-   `AUTH_ERR(0x06 rate_limited)`.
+   existing session does not consume a new slot). When all are taken, the session
+   that has carried no QUIC packet for the longest time, and for at least 60
+   seconds, gives up its slot, so nodes that only measure the relay do not keep
+   others out. If there is none, reply `AUTH_ERR(0x06 rate_limited)`.
 
 ### 4.3 Issuance, lifetime, refresh, and revocation
 
@@ -363,6 +365,7 @@ Parameters (strict):
 | `relay` | string | required | 64 lowercase hex NodeId of a peer relay currently assigned to the caller |
 | `peer` | string | required | 64 lowercase hex NodeId of a peer in the caller's current `peers[]` |
 | `nonce` | string | required | 32 lowercase hex chars (16-byte `HELLO` nonce for `R`'s stateless `CHALLENGE`) |
+| `in_use` | bool | optional, default `false` | The caller sends to `peer` over `relay`, and does not only measure it. Sent only when `true`, so a server that does not know it only refuses these requests |
 
 Behaviour:
 
@@ -378,6 +381,22 @@ Behaviour:
   Top-4 asymmetry), the server first pushes an updated `peer_relays` event to
   `peer` adding `relay` with a fresh `peer-relay-ticket/1` (within the 8-entry
   `relays[]` ceiling), and then sends `peer_relay_punch` (kind `"wake"`) to
+  `peer`. The added entry stays for one hour after the last request with `in_use`,
+  and for 25 minutes after one without, so that relays which are only kept ready do
+  not push out those in use.
+* If the caller itself last reported a direct path to `peer` (section 5.2), the
+  entry stays for 5 minutes, which is less than the time between two measurements,
+  or for 20 minutes if `in_use` is set. It gives way to one of a pair without a
+  direct path, and when all places are taken, the server returns `rate_limited`
+  instead of adding it. What `peer` reported does not count, as it may notice
+  later that the direct path is gone.
+* A request with `in_use`, or from a caller without a direct path to `peer`, also
+  prolongs an added entry for `relay` in the caller's own list.
+* A request with `in_use` also keeps `relay` for the same time in the lists of both
+  ends where it is one of the proactive entries, in case other relays become
+  shorter. That takes none of the 4 places for added entries. If not all of them fit
+  into the list, those that stay the longest go first.
+* The server returns `rate_limited` whenever `relay` gets no place in the list of
   `peer`.
 * The server sends `peer_relay_punch` (kind `"punch"`) to `relay` (if `relay`
   is online and hosting) and `peer_relay_punch` (kind `"wake"`) to `peer` (if
@@ -561,8 +580,8 @@ Clients do NOT keep idle sessions open to every peer relay at all times. A
 client activates a peer-relay candidate `R` for peer `P` only when:
 
 * `P` has an active or dialing QUIC connection AND either (a) no verified direct
-  UDP path exists to `P`, or (b) the active direct or platform path is degraded
-  (high loss or high RTT); OR
+  UDP path exists to `P`, or (b) the direct path is being compared (section
+  7.3); OR
 * the client received an authorized `peer_relay_punch` (`kind: "wake"`) naming
   `R` and a visible peer `P`.
 
@@ -574,7 +593,20 @@ NOT count as a failover and does NOT trigger cooldown; the client retries its
 probe `PING` after 500 ms until `P` authenticates on `R` or the 3-second grace
 expires. If `peer_relay_wake` returns `unsupported`, the client marks `P` as
 non-peer-relay-capable for that control connection and stops attempting peer
-relays for `P`.
+relays for `P`. If it returns `rate_limited` and there is no direct path to `P`,
+the client asks again after 15 seconds, or after 60 seconds while it reaches `P`
+over another path. Those 60 seconds double each time in a row, up to 16 minutes, and
+each wait is up to twice as long, so that many clients do not ask again at once. A
+request after 15 seconds does not double them.
+
+When the client begins to send to `P` over `R`, it sends the request with `in_use`,
+so that the server keeps `P` on `R` (section 5.3), and repeats it every 4 minutes
+beside a direct path and every 20 minutes without one.
+Without a direct path the first of them may wait until 4 minutes after the last
+request for `R`. These requests do not start the wake grace window. Without a direct
+path to `P` it repeats the request every 20 minutes for relays that it does not use,
+and 4 minutes after one that it sent beside a direct path or when that broke. It
+also sends the request whenever it begins to measure `R` (section 7.3).
 
 When no active QUIC connection uses `R` for 60 seconds, the client stops sending
 `KEEPALIVE` to `R` and lets the session expire naturally.
@@ -584,9 +616,15 @@ When no active QUIC connection uses `R` for 60 seconds, the client stops sending
 Each candidate path maintains smoothed RTT (`srtt_ms`, EWMA $\alpha = 1/4$) and
 packet loss percentage (`loss_pct` in `0.0..100.0`):
 
-* **Direct UDP:** measured via direct `PING`/`PONG` and live QUIC stats.
+* **Direct UDP:** measured via direct `PING`/`PONG` and live QUIC stats. The
+  last 9 round trips and whether each of the last 64 probes was answered are
+  kept, for a peer relay as well. With at least 8 probes and 2 of them lost, the
+  share `q` of lost probes gives the loss one way, `1 - sqrt(1 - q)`. Three lost in a
+  row count as a loss of everything. When a direct path comes back, the probes lost
+  since it stopped do not count. An unanswered probe of the direct path in use is
+  repeated after twice the round trip, but not before 1 and not after 5 seconds.
 * **Relayed end-to-end probes (peer relay and platform relay):**
-  * To measure end-to-end RTT and 8-probe sliding-window `loss_pct` through a
+  * To measure end-to-end RTT and loss through a
     peer relay `R` (or platform relay `P_r`), the sender sends a signed path
     `PING` (`0x01`) inside `SEND(dst=P, PING)` on that relay, setting
     `PING.target_addr` to the relay's active UDP (or TCP) endpoint address so it
@@ -621,12 +659,19 @@ packet loss percentage (`loss_pct` in `0.0..100.0`):
 Every healthy candidate path is scored by a single effective cost (lower wins):
 
 ~~~
-cost_ms = srtt_ms + (loss_pct * 50.0) + class_bias_ms
+p       = loss_pct / 100
+cost_ms = rtt_ms + rtt_ms * 8 * p / max(1 - 6 * p, 0.1) + datagrams + class_bias_ms
 ~~~
+
+`datagrams` is `2500 * p` if the connection sent QUIC datagrams in the last 60
+seconds, which are not sent again, and `0` otherwise. A lost stream packet costs
+round trips, so loss weighs more on a long path. The wait doubles each time the same data is
+lost, and small packets that get through hide part of the loss, which is why the
+cost rises steeply.
 
 | Path class | `class_bias_ms` | Rationale |
 |---|---:|---|
-| Direct UDP | `0` | Preferred whenever direct is healthy |
+| Direct UDP | `0` | The reference for the others |
 | Direct peer relay (`A <-> R <-> B`) | `5` | Small preference for direct on ties |
 | Chained peer relay (`A <-> R <-> P <-> B`) | `10` | Prefers direct peer relay over chained |
 | Platform relay UDP (single-hop or `0x2B`) | `15` | Prefers healthy local/edge peer relay over equal-RTT shared relay |
@@ -637,7 +682,61 @@ non-degraded path.
 
 ### 7.3 Anti-flapping and hysteresis
 
-To prevent route oscillation under jitter:
+**A direct path that works** is compared with the peer relays every 2 seconds
+while the connection is in use. Each end decides for the packets it sends, from
+probes of both paths, so both normally decide alike. The platform relay does not
+take part.
+
+* **Measuring:** relays are measured when the direct round trip is 20 ms or more
+  or the direct path loses packets: two at a time for 40 seconds each, then again
+  after a pause of 300 seconds, or sooner when the direct cost has grown by half.
+  Measurements for several peers begin at least 20 seconds apart, and the peer
+  that has waited longest goes first. They use at most 6 of the 10
+  `peer_relay_wake` requests a minute (section 5.3); the others are left to peers
+  without a direct path. While a relay is used, it and the two relays measured
+  last are probed, also during a cooldown of the relay in use.
+* **Changing:** the other path MUST be better in 10 comparisons in a row, in 2
+  when the current path loses 20% or more (for a relay also within a single
+  comparison), by at least 10 ms, 20% of the current
+  cost, and the distance between the quartiles of either path's round trips. The
+  round trip of a path is the median of its probes. Above 200 packets a second
+  the traffic's own queue hides the round trip, and only a loss of 20% or more
+  within a single comparison counts, 4 times in a row: a transfer that begins
+  sends too much for some seconds. Its losses do not count afterwards, nor in a
+  trial.
+* **Trying:** the change is kept only if the real traffic confirms it. After 10
+  to 60 seconds QUIC's round trip and loss MUST show at least a quarter of the
+  promised gain, as the peer may still answer over the other path. The loss before
+  is the larger of what the traffic and the probes saw, as little traffic shows
+  none. A loss of 15%
+  or more, and more than twice the loss before, ends the trial at once unless a
+  bulk transfer is running, and so does data that nobody has acknowledged after 10 seconds. Without enough traffic
+  to judge by the change is kept. If a bulk transfer was sent over the old path and
+  one is running now, the change is kept if the new path delivers, at its best, at
+  least 90% of the packets a second that the old one did.
+* **After the trial:** the cost of a peer relay counts the larger of the probes'
+  round trip and QUIC's, as a relay can tell probes from traffic. A relay that
+  then costs more than three times what its probes promise counts as failed when
+  it is left, and the paths are compared even during a bulk transfer.
+* **Waiting:** a path that was left, or failed its trial, is not tried again for
+  120 seconds. Each failed trial doubles that, up to 30 minutes. A path that was
+  left for a better one is free sooner if its cost falls to half. When the relay
+  in use loses 20% or more, or costs more than three times what its probes
+  promise, the direct path waits 30 seconds at most.
+* **Idle:** a connection that carried nothing for 30 seconds goes back to the direct
+  path, as the peer may have left the relay by then. When it is used again, the
+  relays are measured without the pause.
+* **One-sided use:** while the two ends use different paths, each hears nothing
+  on its own. QUIC ACK progress then shows that the path works, for a direct path
+  as well as for a relay. An end that sends only ACKs is owed no answer: then
+  nothing tells against the path, and only its probes tell whether it is alive.
+* **Bulk transfers:** after 10 seconds of sending more than 200 packets with data a
+  second over a peer relay, the direct path is tried as well, and kept if it carries
+  over 10% more packets a second to the peer. If the transfer ends before that is
+  known, the relay is used again and the time the direct path waits does not double.
+
+**Without a working direct path**, peer relays and the platform relay are
+compared with each other. To prevent route oscillation under jitter:
 
 * **Confirmation samples:** A competing path MUST collect at least **3**
   completed probe samples (or `MIN_ACKS_FOR_SRTT = 3` QUIC ACKs) before it can
@@ -655,7 +754,9 @@ To prevent route oscillation under jitter:
   once confirmed — bypassing both the 30-second hold window and the 20% / 10 ms
   hysteresis margin — and upgrades whenever `direct_cost_ms <= active_cost_ms`
   (so a healthy direct path always replaces a peer relay, while a severely lossy
-  direct path does not displace a clean peer relay).
+  direct path does not displace a clean peer relay). A direct path that still has to
+  wait after a failed trial does not. From then on both are compared as above, and
+  what was counted before does not count.
 
 ### 7.4 Fast failover and cooldown
 
@@ -670,11 +771,14 @@ following occur on active peer relay `R`:
 2. **Relay session loss:** `AUTH_ERR`, `3` missed `KEEPALIVE_ACK`s (15 s at
    default 5 s keepalive), or `R` removed from `peer_relays`.
 3. **QUIC stall / blackhole (`clamp(max(2000 ms, 3 * srtt_ms), 2000 ms, 5000 ms)`):**
-   Outbound QUIC packets are sent over `R` for the stall window (`2000 ms` on
-   normal paths, scaling up to at most `5000 ms` on high-RTT cross-border
-   chained paths where `srtt_ms > 667 ms`) with zero inbound packets from `P` on
-   `R` (or zero QUIC ACK progress while QUIC reports new packet losses). This
-   bounds the impact of a crashed, overloaded, or silently dropping malicious
+   QUIC has sent data over `R`, and for the stall window (`2000 ms` on normal
+   paths, scaling up to at most `5000 ms` on high-RTT cross-border chained paths
+   where `srtt_ms > 667 ms`) the peer has acknowledged nothing. Packets that
+   arrive from `R` do not count, as `R` can make them up, and the peer's ACKs may
+   arrive over another path. QUIC's own probes do not count as data, as they get
+   lost on paths that work. Before there is a connection, `2` to `5` seconds
+   without any packet from `P` on `R` count as a stall. This bounds the impact of
+   a crashed, overloaded, or silently dropping malicious
    peer relay without false trips on high-RTT links.
 4. **Dual-send transition:** On failover from a suspect peer relay to a fallback
    path, small packets (`<= DUAL_SEND_MAX_LEN`) MAY be dual-sent on the fallback
@@ -882,9 +986,14 @@ section 8.3). See also [Threat model](../threat-model.md).
   10.2).
 * **Disrupt availability on its own path** by dropping, delaying, reordering, or
   corrupting ciphertext, forging `PEER_GONE`, or refusing `AUTH`. Clients detect
-  stalls within **2 to 5 seconds**, fail over automatically to direct UDP, another
+  stalls within **2 to 5 seconds** of data that the peer does not acknowledge,
+  fail over automatically to direct UDP, another
   peer relay, or a platform relay, and place the host in exponential cooldown
   (`30 s..600 s`).
+* **Attract traffic by treating probes better than traffic.** Nodes with a
+  working direct path may then move to it. Real traffic has to confirm the
+  change, and each failure doubles the time until the next try (section 7.3), so
+  the harm is limited to short and ever rarer spells.
 * **Misroute ciphertext or forge `RECV.src`** among its sessions. Receiving
   nodes reject mismatched ciphertext cryptographically (QUIC TLS 1.3 pinned peer
   key / AEAD) and verify Ed25519 signatures on all path control messages.

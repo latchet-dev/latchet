@@ -62,6 +62,17 @@ pub trait Controller: Send + Sync {
     /// The known MTU for the current network path has been updated
     fn on_mtu_update(&mut self, new_mtu: u16);
 
+    /// Whether the route below the connection changed since the last call
+    ///
+    /// A connection that runs over another network, such as an overlay, keeps its addresses when
+    /// that network takes another route. A controller that learns about it starts over and returns
+    /// `true` once. The connection then forgets the round-trip time and the MTU of the old route
+    /// and probes the new one at once, instead of waiting for a timeout that has backed off.
+    #[allow(unused_variables)]
+    fn take_path_change(&mut self, now: Instant) -> bool {
+        false
+    }
+
     /// Number of ack-eliciting bytes that may be in flight
     fn window(&self) -> u64;
 

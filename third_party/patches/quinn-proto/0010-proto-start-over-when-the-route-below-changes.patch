@@ -1,0 +1,315 @@
+From: Latchet contributors
+Subject: [PATCH] proto: start over when the route below a connection changes
+
+Upstream: not proposed yet.
+License: MIT OR Apache-2.0, as quinn-proto.
+
+A connection that runs over another network keeps its addresses when that
+network takes another route, here from a direct path to a relay and back. quinn
+then waits for a timeout that has backed off while the old route was dead, and
+keeps a round trip minimum and an MTU that the new one may not have. A
+congestion controller can now say that the route changed. The connection then
+forgets its estimates, as it does after a migration, and probes at once. Packets
+sent before count neither for the new estimates nor for the window, and not as
+lost on the new route.
+
+--- a/src/congestion.rs	2027-01-01 12:18:08
++++ b/src/congestion.rs	2027-01-01 14:33:42
+@@ -62,6 +62,17 @@
+     /// The known MTU for the current network path has been updated
+     fn on_mtu_update(&mut self, new_mtu: u16);
+ 
++    /// Whether the route below the connection changed since the last call
++    ///
++    /// A connection that runs over another network, such as an overlay, keeps its addresses when
++    /// that network takes another route. A controller that learns about it starts over and returns
++    /// `true` once. The connection then forgets the round-trip time and the MTU of the old route
++    /// and probes the new one at once, instead of waiting for a timeout that has backed off.
++    #[allow(unused_variables)]
++    fn take_path_change(&mut self, now: Instant) -> bool {
++        false
++    }
++
+     /// Number of ack-eliciting bytes that may be in flight
+     fn window(&self) -> u64;
+ 
+--- a/src/connection/mod.rs	2027-01-01 12:18:08
++++ b/src/connection/mod.rs	2027-01-01 14:33:42
+@@ -476,6 +476,10 @@
+             false => 1,
+             true => max_datagrams,
+         };
++
++        if self.state.is_established() && self.path.congestion.take_path_change(now) {
++            self.rerouted(now);
++        }
+ 
+         let mut num_datagrams = 0;
+         // Position in `buf` of the first byte of the current UDP datagram. When coalescing QUIC
+@@ -1436,7 +1440,21 @@
+     /// configuration in the [`TransportConfig`].
+     pub fn path_changed(&mut self, now: Instant) {
+         self.path.reset(now, &self.config);
++        self.datagrams().drop_oversized();
++    }
++
++    /// Starts over on another route between the same addresses
++    fn rerouted(&mut self, now: Instant) {
++        self.path_counter = self.path_counter.wrapping_add(1);
++        self.path.rerouted(self.path_counter, now, &self.config);
+         self.datagrams().drop_oversized();
++        self.pto_count = 0;
++        let data = &mut self.spaces[SpaceId::Data];
++        if data.has_in_flight() {
++            // What is on the old route may be lost. An answer to these tells.
++            data.loss_probes = data.loss_probes.max(2);
++        }
++        self.set_loss_detection_timer(now);
+     }
+ 
+     /// Modify the number of remotely initiated streams that may be concurrently open
+@@ -1511,8 +1529,14 @@
+         }
+ 
+         let mut ack_eliciting_acked = false;
++        // A packet from an earlier route says nothing about the round trip and MTU of this one.
++        let mut largest_on_path = true;
+         for packet in newly_acked.elts() {
+             if let Some(info) = self.spaces[space].take(packet) {
++                let on_path = info.path_generation == self.path.generation();
++                if packet == ack.largest {
++                    largest_on_path = on_path;
++                }
+                 if let Some(acked) = info.largest_acked {
+                     // Assume ACKs for all packets below the largest acknowledged in `packet` have
+                     // been received. This can cause the peer to spuriously retransmit if some of
+@@ -1524,7 +1548,7 @@
+                 ack_eliciting_acked |= info.ack_eliciting;
+ 
+                 // Notify MTU discovery that a packet was acked, because it might be an MTU probe
+-                let mtu_updated = self.path.mtud.on_acked(space, packet, info.size);
++                let mtu_updated = on_path && self.path.mtud.on_acked(space, packet, info.size);
+                 if mtu_updated {
+                     self.path
+                         .congestion
+@@ -1545,7 +1569,7 @@
+             self.spaces[space].largest_acked_packet,
+         );
+ 
+-        if new_largest && ack_eliciting_acked {
++        if new_largest && ack_eliciting_acked && largest_on_path {
+             let ack_delay = if space != SpaceId::Data {
+                 Duration::from_micros(0)
+             } else {
+@@ -1622,7 +1646,10 @@
+     // high-latency handshakes
+     fn on_packet_acked(&mut self, now: Instant, info: SentPacket) {
+         self.remove_in_flight(&info);
+-        if info.ack_eliciting && self.path.challenge.is_none() {
++        if info.ack_eliciting
++            && self.path.challenge.is_none()
++            && info.path_generation == self.path.generation()
++        {
+             // Only pass ACKs to the congestion controller if we are not validating the current
+             // path, so as to ignore any ACKs from older paths still coming in.
+             self.path.congestion.on_ack(
+@@ -1709,6 +1736,7 @@
+         let largest_acked_packet = self.spaces[pn_space].largest_acked_packet.unwrap();
+         let packet_threshold = self.config.packet_threshold as u64;
+         let mut size_of_lost_packets = 0u64;
++        let mut lost_on_path = 0u64;
+ 
+         // InPersistentCongestion: Determine if all packets in the time period before the newest
+         // lost packet, including the edges, are marked lost. PTO computation must always
+@@ -1776,8 +1804,6 @@
+         if let Some(largest_lost) = lost_packets.last().cloned() {
+             let old_bytes_in_flight = self.path.in_flight.bytes;
+             let largest_lost_sent = self.spaces[pn_space].sent_packets[&largest_lost].time_sent;
+-            self.stats.path.lost_packets += lost_packets.len() as u64;
+-            self.stats.path.lost_bytes += size_of_lost_packets;
+             trace!(
+                 "packets lost: {:?}, bytes lost: {}",
+                 lost_packets, size_of_lost_packets
+@@ -1798,8 +1824,14 @@
+                     self.streams.retransmit(frame);
+                 }
+                 self.spaces[pn_space].pending |= info.retransmits;
+-                self.path.mtud.on_non_probe_lost(packet, info.size);
++                if info.path_generation == self.path.generation() {
++                    lost_on_path += u64::from(info.size);
++                    self.stats.path.lost_packets += 1;
++                    self.path.mtud.on_non_probe_lost(packet, info.size);
++                }
+             }
++
++            self.stats.path.lost_bytes += lost_on_path;
+ 
+             if self.path.mtud.black_hole_detected(now) {
+                 self.stats.path.black_holes_detected += 1;
+@@ -1818,7 +1850,7 @@
+                     now,
+                     largest_lost_sent,
+                     in_persistent_congestion,
+-                    size_of_lost_packets,
++                    lost_on_path,
+                 );
+             }
+         }
+--- a/src/connection/paths.rs	2027-01-01 12:18:08
++++ b/src/connection/paths.rs	2027-01-01 14:33:42
+@@ -154,6 +154,25 @@
+         );
+     }
+ 
++    /// Forgets what was measured on the route so far, after the congestion controller did the same
++    ///
++    /// Packets sent before belong to an earlier `generation`. They no longer count as in flight.
++    pub(super) fn rerouted(&mut self, generation: u64, now: Instant, config: &TransportConfig) {
++        self.rtt = RttEstimator::new(config.initial_rtt);
++        self.mtud.reset(config.get_initial_mtu(), config.min_mtu);
++        self.congestion.on_mtu_update(self.mtud.current_mtu());
++        self.pacing = Pacer::new(
++            self.rtt.get(),
++            self.congestion.initial_window(),
++            self.current_mtu(),
++            now,
++        );
++        self.first_packet_after_rtt_sample = None;
++        self.in_flight = InFlight::new();
++        self.first_packet = None;
++        self.generation = generation;
++    }
++
+     /// Indicates whether we're a server that hasn't validated the peer's address and hasn't
+     /// received enough data from the peer to permit sending `bytes_to_send` additional bytes
+     pub(super) fn anti_amplification_blocked(&self, bytes_to_send: u64) -> bool {
+--- a/src/tests/mod.rs	2027-01-01 12:18:08
++++ b/src/tests/mod.rs	2027-01-01 14:33:42
+@@ -2,7 +2,10 @@
+     convert::TryInto,
+     iter, mem,
+     net::{Ipv4Addr, Ipv6Addr, SocketAddr},
+-    sync::{Arc, Mutex},
++    sync::{
++        Arc, Mutex,
++        atomic::{AtomicBool, Ordering},
++    },
+ };
+ 
+ use assert_matches::assert_matches;
+@@ -3048,6 +3051,115 @@
+     assert!(client_stats.path.lost_packets >= 3);
+     assert!(client_stats.path.congestion_events >= 3);
+     assert_eq!(client_stats.path.black_holes_detected, 1);
++}
++
++#[test]
++fn a_connection_told_about_a_new_route_does_not_wait_for_its_timeout() {
++    /// Says once that the route changed when the flag is set
++    #[derive(Clone)]
++    struct Told(crate::congestion::NewReno, Arc<AtomicBool>);
++
++    impl crate::congestion::Controller for Told {
++        fn on_congestion_event(
++            &mut self,
++            now: Instant,
++            sent: Instant,
++            persistent: bool,
++            lost: u64,
++        ) {
++            self.0.on_congestion_event(now, sent, persistent, lost);
++        }
++
++        fn on_mtu_update(&mut self, new_mtu: u16) {
++            self.0.on_mtu_update(new_mtu);
++        }
++
++        fn take_path_change(&mut self, _now: Instant) -> bool {
++            self.1.swap(false, Ordering::Relaxed)
++        }
++
++        fn window(&self) -> u64 {
++            self.0.window()
++        }
++
++        fn clone_box(&self) -> Box<dyn crate::congestion::Controller> {
++            Box::new(self.clone())
++        }
++
++        fn initial_window(&self) -> u64 {
++            self.0.initial_window()
++        }
++
++        fn into_any(self: Box<Self>) -> Box<dyn std::any::Any> {
++            self
++        }
++    }
++
++    struct ToldConfig(Arc<AtomicBool>);
++
++    impl crate::congestion::ControllerFactory for ToldConfig {
++        fn build(
++            self: Arc<Self>,
++            now: Instant,
++            current_mtu: u16,
++        ) -> Box<dyn crate::congestion::Controller> {
++            let inner = crate::congestion::NewReno::new(Default::default(), now, current_mtu);
++            Box::new(Told(inner, self.0.clone()))
++        }
++    }
++
++    let _guard = subscribe();
++    for told in [true, false] {
++        let changed = Arc::new(AtomicBool::new(false));
++        let mut transport = TransportConfig::default();
++        transport.congestion_controller_factory(Arc::new(ToldConfig(changed.clone())));
++        let mut client = client_config();
++        client.transport_config(Arc::new(transport));
++
++        let mut pair = Pair::default();
++        pair.mtu = 1500;
++        pair.latency = Duration::from_millis(10);
++        let (client_ch, server_ch) = pair.connect_with(client);
++        pair.drive();
++        assert_eq!(pair.client_conn_mut(client_ch).path_mtu(), 1452);
++
++        // The old route takes nothing any more, and the timeout backs off.
++        pair.mtu = 0;
++        let s = pair.client_streams(client_ch).open(Dir::Uni).unwrap();
++        pair.client_send(client_ch, s).write(&[42; 20_000]).unwrap();
++        let start = pair.time;
++        while pair.time < start + Duration::from_secs(4) {
++            pair.step();
++        }
++        pair.drive_client();
++
++        // The new one is longer and takes smaller packets.
++        pair.mtu = 1300;
++        pair.latency = Duration::from_millis(50);
++        changed.store(told, Ordering::Relaxed);
++        let start = pair.time;
++        while pair.time < start + Duration::from_millis(500) {
++            pair.step();
++        }
++        if !told {
++            assert!(pair.server_streams(server_ch).accept(Dir::Uni).is_none());
++            continue;
++        }
++        assert!(!changed.load(Ordering::Relaxed));
++        let buf = stream_chunks(pair.server_recv(server_ch, s));
++        assert_eq!(buf.len(), 20_000);
++
++        let conn = pair.client_conn_mut(client_ch);
++        assert!(conn.rtt() >= Duration::from_millis(100), "{:?}", conn.rtt());
++        assert!(
++            (1200..=1252).contains(&conn.path_mtu()),
++            "{}",
++            conn.path_mtu()
++        );
++        // What the old route lost says nothing about the new one.
++        assert_eq!(conn.stats().path.black_holes_detected, 0);
++        assert_eq!(conn.stats().path.lost_packets, 0);
++    }
+ }
+ 
+ #[test]

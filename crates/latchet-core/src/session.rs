@@ -2397,16 +2397,41 @@ impl SessionLayer {
             .is_some_and(|(_, state)| state.is_active())
     }
 
-    /// Current QUIC RTT, lost packet total, and received ACK count for a peer connection.
-    pub fn peer_quic_stats(&self, peer: &NodeKey) -> Option<(Duration, u64, u64, u64)> {
+    /// Current QUIC round trip and packet counts of the connection to a peer.
+    pub fn peer_quic_stats(&self, peer: &NodeKey) -> Option<crate::path::multihop::PeerQuicStats> {
         let (conn, _state) = self.inner.live_connection(peer)?;
-        let stats = conn.connection().stats();
-        Some((
-            stats.path.rtt,
-            stats.path.sent_packets,
-            stats.path.lost_packets,
-            stats.frame_rx.acks,
-        ))
+        let quic = conn.connection();
+        let stats = quic.stats();
+        let (delivered, measured) = quic
+            .congestion_state()
+            .into_any()
+            .downcast::<crate::transport::bbr::Bbr>()
+            .map_or((stats.frame_rx.acks, true), |bbr| bbr.progress());
+        let rtt = if measured {
+            stats.path.rtt
+        } else {
+            std::time::Duration::ZERO
+        };
+        Some(crate::path::multihop::PeerQuicStats {
+            rtt_us: u64::try_from(rtt.as_micros()).unwrap_or(u64::MAX),
+            delivered,
+            data_frames: stats.frame_tx.stream
+                + stats.frame_tx.datagram
+                + stats.frame_tx.max_data
+                + stats.frame_tx.max_stream_data,
+            sent_packets: stats.path.sent_packets,
+            lost_packets: stats.path.lost_packets,
+            acks_rx: stats.frame_rx.acks,
+            received_packets: stats.udp_rx.datagrams,
+            datagrams: stats.frame_tx.datagram,
+        })
+    }
+
+    /// Makes the connection to a peer measure its route again.
+    pub(crate) fn route_changed(&self, peer: &NodeKey, change: crate::path::RouteChange) {
+        if let Some((conn, _state)) = self.inner.live_connection(peer) {
+            crate::transport::bbr::route_changed(conn.connection(), change);
+        }
     }
 
     /// Detailed QUIC path statistics for on-demand probe reads.

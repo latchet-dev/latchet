@@ -1,4 +1,4 @@
-<!-- source-sha256: c9a96ce28a628e897efc72252dd3597f921745f760266d29cc8aa572fb7d9b42 -->
+<!-- source-sha256: 2928ae2fb7a752c7c921008b12438279e4b7d57492e07d971fe4058b64a76808 -->
 # 更新记录
 
 每个版本对使用者有什么变化，新版本在前。升级可能改变哪些接口，见[哪些接口是稳定的](stability.md)。
@@ -18,6 +18,7 @@
 - 程序 `latchet-mcu-gateway` 改名为 `latchet-gateway`。原来的状态目录继续可用，除了 `--state-dir`，也可以用 `LATCHET_GATEWAY_STATE_DIR` 指定。
 - `latchet update --dry-run` 现在会校验发布签名，在真正升级会失败的地方同样报错，并说明升级是否需要 root（Windows 上是管理员权限），`--json` 里是 `needs_elevation`。
 - Node.js：Windows x64 的插件拆成单独的包 `latchet-windows-x64`，只在 Windows x64 上安装，`latchet` 在各个平台的下载都变小了。
+- 到另一个节点的直连很慢或经常丢包、经过网络里第三个节点转发明显更好时，节点现在会改走转发，直连恢复后再切回来。以前只要直连能通就一直用直连。
 - `latchet login --name` 现在只是预先填好确认页上的名字，节点使用在那里确认的名字。以前 `--name` 会盖过它。
 - Kubernetes Operator 无法配置某个 Service 时，会在这个 Service 上写一条事件，说明原因和该检查什么，用 `kubectl describe service` 可以看到。
 - `latchet status` 在节点没有列出其他节点时会说明可能的原因。
@@ -27,6 +28,7 @@
 - 访问规则里还写着已移除的节点时，其他规则可以正常修改了。以前必须把这些名字一次全部去掉。规则写了从来没有过的节点，仍然会被拒绝。
 - 连接中途断开时，另一端现在也会收到错误。以前另一端看到的是正常结束，可能把传了一半的内容当成完整的。发布的端口、转发、代理、路由节点、出口节点和 TUN 都已改正，Go、Swift、Kotlin SDK 的连接也一样。C 程序在读到文件结束后调用 `latchet_stream_end()`。
 - Go、Swift、Kotlin SDK 和 C 库：对方还在发送时关闭连接，自己已经写入的内容不会再丢掉结尾。
+- 直连断开改走中继（或反过来）时，已有的连接在线路切换后马上继续传输，并能达到新线路的速度。以前可能要再等几秒，新线路更远时还会一直很慢。
 
 ### 升级前要知道
 

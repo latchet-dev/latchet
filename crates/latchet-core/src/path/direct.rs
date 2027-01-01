@@ -37,6 +37,8 @@ use latchet_proto::path::{classify, Callme, Candidate, DatagramClass, Ping, Pong
 use ring::signature::{Ed25519KeyPair, UnparsedPublicKey, ED25519};
 use tracing::debug;
 
+use super::choice::{Answers, Rtts};
+
 /// Largest number of candidate addresses tracked for one node.
 ///
 /// The protocol bounds this for our own published set and for a peer's set in
@@ -123,6 +125,9 @@ pub const DUAL_SEND_WINDOW: Duration = Duration::from_secs(2);
 /// inside this window; one that does not is abandoned without waiting for the
 /// full dead-path window.
 pub const SUSPECT_WINDOW: Duration = Duration::from_secs(1);
+
+/// How long after the last QUIC packet the peer still counts as using a way.
+const ARRIVAL_WINDOW: Duration = Duration::from_secs(1);
 
 /// Consecutive unanswered probes before a candidate is backed off.
 const PROBE_FAILURES_BEFORE_BACKOFF: u32 = 4;
@@ -425,6 +430,11 @@ struct CandidateState {
     status: CandidateStatus,
     /// Smoothed round trip time in milliseconds, once measured.
     srtt_ms: Option<u32>,
+    rtts: Rtts,
+    /// Probes since the address was verified, without those of an outage.
+    answers: Answers,
+    /// Probes sent since something last arrived.
+    unheard: u8,
     last_probe: Option<Instant>,
     last_rx: Option<Instant>,
     /// When a PONG last arrived on this candidate.
@@ -472,11 +482,32 @@ struct CandidateState {
 }
 
 impl CandidateState {
+    /// Nothing has arrived for too long. One answer can get lost, so a second
+    /// probe decides, unless the limits for probes hold it back.
+    fn is_silent(&self, now: Instant) -> bool {
+        self.last_rx.is_none_or(|last| {
+            let silent = now.saturating_duration_since(last);
+            let answered = |at| now.saturating_duration_since(at) >= self.answer_wait();
+            silent >= DIRECT_DEAD_AFTER
+                && (self.unheard >= 2 && self.last_probe.is_some_and(answered)
+                    || silent >= DIRECT_DEAD_AFTER + SUSPECT_WINDOW * 2)
+        })
+    }
+
+    /// How long an answer to a probe can take. The next probe replaces it.
+    fn answer_wait(&self) -> Duration {
+        let rtt = Duration::from_millis(u64::from(self.srtt_ms.unwrap_or(0)));
+        (rtt * 2).clamp(SUSPECT_WINDOW, PROBE_INTERVAL)
+    }
+
     fn new(addr: EndpointAddr, now: Instant) -> Self {
         Self {
             addr,
             status: CandidateStatus::Unknown,
             srtt_ms: None,
+            rtts: Rtts::default(),
+            answers: Answers::default(),
+            unheard: 0,
             last_probe: None,
             last_rx: None,
             last_pong_rx: None,
@@ -586,6 +617,22 @@ struct PeerState {
     fallback_reason: Option<FallbackReason>,
     /// True when the local host refused a direct UDP send to this peer.
     direct_send_error: bool,
+    /// When QUIC from the peer last came through a platform and a peer relay.
+    relayed_rx: [Option<Instant>; 2],
+    /// The way QUIC from the peer arrives.
+    arrival: Option<Arrival>,
+    /// The addresses in the peer's last CALLME, and how often all of them were
+    /// new: the peer is in another network then.
+    called_from: Vec<EndpointAddr>,
+    moves: u32,
+}
+
+/// The ways QUIC from a peer can arrive.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Arrival {
+    Direct,
+    Relay,
+    PeerRelay,
 }
 
 /// Two consecutive reads of a peer's authenticated QUIC progress.
@@ -636,6 +683,21 @@ impl PeerState {
             auth_read_at: None,
             fallback_reason: None,
             direct_send_error: false,
+            relayed_rx: [None; 2],
+            arrival: None,
+            called_from: Vec::new(),
+            moves: 0,
+        }
+    }
+
+    /// Takes note of the addresses in a CALLME of the peer.
+    fn called(&mut self, from: Vec<EndpointAddr>) {
+        if from.is_empty() {
+            return;
+        }
+        let before = std::mem::replace(&mut self.called_from, from);
+        if !before.is_empty() && !before.iter().any(|addr| self.called_from.contains(addr)) {
+            self.moves = self.moves.wrapping_add(1);
         }
     }
 }
@@ -1006,6 +1068,8 @@ impl DirectPath {
                 candidate.observed_by_peer = None;
                 candidate.blackholed_until = None;
                 candidate.peer_confirmed = false;
+                candidate.rtts = Rtts::default();
+                candidate.answers = Answers::default();
                 // A candidate that failed from the old network may work from
                 // the new one.
                 if candidate.status == CandidateStatus::Failed {
@@ -1550,6 +1614,38 @@ impl DirectPath {
         out
     }
 
+    /// QUIC from a peer arrived through a relay.
+    pub(super) fn note_relayed(&mut self, now: Instant, peer: NodeId, by: Arrival) {
+        if let Some(state) = self.peers.get_mut(&peer) {
+            state.relayed_rx[usize::from(by == Arrival::PeerRelay)] = Some(now);
+        }
+    }
+
+    /// The way QUIC from a peer arrives, and how often the peer moved to
+    /// another network. Small packets can come over two ways for a while, so a
+    /// new way counts once nothing comes over the old one.
+    pub(super) fn arrival(&mut self, now: Instant, peer: NodeId) -> (Option<Arrival>, u32) {
+        let Some(state) = self.peers.get_mut(&peer) else {
+            return (None, 0);
+        };
+        let direct = state.candidates.iter().filter_map(|c| c.last_quic_rx).max();
+        let ways = [
+            (direct, Arrival::Direct),
+            (state.relayed_rx[0], Arrival::Relay),
+            (state.relayed_rx[1], Arrival::PeerRelay),
+        ];
+        let recent = ways
+            .into_iter()
+            .filter_map(|(at, way)| Some((at?, way)))
+            .filter(|(at, _)| now.saturating_duration_since(*at) < ARRIVAL_WINDOW);
+        if !recent.clone().any(|(_, way)| Some(way) == state.arrival) {
+            if let Some((_, way)) = recent.max_by_key(|(at, _)| *at) {
+                state.arrival = Some(way);
+            }
+        }
+        (state.arrival, state.moves)
+    }
+
     // ------------------------------------------------------------------
     // Queries
     // ------------------------------------------------------------------
@@ -1661,13 +1757,22 @@ impl DirectPath {
 
     /// Smoothed round trip time of the selected direct path, in milliseconds.
     pub fn rtt_ms(&self, peer: NodeId) -> Option<u32> {
+        self.selected(peer)?.srtt_ms
+    }
+
+    /// The last probes of the selected direct path.
+    pub(super) fn last_probes(&self, peer: NodeId) -> Option<(Rtts, Answers)> {
+        let candidate = self.selected(peer)?;
+        Some((candidate.rtts, candidate.answers))
+    }
+
+    fn selected(&self, peer: NodeId) -> Option<&CandidateState> {
         let state = self.peers.get(&peer)?;
         let addr = state.selected?;
         state
             .candidates
             .iter()
             .find(|candidate| candidate.addr == addr)
-            .and_then(|candidate| candidate.srtt_ms)
     }
 
     /// Verified direct peer paths sorted deterministically by peer key,
@@ -1708,9 +1813,16 @@ impl DirectPath {
         for index in 0..state.candidates.len() {
             let due = {
                 let candidate = &state.candidates[index];
+                let unanswered = state.selected == Some(candidate.addr)
+                    && candidate.last_rx < candidate.last_probe;
+                let interval = if unanswered {
+                    candidate.answer_wait()
+                } else {
+                    PROBE_INTERVAL
+                };
                 let interval_due = candidate
                     .last_probe
-                    .is_none_or(|last| now.saturating_duration_since(last) >= PROBE_INTERVAL);
+                    .is_none_or(|last| now.saturating_duration_since(last) >= interval);
                 let backoff_due = candidate.backoff_until.is_none_or(|until| now >= until);
                 interval_due && backoff_due
             };
@@ -1759,6 +1871,35 @@ impl DirectPath {
         state.direct_quic_second_tx = None;
     }
 
+    /// The peer acknowledged QUIC that went over the selected path, although its
+    /// own packets take another one. Without `heard` it had nothing to
+    /// acknowledge: that hides no black hole, but it is no sign of life either.
+    pub(super) fn on_delivered(&mut self, now: Instant, peer: NodeId, heard: bool) {
+        if let Some(state) = self.peers.get_mut(&peer) {
+            if !heard {
+                Self::reset_quic_progress(state);
+                return;
+            }
+            // Small packets also take the relay while the path is in doubt, and
+            // their acknowledgements arrive a little later.
+            let copied = state
+                .dual_until
+                .is_some_and(|until| now < until + SUSPECT_WINDOW);
+            if copied || state.suspect_since.is_some() {
+                return;
+            }
+            Self::reset_quic_progress(state);
+            let selected = state.selected;
+            if let Some(candidate) = state
+                .candidates
+                .iter_mut()
+                .find(|c| Some(c.addr) == selected)
+            {
+                candidate.last_rx = Some(now);
+            }
+        }
+    }
+
     /// Falls back to the relay when the selected direct path has gone silent
     /// or drops QUIC packets while still answering small probes.
     fn check_selected_alive(&mut self, state: &mut PeerState, now: Instant) {
@@ -1790,9 +1931,7 @@ impl DirectPath {
         };
         let silent = match state.candidates.iter().find(|c| c.addr == selected) {
             Some(candidate) => {
-                let dead = candidate
-                    .last_rx
-                    .is_none_or(|last| now.saturating_duration_since(last) >= DIRECT_DEAD_AFTER);
+                let dead = candidate.is_silent(now);
                 // A path in doubt that answered since is fine again; one that
                 // stayed quiet for the suspect window is treated as dead.
                 let heard_since_doubt = state
@@ -2047,11 +2186,12 @@ impl DirectPath {
             return false;
         }
         // Retransmitting after an unanswered RTT window retires the aged probe;
-        // keeping sub-second probes alive prevents concurrent reactive probes
+        // keeping younger probes alive prevents concurrent reactive probes
         // (e.g. from an inbound PING) from invalidating an in-flight PONG.
+        let answer_wait = candidate.answer_wait();
         if let Some(position) = state.pending.iter().position(|probe| {
             probe.addr == candidate.addr
-                && now.saturating_duration_since(probe.sent_at) >= SUSPECT_WINDOW
+                && now.saturating_duration_since(probe.sent_at) >= answer_wait
         }) {
             state.pending.remove(position);
             self.note_probe_failure(peer, candidate, now);
@@ -2084,6 +2224,19 @@ impl DirectPath {
         if candidate.status == CandidateStatus::Unknown {
             candidate.status = CandidateStatus::Probing;
         }
+        if let (Some(last), Some(_)) = (candidate.last_probe, candidate.verified_at) {
+            // One that was sent just now may still be answered.
+            if now.saturating_duration_since(last) >= answer_wait {
+                let answered = candidate.last_pong_rx.is_some_and(|pong| pong >= last);
+                candidate.answers.push(answered);
+            }
+        }
+        let heard = candidate.last_rx.is_some() && candidate.last_rx >= candidate.last_probe;
+        candidate.unheard = if heard {
+            1
+        } else {
+            candidate.unheard.saturating_add(1)
+        };
         candidate.last_probe = Some(now);
         state.pending.push(PendingProbe {
             tx_id,
@@ -2330,6 +2483,10 @@ impl DirectPath {
                     u32::try_from(smoothed).unwrap_or(u32::MAX)
                 }
             });
+            candidate.rtts.push(f64::from(sample));
+            if newly_verified {
+                candidate.answers.skip_outage();
+            }
             candidate.status = CandidateStatus::Verified;
             candidate.last_rx = Some(now);
             candidate.last_pong_rx = Some(now);
@@ -2476,6 +2633,7 @@ impl DirectPath {
             .peers
             .remove(&peer)
             .unwrap_or_else(|| PeerState::new(peer, now));
+        state.called(callme.candidates.iter().map(|c| c.addr).collect());
         // In the economy mode a connection without a flow stays on the relay:
         // a peer that wants a direct path for a new flow opens a stream, and
         // that makes this side flow too. A peer without a connection to us is
@@ -2958,9 +3116,7 @@ fn sanitize_endpoints(endpoints: &[Endpoint]) -> Vec<Endpoint> {
 fn is_working(candidate: &CandidateState, now: Instant) -> bool {
     candidate.status == CandidateStatus::Verified
         && candidate.blackholed_until.is_none_or(|until| now >= until)
-        && candidate
-            .last_rx
-            .is_some_and(|last| now.saturating_duration_since(last) < DIRECT_DEAD_AFTER)
+        && !candidate.is_silent(now)
 }
 
 /// Picks the working candidate to use: peer-confirmed before unconfirmed, then
@@ -3045,6 +3201,45 @@ mod tests {
         assert!(!usable(endpoint("224.0.0.1:1000")));
         assert!(!usable(endpoint("255.255.255.255:1000")));
         assert!(usable(endpoint("203.0.113.7:1000")));
+    }
+
+    #[test]
+    fn a_new_way_of_arrival_counts_once_the_old_one_is_quiet() {
+        let local = NodeId::from_bytes([10; 32]);
+        let mut machine = DirectPath::new(local, [20; 32]);
+        let start = Instant::now();
+        let at = |ms| start + Duration::from_millis(ms);
+        let map = make_test_netmap(local, 1, 1);
+        let peer = map.peers[0].key;
+        machine.on_netmap(start, &map);
+        let _ = machine.on_peer_active(start, peer);
+        assert_eq!(machine.arrival(at(0), peer).0, None);
+        machine.peers.get_mut(&peer).expect("peer").candidates[0].last_quic_rx = Some(at(100));
+        assert_eq!(machine.arrival(at(200), peer).0, Some(Arrival::Direct));
+        // Small packets come over both for a while.
+        machine.note_relayed(at(600), peer, Arrival::Relay);
+        assert_eq!(machine.arrival(at(700), peer).0, Some(Arrival::Direct));
+        assert_eq!(machine.arrival(at(1200), peer).0, Some(Arrival::Relay));
+        machine.note_relayed(at(1900), peer, Arrival::PeerRelay);
+        assert_eq!(machine.arrival(at(2000), peer).0, Some(Arrival::PeerRelay));
+        // Nothing at all says nothing.
+        assert_eq!(machine.arrival(at(9000), peer).0, Some(Arrival::PeerRelay));
+    }
+
+    #[test]
+    fn a_peer_moved_when_it_calls_from_none_of_its_addresses() {
+        let mut state = PeerState::new(NodeId::from_bytes([1; 32]), Instant::now());
+        let (wifi, relayed) = (endpoint("192.0.2.1:1000"), endpoint("203.0.113.7:1000"));
+        for (from, moves) in [
+            (vec![wifi, relayed], 0),
+            (vec![wifi, endpoint("203.0.113.7:2000")], 0),
+            (Vec::new(), 0),
+            (vec![endpoint("198.51.100.9:1000")], 1),
+            (vec![endpoint("198.51.100.9:1000"), relayed], 1),
+        ] {
+            state.called(from);
+            assert_eq!(state.moves, moves);
+        }
     }
 
     #[test]
@@ -3383,6 +3578,266 @@ mod tests {
             machine.fallback_reason(peer_with_cand, after_suspect),
             Some(FallbackReason::DirectBlackhole)
         );
+    }
+
+    #[test]
+    fn acknowledged_quic_keeps_a_direct_path_the_peer_does_not_answer_on() {
+        let local = NodeId::from_bytes([10; 32]);
+        let mut machine = DirectPath::new(local, [20; 32]);
+        let mut now = Instant::now();
+        let map = make_test_netmap(local, 1, 1);
+        let peer = map.peers[0].key;
+        machine.on_netmap(now, &map);
+        let _ = machine.on_peer_active(now, peer);
+        {
+            let state = machine.peers.get_mut(&peer).expect("peer state");
+            state.candidates[0].status = CandidateStatus::Verified;
+            state.candidates[0].verified_at = Some(now);
+            state.candidates[0].last_rx = Some(now);
+        }
+        let _ = machine.tick(now);
+        for second in 0..12 {
+            now += Duration::from_secs(1);
+            machine.on_direct_send(peer);
+            if second < 6 {
+                machine.on_delivered(now, peer, true);
+            } else {
+                let state = machine.peers.get_mut(&peer).expect("peer state");
+                state.candidates[0].last_rx = Some(now);
+            }
+            let _ = machine.tick(now);
+            let direct = machine.path_to(peer) == Some(PathKind::Direct);
+            assert_eq!(direct, second < 9, "after {second} s");
+        }
+    }
+
+    #[test]
+    fn a_direct_path_survives_one_lost_probe_but_not_two() {
+        for lost in [3..4, 3..30] {
+            let local = NodeId::from_bytes([10; 32]);
+            let mut machine = DirectPath::new(local, [20; 32]);
+            let start = Instant::now();
+            let map = make_test_netmap(local, 1, 1);
+            let peer = map.peers[0].key;
+            machine.on_netmap(start, &map);
+            let _ = machine.on_peer_active(start, peer);
+            {
+                let state = machine.peers.get_mut(&peer).expect("peer state");
+                state.candidates[0].status = CandidateStatus::Verified;
+                state.candidates[0].verified_at = Some(start);
+                state.candidates[0].last_rx = Some(start);
+            }
+            let (mut pings, mut left) = (0, None);
+            for second in 1..40 {
+                // A tick is never early.
+                let now = start + Duration::from_millis(1002 * second);
+                let sent = machine.tick(now);
+                if machine.path_to(peer) != Some(PathKind::Direct) {
+                    left = Some((second, pings));
+                    break;
+                }
+                for _ in sent.iter().filter(|o| matches!(o, Outbound::Direct { .. })) {
+                    pings += 1;
+                    if !lost.contains(&pings) {
+                        let state = machine.peers.get_mut(&peer).expect("peer state");
+                        state.candidates[0].last_rx = Some(now);
+                        state.candidates[0].last_pong_rx = Some(now);
+                    }
+                }
+            }
+            assert_eq!(left.is_none(), lost.len() == 1, "{lost:?}: {left:?}");
+            if let Some((_, pings)) = left {
+                assert_eq!(pings, 4);
+            }
+        }
+    }
+
+    /// Only acknowledgements are sent over the direct path while the peer's
+    /// packets take a relay. They are never acknowledged themselves.
+    #[test]
+    fn a_direct_path_that_carries_only_acknowledgements_stays() {
+        for answered in [true, false] {
+            let local = NodeId::from_bytes([10; 32]);
+            let mut machine = DirectPath::new(local, [20; 32]);
+            let start = Instant::now();
+            let map = make_test_netmap(local, 1, 1);
+            let peer = map.peers[0].key;
+            machine.on_netmap(start, &map);
+            let _ = machine.on_peer_active(start, peer);
+            {
+                let state = machine.peers.get_mut(&peer).expect("peer state");
+                state.candidates[0].status = CandidateStatus::Verified;
+                state.candidates[0].verified_at = Some(start);
+                state.candidates[0].last_rx = Some(start);
+            }
+            let left = (1..240).find(|quarter| {
+                let now = start + Duration::from_millis(250 * quarter);
+                machine.on_direct_send(peer);
+                machine.on_delivered(now, peer, false);
+                let sent = machine.tick(now);
+                if answered && sent.iter().any(|o| matches!(o, Outbound::Direct { .. })) {
+                    let state = machine.peers.get_mut(&peer).expect("peer state");
+                    state.candidates[0].last_rx = Some(now);
+                    state.candidates[0].last_pong_rx = Some(now);
+                }
+                machine.path_to(peer) != Some(PathKind::Direct)
+            });
+            // Probes still find a path that is dead.
+            assert_eq!(left.is_none(), answered, "{left:?}");
+            assert!(left.is_none_or(|quarter| quarter <= 36), "{left:?}");
+        }
+    }
+
+    /// The peer moved to a network without a direct way and asks for probes
+    /// every five seconds. Small packets that also take the relay are
+    /// acknowledged, which says nothing about the direct path.
+    #[test]
+    fn acknowledged_copies_do_not_keep_a_dead_direct_path() {
+        let local = NodeId::from_bytes([10; 32]);
+        let mut machine = DirectPath::new(local, [20; 32]);
+        let start = Instant::now();
+        let map = make_test_netmap(local, 1, 1);
+        let peer = map.peers[0].key;
+        machine.on_netmap(start, &map);
+        let _ = machine.on_peer_active(start, peer);
+        {
+            let state = machine.peers.get_mut(&peer).expect("peer state");
+            state.candidates[0].status = CandidateStatus::Verified;
+            state.candidates[0].verified_at = Some(start);
+            state.candidates[0].last_rx = Some(start);
+        }
+        let _ = machine.tick(start);
+        let left = (1..240).find(|quarter| {
+            let now = start + Duration::from_millis(250 * quarter);
+            if quarter % 20 == 1 {
+                let mut state = machine.peers.remove(&peer).unwrap();
+                machine.suspect_selected(&mut state, now, &mut Vec::new());
+                machine.store_peer(state);
+            }
+            machine.on_direct_send(peer);
+            let copied = |until| now < until;
+            if machine
+                .direct_send_target(peer)
+                .and_then(|target| target.1)
+                .is_some_and(copied)
+            {
+                machine.on_delivered(now, peer, true);
+            }
+            let _ = machine.tick(now);
+            machine.path_to(peer) != Some(PathKind::Direct)
+        });
+        assert!(left.is_some_and(|quarter| quarter <= 8), "{left:?}");
+    }
+
+    /// One peer whose PONGs arrive `rtt` after the PING while `up`.
+    struct Answering {
+        machine: DirectPath,
+        peer: NodeId,
+        key: Ed25519KeyPair,
+        now: Instant,
+        rtt: Duration,
+        air: Vec<(Instant, EndpointAddr, Vec<u8>)>,
+    }
+
+    impl Answering {
+        fn new(rtt: Duration) -> Self {
+            use ring::signature::KeyPair;
+            let key = Ed25519KeyPair::from_seed_unchecked(&[30; 32]).unwrap();
+            let peer = NodeId::from_slice(key.public_key().as_ref()).unwrap();
+            let local = NodeId::from_bytes([10; 32]);
+            let mut map = make_test_netmap(local, 1, 1);
+            map.peers[0].key = peer;
+            let now = Instant::now();
+            let mut machine = DirectPath::new(local, [20; 32]);
+            machine.on_netmap(now, &map);
+            let mut world = Self {
+                machine,
+                peer,
+                key,
+                now,
+                rtt,
+                air: Vec::new(),
+            };
+            let sent = world.machine.on_peer_active(now, peer);
+            world.answer(sent, true);
+            world
+        }
+
+        fn answer(&mut self, sent: Vec<Outbound>, up: bool) {
+            for out in sent {
+                let Outbound::Direct { to, datagram } = out else {
+                    continue;
+                };
+                if let (true, Ok(ping)) = (up, Ping::decode(&datagram)) {
+                    let mut pong =
+                        Pong::new(ping.tx_id, self.peer, ping.from, endpoint("192.0.2.9:9"));
+                    let sig = self.key.sign(&pong.signing_bytes());
+                    pong.sig.copy_from_slice(sig.as_ref());
+                    self.air.push((self.now + self.rtt, to, pong.encode()));
+                }
+            }
+        }
+
+        /// Runs for `seconds` and returns for how many quarters of a second the
+        /// direct path was in use.
+        fn run(&mut self, seconds: u64, up: bool) -> u64 {
+            let mut direct = 0;
+            for _ in 0..seconds * 4 {
+                self.now += Duration::from_millis(250);
+                let (due, later): (Vec<_>, Vec<_>) = std::mem::take(&mut self.air)
+                    .into_iter()
+                    .partition(|message| message.0 <= self.now);
+                self.air = later;
+                for (at, from, bytes) in due {
+                    self.machine.on_path_datagram(at, from, &bytes);
+                }
+                let sent = self.machine.tick(self.now);
+                self.answer(sent, up);
+                direct += u64::from(self.machine.path_to(self.peer) == Some(PathKind::Direct));
+            }
+            direct
+        }
+
+        fn loss(&self) -> f64 {
+            self.machine.last_probes(self.peer).unwrap().1.loss()
+        }
+    }
+
+    #[test]
+    fn an_outage_is_no_loss_of_the_direct_path_that_comes_back() {
+        let mut world = Answering::new(Duration::from_millis(60));
+        world.run(200, true);
+        world.run(120, false);
+        assert!(world.run(40, true) > 0);
+        assert_eq!(world.loss(), 0.0);
+        // What it lost while it worked still counts.
+        for _ in 0..12 {
+            world.run(3, false);
+            world.run(11, true);
+        }
+        world.run(120, false);
+        assert!(world.run(40, true) > 0);
+        assert!(world.loss() > 0.02, "{}", world.loss());
+    }
+
+    #[test]
+    fn a_direct_path_with_a_long_round_trip_stays() {
+        let mut world = Answering::new(Duration::from_millis(1200));
+        world.run(10, true);
+        assert_eq!(world.run(120, true), 480);
+        assert_eq!(world.loss(), 0.0);
+    }
+
+    #[test]
+    fn one_lost_answer_does_not_end_a_direct_path_with_a_long_round_trip() {
+        let mut world = Answering::new(Duration::from_millis(600));
+        world.run(10, true);
+        let mut direct = 0;
+        for _ in 0..40 {
+            direct += world.run(1, false) + world.run(16, true);
+        }
+        assert_eq!(direct, 40 * 17 * 4);
+        assert!(world.loss() > 0.0);
     }
 
     fn make_test_netmap(local: NodeId, peer_count: usize, endpoints_per_peer: usize) -> Netmap {

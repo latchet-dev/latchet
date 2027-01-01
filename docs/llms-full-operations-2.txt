@@ -35,6 +35,9 @@ What changed for users, newest release first. [What is stable](stability.md) say
   administrator rights (`needs_elevation` with `--json`).
 - Node.js: the addon for Windows x64 is now the package `latchet-windows-x64`,
   installed only there, so `latchet` is a smaller download everywhere.
+- A node now leaves a slow or lossy direct route to another node for a third node
+  of the network that relays clearly better, and returns when the direct route
+  is the better one again. Before, it kept any direct route that worked.
 - `latchet login --name` now fills in the name on the confirmation page, and the
   node gets the name confirmed there. Before, `--name` replaced it.
 - When the Kubernetes operator cannot set up a Service, it writes an event on that
@@ -55,6 +58,10 @@ What changed for users, newest release first. [What is stable](stability.md) say
 - Go, Swift and Kotlin SDKs, and the C library: a program that closes a
   connection while the other side is still sending no longer loses the end of
   what it wrote.
+- When a direct route breaks and a relay takes over, or the other way round,
+  open connections continue as soon as the route has changed and get up to the
+  speed of the new one. Before, they could wait several seconds more and stay
+  slow when the new route was longer.
 
 ### Before you upgrade
 

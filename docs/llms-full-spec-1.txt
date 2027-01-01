@@ -1,4 +1,4 @@
-# Latchet: Protocol specification (part 1 of 3)
+# Latchet: Protocol specification (part 1 of 4)
 
 
 <!-- source: https://docs.latchet.dev/spec/README.md -->

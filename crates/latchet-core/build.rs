@@ -8,6 +8,9 @@
 //! to this one, is what keeps a project that depends on this crate by git, with
 //! the stock quinn-proto and no patch of its own, building: it gets no variable
 //! and the group of a QUIC session is reported as unknown.
+//!
+//! The congestion controller tells the patched copy when the route below a
+//! connection changed. The stock one has no such call.
 
 fn main() {
     println!("cargo:rustc-check-cfg=cfg(patched_quinn_proto)");

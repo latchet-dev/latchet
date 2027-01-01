@@ -117,6 +117,25 @@ def plan(root, files):
     return result
 
 
+def unused_in_build(rel):
+    # `#[cfg(test)]` modules, and the lock files of vendored crates: Cargo reads
+    # only the workspace's lock file.
+    if rel.startswith("third_party/") and rel.endswith("/Cargo.lock"):
+        return True
+    return rel.endswith("/tests.rs") or "/src/tests/" in rel
+
+
+def without_tests(source):
+    # Test modules written inside a source file go the same way. rustfmt puts
+    # the closing brace of a top-level module in the first column.
+    return re.sub(
+        r"^#\[cfg\((?:test|all\(test, [^\n]*\))\)\]\n(?:#\[[^\n]*\]\n)*mod \w+ \{\n.*?^\}\n",
+        "",
+        source,
+        flags=re.MULTILINE | re.DOTALL,
+    )
+
+
 def select_workspace(native):
     """Keep only the workspace members that were copied, and their lock entries."""
     manifest = native / "Cargo.toml"

@@ -10,7 +10,6 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use latchet_core::path::multihop::PeerQuicStats;
 use latchet_core::path::{Config as PathConfig, PathLayer};
 use latchet_core::server_key::ServerKeyTrust;
 use latchet_core::session::SessionLayer;
@@ -409,14 +408,7 @@ fn spawn_peer(seed_byte: u8, server_key: NodeId, initial_map: Netmap) -> PeerRun
     path.update_netmap(initial_map);
     let session_weak = Arc::downgrade(&session);
     path.set_quic_stats_query(Arc::new(move |peer| {
-        let s = session_weak.upgrade()?;
-        let (rtt, sent_packets, lost_packets, acks_rx) = s.peer_quic_stats(peer)?;
-        Some(PeerQuicStats {
-            rtt_us: u64::try_from(rtt.as_micros()).unwrap_or(u64::MAX),
-            sent_packets,
-            lost_packets,
-            acks_rx,
-        })
+        session_weak.upgrade()?.peer_quic_stats(peer)
     }));
     PeerRuntime {
         id,

@@ -437,6 +437,19 @@ impl fmt::Display for Target {
     }
 }
 
+/// How well a kind of path is to be reached by; lower is better. A node relay in
+/// use beside a direct path that works was better than that.
+fn path_rank(kind: Option<&PathKind>, direct: impl Fn() -> bool) -> u8 {
+    match kind {
+        Some(PathKind::Direct) => 0,
+        Some(PathKind::PeerRelay(_) | PathKind::PeerRelayChained(_)) if direct() => 0,
+        Some(PathKind::PeerRelay(_)) => 1,
+        Some(PathKind::PeerRelayChained(_)) => 2,
+        Some(_) => 3,
+        None => 4,
+    }
+}
+
 fn not_visible(what: &str) -> ErrorObject {
     ErrorObject::new(
         ErrorCode::NotFound,
@@ -851,7 +864,7 @@ struct Inner {
     /// True when `publish_loop` should forget its last sent `report_paths` snapshot (reconnect).
     paths_report_reset: AtomicBool,
     /// Shared queue of pending `peer_relay_wake` requests from `PathLayer` (wakes `dirty_services`).
-    peer_relay_wakes: Arc<Mutex<Vec<(NodeId, NodeId, latchet_proto::relay::Nonce)>>>,
+    peer_relay_wakes: path::PeerRelayWakeQueue,
     /// Optional daemon peer-relay host hook installed before or after `start_network`.
     #[cfg(feature = "daemon")]
     peer_relay_host: RwLock<Option<Arc<dyn path::peer_relay::PeerRelayHost>>>,
@@ -1735,13 +1748,10 @@ impl Node {
             (
                 !online,
                 !unpaused,
-                match path.as_ref().map(|info| &info.kind) {
-                    Some(PathKind::Direct) => 0u8,
-                    Some(PathKind::PeerRelay(_)) => 1,
-                    Some(PathKind::PeerRelayChained(_)) => 2,
-                    Some(_) => 3,
-                    None => 4,
-                },
+                path_rank(path.as_ref().map(|info| &info.kind), || {
+                    let path = read(&self.inner.path);
+                    path.as_ref().is_some_and(|path| path.has_direct_path(*key))
+                }),
                 path.and_then(|info| info.rtt_ms).unwrap_or(u32::MAX),
             )
         };
@@ -2163,16 +2173,15 @@ impl Node {
                     .upgrade()
                     .is_some_and(|session| session.has_active_flow(peer))
             }));
+            let session_routes = Arc::downgrade(&session);
+            path.set_route_hook(Arc::new(move |peer, change| {
+                if let Some(session) = session_routes.upgrade() {
+                    session.route_changed(peer, change);
+                }
+            }));
             let session_stats = Arc::downgrade(&session);
             path.set_quic_stats_query(Arc::new(move |peer| {
-                let session = session_stats.upgrade()?;
-                let (rtt, sent_packets, lost_packets, acks_rx) = session.peer_quic_stats(peer)?;
-                Some(path::multihop::PeerQuicStats {
-                    rtt_us: u64::try_from(rtt.as_micros()).unwrap_or(u64::MAX),
-                    sent_packets,
-                    lost_packets,
-                    acks_rx,
-                })
+                session_stats.upgrade()?.peer_quic_stats(peer)
             }));
         }
         let power_mode = *lock(&self.inner.power_mode);
@@ -4219,7 +4228,7 @@ async fn publish_loop(inner: Arc<Inner>, mut dirty: mpsc::Receiver<()>) {
         }
         let (batch, mut pending_paths) =
             collect_publish_batch(&inner, &mut reported_paths, last_paths_report);
-        for (method, raw, wake_peer) in batch {
+        for (method, raw, wake) in batch {
             let mut attempts = 0u32;
             loop {
                 if inner.is_stopped()
@@ -4251,8 +4260,8 @@ async fn publish_loop(inner: Arc<Inner>, mut dirty: mpsc::Receiver<()>) {
                         }
                         break;
                     }
-                    Err(error) if wake_peer.is_some() && error.code == ErrorCode::Unsupported => {
-                        if let (Some(peer), Some(path)) = (wake_peer, read(&inner.path).as_ref()) {
+                    Err(error) if wake.is_some() && error.code == ErrorCode::Unsupported => {
+                        if let (Some((_, peer)), Some(path)) = (wake, read(&inner.path).as_ref()) {
                             path.on_peer_relay_peer_unsupported(peer);
                         }
                         break;
@@ -4264,11 +4273,15 @@ async fn publish_loop(inner: Arc<Inner>, mut dirty: mpsc::Receiver<()>) {
                         last_paths_report = std::time::Instant::now();
                         break;
                     }
-                    Err(error)
-                        if wake_peer.is_none()
-                            && error.code == ErrorCode::RateLimited
-                            && attempts < 2 =>
-                    {
+                    Err(error) if error.code == ErrorCode::RateLimited && wake.is_some() => {
+                        if let (Some((relay, peer)), Some(path)) =
+                            (wake, read(&inner.path).as_ref())
+                        {
+                            path.on_peer_relay_wake_refused(relay, peer);
+                        }
+                        break;
+                    }
+                    Err(error) if error.code == ErrorCode::RateLimited && attempts < 2 => {
                         attempts += 1;
                         tokio::time::sleep(Duration::from_secs(1)).await;
                     }
@@ -4286,7 +4299,7 @@ type PathsReportSnapshot = (Vec<latchet_proto::control::DirectPeerPath>, bool);
 type PublishBatch = Vec<(
     latchet_proto::control::Method,
     Box<serde_json::value::RawValue>,
-    Option<NodeId>,
+    Option<(NodeId, NodeId)>,
 )>;
 
 #[inline(never)]
@@ -4336,10 +4349,11 @@ fn collect_publish_batch(
     }
     let wakes = std::mem::take(&mut *lock(&inner.peer_relay_wakes));
     if pr_supported {
-        for (relay, peer, nonce) in wakes {
-            if let Ok(raw) = crate::control::encode_peer_relay_wake_nonce_params(relay, peer, nonce)
+        for (relay, peer, nonce, in_use) in wakes {
+            if let Ok(raw) =
+                crate::control::encode_peer_relay_wake_nonce_params(relay, peer, nonce, in_use)
             {
-                batch.push((Method::PeerRelayWake, raw, Some(peer)));
+                batch.push((Method::PeerRelayWake, raw, Some((relay, peer))));
             }
         }
     }
@@ -4740,6 +4754,15 @@ impl Node {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_relay_that_beats_a_direct_path_ranks_like_one() {
+        let relay = latchet_proto::netmap::peer_relay_id(NodeId::from_bytes([7; 32]));
+        let relayed = PathKind::PeerRelay(relay);
+        assert_eq!(path_rank(Some(&PathKind::Direct), || true), 0);
+        assert_eq!(path_rank(Some(&relayed), || true), 0);
+        assert_eq!(path_rank(Some(&relayed), || false), 1);
+    }
 
     #[test]
     fn a_map_does_not_bring_back_the_state_of_a_node_that_was_logged_out() {
