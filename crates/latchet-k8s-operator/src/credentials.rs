@@ -1706,6 +1706,9 @@ mod tests {
     /// A cloud API whose calls can be made to fail.
     #[derive(Default)]
     struct Outage {
+        /// Its own in each test: revoked keys are remembered by Secret path for
+        /// the whole process.
+        namespace: &'static str,
         mint_down: std::sync::atomic::AtomicBool,
         revoke_down: std::sync::atomic::AtomicBool,
         no_expiry: std::sync::atomic::AtomicBool,
@@ -1756,7 +1759,7 @@ mod tests {
     ) -> Result<EnsuredJoinSecret, String> {
         let req = ProxyIdentityRequest::for_sidecar("prod", "outage", vec![]);
         let target = JoinSecretTarget {
-            namespace: "outage",
+            namespace: creds.namespace,
             secret_name: "join",
             labels: json!({}),
             scope,
@@ -1767,18 +1770,19 @@ mod tests {
         ensure_join_secret(api, creds, &req, target).await
     }
 
-    const OUTAGE_SECRET: &str = "/api/v1/namespaces/outage/secrets/join";
-
     fn set_annotation(api: &SecretTestK8s, name: &str, value: &str) {
-        api.secrets.lock().unwrap().get_mut(OUTAGE_SECRET).unwrap()["metadata"]["annotations"]
-            [name] = json!(value);
+        let mut secrets = api.secrets.lock().unwrap();
+        secrets.values_mut().next().unwrap()["metadata"]["annotations"][name] = json!(value);
     }
 
     #[tokio::test]
     async fn a_cloud_outage_keeps_the_stored_key_in_use_until_it_expires() {
         use std::sync::atomic::Ordering::Relaxed;
         let api = SecretTestK8s::new();
-        let creds = Outage::default();
+        let creds = Outage {
+            namespace: "outage",
+            ..Outage::default()
+        };
         ensure(&api, &creds, "scope").await.unwrap();
 
         // Due for renewal while nothing can be minted.
@@ -1796,7 +1800,10 @@ mod tests {
     async fn a_failed_revocation_does_not_stop_a_renewed_key() {
         use std::sync::atomic::Ordering::Relaxed;
         let api = SecretTestK8s::new();
-        let creds = Outage::default();
+        let creds = Outage {
+            namespace: "revocation",
+            ..Outage::default()
+        };
         ensure(&api, &creds, "scope").await.unwrap();
         set_annotation(&api, "latchet.dev/join-renew-at", "1");
         creds.revoke_down.store(true, Relaxed);
@@ -1818,7 +1825,10 @@ mod tests {
     async fn a_key_without_expiry_drops_the_old_renewal_deadline() {
         use std::sync::atomic::Ordering::Relaxed;
         let api = SecretTestK8s::new();
-        let creds = Outage::default();
+        let creds = Outage {
+            namespace: "no-expiry",
+            ..Outage::default()
+        };
         ensure(&api, &creds, "scope").await.unwrap();
         set_annotation(&api, "latchet.dev/join-renew-at", "1");
         creds.no_expiry.store(true, Relaxed);
