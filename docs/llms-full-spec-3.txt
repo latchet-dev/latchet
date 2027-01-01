@@ -680,7 +680,9 @@ take part.
   counts.
 * **Trying:** the change is kept only if the real traffic confirms it. After 10
   to 60 seconds QUIC's round trip and loss MUST show at least a quarter of the
-  promised gain, as the peer may still answer over the other path. A loss of 15%
+  promised gain, as the peer may still answer over the other path. The loss before
+  is the larger of what the traffic and the probes saw, as little traffic shows
+  none. A loss of 15%
   or more, and more than twice the loss before, ends the trial at once, and so
   does data that nobody has acknowledged after 10 seconds. Without enough traffic
   to judge by, and during a bulk transfer, the change is kept.

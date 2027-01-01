@@ -2998,6 +2998,11 @@ mod tests {
         assert!(lazy(&a0), "healthy direct path must stay lazy");
         assert!(mgr.relay(&nid(&relay)).unwrap().is_idle());
 
+        // The first counters may still be those of another path.
+        mgr.tick(t0 + Duration::from_secs(2), &base_in, &[]);
+        let t0 = t0 + Duration::from_secs(4);
+        mgr.tick(t0, &base_in, &[]);
+
         // Now direct path suffers 30% QUIC loss over 40 sent packets.
         let mut lossy_in = vec![PeerEvalInput {
             quic: Some(PeerQuicStats {

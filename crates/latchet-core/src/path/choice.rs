@@ -361,7 +361,9 @@ impl Choice {
             self.moved(current.relay);
         }
         let Some((at, before)) = self.last else {
+            // The counters may still be those of another path.
             self.last = Some((now, quic));
+            self.settling = true;
             return None;
         };
         let past = now.saturating_duration_since(at);
@@ -428,7 +430,8 @@ impl Choice {
             from: current.relay,
             since: now,
             base: quic,
-            loss,
+            // What the gain was computed with; little traffic shows no loss.
+            loss: loss.max(current.loss),
             rtt_ms: quic.rtt_us as f64 / 1000.0,
             gain_ms: None,
             rate,
@@ -724,6 +727,24 @@ mod tests {
         assert!(world.on.is_some(), "{:?}", world.moves);
         // Its short round trip must not bring the traffic back.
         assert!(world.moves.len() <= 3, "{:?}", world.moves);
+    }
+
+    #[test]
+    fn little_traffic_leaves_a_lossy_direct_path_for_good() {
+        let mut world = World::new();
+        world.run(HOUR, path(60.0, 0.08), path(65.0, 0.0), 4.0);
+        assert!(world.on.is_some(), "{:?}", world.moves);
+        assert!(world.moves.len() <= 3, "{:?}", world.moves);
+        assert!(world.moves[0].0 < 600, "{:?}", world.moves);
+    }
+
+    /// Traffic that began on another path, whose losses come in late.
+    #[test]
+    fn losses_from_before_do_not_count_for_a_direct_path() {
+        let mut world = World::new();
+        world.run(1, path(150.0, 0.5), path(200.0, 0.0), 100.0);
+        world.run(HOUR, path(150.0, 0.0), path(200.0, 0.0), 30.0);
+        assert!(world.moves.is_empty(), "{:?}", world.moves);
     }
 
     #[test]
