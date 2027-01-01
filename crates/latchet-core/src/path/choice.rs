@@ -166,8 +166,13 @@ struct Trial {
     rtt_ms: f64,
     /// The gain the probes promised, or `None` when the throughput is tried.
     gain_ms: Option<f64>,
-    /// Packets delivered a second on the path before.
+    /// Packets delivered a second on the path before, when a transfer was sent
+    /// there, and the most within one step since.
     rate: f64,
+    most: f64,
+    sending: bool,
+    /// Steps in a row with a transfer that is sent.
+    sent: u8,
     /// Traffic did much worse on the path before than its probes promised.
     broke: bool,
 }
@@ -408,6 +413,11 @@ impl Choice {
             self.halves = [(0, 0), self.halves[0]];
         }
 
+        if let Some(trial) = &mut self.trial {
+            trial.most = trial.most.max(delivered);
+            let sending = rate > BUSY_RATE;
+            trial.sent = u8::from(sending) * trial.sent.saturating_add(1);
+        }
         if let Some(trial) = self.trial {
             let keep = trial.verdict(now, &before, &quic, datagrams, busy)?;
             self.trial = None;
@@ -443,6 +453,9 @@ impl Choice {
             rtt_ms: quic.rtt_us as f64 / 1000.0,
             gain_ms: None,
             rate: delivered,
+            most: 0.0,
+            sending: rate > BUSY_RATE,
+            sent: 0,
             broke: false,
         };
         let middle = current.rtts.middle();
@@ -558,13 +571,17 @@ impl Trial {
         if acks == 0 && before.data_frames > self.base.data_frames {
             return Some(false);
         }
-        let rate = acks as f64 / past.as_secs_f64();
         let Some(gain) = self.gain_ms else {
-            return Some(rate > self.rate * 1.1);
+            return Some(acks as f64 / past.as_secs_f64() > self.rate * 1.1);
         };
         if busy && !self.broke {
-            // The queue of a transfer hides the round trip of the path.
-            return Some(rate >= self.rate * 0.9);
+            // The queue of a transfer hides the round trip of the path. Only one
+            // that was sent before tells how much got through there.
+            if !self.sending || self.most >= self.rate * 0.9 {
+                return Some(true);
+            }
+            // It may have begun within the last step.
+            return (self.sent > 1 || past >= TRIAL_MAX).then_some(self.sent < 2);
         }
         let enough = acks >= TRIAL_ACKS && (self.loss == 0.0 || sent >= LOSS_PACKETS);
         if !enough && past < TRIAL_MAX {
@@ -616,6 +633,8 @@ mod tests {
         turns: Turns,
         /// Milliseconds the relay adds to traffic, but not to probes.
         delay: f64,
+        /// Packets that come in a second.
+        received: u64,
     }
 
     fn relay() -> NodeId {
@@ -637,6 +656,7 @@ mod tests {
                 measured: 0,
                 turns: Turns::default(),
                 delay: 0.0,
+                received: 0,
             }
         }
 
@@ -657,6 +677,7 @@ mod tests {
         /// Runs for `seconds` with `wanted` packets to send a second.
         fn run(&mut self, seconds: u64, direct: Path, other: Path, wanted: f64) {
             for _ in 0..seconds {
+                self.quic.received_packets += self.received;
                 self.at += 1;
                 self.now += Duration::from_secs(1);
                 let on = if self.on.is_some() { other } else { direct };
@@ -875,6 +896,40 @@ mod tests {
                 world.run(20, slow, good, 30.0);
             }
             assert_eq!(world.moves.len(), 1, "{seconds} {:?}", world.moves);
+        }
+    }
+
+    /// Its requests are fewer than those before, which says nothing.
+    #[test]
+    fn a_download_does_not_undo_a_change() {
+        for during in [30.0, 20.0, 3.0] {
+            let (slow, good) = (path(120.0, 0.0), path(40.0, 0.0));
+            let mut world = World::new();
+            while world.on.is_none() {
+                world.run(1, slow, good, 30.0);
+            }
+            world.run(3, slow, good, 30.0);
+            world.received = 1500;
+            world.run(60, slow, good, during);
+            assert_eq!(world.moves.len(), 1, "{during} {:?}", world.moves);
+        }
+    }
+
+    #[test]
+    fn an_upload_with_pauses_does_not_return_to_a_path_that_drops_much() {
+        let (bad, good) = (path(60.0, 0.0), path(70.0, 0.0));
+        let dropping = Path { hidden: 0.3, ..bad };
+        for pause in [4, 8] {
+            let mut world = World::new();
+            world.run(60, bad, good, 30.0);
+            while world.on.is_none() {
+                world.run(1, dropping, good, 1500.0);
+            }
+            for _ in 0..30 {
+                world.run(4, dropping, good, 1500.0);
+                world.run(pause, dropping, good, 2.0);
+            }
+            assert_eq!(world.moves.len(), 1, "{pause} {:?}", world.moves);
         }
     }
 
