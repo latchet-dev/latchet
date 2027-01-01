@@ -1194,6 +1194,9 @@ pub struct Server {
     map_watchers: Mutex<HashMap<NetworkId, watch::Sender<u64>>>,
     /// Per-node rate limiter for `request_access` control calls.
     access_request_rates: Mutex<access_requests::AccessRequestRateTable>,
+    /// Serialises appends to the access request log, so that rolling back a
+    /// failed one cannot cut off another.
+    access_request_log: Mutex<()>,
     /// Per-node push channels for `access_request_update` control events.
     access_request_watchers:
         Mutex<HashMap<[u8; 32], Vec<tokio::sync::mpsc::Sender<AccessRequestUpdate>>>>,
@@ -1458,6 +1461,7 @@ impl Server {
             published_map_version: AtomicU64::new(version),
             map_watchers: Mutex::new(HashMap::new()),
             access_request_rates: Mutex::new(access_requests::AccessRequestRateTable::default()),
+            access_request_log: Mutex::new(()),
             access_request_watchers: Mutex::new(HashMap::new()),
             compiled: Mutex::new(None),
             compile_gate: Mutex::new(()),
