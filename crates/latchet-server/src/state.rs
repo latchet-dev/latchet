@@ -6333,10 +6333,12 @@ impl Server {
         // Asking again keeps the place, and while the relay is in use also the
         // one that the caller got from `peer`.
         for end in [caller, params.peer] {
+            if end == caller && direct && !params.in_use {
+                continue;
+            }
             if let Some(rt) = hub
                 .runtimes
                 .get_mut(&end)
-                .filter(|rt| end == params.peer || params.in_use || !direct)
                 .filter(|rt| rt.wake_relays.contains_key(&params.relay))
             {
                 rt.wake(params.relay, direct, params.in_use, now_inst);

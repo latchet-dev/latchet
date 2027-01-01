@@ -92,7 +92,8 @@ impl RuntimeNodeState {
         let ttl = match (direct, in_use) {
             (true, false) => WAKE_RELAY_TTL,
             (true, true) => WAKE_RELAY_TTL * 4,
-            (false, _) => WAKE_RELAY_TTL * 12,
+            (false, false) => WAKE_RELAY_TTL * 5,
+            (false, true) => WAKE_RELAY_TTL * 12,
         };
         let until = self.wake_relays.entry(relay).or_insert(now);
         *until = (now + ttl).max(*until);
@@ -693,7 +694,9 @@ pub const DEFAULT_TICKET_TTL: Duration = Duration::from_secs(DEFAULT_PEER_RELAY_
 
 /// How long an on-demand wake relay addition that is only measured stays pinned in
 /// a woken peer's list. The next measurement begins later than that. One in use
-/// stays four times as long, and one of a pair without a direct path twelve times.
+/// stays four times as long. Without a direct path it is five times, and twelve
+/// times in use, so that the relays a pair keeps ready do not push out the one
+/// that it or another pair uses.
 pub const WAKE_RELAY_TTL: Duration = Duration::from_secs(300);
 
 /// Key used to deduplicate wake rate limits per `(caller, relay, peer)`.
@@ -1004,6 +1007,18 @@ mod tests {
             hub.wake_relays.remove(&id(200));
             hub.wake_relays
                 .retain(|relay, _| [1, 2].contains(&relay.as_bytes()[0]));
+        }
+        // Nor do the relays that a pair without a direct path keeps ready.
+        let mut ready = hub.clone();
+        for at in (56..120).step_by(4) {
+            let now = now + minute * at;
+            assert!(ready.wake(id(1), false, true, now));
+            if at % 20 == 0 {
+                for i in [10, 11, 12, 13] {
+                    assert!(ready.wake(id(i), false, false, now + minute * 2));
+                }
+            }
+            assert!(ready.wake_relays.contains_key(&id(1)), "{at}");
         }
         // The places are free again once nobody asks for them.
         let later = now + minute * 56;

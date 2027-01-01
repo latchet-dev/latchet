@@ -386,7 +386,9 @@ Behaviour:
   Top-4 asymmetry), the server first pushes an updated `peer_relays` event to
   `peer` adding `relay` with a fresh `peer-relay-ticket/1` (within the 8-entry
   `relays[]` ceiling), and then sends `peer_relay_punch` (kind `"wake"`) to
-  `peer`. The added entry stays for one hour after the last request for it.
+  `peer`. The added entry stays for one hour after the last request with `in_use`,
+  and for 25 minutes after one without, so that relays which are only kept ready do
+  not push out those in use.
 * If the caller itself last reported a direct path to `peer` (section 5.2), the
   entry stays for 5 minutes, which is less than the time between two measurements,
   or for 20 minutes if `in_use` is set. It gives way to one of a pair without a
@@ -591,11 +593,13 @@ probe `PING` after 500 ms until `P` authenticates on `R` or the 3-second grace
 expires. If `peer_relay_wake` returns `unsupported`, the client marks `P` as
 non-peer-relay-capable for that control connection and stops attempting peer
 relays for `P`. If it returns `rate_limited` and there is no direct path to `P`,
-the client asks again after 15 seconds.
+the client asks again after 15 seconds, or after 60 seconds while it reaches `P`
+over another path.
 
 When the client begins to send to `P` over `R`, and then every 4 minutes, it sends
-the request with `in_use`, so that the server keeps `P` on `R` (section 5.3). These
-requests do not start the wake grace window. Without a direct path to `P` it
+the request with `in_use`, so that the server keeps `P` on `R` (section 5.3).
+Without a direct path the first of them may wait until 4 minutes after the last
+request for `R`. These requests do not start the wake grace window. Without a direct path to `P` it
 repeats the request every 20 minutes for relays that it does not use.
 
 When no active QUIC connection uses `R` for 60 seconds, the client stops sending

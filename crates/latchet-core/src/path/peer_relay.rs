@@ -56,6 +56,8 @@ pub const WAKE_GRACE_WINDOW: Duration = Duration::from_secs(3);
 /// a direct path, on the others. It keeps it there for a multiple of this.
 const KEEP_INTERVAL: Duration = Duration::from_secs(240);
 const KEEP_UNUSED_INTERVAL: Duration = Duration::from_secs(1200);
+/// How long a request that was turned down waits while another way to the peer works.
+const REFUSED_INTERVAL: Duration = Duration::from_secs(60);
 /// Probe retry spacing while waiting for the peer to attach during wake grace (§7.1).
 pub const WAKE_PROBE_INTERVAL: Duration = Duration::from_millis(500);
 /// Steady-state probe interval on active/competing relayed paths.
@@ -1633,6 +1635,7 @@ impl PeerRelayManager {
 
             // A cooldown for another peer does not end the use of a relay, and
             // what is used has to be probed.
+            let works = ps.active.is_some_and(|active| active.established);
             let active = ps.active.map(|active| active.relay_key);
             let mut eligible_buf = [NodeId::from_bytes([0u8; 32]); 8];
             let mut n_elig = 0usize;
@@ -1692,10 +1695,15 @@ impl PeerRelayManager {
                     // A shared session can already be ready before this peer joins it.
                     // Without a direct path the peer is asked for again. One that
                     // is only measured gets its next turn.
+                    let urgent = !input.platform_ready && !works;
                     let again = |m: &PathMetrics| {
-                        m.wake_refused
-                            || m.woken
-                                .is_some_and(|at| elapsed_ge(now, at, KEEP_UNUSED_INTERVAL))
+                        let wait = if m.wake_refused {
+                            REFUSED_INTERVAL
+                        } else {
+                            KEEP_UNUSED_INTERVAL
+                        };
+                        m.wake_refused && urgent
+                            || m.woken.is_some_and(|at| elapsed_ge(now, at, wait))
                     };
                     if self.relay(&r).is_some_and(RelayEntry::is_idle)
                         || self.metric(r, peer).is_none_or(|m| {
@@ -3667,24 +3675,29 @@ mod tests {
 
     #[test]
     fn a_peer_without_a_direct_path_is_asked_for_until_the_server_wakes_it() {
-        let mut world = Relayed::new(1, 1);
-        let peer = nid(&world.peers[0]);
-        let relay = world.relays[0].0;
-        let mut input = world.input(0, 120.0);
-        input.direct_ready = false;
-        input.platform_ready = true;
-        input.platform_rtt_ms = Some(30.0);
-        let start = Instant::now();
-        let mut asked = Vec::new();
-        for step in 0..6 {
-            let now = start + Duration::from_secs(10 * step);
-            asked.push(wakes(&mut world, &mut input, now, 10).len());
-            if step < 4 {
-                world.mgr.on_wake_refused(relay, peer);
+        for (platform, expected) in [(false, 9), (true, 3)] {
+            let mut world = Relayed::new(1, 1);
+            let peer = nid(&world.peers[0]);
+            let relay = world.relays[0].0;
+            let mut input = world.input(0, 120.0);
+            input.direct_ready = false;
+            input.platform_ready = platform;
+            input.platform_rtt_ms = platform.then_some(30.0);
+            let start = Instant::now();
+            // Nothing answers, so the relay is never taken.
+            input.quic.as_mut().unwrap().rtt_us = 0;
+            let mut asked = 0;
+            for second in 0..240 {
+                let now = start + Duration::from_secs(second);
+                world.air.clear();
+                let count = world.tick(now, &[input]);
+                asked += count;
+                if count > 0 && second < 120 {
+                    world.mgr.on_wake_refused(relay, peer);
+                }
             }
+            assert_eq!(asked, expected, "{platform}");
         }
-        // At once, and then no more often than every 15 seconds.
-        assert_eq!(asked, [1, 1, 0, 1, 1, 0]);
     }
 
     /// The peer stays on a relay that may be needed at any time.
