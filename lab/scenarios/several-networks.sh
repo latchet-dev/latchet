@@ -911,6 +911,7 @@ answer="$(admin1 node remove "$name" 2>&1)" || problems+=" remove: $answer"
 problems+="$(wait_for "two registered " 20 states
     wait_for second 10 ask node_a "db.$SUFFIX2")"
 both --json events 2>/dev/null | grep -q '"result": "removed"' || problems+=" no event"
+both status 2>/dev/null | grep -q "no longer in $SUFFIX1" || problems+=" status does not say it"
 check removed "$problems"
 
 problems=""

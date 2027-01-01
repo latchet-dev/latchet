@@ -4866,6 +4866,7 @@ fn failure_snapshot(state_dir: &Path, error: &ErrorObject) -> DoctorSnapshot {
             peer_relay: None,
             exit_node: None,
             inactive: Vec::new(),
+            removed: Vec::new(),
         },
         self_node: None,
         relays: Vec::new(),
@@ -6317,6 +6318,9 @@ fn status_lines_with_style(
                 view.port
             )),
         }
+    }
+    for removed in &status.removed {
+        lines.push(format!("{}{}", label("removed"), style.warn(removed)));
     }
     for inactive in &status.inactive {
         lines.push(format!(
@@ -9433,6 +9437,7 @@ mod tests {
                     dst: String::from("db"),
                     ports: vec![String::from("tcp:5432")],
                 }],
+                removed: Vec::new(),
                 truncated: false,
             },
             widening: Some(true),
@@ -9478,6 +9483,7 @@ mod tests {
             diff: crate::policy::DraftDiffView {
                 scope: String::from("this node's network map"),
                 added: Vec::new(),
+                removed: Vec::new(),
                 truncated: false,
             },
             widening: None,
@@ -9645,6 +9651,7 @@ mod tests {
             diff: crate::policy::DraftDiffView {
                 scope: String::from("this node's network map"),
                 added: Vec::new(),
+                removed: Vec::new(),
                 truncated: false,
             },
             widening: Some(false),
@@ -12577,6 +12584,21 @@ mod tests {
         std::fs::write(dir.join(naming::STATE_FILE), "{}").unwrap();
         assert_eq!(set("on"), (None, true));
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn status_names_a_network_the_device_was_removed_from() {
+        let mut status = minimal_status_view(
+            serde_json::from_value(json!({ "state": "registered" })).expect("control"),
+        );
+        status.removed = vec![String::from("This device is no longer in b.latchet.")];
+        let lines = status_lines(&status);
+        assert!(
+            lines.iter().any(
+                |line| line.starts_with("removed") && line.ends_with("no longer in b.latchet.")
+            ),
+            "{lines:?}"
+        );
     }
 
     #[tokio::test]

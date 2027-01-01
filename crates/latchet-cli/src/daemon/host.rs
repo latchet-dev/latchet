@@ -34,6 +34,8 @@ struct HostInner {
     single: bool,
     /// In the order they were joined.
     entries: Mutex<Vec<Entry>>,
+    /// The networks the server ended the membership in, and what status says.
+    removed: Mutex<Vec<(NetworkId, String)>>,
     /// Held while the set of networks or the node of one changes.
     changing: tokio::sync::Mutex<()>,
     ended: mpsc::Sender<Ended>,
@@ -126,6 +128,9 @@ pub(super) struct Found {
 /// Most things of one network a status names as not working here. A server can
 /// ask for thousands, and one answer has a largest size.
 const MAX_INACTIVE: usize = 100;
+
+/// Most removed networks a status remembers.
+const MAX_REMOVED: usize = 16;
 
 impl Found {
     #[cfg(test)]
@@ -284,6 +289,7 @@ impl Host {
                 first: setup.first,
                 single: setup.single,
                 entries: Mutex::new(entries),
+                removed: Mutex::default(),
                 changing: tokio::sync::Mutex::default(),
                 ended: setup.ended,
                 shutdown: setup.shutdown,
@@ -830,6 +836,7 @@ impl Host {
             self.label(place)
         );
         tracing::warn!("{message}");
+        self.note_removed(place.id, &message);
         self.inner.machine.bus.push(EventView {
             seq: 0,
             ts: unix_now(),
@@ -850,6 +857,32 @@ impl Host {
             tracing::warn!(network = %place.id, error = %error.message, "the files of a network this device was removed from could not be removed");
         }
         false
+    }
+
+    fn note_removed(&self, network: NetworkId, message: &str) {
+        let mut removed = self.inner.removed.lock().expect("removed networks");
+        removed.retain(|(id, _)| *id != network);
+        if removed.len() >= MAX_REMOVED {
+            removed.remove(0);
+        }
+        let message = format!("{message} To join it again, use a new join key.");
+        removed.push((network, message));
+    }
+
+    /// The networks noted as removed that have not been joined again. They are
+    /// about the device, so only the status of its first network has them.
+    fn removed(&self, named: Option<&str>) -> Result<Vec<String>, ErrorObject> {
+        let places = self.places();
+        let id = named.map(|text| self.find(text)).transpose()?;
+        if id.is_some_and(|id| places.first().is_some_and(|first| first.id != id)) {
+            return Ok(Vec::new());
+        }
+        let removed = self.inner.removed.lock().expect("removed networks");
+        Ok(removed
+            .iter()
+            .filter(|(id, _)| places.iter().all(|place| place.id != *id))
+            .map(|(_, message)| message.clone())
+            .collect())
     }
 
     /// Clears the identity of the last network, whose membership is over. The
@@ -1391,6 +1424,7 @@ impl Host {
         named: Option<&str>,
     ) -> Result<(), ErrorObject> {
         status.inactive = self.inactive(named)?;
+        status.removed = self.removed(named)?;
         let Some(place) = self.away(named)? else {
             // The device was given its view when it started. The networks may
             // have changed since, and each has a prefix of its own.
