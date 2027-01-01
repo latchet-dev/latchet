@@ -71,6 +71,24 @@ fn argument_error(message: &str, hint: &str) -> Error {
     )
 }
 
+/// A connection that broke off reports why, as the other SDKs do.
+fn read_error(ack: &latchet::SendAck, error: std::io::Error) -> Error {
+    let (code, message, hint) = match ack.error_code() {
+        None => return io_error("read from the stream", error),
+        Some(code @ latchet::ErrorCode::PolicyDenied) => (
+            code,
+            "The permission for this connection was withdrawn.",
+            "Ask an administrator to allow this access in the network policy.",
+        ),
+        Some(_) => (
+            latchet::ErrorCode::PeerUnreachable,
+            "The connection broke off before the peer finished sending.",
+            "Treat what arrived as incomplete and connect again.",
+        ),
+    };
+    protocol_error(&latchet::Error::new(code, message).with_hint(hint))
+}
+
 fn io_error(action: &str, error: std::io::Error) -> Error {
     protocol_error(
         &latchet::Error::new(
@@ -983,6 +1001,7 @@ impl NativeStream {
     ) -> napi::Result<PromiseRaw<'env, Option<BufferSlice<'env>>>> {
         let reader = Arc::clone(&self.reader);
         let mut closed = self.closed.subscribe();
+        let ack = self.ack.clone();
         env.spawn_future_with_callback(
             async move {
                 if *closed.borrow() {
@@ -1015,7 +1034,7 @@ impl NativeStream {
                     }
                     Err(error) => {
                         *guard = None;
-                        Err(io_error("read from the stream", error))
+                        Err(read_error(&ack, error))
                     }
                 }
             },

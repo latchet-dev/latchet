@@ -332,7 +332,10 @@ async fn read_chunk(inner: Arc<ConnInner>, limit: usize) -> PyResult<Vec<u8>> {
     // Cap a single chunk allocation so `read(large_n)` cannot OOM before any bytes arrive.
     let mut buffer = vec![0u8; limit.clamp(1, 64 * 1024)];
     let mut reader = inner.reader.lock().await;
-    let read = reader.read(&mut buffer).await.map_err(io_error)?;
+    let read = reader
+        .read(&mut buffer)
+        .await
+        .map_err(|error| read_error(&inner.ack, error))?;
     if read == 0 {
         inner.eof.store(true, Ordering::Release);
     }
@@ -350,7 +353,10 @@ fn readexactly_impl<'py>(
         let mut reader = inner.reader.lock().await;
         let mut filled = 0;
         while filled < n {
-            let read = reader.read(&mut buffer[filled..]).await.map_err(io_error)?;
+            let read = reader
+                .read(&mut buffer[filled..])
+                .await
+                .map_err(|error| read_error(&inner.ack, error))?;
             if read == 0 {
                 inner.eof.store(true, Ordering::Release);
                 return Err(PyEOFError::new_err(format!(
@@ -361,6 +367,24 @@ fn readexactly_impl<'py>(
         }
         Ok(buffer)
     })
+}
+
+/// A connection that broke off reports why, as the other SDKs do.
+fn read_error(ack: &latchet::SendAck, error: std::io::Error) -> PyErr {
+    let (code, message, hint) = match ack.error_code() {
+        None => return io_error(error),
+        Some(latchet::ErrorCode::PolicyDenied) => (
+            "policy_denied",
+            "The permission for this connection was withdrawn.",
+            "Ask an administrator to allow this access in the network policy.",
+        ),
+        Some(_) => (
+            "peer_unreachable",
+            "The connection broke off before the peer finished sending.",
+            "Treat what arrived as incomplete and connect again.",
+        ),
+    };
+    local_error(code, message, hint)
 }
 
 fn io_error(error: std::io::Error) -> PyErr {

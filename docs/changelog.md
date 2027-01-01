@@ -38,6 +38,8 @@ What changed for users, newest release first. [What is stable](stability.md) say
 - When the Kubernetes operator cannot set up a Service, it writes an event on that
   Service with the reason and what to check: `kubectl describe service` shows it.
 - `latchet status` says why a node may list no peers.
+- Node.js and Python SDKs: a read on a broken connection now reports
+  `peer_unreachable` or `policy_denied` instead of `io_error`.
 
 ### Fixed
 

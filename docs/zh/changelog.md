@@ -22,6 +22,7 @@
 - `latchet login --name` 现在只是预先填好确认页上的名字，节点使用在那里确认的名字。以前 `--name` 会盖过它。
 - Kubernetes Operator 无法配置某个 Service 时，会在这个 Service 上写一条事件，说明原因和该检查什么，用 `kubectl describe service` 可以看到。
 - `latchet status` 在节点没有列出其他节点时会说明可能的原因。
+- Node.js 和 Python SDK：读取已经中断的连接时，现在报告 `peer_unreachable` 或 `policy_denied`，不再是 `io_error`。
 
 ### 修复
 
