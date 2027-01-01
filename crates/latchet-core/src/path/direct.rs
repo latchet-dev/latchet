@@ -433,6 +433,8 @@ struct CandidateState {
     rtts: Rtts,
     /// Probes since the address was verified.
     answers: Answers,
+    /// Probes sent since something last arrived.
+    unheard: u8,
     last_probe: Option<Instant>,
     last_rx: Option<Instant>,
     /// When a PONG last arrived on this candidate.
@@ -480,6 +482,16 @@ struct CandidateState {
 }
 
 impl CandidateState {
+    /// Nothing has arrived for too long. One answer can get lost, so a second
+    /// probe decides, unless the limits for probes hold it back.
+    fn is_silent(&self, now: Instant) -> bool {
+        self.last_rx.is_none_or(|last| {
+            let silent = now.saturating_duration_since(last);
+            silent >= DIRECT_DEAD_AFTER
+                && (self.unheard >= 2 || silent >= DIRECT_DEAD_AFTER + SUSPECT_WINDOW * 2)
+        })
+    }
+
     fn new(addr: EndpointAddr, now: Instant) -> Self {
         Self {
             addr,
@@ -487,6 +499,7 @@ impl CandidateState {
             srtt_ms: None,
             rtts: Rtts::default(),
             answers: Answers::default(),
+            unheard: 0,
             last_probe: None,
             last_rx: None,
             last_pong_rx: None,
@@ -1047,6 +1060,8 @@ impl DirectPath {
                 candidate.observed_by_peer = None;
                 candidate.blackholed_until = None;
                 candidate.peer_confirmed = false;
+                candidate.rtts = Rtts::default();
+                candidate.answers = Answers::default();
                 // A candidate that failed from the old network may work from
                 // the new one.
                 if candidate.status == CandidateStatus::Failed {
@@ -1790,9 +1805,16 @@ impl DirectPath {
         for index in 0..state.candidates.len() {
             let due = {
                 let candidate = &state.candidates[index];
+                let unanswered = state.selected == Some(candidate.addr)
+                    && candidate.last_rx < candidate.last_probe;
+                let interval = if unanswered {
+                    SUSPECT_WINDOW
+                } else {
+                    PROBE_INTERVAL
+                };
                 let interval_due = candidate
                     .last_probe
-                    .is_none_or(|last| now.saturating_duration_since(last) >= PROBE_INTERVAL);
+                    .is_none_or(|last| now.saturating_duration_since(last) >= interval);
                 let backoff_due = candidate.backoff_until.is_none_or(|until| now >= until);
                 interval_due && backoff_due
             };
@@ -1843,9 +1865,17 @@ impl DirectPath {
 
     /// The peer acknowledged QUIC that went over the selected path, although its
     /// own packets take another one.
-    pub(super) fn on_delivered(&mut self, peer: NodeId) {
+    pub(super) fn on_delivered(&mut self, now: Instant, peer: NodeId) {
         if let Some(state) = self.peers.get_mut(&peer) {
             Self::reset_quic_progress(state);
+            let selected = state.selected;
+            if let Some(candidate) = state
+                .candidates
+                .iter_mut()
+                .find(|c| Some(c.addr) == selected)
+            {
+                candidate.last_rx = Some(now);
+            }
         }
     }
 
@@ -1880,9 +1910,7 @@ impl DirectPath {
         };
         let silent = match state.candidates.iter().find(|c| c.addr == selected) {
             Some(candidate) => {
-                let dead = candidate
-                    .last_rx
-                    .is_none_or(|last| now.saturating_duration_since(last) >= DIRECT_DEAD_AFTER);
+                let dead = candidate.is_silent(now);
                 // A path in doubt that answered since is fine again; one that
                 // stayed quiet for the suspect window is treated as dead.
                 let heard_since_doubt = state
@@ -2176,11 +2204,17 @@ impl DirectPath {
         }
         if let (Some(last), Some(_)) = (candidate.last_probe, candidate.verified_at) {
             // One that was sent just now may still be answered.
-            if now.saturating_duration_since(last) >= Duration::from_secs(2) {
+            if now.saturating_duration_since(last) >= SUSPECT_WINDOW {
                 let answered = candidate.last_pong_rx.is_some_and(|pong| pong >= last);
                 candidate.answers.push(answered);
             }
         }
+        let heard = candidate.last_rx.is_some() && candidate.last_rx >= candidate.last_probe;
+        candidate.unheard = if heard {
+            1
+        } else {
+            candidate.unheard.saturating_add(1)
+        };
         candidate.last_probe = Some(now);
         state.pending.push(PendingProbe {
             tx_id,
@@ -3057,9 +3091,7 @@ fn sanitize_endpoints(endpoints: &[Endpoint]) -> Vec<Endpoint> {
 fn is_working(candidate: &CandidateState, now: Instant) -> bool {
     candidate.status == CandidateStatus::Verified
         && candidate.blackholed_until.is_none_or(|until| now >= until)
-        && candidate
-            .last_rx
-            .is_some_and(|last| now.saturating_duration_since(last) < DIRECT_DEAD_AFTER)
+        && !candidate.is_silent(now)
 }
 
 /// Picks the working candidate to use: peer-confirmed before unconfirmed, then
@@ -3541,15 +3573,57 @@ mod tests {
         let _ = machine.tick(now);
         for second in 0..12 {
             now += Duration::from_secs(1);
-            let state = machine.peers.get_mut(&peer).expect("peer state");
-            state.candidates[0].last_rx = Some(now);
             machine.on_direct_send(peer);
             if second < 6 {
-                machine.on_delivered(peer);
+                machine.on_delivered(now, peer);
+            } else {
+                let state = machine.peers.get_mut(&peer).expect("peer state");
+                state.candidates[0].last_rx = Some(now);
             }
             let _ = machine.tick(now);
             let direct = machine.path_to(peer) == Some(PathKind::Direct);
             assert_eq!(direct, second < 9, "after {second} s");
+        }
+    }
+
+    #[test]
+    fn a_direct_path_survives_one_lost_probe_but_not_two() {
+        for lost in [3..4, 3..30] {
+            let local = NodeId::from_bytes([10; 32]);
+            let mut machine = DirectPath::new(local, [20; 32]);
+            let start = Instant::now();
+            let map = make_test_netmap(local, 1, 1);
+            let peer = map.peers[0].key;
+            machine.on_netmap(start, &map);
+            let _ = machine.on_peer_active(start, peer);
+            {
+                let state = machine.peers.get_mut(&peer).expect("peer state");
+                state.candidates[0].status = CandidateStatus::Verified;
+                state.candidates[0].verified_at = Some(start);
+                state.candidates[0].last_rx = Some(start);
+            }
+            let (mut pings, mut left) = (0, None);
+            for second in 1..40 {
+                // A tick is never early.
+                let now = start + Duration::from_millis(1002 * second);
+                let sent = machine.tick(now);
+                if machine.path_to(peer) != Some(PathKind::Direct) {
+                    left = Some((second, pings));
+                    break;
+                }
+                for _ in sent.iter().filter(|o| matches!(o, Outbound::Direct { .. })) {
+                    pings += 1;
+                    if !lost.contains(&pings) {
+                        let state = machine.peers.get_mut(&peer).expect("peer state");
+                        state.candidates[0].last_rx = Some(now);
+                        state.candidates[0].last_pong_rx = Some(now);
+                    }
+                }
+            }
+            assert_eq!(left.is_none(), lost.len() == 1, "{lost:?}: {left:?}");
+            if let Some((_, pings)) = left {
+                assert_eq!(pings, 4);
+            }
         }
     }
 

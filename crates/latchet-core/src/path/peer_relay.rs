@@ -26,7 +26,7 @@ use latchet_proto::sign::peer_relay_ticket_signing_input;
 use ring::rand::{SecureRandom, SystemRandom};
 use ring::signature::{self, Ed25519KeyPair, UnparsedPublicKey};
 
-use crate::path::choice::{score, Answers, Choice, Probed, Rtts};
+use crate::path::choice::{score, Answers, Choice, Probed, Rtts, Turns};
 use crate::path::multihop::{PeerQuicStats, MIN_ACKS_FOR_SRTT};
 use crate::server_key::ServerKeyTrust;
 use crate::transport::udp::PeerKey;
@@ -90,11 +90,11 @@ const PROBES_STALE: Duration = Duration::from_secs(30);
 const HANDSHAKE_RETRY: Duration = Duration::from_millis(250);
 /// Maximum timestamp skew accepted on relayed `PING` (§7.2).
 const PING_MAX_SKEW_SECS: u64 = 60;
-/// Relayed `PING`s of one peer answered per second, over all peer relays. Two
-/// a second on each of eight relays is the most a peer sends.
-const PING_ANSWER_RATE: f64 = 20.0;
-/// Burst of the relayed `PING` answers.
-const PING_ANSWER_BURST: f64 = 20.0;
+/// `PING`s of one peer answered per second and relay. Two a second is the most
+/// a peer sends.
+const PING_ANSWER_RATE: f64 = 4.0;
+/// Burst of these answers.
+const PING_ANSWER_BURST: f64 = 8.0;
 /// Number of missed `KEEPALIVE_ACK`s before declaring a peer-relay session lost (§7.4).
 const MAX_MISSED_KEEPALIVES: u8 = 3;
 
@@ -452,6 +452,8 @@ pub struct PathMetrics {
     last_probe_sent: Option<Instant>,
     /// Last observed QUIC stats baseline when this path is active.
     quic_baseline: Option<PeerQuicStats>,
+    /// Relayed `PING`s that may still be answered, and when one last was.
+    ping_answers: (f64, Option<Instant>),
 }
 
 impl PathMetrics {
@@ -499,6 +501,18 @@ impl PathMetrics {
         self.loss_pct = self.answers.loss() * 100.0;
     }
 
+    /// Takes one `PING` answer, if the peer has any left.
+    fn take_ping_answer(&mut self, now: Instant) -> bool {
+        let (left, since) = self.ping_answers;
+        let earned = since.map_or(PING_ANSWER_BURST, |at| {
+            now.saturating_duration_since(at).as_secs_f64() * PING_ANSWER_RATE
+        });
+        let left = (left + earned).min(PING_ANSWER_BURST);
+        let allowed = left >= 1.0;
+        self.ping_answers = (if allowed { left - 1.0 } else { left }, Some(now));
+        allowed
+    }
+
     /// True when the path has enough samples to trigger a performance-based switch.
     pub fn is_confirmed(&self) -> bool {
         self.samples >= MIN_CONFIRM_SAMPLES && self.srtt_ms.is_some()
@@ -520,9 +534,11 @@ pub struct ActivePeerRelay {
     /// When this selection became active (for 30s hold window).
     pub selected_at: Instant,
     /// First outbound QUIC send timestamp without an inbound packet from `P` on `relay_key`.
+    /// Only counts until there is a connection that can tell.
     pub tx_without_rx_since: Option<Instant>,
-    /// Last QUIC stats seen while monitoring for unacknowledged loss stalls.
-    pub stall_quic_base: Option<(u64, u64, Instant)>,
+    /// The packets delivered and the data sent when the peer last acknowledged
+    /// something, and since when more data is without an answer.
+    acked: Option<(u64, u64, Option<Instant>)>,
     /// Whether this path has carried established bidirectional traffic.
     pub established: bool,
     /// Grace window while Quinn steps MTU down from a higher prior-path MTU (e.g. 1350/1400)
@@ -537,7 +553,7 @@ impl ActivePeerRelay {
             chained,
             selected_at: now,
             tx_without_rx_since: None,
-            stall_quic_base: None,
+            acked: None,
             established: false,
             oversized_drop_until: None,
         }
@@ -573,12 +589,8 @@ struct PeerState {
     platform_quic: PathMetrics,
     /// Compares a direct path that works with the peer relays.
     choice: Choice,
-    /// When the peer last sent QUIC over a peer relay.
-    quic_rx: Option<Instant>,
-    /// Acknowledgements received by the last tick.
-    acks: u64,
-    /// Answers this peer's relayed `PING`s may still cost, and since when.
-    ping_answers: (f64, Option<Instant>),
+    /// Packets the peer had acknowledged at the last tick.
+    delivered: u64,
 }
 
 impl PeerState {
@@ -591,22 +603,8 @@ impl PeerState {
             active: None,
             platform_quic: PathMetrics::default(),
             choice: Choice::default(),
-            quic_rx: None,
-            acks: 0,
-            ping_answers: (PING_ANSWER_BURST, None),
+            delivered: 0,
         }
-    }
-
-    /// Takes one `PING` answer, if the peer has any left.
-    fn take_ping_answer(&mut self, now: Instant) -> bool {
-        let (left, since) = self.ping_answers;
-        let earned = since.map_or(0.0, |at| {
-            now.saturating_duration_since(at).as_secs_f64() * PING_ANSWER_RATE
-        });
-        let left = (left + earned).min(PING_ANSWER_BURST);
-        let allowed = left >= 1.0;
-        self.ping_answers = (if allowed { left - 1.0 } else { left }, Some(now));
-        allowed
     }
 }
 
@@ -634,7 +632,7 @@ pub struct PeerRelayManager {
     /// Exponential cooldown per failed peer relay (`30s..600s`, capped at 64 entries).
     cooldowns: Vec<(NodeId, Cooldown)>,
     /// When relays may next be measured for a peer with a direct path.
-    measure_next: Option<Instant>,
+    turns: Turns,
     /// Single-use `tx_id` queue for outstanding relayed `PING`s.
     pending_pings: Vec<PendingRelayedPing>,
 }
@@ -682,7 +680,7 @@ impl PeerRelayManager {
             metrics: Vec::new(),
             peers: Vec::new(),
             cooldowns: Vec::new(),
-            measure_next: None,
+            turns: Turns::default(),
             pending_pings: Vec::new(),
         }
     }
@@ -793,6 +791,10 @@ impl PeerRelayManager {
         for p in &mut self.peers {
             p.active = None;
             p.choice = Choice::default();
+        }
+        for (_, metrics) in &mut self.metrics {
+            metrics.rtts = Rtts::default();
+            metrics.answers = Answers::default();
         }
     }
 
@@ -1321,7 +1323,7 @@ impl PeerRelayManager {
                 match inner_first {
                     PATH_PING => {
                         if let Some(pong_bytes) =
-                            self.handle_relayed_ping(recv.src, &recv.payload, now)
+                            self.handle_relayed_ping(relay_key, recv.src, &recv.payload, now)
                         {
                             if let Some((send_action, _)) =
                                 self.encode_peer_relay_send(relay_key, recv.src, &pong_bytes, now)
@@ -1351,7 +1353,6 @@ impl PeerRelayManager {
                     }
                     0x40..=0xff => {
                         if let Some(ps) = self.peers.iter_mut().find(|p| p.peer == recv.src) {
-                            ps.quic_rx = Some(now);
                             if let Some(active) = &mut ps.active {
                                 if active.relay_key == relay_key {
                                     active.tx_without_rx_since = None;
@@ -1473,7 +1474,7 @@ impl PeerRelayManager {
             .and_then(|p| p.active.as_mut())
         {
             active.tx_without_rx_since = None;
-            active.stall_quic_base = None;
+            active.acked = None;
         }
     }
 
@@ -1508,8 +1509,11 @@ impl PeerRelayManager {
         }
         for ps in &mut self.peers {
             // Visibility in the map outlives the last QUIC connection.
-            if ps.active.is_some() && !active_peers.iter().any(|input| input.peer == ps.peer) {
+            if (ps.active.is_some() || ps.choice.due.is_some())
+                && !active_peers.iter().any(|input| input.peer == ps.peer)
+            {
                 ps.active = None;
+                ps.choice.due = None;
             }
             if ps.failover_dual_until.is_some_and(|until| now >= until) {
                 ps.failover_dual_until = None;
@@ -1524,6 +1528,9 @@ impl PeerRelayManager {
             ready_platform_relays,
             &mut actions,
         );
+
+        self.turns
+            .look(self.peers.iter().map(|ps| (ps.peer, &ps.choice)));
 
         // 2. Evaluate active/dialing peers: stall detection, lazy activation, probing, and selection.
         for &input in active_peers {
@@ -1551,24 +1558,19 @@ impl PeerRelayManager {
                     } else {
                         m.update_from_quic(q);
                     }
-                    match active.stall_quic_base {
-                        Some((base_acks, base_lost, since))
-                            if q.acks_rx <= base_acks && !mtu_step =>
-                        {
-                            if q.lost_packets > base_lost && elapsed_ge(now, since, limit) {
-                                stalled = true;
-                            }
+                    // Only acknowledgements prove that packets get through. What
+                    // arrives does not: the peer may send over another path, and
+                    // a relay can make packets up.
+                    stalled = false;
+                    active.acked = match active.acked {
+                        Some((delivered, data, since)) if q.delivered == delivered => {
+                            let waits = q.data_frames > data && !mtu_step;
+                            let since = waits.then(|| since.unwrap_or(now));
+                            stalled = since.is_some_and(|since| elapsed_ge(now, since, limit));
+                            Some((delivered, data, since))
                         }
-                        // The peer may answer over its own choice of path, so
-                        // acknowledgements prove this one as well as packets.
-                        base => {
-                            if base.is_some_and(|(acks, ..)| q.acks_rx > acks) {
-                                active.tx_without_rx_since = None;
-                                stalled = false;
-                            }
-                            active.stall_quic_base = Some((q.acks_rx, q.lost_packets, now));
-                        }
-                    }
+                        _ => Some((q.delivered, q.data_frames, None)),
+                    };
                 }
                 if stalled {
                     self.peers[pidx].choice.failed(relay_key, now);
@@ -1579,13 +1581,10 @@ impl PeerRelayManager {
             }
 
             let ps = &mut self.peers[pidx];
-            let acks = input.quic.map_or(0, |quic| quic.acks_rx);
-            if std::mem::replace(&mut ps.acks, acks) < acks
+            let delivered = input.quic.map_or(0, |quic| quic.delivered);
+            if std::mem::replace(&mut ps.delivered, delivered) < delivered
                 && input.direct_ready
                 && ps.active.is_none()
-                && ps
-                    .quic_rx
-                    .is_some_and(|at| !elapsed_ge(now, at, stall_window(None)))
             {
                 push_action(&mut actions, ClientAction::DirectDelivers { peer });
             }
@@ -1627,12 +1626,20 @@ impl PeerRelayManager {
             let groups = eligible_relays.len().div_ceil(RELAYS_MEASURED);
             let measure = if input.direct_ready && ps.active.is_none() && !input.idle {
                 ps.choice
-                    .measure(&direct, groups, &mut self.measure_next, now)
+                    .measure(&direct, groups, &mut self.turns, peer, now)
             } else {
+                ps.choice.due = None;
                 None
             };
-            // Probing an unused relay keeps its session alive after direct recovery.
-            let probe = !input.direct_ready || measure.is_some() || ps.active.is_some();
+            // Probing an unused relay keeps its session alive, so beside a path
+            // that works only those measured last are probed.
+            let active = ps.active.map(|active| active.relay_key);
+            let probe = !input.direct_ready || measure.is_some() || active.is_some() && !input.idle;
+            let group = match active {
+                _ if !input.direct_ready => None,
+                Some(_) => ps.choice.last_group(groups),
+                None => measure,
+            };
             if !input.direct_ready || measure.is_some() {
                 for (i, &r) in eligible_relays.iter().enumerate() {
                     if measure.is_some_and(|group| i / RELAYS_MEASURED != group) {
@@ -1650,11 +1657,13 @@ impl PeerRelayManager {
                 }
             }
 
-            for &r in eligible_relays {
+            for (i, &r) in eligible_relays.iter().enumerate() {
                 let Some(entry) = self.relay(&r) else {
                     continue;
                 };
-                if !entry.is_ready() || !probe {
+                let chosen =
+                    active == Some(r) || group.is_none_or(|group| i / RELAYS_MEASURED == group);
+                if !entry.is_ready() || !probe || !chosen {
                     continue;
                 }
                 let interval = if entry.in_wake_grace(peer, now) {
@@ -1915,7 +1924,21 @@ impl PeerRelayManager {
         now: Instant,
     ) {
         let peer = self.peers[pidx].peer;
+        let usable = |key: NodeId| {
+            self.relay(&key).is_some_and(|entry| {
+                entry.is_ready()
+                    && self.candidate_allows_peer(&entry.candidate, peer)
+                    && !self.is_in_cooldown(key, now)
+            })
+        };
         let active = self.peers[pidx].active.map(|active| active.relay_key);
+        let gone = active.is_some_and(|key| !usable(key));
+        let active = active.filter(|_| !gone);
+        if gone {
+            self.peers[pidx].active = None;
+        } else if !self.peers[pidx].choice.step_due(now) {
+            return;
+        }
         let mut current = direct;
         let mut others = Vec::new();
         if active.is_some() {
@@ -1938,9 +1961,10 @@ impl PeerRelayManager {
                 others.push(probed);
             }
         }
-        let state = &mut self.peers[pidx];
-        if let Some(to) = state.choice.step(now, &current, &others, quic) {
-            state.active = to.map(|relay| {
+        if let Some(to) = self.peers[pidx].choice.step(now, &current, &others, quic) {
+            // A trial can end by going back to a relay that left meanwhile.
+            let to = to.filter(|relay| others.iter().any(|other| other.relay == Some(*relay)));
+            self.peers[pidx].active = to.map(|relay| {
                 let chained = self
                     .relays
                     .iter()
@@ -1982,7 +2006,7 @@ impl PeerRelayManager {
         let baseline = direct_cost.or(platform_cost);
         let cur_active = self.peers[pidx].active;
 
-        if direct_newly_verified {
+        if direct_newly_verified && !self.peers[pidx].choice.direct_waits(now) {
             if let (Some((d_cost, d_loss)), Some(active)) = (direct_cost, cur_active) {
                 let (a_cost, a_loss) =
                     self.peer_relay_cost(active.relay_key, peer, active.chained, f64::INFINITY);
@@ -2127,7 +2151,13 @@ impl PeerRelayManager {
         Some(action)
     }
 
-    fn handle_relayed_ping(&mut self, src: NodeId, bytes: &[u8], now: Instant) -> Option<Vec<u8>> {
+    fn handle_relayed_ping(
+        &mut self,
+        relay: NodeId,
+        src: NodeId,
+        bytes: &[u8],
+        now: Instant,
+    ) -> Option<Vec<u8>> {
         let ping = Ping::decode(bytes).ok()?;
         if ping.from != src || ping.to != self.local {
             return None;
@@ -2136,8 +2166,8 @@ impl PeerRelayManager {
             return None;
         }
         // Before the signature: checking one costs far more than sending it.
-        let index = self.peer_idx_mut(src);
-        if !self.peers[index].take_ping_answer(now) {
+        // Each relay has its own share, so that one cannot use up another's.
+        if !metrics_entry(&mut self.metrics, (relay, src)).take_ping_answer(now) {
             return None;
         }
         if !verify_ed25519(ping.from, &ping.signing_bytes(), &ping.sig) {
@@ -2797,7 +2827,7 @@ mod tests {
                     .len()
             })
             .sum();
-        assert_eq!(answered, 20);
+        assert_eq!(answered, 8);
     }
 
     #[test]
@@ -3016,21 +3046,29 @@ mod tests {
             mgr.send_quic(peer, &[0x40; 100], now).unwrap();
             let quic = one_sided[0].quic.as_mut().unwrap();
             quic.sent_packets += 1;
-            quic.acks_rx += 1;
+            quic.data_frames += 1;
+            quic.delivered += 1;
             mgr.tick(now, &one_sided, &[]);
             assert!(mgr.active_path_info(peer).is_some(), "left at {second} s");
         }
-        for second in 15..18 {
+        // A probe of QUIC itself may get lost on a path that works.
+        for second in 15..20 {
             let now = t0 + Duration::from_secs(second);
             mgr.send_quic(peer, &[0x40; 100], now);
+            mgr.tick(now, &one_sided, &[]);
+            assert!(mgr.active_path_info(peer).is_some(), "left at {second} s");
+        }
+        for second in 20..23 {
+            let now = t0 + Duration::from_secs(second);
+            mgr.send_quic(peer, &[0x40; 100], now);
+            one_sided[0].quic.as_mut().unwrap().data_frames += 1;
             mgr.tick(now, &one_sided, &[]);
         }
         assert!(mgr.active_path_info(peer).is_none());
 
         // Now the direct path is used, and the peer's packets take the relay.
-        let now = t0 + Duration::from_secs(18);
-        mgr.peer_state_mut(nid(&peer_b)).quic_rx = Some(now);
-        one_sided[0].quic.as_mut().unwrap().acks_rx += 1;
+        let now = t0 + Duration::from_secs(23);
+        one_sided[0].quic.as_mut().unwrap().delivered += 1;
         let delivers = |actions: Vec<ClientAction>| {
             actions
                 .iter()
@@ -3285,5 +3323,229 @@ mod tests {
             cpu() - before,
             rss()
         );
+    }
+
+    /// A node with relays that let everybody in and carry probes, and peers it
+    /// also reaches directly.
+    struct Relayed {
+        mgr: PeerRelayManager,
+        relays: Vec<(NodeId, SocketAddr)>,
+        peers: Vec<Ed25519KeyPair>,
+        air: Vec<(Instant, SocketAddr, NodeId, Vec<u8>)>,
+        probed: Vec<NodeId>,
+    }
+
+    impl Relayed {
+        fn new(relays: u8, peers: u8) -> Self {
+            let server = kp(1);
+            let local = nid(&kp(2));
+            let net = NetworkId::from_bytes([0xEE; 16]);
+            let trust = ServerKeyTrust::new(nid(&server), None);
+            let mut mgr = PeerRelayManager::new(local, &[2u8; 32], trust);
+            mgr.local_net = Some(net);
+            let peers: Vec<_> = (0..peers).map(|i| kp(10 + i)).collect();
+            mgr.known_peers = peers.iter().map(nid).collect();
+            sort_node_ids(&mut mgr.known_peers);
+            let mut relays: Vec<(NodeId, SocketAddr)> = (0..relays)
+                .map(|i| {
+                    (
+                        nid(&kp(100 + i)),
+                        SocketAddr::from(([203, 0, 113, i + 1], 5000)),
+                    )
+                })
+                .collect();
+            relays.sort_by_key(|(key, _)| *key.as_bytes());
+            mgr.apply_peer_relays(PeerRelaysEvent {
+                version: 1,
+                host_allowed: false,
+                relays: relays
+                    .iter()
+                    .map(|&(key, addr)| PeerRelayCandidate {
+                        id: peer_relay_id(key),
+                        key,
+                        udp: vec![EndpointAddr::from_socket_addr(addr).unwrap()],
+                        home_relay: None,
+                        peers: vec![],
+                        ticket: sign_ticket(&server, local, net, key, unix_secs() + 1800),
+                    })
+                    .collect(),
+            });
+            Self {
+                mgr,
+                relays,
+                peers,
+                air: Vec::new(),
+                probed: Vec::new(),
+            }
+        }
+
+        fn recv(src: NodeId, payload: Vec<u8>) -> Vec<u8> {
+            RelayMessage::Recv(latchet_proto::relay::Recv { src, payload })
+                .encode()
+                .unwrap()
+        }
+
+        fn let_in(&mut self, now: Instant) {
+            for entry in &mut self.mgr.relays {
+                entry.hs = None;
+                entry.ready.get_or_insert(ReadySession {
+                    transport: LinkTransport::Direct(entry.candidate.udp[0].to_socket_addr()),
+                    keepalive: Duration::from_secs(3600),
+                    last_rx: now,
+                    last_keepalive_sent: None,
+                    keepalive_nonce: None,
+                    missed_keepalives: 0,
+                    session_ticket_exp: unix_secs() + 1800,
+                    last_used: now,
+                });
+            }
+        }
+
+        /// One tick; probes through a relay take 40 ms.
+        fn tick(&mut self, now: Instant, inputs: &[PeerEvalInput]) {
+            self.let_in(now);
+            let (due, later): (Vec<_>, Vec<_>) = std::mem::take(&mut self.air)
+                .into_iter()
+                .partition(|message| message.0 <= now);
+            self.air = later;
+            for (at, addr, relay, bytes) in due {
+                self.mgr.on_udp_message(relay, addr, &bytes, at);
+            }
+            for action in self.mgr.tick(now, inputs, &[]) {
+                let ClientAction::SendUdp { to, bytes } = action else {
+                    continue;
+                };
+                let Ok((_, dst, inner)) = RelaySend::decode_parts(&bytes) else {
+                    continue;
+                };
+                if inner[0] != PATH_PING {
+                    continue;
+                }
+                let ping = Ping::decode(inner).unwrap();
+                let peer = self.peers.iter().find(|peer| nid(peer) == dst).unwrap();
+                let mut pong = Pong::new(ping.tx_id, dst, ping.from, EndpointAddr::unspecified());
+                let sig = peer.sign(&pong.signing_bytes());
+                pong.sig.copy_from_slice(sig.as_ref());
+                let relay = self.relays.iter().find(|relay| relay.1 == to).unwrap().0;
+                if !self.probed.contains(&relay) {
+                    self.probed.push(relay);
+                }
+                let at = now + Duration::from_millis(40);
+                self.air
+                    .push((at, to, relay, Self::recv(dst, pong.encode())));
+            }
+        }
+
+        fn input(&self, peer: usize, rtt: f64) -> PeerEvalInput {
+            let mut input = PeerEvalInput::new(nid(&self.peers[peer]));
+            input.direct_ready = true;
+            input.direct_rtt_ms = Some(rtt);
+            (0..9).for_each(|_| input.direct_rtts.push(rtt));
+            input.quic = Some(PeerQuicStats {
+                rtt_us: (rtt * 1000.0) as u64,
+                ..Default::default()
+            });
+            input
+        }
+    }
+
+    const QUARTER: Duration = Duration::from_millis(250);
+
+    /// The relay carries probes, drops everything else, and makes up packets in
+    /// the name of the peer.
+    #[test]
+    fn made_up_packets_do_not_keep_a_relay_that_drops_traffic() {
+        let mut world = Relayed::new(1, 1);
+        let peer = nid(&world.peers[0]);
+        let (relay, addr) = world.relays[0];
+        let mut input = world.input(0, 120.0);
+        let mut now = Instant::now();
+        let (mut dark, mut longest, mut total) = (0, 0, 0);
+        for i in 0..4 * 600 {
+            now += QUARTER;
+            let quic = input.quic.as_mut().unwrap();
+            if world.mgr.has_active_peer_relay(*peer.as_bytes()) {
+                dark += 1;
+                total += 1;
+                longest = longest.max(dark);
+                if i % 4 == 0 {
+                    quic.sent_packets += 2;
+                    quic.data_frames += 1;
+                    world.mgr.send_quic(*peer.as_bytes(), &[0x40; 200], now);
+                }
+                if i % 4 == 2 {
+                    let bytes = Relayed::recv(peer, vec![0x40; 60]);
+                    world.mgr.on_udp_message(relay, addr, &bytes, now);
+                }
+            } else {
+                dark = 0;
+                quic.sent_packets += 8;
+                quic.received_packets += 8;
+                quic.data_frames += 8;
+                quic.delivered += 8;
+            }
+            world.tick(now, &[input]);
+        }
+        assert!(longest > 0 && longest <= 4 * 4, "{longest}");
+        assert!(total <= 4 * 15, "{total}");
+    }
+
+    #[test]
+    fn one_relay_cannot_use_up_the_answers_due_through_another() {
+        let mut world = Relayed::new(2, 1);
+        let start = Instant::now();
+        world.let_in(start);
+        let (evil, good) = (world.relays[0], world.relays[1]);
+        let ping = |world: &Relayed, signed: bool| {
+            let to = EndpointAddr::from_socket_addr(good.1).unwrap();
+            let peer = &world.peers[0];
+            let mut ping = Ping::new(random_tx_id(), nid(peer), world.mgr.local, unix_secs(), to);
+            if signed {
+                let sig = peer.sign(&ping.signing_bytes());
+                ping.sig.copy_from_slice(sig.as_ref());
+            }
+            Relayed::recv(nid(peer), ping.encode())
+        };
+        let junk = ping(&world, false);
+        for second in 0..60 {
+            let now = start + Duration::from_secs(second);
+            for _ in 0..200 {
+                world.mgr.on_udp_message(evil.0, evil.1, &junk, now);
+            }
+            for half in 0..2 {
+                let now = now + Duration::from_millis(500 * half);
+                let bytes = ping(&world, true);
+                let answers = world.mgr.on_udp_message(good.0, good.1, &bytes, now);
+                assert_eq!(answers.len(), 1, "{second}");
+            }
+        }
+    }
+
+    #[test]
+    fn beside_a_direct_path_only_some_relays_are_probed() {
+        let mut world = Relayed::new(8, 1);
+        let peer = *nid(&world.peers[0]).as_bytes();
+        let mut input = world.input(0, 120.0);
+        let mut now = Instant::now();
+        let mut step = |world: &mut Relayed| {
+            now += QUARTER;
+            let quic = input.quic.as_mut().unwrap();
+            quic.sent_packets += 8;
+            quic.data_frames += 8;
+            quic.delivered += 8;
+            let relayed = world.mgr.has_active_peer_relay(peer);
+            quic.rtt_us = if relayed { 40_000 } else { 120_000 };
+            world.tick(now, &[input]);
+        };
+        for _ in 0..4 * 120 {
+            step(&mut world);
+        }
+        assert!(world.mgr.has_active_peer_relay(peer));
+        world.probed.clear();
+        for _ in 0..4 * 300 {
+            step(&mut world);
+        }
+        assert!(world.mgr.has_active_peer_relay(peer));
+        assert_eq!(world.probed.len(), RELAYS_MEASURED);
     }
 }

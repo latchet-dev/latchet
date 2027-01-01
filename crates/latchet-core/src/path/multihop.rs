@@ -72,8 +72,16 @@ pub struct RelayMeasurement {
 /// Live QUIC path counters sampled from the session layer.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct PeerQuicStats {
-    /// Smoothed RTT reported by QUIC, in microseconds.
+    /// Smoothed RTT reported by QUIC, in microseconds; 0 until the route in use
+    /// is measured.
     pub rtt_us: u64,
+    /// Cumulative packets the peer acknowledged that went over the route in use
+    /// at that time. ACK frames alone prove nothing: one is repeated with other
+    /// data while nothing new arrives.
+    pub delivered: u64,
+    /// Cumulative frames with data sent, which the peer has to acknowledge.
+    /// Probes do not count, as they may get lost on a path that works.
+    pub data_frames: u64,
     /// Cumulative QUIC packets sent on this path.
     pub sent_packets: u64,
     /// Cumulative QUIC packets declared lost.
@@ -365,7 +373,8 @@ impl MultihopRouter {
             // Track ordinary path QUIC SRTT and finish any pending ordinary benchmark.
             if entry.active.is_none() {
                 if let Some(quic) = input.quic {
-                    if !input.direct_active && quic.acks_rx >= MIN_ACKS_FOR_SRTT {
+                    if !input.direct_active && quic.acks_rx >= MIN_ACKS_FOR_SRTT && quic.rtt_us > 0
+                    {
                         entry.ordinary_quic_rtt_us = Some(quic.rtt_us);
                     }
                     if let Some(probe) = entry.pending_probe {
@@ -570,7 +579,7 @@ fn evaluate_active_peer(
         }
 
         // Signal 3: QUIC smoothed RTT degrades worse than ordinary path.
-        if quic.acks_rx >= flow.enter_acks.saturating_add(MIN_ACKS_FOR_SRTT) {
+        if quic.acks_rx >= flow.enter_acks.saturating_add(MIN_ACKS_FOR_SRTT) && quic.rtt_us > 0 {
             let min_mh = flow
                 .min_mh_rtt_us
                 .map_or(quic.rtt_us, |prev| prev.min(quic.rtt_us));

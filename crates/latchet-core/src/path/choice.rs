@@ -41,11 +41,13 @@ const BUSY_STEPS: u8 = 5;
 /// A trial lasts at least this long, and at most [`TRIAL_MAX`].
 const TRIAL_MIN: Duration = Duration::from_secs(10);
 const TRIAL_MAX: Duration = Duration::from_secs(60);
-/// Acknowledgements that let QUIC's smoothed round trip follow a change.
+/// Acknowledged packets that let QUIC's smoothed round trip follow a change.
 const TRIAL_ACKS: u64 = 16;
 /// How long a path waits after a failed trial; doubles up to [`WAIT_MAX`].
 const WAIT: Duration = Duration::from_secs(120);
 const WAIT_MAX: Duration = Duration::from_secs(1800);
+/// The same for the direct path while the relay in use is hardly usable.
+const WAIT_BROKE: Duration = Duration::from_secs(30);
 /// Relays are measured this long, and then again after [`MEASURE_PAUSE`].
 const MEASURE: Duration = Duration::from_secs(40);
 const MEASURE_PAUSE: Duration = Duration::from_secs(300);
@@ -161,16 +163,47 @@ struct Trial {
     gain_ms: Option<f64>,
     /// Packets sent a second on the path before.
     rate: f64,
+    /// Traffic did much worse on the path before than its probes promised.
+    broke: bool,
 }
 
-/// A path that is not tried again before `until`, unless its score falls to
-/// `better`.
+/// A path that is not tried again before `until`. One that was left for a
+/// better one may be tried sooner when its score falls to `better`, or when the
+/// path in use turns bad. One that failed may not: its probes promised too much.
 #[derive(Debug, Clone, Copy)]
 struct Wait {
     path: Option<NodeId>,
     until: Instant,
     length: Duration,
-    better: f64,
+    better: Option<f64>,
+}
+
+/// Hands out measurements to all peers, one after another.
+#[derive(Debug, Default)]
+pub struct Turns {
+    /// When the next one may begin.
+    next: Option<Instant>,
+    /// The peer that has waited longest for one.
+    first: Option<NodeId>,
+}
+
+impl Turns {
+    /// Looks who is waiting.
+    pub fn look<'a>(&mut self, peers: impl Iterator<Item = (NodeId, &'a Choice)>) {
+        self.first = peers
+            .filter_map(|(peer, choice)| Some((choice.due?, peer)))
+            .min_by_key(|(due, _)| *due)
+            .map(|(_, peer)| peer);
+    }
+
+    fn take(&mut self, peer: NodeId, now: Instant) -> bool {
+        let free = self.next.is_none_or(|next| now >= next)
+            && self.first.is_none_or(|first| first == peer);
+        if free {
+            self.next = Some(now + MEASURE_SPACING);
+        }
+        free
+    }
 }
 
 /// What has been seen of the paths to one peer.
@@ -193,6 +226,8 @@ pub struct Choice {
     measured: Option<(Instant, f64)>,
     /// How often measuring began.
     rounds: usize,
+    /// Since when a measurement is due that could not begin yet.
+    pub(super) due: Option<Instant>,
 }
 
 impl Choice {
@@ -223,22 +258,25 @@ impl Choice {
 
     /// Which of `groups` groups of relays should be measured while the direct
     /// path is used. Each is measured for a while, and then there is a pause: a
-    /// session costs the relay one of its places. `next` is when a measurement
-    /// may begin, for all peers together.
+    /// session costs the relay one of its places.
     pub fn measure(
         &mut self,
         direct: &Probed,
         groups: usize,
-        next: &mut Option<Instant>,
+        turns: &mut Turns,
+        peer: NodeId,
         now: Instant,
     ) -> Option<usize> {
+        let due = self.due.take();
+        if groups == 0 {
+            return None;
+        }
         let rtt = direct.rtts.middle().map_or(0.0, |(rtt, _)| rtt);
         let loss = self.loss().max(direct.loss);
         if rtt < MEASURE_MIN_MS && loss == 0.0 {
             return None;
         }
         let cost = score(rtt, loss, false, 0.0);
-        let groups = groups.max(1);
         if let Some((since, before)) = self.measured {
             let past = now.saturating_duration_since(since);
             if past < MEASURE || self.wins > 0 {
@@ -251,13 +289,31 @@ impl Choice {
                 return None;
             }
         }
-        if next.is_some_and(|next| now < next) {
+        if !turns.take(peer, now) {
+            self.due = due.or(Some(now));
             return None;
         }
-        *next = Some(now + MEASURE_SPACING);
         self.measured = Some((now, cost));
         self.rounds += 1;
         Some((self.rounds - 1) % groups)
+    }
+
+    /// The group of relays measured last.
+    pub fn last_group(&self, groups: usize) -> Option<usize> {
+        self.rounds.checked_sub(1)?.checked_rem(groups)
+    }
+
+    /// Whether `step` would compare the paths now.
+    pub fn step_due(&self, now: Instant) -> bool {
+        self.last
+            .is_none_or(|(at, _)| now.saturating_duration_since(at) >= STEP)
+    }
+
+    /// Whether the direct path was left or failed a short time ago.
+    pub fn direct_waits(&self, now: Instant) -> bool {
+        self.waits
+            .iter()
+            .any(|wait| wait.path.is_none() && now < wait.until)
     }
 
     /// Keeps a path from being tried for a while. `score` is that of a path
@@ -281,7 +337,7 @@ impl Choice {
             path,
             until: now + length,
             length,
-            better: score.map_or(0.0, |score| score / 2.0),
+            better: score.map(|score| score / 2.0),
         });
     }
 
@@ -341,12 +397,13 @@ impl Choice {
         }
 
         if let Some(trial) = self.trial {
-            let keep = trial.verdict(now, &quic, datagrams, busy)?;
+            let keep = trial.verdict(now, &before, &quic, datagrams, busy)?;
             self.trial = None;
             if keep {
                 let left = others.iter().find(|other| other.relay == trial.from);
                 let score = left.and_then(|left| left.score(datagrams));
-                self.wait(trial.from, Some(score.unwrap_or(0.0)), now);
+                let score = (!trial.broke).then(|| score.unwrap_or(0.0));
+                self.wait(trial.from, score, now);
                 return None;
             }
             self.wait(current.relay, None, now);
@@ -363,6 +420,7 @@ impl Choice {
             rtt_ms: quic.rtt_us as f64 / 1000.0,
             gain_ms: None,
             rate,
+            broke: false,
         };
         if busy && loss < HEAVY_LOSS {
             // The queue of this much traffic is not the path's, so only the
@@ -373,7 +431,7 @@ impl Choice {
             if self.busy >= BUSY_STEPS
                 && rate > BUSY_RATE
                 && direct.is_some_and(|direct| {
-                    direct.loss < HEAVY_LOSS && !self.waiting(direct.relay, f64::MAX, now)
+                    direct.loss < HEAVY_LOSS && !self.waiting(direct.relay, 0.0, false, now)
                 })
             {
                 self.moved(None);
@@ -384,15 +442,23 @@ impl Choice {
         }
         self.busy = 0;
 
-        let (rtt, spread) = current.rtts.middle()?;
+        let (mut rtt, spread) = current.rtts.middle()?;
+        let promised = score(rtt, current.loss, datagrams, current.bias_ms);
+        if current.relay.is_some() {
+            // A relay can tell probes from traffic and treat them differently.
+            rtt = rtt.max(quic.rtt_us as f64 / 1000.0);
+        }
         let cost = score(rtt, loss.max(current.loss), datagrams, current.bias_ms);
+        let losing = loss >= HEAVY_LOSS;
+        // Hardly anything can be worse than a path like this.
+        let broke = current.relay.is_some() && cost > promised * 3.0;
         let mut best: Option<(Option<NodeId>, f64, f64)> = None;
         for other in others {
             let (Some((_, spread)), Some(score)) = (other.rtts.middle(), other.score(datagrams))
             else {
                 continue;
             };
-            if self.waiting(other.relay, score, now) {
+            if self.waiting(other.relay, score, losing || broke, now) {
                 continue;
             }
             let gain = cost - score;
@@ -407,26 +473,31 @@ impl Choice {
             return None;
         };
         self.wins += 1;
-        let wins = if loss >= HEAVY_LOSS {
-            WINS_HEAVY_LOSS
-        } else {
-            WINS
-        };
+        let wins = if losing { WINS_HEAVY_LOSS } else { WINS };
         if self.wins < wins {
             return None;
         }
         self.moved(relay);
         self.trial = Some(Trial {
             gain_ms: Some(gain),
+            broke,
             ..trial
         });
         Some(relay)
     }
 
-    fn waiting(&self, path: Option<NodeId>, score: f64, now: Instant) -> bool {
-        self.waits
-            .iter()
-            .any(|wait| wait.path == path && now < wait.until && score > wait.better)
+    /// Whether a path is not to be tried now. `broke` tells that the one in use
+    /// is hardly usable.
+    fn waiting(&self, path: Option<NodeId>, score: f64, broke: bool, now: Instant) -> bool {
+        self.waits.iter().any(|wait| {
+            wait.path == path
+                && now < wait.until
+                && match wait.better {
+                    Some(better) => !broke && score > better,
+                    None if broke && path.is_none() => now + wait.length < wait.until + WAIT_BROKE,
+                    None => true,
+                }
+        })
     }
 }
 
@@ -435,6 +506,7 @@ impl Trial {
     fn verdict(
         &self,
         now: Instant,
+        before: &PeerQuicStats,
         quic: &PeerQuicStats,
         datagrams: bool,
         busy: bool,
@@ -449,10 +521,14 @@ impl Trial {
         if past < TRIAL_MIN {
             return None;
         }
+        let acks = quic.delivered.saturating_sub(self.base.delivered);
+        // Data of a step ago would have been acknowledged by now.
+        if acks == 0 && before.data_frames > self.base.data_frames {
+            return Some(false);
+        }
         let Some(gain) = self.gain_ms else {
             return Some(sent as f64 / past.as_secs_f64() > self.rate * 1.1);
         };
-        let acks = quic.acks_rx.saturating_sub(self.base.acks_rx);
         let enough = acks >= TRIAL_ACKS && (self.loss == 0.0 || sent >= LOSS_PACKETS);
         if !enough && past < TRIAL_MAX {
             return None;
@@ -500,7 +576,9 @@ mod tests {
         moves: Vec<(u64, bool)>,
         at: u64,
         measured: u64,
-        next: Option<Instant>,
+        turns: Turns,
+        /// Milliseconds the relay adds to traffic, but not to probes.
+        delay: f64,
     }
 
     fn relay() -> NodeId {
@@ -520,7 +598,8 @@ mod tests {
                 moves: Vec::new(),
                 at: 0,
                 measured: 0,
-                next: None,
+                turns: Turns::default(),
+                delay: 0.0,
             }
         }
 
@@ -550,9 +629,10 @@ mod tests {
                     let lost = self.random() < on.loss + on.hidden;
                     self.quic.lost_packets += u64::from(lost);
                 }
-                self.quic.acks_rx += rate as u64 / 2;
+                self.quic.delivered += rate as u64;
                 let queue = if wanted > on.rate { on.rtt } else { 0.0 };
-                self.quic.rtt_us = ((on.rtt + queue) * 1000.0) as u64;
+                let delay = if self.on.is_some() { self.delay } else { 0.0 };
+                self.quic.rtt_us = ((on.rtt + queue + delay) * 1000.0) as u64;
                 if self.at.is_multiple_of(5) {
                     let answer = self.probe(direct);
                     self.direct.1.push(answer.is_some());
@@ -568,7 +648,7 @@ mod tests {
                 let measure = self.on.is_some()
                     || self
                         .choice
-                        .measure(&probed, 1, &mut self.next, self.now)
+                        .measure(&probed, 1, &mut self.turns, relay(), self.now)
                         .is_some();
                 self.measured += u64::from(measure);
                 if measure && self.at.is_multiple_of(2) {
@@ -729,6 +809,69 @@ mod tests {
     }
 
     #[test]
+    fn a_relay_that_turns_bad_is_left_although_the_direct_path_waits() {
+        let good = path(40.0, 0.0);
+        let mut world = World::new();
+        world.run(75, path(120.0, 0.0), good, 30.0);
+        assert_eq!(world.moves.len(), 1, "{:?}", world.moves);
+        let bad = Path {
+            hidden: 0.3,
+            ..good
+        };
+        world.run(30, path(120.0, 0.0), bad, 30.0);
+        assert_eq!(world.on, None, "{:?}", world.moves);
+
+        // The same when a transfer starts on a narrow relay.
+        let narrow = Path {
+            rate: 800.0,
+            ..good
+        };
+        let mut world = World::new();
+        world.run(75, path(120.0, 0.0), narrow, 30.0);
+        assert_eq!(world.moves.len(), 1, "{:?}", world.moves);
+        world.run(30, path(120.0, 0.0), narrow, 4000.0);
+        assert_eq!(world.on, None, "{:?}", world.moves);
+    }
+
+    #[test]
+    fn a_relay_that_treats_traffic_badly_after_the_trial_is_rarely_used() {
+        for (loss, delay) in [(0.0, 1500.0), (0.3, 0.0), (0.8, 0.0)] {
+            let mut world = World::new();
+            let (mut used, mut bad) = (0, 0);
+            for _ in 0..HOUR {
+                used = if world.on.is_some() { used + 1 } else { 0 };
+                let evil = used > 20;
+                world.delay = if evil { delay } else { 0.0 };
+                let hidden = if evil { loss } else { 0.0 };
+                let other = Path {
+                    hidden,
+                    ..path(40.0, 0.0)
+                };
+                world.run(1, path(120.0, 0.0), other, 30.0);
+                bad += u64::from(evil);
+            }
+            assert!(bad < HOUR / 8, "{loss} {delay} {bad} {:?}", world.moves);
+        }
+    }
+
+    #[test]
+    fn a_direct_path_that_failed_often_still_replaces_a_relay_that_breaks() {
+        let mut world = World::new();
+        world.run(120, path(120.0, 0.0), path(40.0, 0.0), 30.0);
+        assert!(world.on.is_some());
+        for _ in 0..6 {
+            let now = world.now;
+            world.choice.wait(None, None, now);
+        }
+        world.run(60, path(60.0, 0.0), path(40.0, 0.0), 30.0);
+        let from = world.at;
+        while world.on.is_some() && world.at < from + 120 {
+            world.run(1, path(60.0, 0.0), path(40.0, 0.35), 30.0);
+        }
+        assert!(world.at - from <= 60, "{}", world.at - from);
+    }
+
+    #[test]
     fn measurements_of_several_peers_begin_one_after_another() {
         let start = Instant::now();
         let mut rtts = Rtts::default();
@@ -739,16 +882,20 @@ mod tests {
             loss: 0.0,
             bias_ms: 0.0,
         };
-        let mut next = None;
-        let mut peers: [Choice; 10] = Default::default();
-        for second in 0..60 {
+        let key = |i| NodeId::from_bytes([i; 32]);
+        let mut turns = Turns::default();
+        let mut peers: Vec<Choice> = (0..40).map(|_| Choice::default()).collect();
+        for second in 0..1600 {
             let now = start + Duration::from_secs(second);
-            for peer in &mut peers {
-                peer.measure(&direct, 1, &mut next, now);
+            turns.look((0..).map(key).zip(&peers));
+            for (i, peer) in (0..).zip(&mut peers) {
+                peer.measure(&direct, 1, &mut turns, key(i), now);
             }
+            let began: usize = peers.iter().map(|peer| peer.rounds).sum();
+            assert_eq!(began as u64, second / 20 + 1);
         }
-        assert_eq!(peers.iter().filter(|p| p.rounds == 1).count(), 3);
-        assert!(peers.iter().all(|p| p.rounds < 2));
+        // Every peer gets its turn, however many there are.
+        assert!(peers.iter().all(|peer| peer.rounds == 2));
     }
 
     #[test]
@@ -763,10 +910,13 @@ mod tests {
             bias_ms: 0.0,
         };
         let mut choice = Choice::default();
-        let mut next = None;
+        let mut turns = Turns::default();
         let seen: Vec<_> = (0..600)
             .step_by(20)
-            .map(|s| choice.measure(&direct, 2, &mut next, start + Duration::from_secs(s)))
+            .map(|s| {
+                let now = start + Duration::from_secs(s);
+                choice.measure(&direct, 2, &mut turns, relay(), now)
+            })
             .collect();
         assert_eq!(seen[..5], [Some(0), Some(0), Some(1), Some(1), None]);
         assert_eq!(seen[18..20], [None, Some(0)]);

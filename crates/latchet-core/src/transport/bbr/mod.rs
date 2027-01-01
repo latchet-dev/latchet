@@ -114,6 +114,8 @@ pub(crate) struct Bbr {
     /// When the controller last started over. Packets sent before took another
     /// route.
     restarted_at: Option<Instant>,
+    /// Packets acknowledged so far that went over the route in use then.
+    delivered: u64,
     #[cfg(feature = "transport-probe")]
     probe: ProbeMetrics,
 }
@@ -142,6 +144,11 @@ pub(crate) fn route_changed(connection: &quinn::Connection, change: RouteChange)
 }
 
 impl Bbr {
+    /// See `delivered`; and whether the round trip of this route is known.
+    pub(crate) fn progress(&self) -> (u64, bool) {
+        (self.delivered, !self.min_rtt.is_zero())
+    }
+
     fn take_change(&self, change: u8) -> bool {
         self.rerouted.load(Ordering::Acquire) & change != 0
             && self.rerouted.fetch_and(!change, Ordering::AcqRel) & change != 0
@@ -154,6 +161,7 @@ impl Bbr {
             *self = Self {
                 rerouted: Arc::clone(&self.rerouted),
                 restarted_at: Some(now),
+                delivered: self.delivered,
                 max_sent_packet_number: self.max_sent_packet_number,
                 current_round_trip_end_packet_number: self.max_sent_packet_number,
                 ..Self::new(self.current_mtu as u16)
@@ -203,6 +211,7 @@ impl Bbr {
             cycle_rng: u64::from_le_bytes(seed) | 1,
             rerouted: Arc::default(),
             restarted_at: None,
+            delivered: 0,
             #[cfg(feature = "transport-probe")]
             probe: ProbeMetrics::default(),
         }
@@ -667,6 +676,7 @@ impl Bbr {
         if self.restarted_at.is_some_and(|at| sent < at) {
             return;
         }
+        self.delivered += 1;
         if self.take_change(BACK) {
             self.min_rtt = Duration::ZERO;
         }

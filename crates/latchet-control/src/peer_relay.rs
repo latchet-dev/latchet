@@ -677,7 +677,7 @@ pub fn assignment_changed(
 pub const DEFAULT_TICKET_TTL: Duration = Duration::from_secs(DEFAULT_PEER_RELAY_TICKET_TTL_SECS);
 
 /// How long an on-demand wake relay addition stays pinned in a woken peer's list.
-pub const WAKE_RELAY_TTL: Duration = Duration::from_secs(300);
+pub const WAKE_RELAY_TTL: Duration = Duration::from_secs(3600);
 
 /// Key used to deduplicate wake rate limits per `(caller, relay, peer)`.
 pub type WakeKey = (NodeId, NodeId);

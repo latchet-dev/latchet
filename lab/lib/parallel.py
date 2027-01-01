@@ -104,7 +104,7 @@ TOPOLOGIES = [
     ("ad", "node_a2", "node-sharing relay-dnat"),
     ("ad", "node_ds router_ds", "nat-asymmetric"),
     ("ade", "", "pmtu-df policed-upload"),
-    ("ad", "node_standby", "path-choice path-choice-lossy-relay peer-relay-policy peer-relay-selection"),
+    ("ad", "node_standby", "path-choice path-choice-lossy-relay path-choice-stalled-relay peer-relay-policy peer-relay-selection"),
     ("adj", "node_standby", "peer-relay-chain peer-relay-stall"),
     ("d", "systemd", "exit-node-service"),
     ("ae", "proxy", "proxy-protocol"),
