@@ -1,4 +1,4 @@
-<!-- source-sha256: 91d102a698af899546fe26b09479c45c49c0a9b8b9029a7a88a26ae485947fe6 -->
+<!-- source-sha256: a2cac3ff53aece1a072ba4ee705c9b63e622151ce20ba9d58f1b9cdf4de4763b -->
 # 更新记录
 
 每个版本对使用者有什么变化，新版本在前。升级可能改变哪些接口，见[哪些接口是稳定的](stability.md)。
@@ -21,6 +21,7 @@
 - `latchet login --name` 现在只是预先填好确认页上的名字，节点使用在那里确认的名字。以前 `--name` 会盖过它。
 - Kubernetes Operator 无法配置某个 Service 时，会在这个 Service 上写一条事件，说明原因和该检查什么，用 `kubectl describe service` 可以看到。
 - `latchet status` 在节点没有列出其他节点时会说明可能的原因。
+- Go SDK：`node.HTTPClient()` 和 `node.HTTPTransport()` 移到了 `latchet.dev/latchet/latchethttp` 包，不用 `net/http` 的程序不再链接它。请导入 `latchet.dev/latchet/latchethttp`，把 `node.HTTPClient()` 改为 `latchethttp.Client(node)`，把 `node.HTTPTransport()` 改为 `latchethttp.Transport(node)`。
 
 ### 修复
 

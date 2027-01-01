@@ -1,4 +1,4 @@
-package latchet
+package latchet_test
 
 import (
 	"errors"
@@ -6,6 +6,8 @@ import (
 	"net"
 	"testing"
 	"time"
+
+	"latchet.dev/latchet"
 )
 
 // TestBrokenConnectionIsNotAnEnd reads from a published service that sends a
@@ -69,7 +71,7 @@ func TestBrokenConnectionIsNotAnEnd(t *testing.T) {
 			}
 			continue
 		}
-		var failure *Error
+		var failure *latchet.Error
 		var operation *net.OpError
 		if !errors.As(err, &operation) || !errors.As(err, &failure) || failure.Code != "peer_unreachable" {
 			t.Fatalf("a broken connection ended with %v", err)

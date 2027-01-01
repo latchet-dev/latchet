@@ -26,8 +26,8 @@ if err != nil {
 }
 http.Serve(listener, handler)
 
-// Reach a service another member published.
-response, err := node.HTTPClient().Get("http://db:8080/")
+// Reach a service another member published (import "latchet.dev/latchet/latchethttp").
+response, err := latchethttp.Client(node).Get("http://db:8080/")
 
 // Or dial through a router member to a target outside the network, when a
 // route allows it.

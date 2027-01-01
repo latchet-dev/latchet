@@ -21,7 +21,7 @@ default branch.
 | Rust SDK | Everything the `latchet` crate exports and documents. Its structs and enums are `#[non_exhaustive]`, so match with a wildcard arm. |
 | Python SDK | The `latchet` package: `up`, the node, connections, UDP, `latchet.sync`, `latchet.asgi`, `latchet.httpx`, `LatchetError`. |
 | Node.js SDK | Everything `index.d.ts` declares. |
-| Go SDK | The exported API of the package in its default build. |
+| Go SDK | The exported API of `latchet.dev/latchet` and `latchet.dev/latchet/latchethttp` in the default build. |
 | C ABI | The base symbols listed in [C ABI](c-abi.md), `latchet_options`, the status codes and the error object. `LATCHET_ABI_VERSION` changes when one of them does. |
 | Node IPv6 address | `ip6` is derived from the network and the node's public key as [Identity and credentials](spec/identity.md) describes. The derivation does not change. |
 | Error codes | The codes in the [error code table](spec/errors.md). A code is never renamed or reused. Messages and hints may be reworded. |

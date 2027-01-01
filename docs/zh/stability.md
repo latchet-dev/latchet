@@ -1,4 +1,4 @@
-<!-- source-sha256: ecd5435139bf0b12a8f11b94d282af29025479c5f739ba4b84525676d93fe829 -->
+<!-- source-sha256: c0aa35726b120e2f5ea4adf08392f93a731fa6978b1a09215769473aa293217e -->
 # 哪些接口是稳定的
 
 ## 承诺
@@ -16,7 +16,7 @@
 | Rust SDK | `latchet` crate 导出并写入文档的全部内容。它的 struct 和 enum 都是 `#[non_exhaustive]`，所以匹配时要带通配分支。 |
 | Python SDK | `latchet` 包：`up`、节点、连接、UDP、`latchet.sync`、`latchet.asgi`、`latchet.httpx`、`LatchetError`。 |
 | Node.js SDK | `index.d.ts` 声明的全部内容。 |
-| Go SDK | 默认构建下该包导出的 API。 |
+| Go SDK | 默认构建下 `latchet.dev/latchet` 和 `latchet.dev/latchet/latchethttp` 导出的 API。 |
 | C ABI | [C ABI](c-abi.md) 列出的基础符号、`latchet_options`、状态码和错误对象。其中任何一项改动时，`LATCHET_ABI_VERSION` 随之改变。 |
 | 节点 IPv6 地址 | `ip6` 由网络和节点公钥推导，推导方式见[身份与凭据](spec/identity.md)，不会改变。 |
 | 错误码 | [错误码表](spec/errors.md)里的错误码。错误码不会改名，也不会被复用。错误信息和提示可能改写措辞。 |

@@ -724,11 +724,14 @@ reply, err := io.ReadAll(conn)
 `Node.Close()` (alias `Node.Shutdown()`) stops accepting new streams and waits up to
 `Options.ShutdownTimeout` (default 2 s) for in-flight bytes to flush.
 
-`HTTPClient()` and `HTTPTransport()` dial through the node (ignoring host
+`latchethttp.Client(node)` and `latchethttp.Transport(node)` from package
+`latchet.dev/latchet/latchethttp` dial through the node (ignoring host
 `HTTP_PROXY`):
 
 ```go
-response, err := node.HTTPClient().Get("http://db.latchet.internal:8080/health")
+import "latchet.dev/latchet/latchethttp"
+
+response, err := latchethttp.Client(node).Get("http://db.latchet.internal:8080/health")
 ```
 
 ## UDP

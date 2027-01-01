@@ -1,4 +1,4 @@
-package latchet
+package latchet_test
 
 import (
 	"bytes"
@@ -18,6 +18,9 @@ import (
 	"sync"
 	"testing"
 	"time"
+
+	"latchet.dev/latchet"
+	"latchet.dev/latchet/latchethttp"
 )
 
 // The network tests only run inside the lab, where a control plane, a relay
@@ -25,8 +28,8 @@ import (
 var (
 	nodeOnce   sync.Once
 	nodeErr    error
-	serverNode *Node
-	clientNode *Node
+	serverNode *latchet.Node
+	clientNode *latchet.Node
 )
 
 func TestMain(m *testing.M) {
@@ -41,7 +44,7 @@ func TestMain(m *testing.M) {
 }
 
 // labNodes joins two nodes once for the whole package.
-func labNodes(t *testing.T) (*Node, *Node) {
+func labNodes(t *testing.T) (*latchet.Node, *latchet.Node) {
 	t.Helper()
 	if os.Getenv("LATCHET_LAB") == "" {
 		t.Skip("set LATCHET_LAB=1 inside the lab to run the network tests")
@@ -49,11 +52,11 @@ func labNodes(t *testing.T) (*Node, *Node) {
 	nodeOnce.Do(func() {
 		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
 		defer cancel()
-		serverNode, nodeErr = Up(ctx, Options{Name: "gohttpsrv", Ephemeral: true, Timeout: 90 * time.Second})
+		serverNode, nodeErr = latchet.Up(ctx, latchet.Options{Name: "gohttpsrv", Ephemeral: true, Timeout: 90 * time.Second})
 		if nodeErr != nil {
 			return
 		}
-		clientNode, nodeErr = Up(ctx, Options{Name: "goclient", Ephemeral: true, Timeout: 90 * time.Second})
+		clientNode, nodeErr = latchet.Up(ctx, latchet.Options{Name: "goclient", Ephemeral: true, Timeout: 90 * time.Second})
 		if nodeErr != nil {
 			_ = serverNode.Close()
 			serverNode = nil
@@ -81,7 +84,7 @@ func envInt(name string, fallback int) int {
 	return fallback
 }
 
-func labName(t *testing.T, node *Node) string {
+func labName(t *testing.T, node *latchet.Node) string {
 	t.Helper()
 	name, err := node.Name()
 	if err != nil {
@@ -96,7 +99,7 @@ func labName(t *testing.T, node *Node) string {
 // starts before the map reached this node is refused with port_not_published;
 // that is a normal propagation delay, not a failure. Any other error is
 // returned at once.
-func dialWithRetry(t *testing.T, node *Node, target string, port uint16) net.Conn {
+func dialWithRetry(t *testing.T, node *latchet.Node, target string, port uint16) net.Conn {
 	t.Helper()
 	deadline := time.Now().Add(20 * time.Second)
 	var last error
@@ -108,7 +111,7 @@ func dialWithRetry(t *testing.T, node *Node, target string, port uint16) net.Con
 			return conn
 		}
 		last = err
-		var failure *Error
+		var failure *latchet.Error
 		if !errors.As(err, &failure) || failure.Code != "port_not_published" {
 			break
 		}
@@ -123,7 +126,7 @@ func dialWithRetry(t *testing.T, node *Node, target string, port uint16) net.Con
 // The node records the address after it has connected to the local service, so
 // the local service can accept and report the address a moment before the entry
 // exists; that is a race in the observation, not in the node.
-func whoisWithRetry(t *testing.T, node *Node, address string) Peer {
+func whoisWithRetry(t *testing.T, node *latchet.Node, address string) latchet.Peer {
 	t.Helper()
 	deadline := time.Now().Add(10 * time.Second)
 	var last error
@@ -133,14 +136,14 @@ func whoisWithRetry(t *testing.T, node *Node, address string) Peer {
 			return peer
 		}
 		last = err
-		var failure *Error
+		var failure *latchet.Error
 		if !errors.As(err, &failure) || failure.Code != "not_found" {
 			break
 		}
 		time.Sleep(100 * time.Millisecond)
 	}
 	t.Fatalf("whois %s: %v", address, last)
-	return Peer{}
+	return latchet.Peer{}
 }
 
 // payload builds the deterministic test pattern.
@@ -254,7 +257,7 @@ func TestUnpublishedPort(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
 	defer cancel()
 	_, err := client.Dial(ctx, env("LATCHET_ECHO_TARGET", "rustecho"), 9999)
-	var failure *Error
+	var failure *latchet.Error
 	if !errors.As(err, &failure) {
 		t.Fatalf("expected *Error, got %v", err)
 	}
@@ -325,7 +328,7 @@ func TestDialViaWithoutRoute(t *testing.T) {
 		conn.Close()
 		t.Fatal("a dial through a node without routes succeeded")
 	}
-	var failure *Error
+	var failure *latchet.Error
 	if !errors.As(err, &failure) {
 		t.Fatalf("expected *Error, got %T (%v)", err, err)
 	}
@@ -379,12 +382,12 @@ func TestListenerServesHTTP(t *testing.T) {
 			cancel()
 			t.Fatalf("request: %v", err)
 		}
-		response, err = client.HTTPClient().Do(request)
+		response, err = latchethttp.Client(client).Do(request)
 		cancel()
 		if err == nil {
 			break
 		}
-		var failure *Error
+		var failure *latchet.Error
 		if !errors.As(err, &failure) || failure.Code != "port_not_published" || time.Now().After(deadline) {
 			t.Fatalf("GET %s: %v", address, err)
 		}
@@ -429,7 +432,7 @@ func TestListenerRoundTrip(t *testing.T) {
 	name := labName(t, server)
 	conn := dialWithRetry(t, client, name, port)
 	defer conn.Close()
-	latchetConn, ok := conn.(*Conn)
+	latchetConn, ok := conn.(*latchet.Conn)
 	if !ok {
 		t.Fatalf("expected *latchet.Conn, got %T", conn)
 	}
@@ -666,7 +669,7 @@ func TestLeakCycles(t *testing.T) {
 // dialUDPWithRetry opens a UDP association to a port that was published moments
 // ago. Publishing updates the network map asynchronously, so a dial can be
 // refused with port_not_published until this node has the new map.
-func dialUDPWithRetry(t *testing.T, node *Node, target string, port uint16) *UDPSocket {
+func dialUDPWithRetry(t *testing.T, node *latchet.Node, target string, port uint16) *latchet.UDPSocket {
 	t.Helper()
 	deadline := time.Now().Add(20 * time.Second)
 	var last error
@@ -678,7 +681,7 @@ func dialUDPWithRetry(t *testing.T, node *Node, target string, port uint16) *UDP
 			return socket
 		}
 		last = err
-		var failure *Error
+		var failure *latchet.Error
 		if !errors.As(err, &failure) || failure.Code != "port_not_published" {
 			break
 		}
@@ -691,7 +694,7 @@ func dialUDPWithRetry(t *testing.T, node *Node, target string, port uint16) *UDP
 // requireCode fails unless the error carries the given protocol code.
 func requireCode(t *testing.T, err error, code string) {
 	t.Helper()
-	var failure *Error
+	var failure *latchet.Error
 	if !errors.As(err, &failure) {
 		t.Fatalf("expected *Error with code %q, got %T (%v)", code, err, err)
 	}
@@ -747,11 +750,11 @@ func TestUDPRoundTrip(t *testing.T) {
 	}
 
 	// A payload over the protocol limit is refused before anything is sent.
-	requireCode(t, socket.Send(make([]byte, MaxUDPPayload+1)), "frame_too_large")
-	requireCode(t, listener.SendTo(Peer{Key: "00"}, make([]byte, MaxUDPPayload+1)), "frame_too_large")
+	requireCode(t, socket.Send(make([]byte, latchet.MaxUDPPayload+1)), "frame_too_large")
+	requireCode(t, listener.SendTo(latchet.Peer{Key: "00"}, make([]byte, latchet.MaxUDPPayload+1)), "frame_too_large")
 
 	// A reply needs a peer that has written to this port.
-	absent := Peer{Key: strings.Repeat("6f2a", 16)}
+	absent := latchet.Peer{Key: strings.Repeat("6f2a", 16)}
 	requireCode(t, listener.SendTo(absent, []byte("ping")), "not_found")
 
 	// An unpublished port is refused with the code the other SDKs report.
@@ -767,7 +770,7 @@ func TestUDPRoundTrip(t *testing.T) {
 func TestPowerModeSilent(t *testing.T) {
 	_, client := labNodes(t)
 	ctxUp, cancelUp := context.WithTimeout(context.Background(), 90*time.Second)
-	silentNode, err := Up(ctxUp, Options{Name: "gosilent", Ephemeral: true, Timeout: 90 * time.Second})
+	silentNode, err := latchet.Up(ctxUp, latchet.Options{Name: "gosilent", Ephemeral: true, Timeout: 90 * time.Second})
 	cancelUp()
 	if err != nil {
 		t.Fatalf("up silent node: %v", err)
@@ -838,7 +841,7 @@ func TestPowerModeSilent(t *testing.T) {
 		t.Fatalf("echo before silent failed: %q err=%v", echoed, err)
 	}
 
-	if err := silentNode.SetPowerMode(PowerSilent); err != nil {
+	if err := silentNode.SetPowerMode(latchet.PowerSilent); err != nil {
 		t.Fatalf("set silent: %v", err)
 	}
 	deadline := time.Now().Add(5 * time.Second)
@@ -887,7 +890,7 @@ func TestPowerModeSilent(t *testing.T) {
 	}
 
 	resumeStart := time.Now()
-	if err := silentNode.SetPowerMode(PowerForeground); err != nil {
+	if err := silentNode.SetPowerMode(latchet.PowerForeground); err != nil {
 		t.Fatalf("set foreground: %v", err)
 	}
 	resumeDeadline := resumeStart.Add(2 * time.Second)
@@ -1060,7 +1063,7 @@ func TestWaitClosedAfterCloseWrite(t *testing.T) {
 			done <- err
 			return
 		}
-		lconn := conn.(*Conn)
+		lconn := conn.(*latchet.Conn)
 		if err := lconn.CloseWrite(); err != nil {
 			done <- err
 			return
@@ -1070,7 +1073,7 @@ func TestWaitClosedAfterCloseWrite(t *testing.T) {
 
 	rawConn := dialWithRetry(t, client, labName(t, server), 8221)
 	defer rawConn.Close()
-	conn := rawConn.(*Conn)
+	conn := rawConn.(*latchet.Conn)
 	if _, err := conn.Write([]byte("ping")); err != nil {
 		t.Fatalf("write: %v", err)
 	}
@@ -1102,12 +1105,12 @@ func TestDuplicateNameAssignsSuffix(t *testing.T) {
 	base := fmt.Sprintf("godup-%d", time.Now().UnixNano()%1_000_000)
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
-	first, err := Up(ctx, Options{Name: base, Ephemeral: true})
+	first, err := latchet.Up(ctx, latchet.Options{Name: base, Ephemeral: true})
 	if err != nil {
 		t.Fatalf("first up: %v", err)
 	}
 	defer first.Close()
-	second, err := Up(ctx, Options{Name: base, Ephemeral: true})
+	second, err := latchet.Up(ctx, latchet.Options{Name: base, Ephemeral: true})
 	if err != nil {
 		t.Fatalf("second up: %v", err)
 	}
@@ -1129,7 +1132,7 @@ func TestEventsReceiveLiveAndDrainStoppedOnClose(t *testing.T) {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
-	node, err := Up(ctx, Options{Name: "goevents", Ephemeral: true})
+	node, err := latchet.Up(ctx, latchet.Options{Name: "goevents", Ephemeral: true})
 	if err != nil {
 		t.Fatalf("up: %v", err)
 	}
@@ -1240,7 +1243,7 @@ func TestPeerServicesAndPingLive(t *testing.T) {
 		t.Fatalf("ping %q: %v", target, err)
 	}
 	err = client.Ping(ctx, "does-not-exist")
-	var failure *Error
+	var failure *latchet.Error
 	if !errors.As(err, &failure) || failure.Code != "not_found" {
 		t.Fatalf("expected not_found for unknown peer ping, got %v", err)
 	}

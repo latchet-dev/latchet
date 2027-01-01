@@ -3,7 +3,7 @@
 // A process calls Up to join a network, then publishes ports with Listen or
 // Expose, reaches services other members published with Dial, and can hand the
 // network to existing code through net/http: Serve accepts connections from a
-// Listener and HTTPClient dials through the node.
+// Listener, and package latchet.dev/latchet/latchethttp dials through the node.
 //
 // Control operations block with a deadline and report failures as *Error, which
 // carries the protocol error code, a message and a hint. Connections are
