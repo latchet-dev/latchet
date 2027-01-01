@@ -282,6 +282,8 @@ impl Gateway {
     async fn accept_machines(self: Arc<Self>, listener: TcpListener, port: u16) {
         // Dropped with this task, and the connections with it.
         let mut connections = JoinSet::new();
+        let mut updates = self.forward_routes.subscribe();
+        let mut routes = updates.borrow_and_update().clone();
         loop {
             tokio::select! {
                 accepted = listener.accept() => match accepted {
@@ -291,7 +293,10 @@ impl Gateway {
                             continue;
                         };
                         let connection = Connection { socket, finished: false };
-                        let Some((device, forward)) = self.machine_at(source, port) else {
+                        if updates.has_changed().unwrap_or(false) {
+                            routes = updates.borrow_and_update().clone();
+                        }
+                        let Some((device, forward)) = routes.get(&(source, port)).cloned() else {
                             debug!(%source, port, "a connection of an unknown machine was refused");
                             continue;
                         };
@@ -308,18 +313,18 @@ impl Gateway {
                     // Out of file descriptors, for one; do not spin.
                     Err(_) => tokio::time::sleep(Duration::from_millis(100)).await,
                 },
+                changed = updates.changed() => match changed {
+                    Ok(()) => routes = updates.borrow_and_update().clone(),
+                    Err(_) => break,
+                },
                 Some(_) = connections.join_next() => {}
             }
         }
     }
 
-    fn machine_at(&self, source: IpAddr, port: u16) -> Option<(Arc<Device>, Forward)> {
-        let registry = self.registry();
-        let mut devices = registry.devices.values();
-        devices.find_map(|device| {
-            let forward = device.forward(source, port)?;
-            Some((device.clone(), forward))
-        })
+    #[cfg(test)]
+    pub(crate) fn machine_at(&self, source: IpAddr, port: u16) -> Option<(Arc<Device>, Forward)> {
+        self.forward_routes.borrow().get(&(source, port)).cloned()
     }
 
     /// Carries one connection for as long as the machine has the forward.
@@ -480,5 +485,262 @@ mod tests {
         let ipv6 = "2001:db8::7".parse().unwrap();
         check_forwards(ipv6, &[]).unwrap();
         assert!(check_forwards(ipv6, &forwards(&[1])).is_err());
+    }
+
+    #[tokio::test]
+    async fn forward_routes_snapshot_tracks_open_change_rollback_and_take() {
+        use crate::store::{device_id, lan_key, Record, Store};
+
+        let dir = std::env::temp_dir().join(format!("mcu-routes-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        sys::create_private_dir(&dir).unwrap();
+
+        let ip1: IpAddr = "192.0.2.10".parse().unwrap();
+        let ip2: IpAddr = "192.0.2.20".parse().unwrap();
+        let unknown_ip: IpAddr = "192.0.2.99".parse().unwrap();
+        let initial: Forward = "tcp:15432=db:5432".parse().unwrap();
+        let updated: Forward = "tcp:15433=db2:5433".parse().unwrap();
+        let rolled_back: Forward = "tcp:15434=db3:5434".parse().unwrap();
+        let joining_forward: Forward = "tcp:16379=cache:6379".parse().unwrap();
+
+        // Populate an active LAN machine on disk so Gateway::open builds the initial snapshot.
+        let spki1 = lan_key("printer");
+        let id1 = device_id(&spki1);
+        let store = Store::open(&dir).unwrap();
+        store
+            .save(
+                &id1,
+                &Record {
+                    key: hex::encode(&spki1),
+                    name: "printer".to_owned(),
+                    tags: vec!["lan".to_owned()],
+                    ports: Vec::new(),
+                    status: Status::Active,
+                    key_id: None,
+                    address: None,
+                    lan: Some(ip1),
+                    forwards: vec![initial.clone()],
+                    hardware: None,
+                },
+            )
+            .unwrap();
+        sys::create_private_dir(&store.node_dir(&id1)).unwrap();
+        std::fs::write(
+            store.node_dir(&id1).join(latchet_proto::naming::STATE_FILE),
+            "{}",
+        )
+        .unwrap();
+
+        let gateway = Gateway::open(&dir).unwrap();
+        let (device1, found) = gateway
+            .machine_at(ip1, initial.listen)
+            .expect("initial snapshot populated on open");
+        assert_eq!(found, initial);
+        assert!(gateway.machine_at(ip1, updated.listen).is_none());
+        assert!(gateway.machine_at(unknown_ip, initial.listen).is_none());
+
+        // machine_at must never acquire Mutex<Registry> or Device::record.
+        {
+            let _registry = gateway.registry();
+            let _record = lock(&device1.record);
+            let (locked_dev, locked_fwd) = gateway
+                .machine_at(ip1, initial.listen)
+                .expect("lookup works while Registry and Device::record are locked");
+            assert!(Arc::ptr_eq(&locked_dev, &device1));
+            assert_eq!(locked_fwd, initial);
+            assert!(gateway.machine_at(unknown_ip, initial.listen).is_none());
+        }
+
+        // Joining devices are excluded until they become Active and publish.
+        let spki2 = lan_key("scanner");
+        let device2 = Device::new(
+            spki2.clone(),
+            Record {
+                key: hex::encode(&spki2),
+                name: "scanner".to_owned(),
+                tags: vec!["lan".to_owned()],
+                ports: Vec::new(),
+                status: Status::Joining,
+                key_id: None,
+                address: None,
+                lan: Some(ip2),
+                forwards: vec![joining_forward.clone()],
+                hardware: None,
+            },
+        );
+        gateway
+            .registry()
+            .devices
+            .insert(spki2.clone(), device2.clone());
+        gateway.publish_forward_routes();
+        assert!(gateway.machine_at(ip2, joining_forward.listen).is_none());
+
+        lock(&device2.record).status = Status::Active;
+        gateway.publish_forward_routes();
+        let (active_dev, active_fwd) = gateway
+            .machine_at(ip2, joining_forward.listen)
+            .expect("active device appears immediately after publish");
+        assert!(Arc::ptr_eq(&active_dev, &device2));
+        assert_eq!(active_fwd, joining_forward);
+
+        // Gateway::change updates the snapshot immediately.
+        gateway
+            .change("printer", None, &[], Some(std::slice::from_ref(&updated)))
+            .await
+            .expect("change succeeds");
+        assert!(gateway.machine_at(ip1, initial.listen).is_none());
+        let (_, changed_fwd) = gateway
+            .machine_at(ip1, updated.listen)
+            .expect("changed forward is active immediately");
+        assert_eq!(changed_fwd, updated);
+        // Device::forward remains intact for Gateway::carry withdrawal checks.
+        assert_eq!(device1.forward(ip1, updated.listen), Some(updated.clone()));
+
+        // Gateway::change error rollback restores the previous snapshot immediately.
+        let device_dir = dir.join("devices").join(&id1);
+        std::fs::remove_dir_all(&device_dir).unwrap();
+        std::fs::write(&device_dir, b"not a directory").unwrap();
+        let err = gateway
+            .change(
+                "printer",
+                None,
+                &[],
+                Some(std::slice::from_ref(&rolled_back)),
+            )
+            .await
+            .expect_err("change fails when disk save fails");
+        assert_eq!(err.code, "io_error");
+        assert!(gateway.machine_at(ip1, rolled_back.listen).is_none());
+        let (_, restored_fwd) = gateway
+            .machine_at(ip1, updated.listen)
+            .expect("rollback restores previous forward immediately");
+        assert_eq!(restored_fwd, updated);
+
+        // Gateway::take removes the device's forwards from the snapshot immediately.
+        assert!(gateway.take(&spki1).is_some());
+        assert!(gateway.machine_at(ip1, updated.listen).is_none());
+        assert!(gateway.machine_at(ip2, joining_forward.listen).is_some());
+        assert!(gateway.take(&spki2).is_some());
+        assert!(gateway.machine_at(ip2, joining_forward.listen).is_none());
+
+        drop(gateway);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn accept_machines_refuses_without_registry_lock_and_refreshes_snapshot() {
+        use tokio::io::AsyncReadExt;
+
+        use crate::store::{lan_key, Record};
+
+        let dir = std::env::temp_dir().join(format!("mcu-accept-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let gateway = Gateway::open(&dir).unwrap();
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let listen_addr = listener.local_addr().unwrap();
+        let port = listen_addr.port();
+        let accept_task = tokio::spawn(gateway.clone().accept_machines(listener, port));
+
+        let hold_registry = |gateway: &Arc<Gateway>| {
+            let (locked_tx, locked_rx) = std::sync::mpsc::channel();
+            let (release_tx, release_rx) = std::sync::mpsc::channel();
+            let gw = gateway.clone();
+            let thread = std::thread::spawn(move || {
+                let _registry = gw.registry();
+                let _ = locked_tx.send(());
+                let _ = release_rx.recv();
+            });
+            locked_rx.recv().unwrap();
+            (release_tx, thread)
+        };
+
+        // 1. Unknown source is refused immediately even while Mutex<Registry> is held.
+        let (release, thread) = hold_registry(&gateway);
+        let mut client = TcpStream::connect(listen_addr).await.unwrap();
+        let mut buf = [0u8; 1];
+        let res = tokio::time::timeout(Duration::from_secs(2), client.read(&mut buf))
+            .await
+            .expect("accept_machines must not block on Mutex<Registry>");
+        assert!(matches!(res, Ok(0) | Err(_)));
+        release.send(()).unwrap();
+        thread.join().unwrap();
+
+        // 2. Publishing a new active forward updates accept_machines immediately.
+        let loopback: IpAddr = "127.0.0.1".parse().unwrap();
+        let spki = lan_key("loopback-machine");
+        let forward = Forward {
+            listen: port,
+            target: "db".to_owned(),
+            port: 5432,
+        };
+        let device = Device::new(
+            spki.clone(),
+            Record {
+                key: hex::encode(&spki),
+                name: "loopback-machine".to_owned(),
+                tags: vec!["lan".to_owned()],
+                ports: Vec::new(),
+                status: Status::Active,
+                key_id: None,
+                address: None,
+                lan: Some(loopback),
+                forwards: vec![forward],
+                hardware: None,
+            },
+        );
+        // Exhaust outgoing permits so accept_machines hits the per-device limit
+        // after matching the refreshed snapshot without spawning carry.
+        let permits = device
+            .outgoing
+            .clone()
+            .try_acquire_many_owned(crate::limits::MACHINE_CONNECTIONS as u32)
+            .unwrap();
+        gateway
+            .registry()
+            .devices
+            .insert(spki.clone(), device.clone());
+        gateway.publish_forward_routes();
+
+        let (release, thread) = hold_registry(&gateway);
+        let mut client = TcpStream::connect(listen_addr).await.unwrap();
+        let mut buf = [0u8; 1];
+        let res = tokio::time::timeout(Duration::from_secs(2), client.read(&mut buf))
+            .await
+            .expect("accept_machines enforces permit cap without Mutex<Registry>");
+        assert!(matches!(res, Ok(0) | Err(_)));
+        release.send(()).unwrap();
+        thread.join().unwrap();
+        assert_eq!(device.forward_fault(), None);
+
+        // Release permits and connect; carry runs and records MACHINE_UNKNOWN on loopback.
+        drop(permits);
+        let (release, thread) = hold_registry(&gateway);
+        let mut client = TcpStream::connect(listen_addr).await.unwrap();
+        let mut buf = [0u8; 1];
+        let res = tokio::time::timeout(Duration::from_secs(2), client.read(&mut buf))
+            .await
+            .expect("accept_machines handles known machine without Mutex<Registry>");
+        assert!(matches!(res, Ok(0) | Err(_)));
+        release.send(()).unwrap();
+        thread.join().unwrap();
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        while device.forward_fault().is_none() {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "carry did not run after snapshot refresh"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(device.forward_fault(), Some(MACHINE_UNKNOWN));
+
+        // Removing the device drops it from the snapshot immediately.
+        assert!(gateway.take(&spki).is_some());
+        assert!(gateway.machine_at(loopback, port).is_none());
+
+        accept_task.abort();
+        drop(gateway);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

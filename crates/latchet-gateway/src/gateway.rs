@@ -87,6 +87,24 @@ pub fn link_identity(state_dir: &Path, create: bool) -> io::Result<Option<LinkId
 /// A stream from a peer and its name, for the accept session that takes it.
 type Inbound = (PeerStream<session::TcpStream>, String);
 
+/// Immutable routing table mapping `(source_ip, listen_port)` to an active LAN
+/// device and its forward rule.
+pub(crate) type ForwardRoutes = HashMap<(IpAddr, u16), (Arc<Device>, Forward)>;
+
+fn build_forward_routes(registry: &Registry) -> Arc<ForwardRoutes> {
+    let mut routes = HashMap::new();
+    for device in registry.devices.values() {
+        let record = lock(&device.record);
+        let (Some(machine), Status::Active) = (record.lan, record.status) else {
+            continue;
+        };
+        for forward in &record.forwards {
+            routes.insert((machine, forward.listen), (device.clone(), forward.clone()));
+        }
+    }
+    Arc::new(routes)
+}
+
 /// Hands a stream to the newest session that still waits for it. An older one
 /// may be left from before a restart of the device, which nothing has noticed
 /// yet.
@@ -157,7 +175,7 @@ pub(crate) fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 }
 
 impl Device {
-    fn new(spki: Vec<u8>, record: Record) -> Arc<Self> {
+    pub(crate) fn new(spki: Vec<u8>, record: Record) -> Arc<Self> {
         Arc::new(Self {
             id: device_id(&spki),
             spki,
@@ -211,6 +229,11 @@ impl Device {
     pub(crate) fn set_forward_fault(&self, fault: Option<&'static str>) -> bool {
         let before = std::mem::replace(&mut *lock(&self.forward_fault), fault);
         fault.is_some() && before != fault
+    }
+
+    #[cfg(test)]
+    pub(crate) fn forward_fault(&self) -> Option<&'static str> {
+        *lock(&self.forward_fault)
     }
 
     /// How the local commands show this device. `gateway` is the device link
@@ -356,6 +379,7 @@ pub struct Gateway {
     /// The addresses machines with a forward connect to, and why one is not
     /// open.
     pub(crate) listening: Mutex<HashMap<SocketAddr, Option<&'static str>>>,
+    pub(crate) forward_routes: watch::Sender<Arc<ForwardRoutes>>,
     pub(crate) forwards_changed: Notify,
     _state_lock: sys::StateLock,
 }
@@ -380,6 +404,7 @@ impl Gateway {
                 .devices
                 .insert(spki.clone(), Device::new(spki, record));
         }
+        let (forward_routes, _) = watch::channel(build_forward_routes(&registry));
         let shared = Arc::new(Shared(Mutex::new(registry)));
         let config = server_config(&identity, shared.clone()).map_err(io::Error::other)?;
         Ok(Arc::new(Self {
@@ -394,6 +419,7 @@ impl Gateway {
             abandoned_keys: Mutex::new(found.abandoned_keys),
             device_link: AtomicBool::new(true),
             listening: Mutex::default(),
+            forward_routes,
             forwards_changed: Notify::new(),
             _state_lock: state_lock,
         }))
@@ -411,6 +437,16 @@ impl Gateway {
 
     pub(crate) fn registry(&self) -> MutexGuard<'_, Registry> {
         lock(&self.shared.0)
+    }
+
+    pub(crate) fn publish_forward_routes(&self) {
+        let registry = self.registry();
+        self.publish_forward_routes_from(&registry);
+    }
+
+    fn publish_forward_routes_from(&self, registry: &Registry) {
+        self.forward_routes
+            .send_replace(build_forward_routes(registry));
     }
 
     /// Changes a device's files off the runtime. The device's lock is taken in
@@ -706,11 +742,12 @@ impl Gateway {
 
     /// Unpins a device so that no new session of it can start, and ends the
     /// ones it has. Only one caller gets the device.
-    fn take(&self, spki: &[u8]) -> Option<Arc<Device>> {
+    pub(crate) fn take(&self, spki: &[u8]) -> Option<Arc<Device>> {
         let mut registry = self.registry();
         let device = registry.devices.remove(spki)?;
         registry.removing.insert(device.id.clone(), None);
         device.kept.cancel.send_replace(true);
+        self.publish_forward_routes_from(&registry);
         self.forwards_changed.notify_one();
         Some(device)
     }
@@ -1104,14 +1141,20 @@ impl Gateway {
                 record.ports = ports.to_vec();
             }
             drop(record);
+            self.publish_forward_routes_from(&registry);
             device
         };
         if let Err(error) = self.save_kept(&device).await {
-            let mut record = lock(&device.record);
-            record.lan = before.lan;
-            record.ports = before.ports;
-            record.forwards = before.forwards;
-            record.hardware = before.hardware;
+            let registry = self.registry();
+            {
+                let mut record = lock(&device.record);
+                record.lan = before.lan;
+                record.ports = before.ports;
+                record.forwards = before.forwards;
+                record.hardware = before.hardware;
+            }
+            self.publish_forward_routes_from(&registry);
+            drop(registry);
             // The periodic check may have acted on the change meanwhile.
             device.changed.send_replace(());
             self.forwards_changed.notify_one();
@@ -1153,6 +1196,7 @@ impl Gateway {
             true
         })
         .await;
+        self.publish_forward_routes();
         self.forwards_changed.notify_one();
         info!(device = %device.name(), identity = %device.identity(), "device approved");
         let mut shown = device.shown(&self.spki, state, None);
