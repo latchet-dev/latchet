@@ -15,7 +15,9 @@ async fn reaches_any(controls: &[SocketAddr]) -> bool {
         if controls.is_empty() {
             return false;
         }
-        let attempt = latchet_core::egress::connect_past_tunnel(controls);
+        // Bound to the transport's card, a server behind another one would look
+        // lost although the open connection to it goes on.
+        let attempt = latchet_core::egress::connect_as_control(controls.to_vec());
         if let Ok(Ok(_)) = tokio::time::timeout(CHECK_WAIT, attempt).await {
             return true;
         }
