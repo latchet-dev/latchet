@@ -71,7 +71,32 @@ fn argument_error(message: &str, hint: &str) -> Error {
     )
 }
 
-fn io_error(action: &str, error: std::io::Error) -> Error {
+fn stream_error_from_ack(ack: &latchet::SendAck) -> Option<Error> {
+    let code = ack.error_code()?;
+    // The two codes a caller can act on. Whatever else the transport saw
+    // means the same to it: the rest of the answer is not coming.
+    let (code, message, hint) = if code == latchet::ErrorCode::PolicyDenied {
+        (
+            latchet::ErrorCode::PolicyDenied,
+            "The permission for this connection was withdrawn.",
+            "Ask an administrator to allow this access in the network policy.",
+        )
+    } else {
+        (
+            latchet::ErrorCode::PeerUnreachable,
+            "The connection broke off before the peer finished sending.",
+            "Treat what arrived as incomplete and connect again.",
+        )
+    };
+    Some(protocol_error(
+        &latchet::Error::new(code, message).with_hint(hint),
+    ))
+}
+
+fn stream_io_error(ack: &latchet::SendAck, action: &str, error: std::io::Error) -> Error {
+    if let Some(mapped) = stream_error_from_ack(ack) {
+        return mapped;
+    }
     protocol_error(
         &latchet::Error::new(
             latchet::ErrorCode::IoError,
@@ -958,6 +983,7 @@ pub struct NativeStream {
 #[napi]
 impl NativeStream {
     fn new(stream: TcpStream, peer: Option<PeerInfo>) -> Self {
+        let stream = stream.reset_unless_finished();
         let ack = stream.send_ack();
         let (reader, writer) = tokio::io::split(stream);
         Self {
@@ -982,6 +1008,7 @@ impl NativeStream {
         env: &'env Env,
     ) -> napi::Result<PromiseRaw<'env, Option<BufferSlice<'env>>>> {
         let reader = Arc::clone(&self.reader);
+        let ack = self.ack.clone();
         let mut closed = self.closed.subscribe();
         env.spawn_future_with_callback(
             async move {
@@ -1015,7 +1042,7 @@ impl NativeStream {
                     }
                     Err(error) => {
                         *guard = None;
-                        Err(io_error("read from the stream", error))
+                        Err(stream_io_error(&ack, "read from the stream", error))
                     }
                 }
             },
@@ -1041,7 +1068,7 @@ impl NativeStream {
             written = writer.write_all(&data) => written,
             _ = closed.changed() => Err(std::io::Error::new(std::io::ErrorKind::BrokenPipe, "the stream is closed")),
         };
-        written.map_err(|error| io_error("write to the stream", error))?;
+        written.map_err(|error| stream_io_error(&self.ack, "write to the stream", error))?;
         Ok(data.len() as u32)
     }
 
@@ -1055,7 +1082,7 @@ impl NativeStream {
         writer
             .shutdown()
             .await
-            .map_err(|error| io_error("close the stream for writing", error))
+            .map_err(|error| stream_io_error(&self.ack, "close the stream for writing", error))
     }
 
     /// Waits until the peer has acknowledged everything written to the stream.
@@ -1066,6 +1093,9 @@ impl NativeStream {
     #[napi]
     pub async fn wait_closed(&self) -> napi::Result<()> {
         self.ack.wait().await.map_err(|error| {
+            if let Some(mapped) = stream_error_from_ack(&self.ack) {
+                return mapped;
+            }
             protocol_error(&latchet::Error::new(
                 error.code,
                 format!("the peer did not acknowledge the connection: {error}"),

@@ -10,6 +10,7 @@
 // The environment selects the peers; the defaults match the Node SDK lab scenario.
 
 import assert from 'node:assert/strict'
+import { createServer } from 'node:net'
 import { after, before, test } from 'node:test'
 
 import {
@@ -56,6 +57,99 @@ async function echoOnce(target, port) {
   await waitForPeer(node, target)
   const stream = await node.dial(target, port)
   return transfer(stream, config.bytes)
+}
+
+async function dialWithRetry(client, target, port, timeoutMs = 20_000) {
+  const deadline = Date.now() + timeoutMs
+  for (;;) {
+    try {
+      return await client.dial(target, port)
+    } catch (error) {
+      if (
+        Date.now() >= deadline ||
+        (error?.code !== 'not_found' && error?.code !== 'port_not_published')
+      ) {
+        throw error
+      }
+      await new Promise((resolve) => setTimeout(resolve, 250))
+    }
+  }
+}
+
+function createStreamReader(stream) {
+  const chunks = []
+  let ended = false
+  let failed = null
+  let waiter = null
+
+  const wake = () => {
+    if (waiter) {
+      const resolve = waiter
+      waiter = null
+      resolve()
+    }
+  }
+
+  stream.on('data', (chunk) => {
+    chunks.push(chunk)
+    wake()
+  })
+  stream.on('end', () => {
+    ended = true
+    wake()
+  })
+  stream.on('error', (error) => {
+    failed = error
+    wake()
+  })
+
+  const next = async () => {
+    while (chunks.length === 0 && !ended && failed === null) {
+      await new Promise((resolve) => {
+        waiter = resolve
+      })
+    }
+    if (chunks.length > 0) {
+      return chunks.shift()
+    }
+    if (failed !== null) {
+      throw failed
+    }
+    return null
+  }
+
+  return {
+    async readExact(count) {
+      const out = []
+      let total = 0
+      while (total < count) {
+        const chunk = await next()
+        if (chunk === null) {
+          throw new Error(`stream ended after ${total} of ${count} bytes`)
+        }
+        if (total + chunk.length > count) {
+          const need = count - total
+          out.push(chunk.subarray(0, need))
+          chunks.unshift(chunk.subarray(need))
+          total += need
+        } else {
+          out.push(chunk)
+          total += chunk.length
+        }
+      }
+      return Buffer.concat(out)
+    },
+    async readToEnd() {
+      const out = []
+      for (;;) {
+        const chunk = await next()
+        if (chunk === null) {
+          return Buffer.concat(out)
+        }
+        out.push(chunk)
+      }
+    },
+  }
 }
 
 test('joins the network and reports its status', async () => {
@@ -213,6 +307,135 @@ test('reports PeerStatus.services and pings a reachable peer', async () => {
     node.ping('does-not-exist'),
     (error) => error.name === 'LatchetError' && error.code === 'not_found',
   )
+})
+
+test('broken connection is not an end', async () => {
+  const sdk = await loadSdk()
+  const serverNode = await sdk.up({
+    join: labJoinToken(),
+    name: `nodecut-${Date.now() % 100000}`,
+    ephemeral: true,
+  })
+  const local = createServer((socket) => {
+    const reader = createStreamReader(socket)
+    ;(async () => {
+      try {
+        // The node probes a published service without sending a byte.
+        const how = await reader.readExact(1)
+        socket.write('part')
+        // Break off only when the reader has the bytes.
+        await reader.readExact(1)
+        if (how.toString() === 'b') {
+          socket.resetAndDestroy()
+        } else {
+          socket.end()
+        }
+      } catch {
+        socket.destroy()
+      }
+    })()
+  })
+  await new Promise((resolve, reject) => {
+    local.once('error', reject)
+    local.listen(0, '127.0.0.1', resolve)
+  })
+  const { port: localPort } = local.address()
+  const overlayPort = Number(process.env.LATCHET_CUT_PORT ?? 9319)
+  let exposed
+  try {
+    exposed = await serverNode.expose(overlayPort, `127.0.0.1:${localPort}`)
+    await waitForPeer(node, serverNode.name)
+
+    for (const how of ['e', 'b']) {
+      const stream = await dialWithRetry(node, serverNode.name, overlayPort)
+      const reader = createStreamReader(stream)
+      try {
+        stream.write(how)
+        const got = await reader.readExact(4)
+        assert.equal(got.toString(), 'part')
+        stream.write('k')
+        if (how === 'e') {
+          const rest = await reader.readToEnd()
+          assert.equal(rest.length, 0)
+        } else {
+          await assert.rejects(
+            reader.readToEnd(),
+            (error) =>
+              error.name === 'LatchetError' &&
+              error.code === 'peer_unreachable' &&
+              error.hint.length > 0,
+          )
+        }
+      } finally {
+        stream.destroy()
+      }
+    }
+  } finally {
+    if (exposed) {
+      exposed.close()
+    }
+    await new Promise((resolve) => local.close(resolve))
+    await serverNode.shutdown()
+  }
+})
+
+test('destroying a stream before end resets it instead of sending EOF', async () => {
+  const sdk = await loadSdk()
+  const serverNode = await sdk.up({
+    join: labJoinToken(),
+    name: `noderst-${Date.now() % 100000}`,
+    ephemeral: true,
+  })
+  const overlayPort = Number(process.env.LATCHET_RESET_PORT ?? 9320)
+  const listener = await serverNode.listen(overlayPort)
+  const handled = []
+  listener.on('connection', (stream) => {
+    const reader = createStreamReader(stream)
+    const work = (async () => {
+      const how = await reader.readExact(1)
+      stream.write('part')
+      await reader.readExact(1)
+      if (how.toString() === 'b') {
+        stream.destroy()
+      } else {
+        stream.end()
+        await stream.waitClosed()
+      }
+    })()
+    handled.push(work)
+  })
+
+  try {
+    await waitForPeer(node, serverNode.name)
+    for (const how of ['e', 'b']) {
+      const stream = await dialWithRetry(node, serverNode.name, overlayPort)
+      const reader = createStreamReader(stream)
+      try {
+        stream.write(how)
+        const got = await reader.readExact(4)
+        assert.equal(got.toString(), 'part')
+        stream.write('k')
+        if (how === 'e') {
+          const rest = await reader.readToEnd()
+          assert.equal(rest.length, 0)
+        } else {
+          await assert.rejects(
+            reader.readToEnd(),
+            (error) =>
+              error.name === 'LatchetError' &&
+              error.code === 'peer_unreachable' &&
+              error.hint.length > 0,
+          )
+        }
+      } finally {
+        stream.destroy()
+      }
+    }
+    await Promise.all(handled)
+  } finally {
+    await listener.close()
+    await serverNode.shutdown()
+  }
 })
 
 test('shuts down and refuses later calls', async () => {

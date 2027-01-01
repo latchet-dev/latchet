@@ -49,6 +49,7 @@ pub struct ConnInner {
 
 impl ConnInner {
     fn new(stream: latchet::TcpStream, peer: Option<PeerInfo>, port: u16) -> Self {
+        let stream = stream.reset_unless_finished();
         let ack = stream.send_ack();
         let (read_half, write_half) = tokio::io::split(stream);
         let (writer, commands) = mpsc::channel(MAX_PENDING_WRITES);
@@ -97,6 +98,9 @@ impl ConnInner {
             }
             Err(mpsc::error::TrySendError::Closed(_)) => {
                 self.pending.fetch_sub(data.len(), Ordering::AcqRel);
+                if let Some(mapped) = stream_error_from_ack(&self.ack) {
+                    return Err(mapped);
+                }
                 Err(closed_error("write to a closed connection"))
             }
         }
@@ -105,9 +109,15 @@ impl ConnInner {
     async fn flush(&self) -> PyResult<()> {
         let (ack, wait) = oneshot::channel();
         if self.writer.send(WriteCommand::Flush(ack)).await.is_err() {
+            if let Some(mapped) = stream_error_from_ack(&self.ack) {
+                return Err(mapped);
+            }
             return Err(closed_error("flush a closed connection"));
         }
         wait.await.map_err(|_| {
+            if let Some(mapped) = stream_error_from_ack(&self.ack) {
+                return mapped;
+            }
             local_error(
                 "io_error",
                 "The connection closed before the queued data was written.",
@@ -138,6 +148,9 @@ impl ConnInner {
             }
         }
         self.ack.wait().await.map_err(|error| {
+            if let Some(mapped) = stream_error_from_ack(&self.ack) {
+                return mapped;
+            }
             local_error(
                 "io_error",
                 format!("the peer did not acknowledge the connection: {error}"),
@@ -161,7 +174,6 @@ async fn writer_task(
                 let result = writer.write_all(&bytes).await;
                 pending.fetch_sub(len, Ordering::AcqRel);
                 if result.is_err() {
-                    let _ = writer.shutdown().await;
                     break;
                 }
             }
@@ -332,7 +344,10 @@ async fn read_chunk(inner: Arc<ConnInner>, limit: usize) -> PyResult<Vec<u8>> {
     // Cap a single chunk allocation so `read(large_n)` cannot OOM before any bytes arrive.
     let mut buffer = vec![0u8; limit.clamp(1, 64 * 1024)];
     let mut reader = inner.reader.lock().await;
-    let read = reader.read(&mut buffer).await.map_err(io_error)?;
+    let read = reader
+        .read(&mut buffer)
+        .await
+        .map_err(|error| stream_io_error(&inner.ack, error))?;
     if read == 0 {
         inner.eof.store(true, Ordering::Release);
     }
@@ -350,7 +365,10 @@ fn readexactly_impl<'py>(
         let mut reader = inner.reader.lock().await;
         let mut filled = 0;
         while filled < n {
-            let read = reader.read(&mut buffer[filled..]).await.map_err(io_error)?;
+            let read = reader
+                .read(&mut buffer[filled..])
+                .await
+                .map_err(|error| stream_io_error(&inner.ack, error))?;
             if read == 0 {
                 inner.eof.store(true, Ordering::Release);
                 return Err(PyEOFError::new_err(format!(
@@ -363,7 +381,29 @@ fn readexactly_impl<'py>(
     })
 }
 
-fn io_error(error: std::io::Error) -> PyErr {
+fn stream_error_from_ack(ack: &latchet::SendAck) -> Option<PyErr> {
+    let code = ack.error_code()?;
+    // The two codes a caller can act on. Whatever else the transport saw
+    // means the same to it: the rest of the answer is not coming.
+    if code == latchet::ErrorCode::PolicyDenied {
+        Some(local_error(
+            "policy_denied",
+            "The permission for this connection was withdrawn.",
+            "Ask an administrator to allow this access in the network policy.",
+        ))
+    } else {
+        Some(local_error(
+            "peer_unreachable",
+            "The connection broke off before the peer finished sending.",
+            "Treat what arrived as incomplete and connect again.",
+        ))
+    }
+}
+
+fn stream_io_error(ack: &latchet::SendAck, error: std::io::Error) -> PyErr {
+    if let Some(mapped) = stream_error_from_ack(ack) {
+        return mapped;
+    }
     local_error(
         "io_error",
         format!("the connection failed: {error}"),

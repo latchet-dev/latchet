@@ -20,6 +20,7 @@ import json
 import os
 import signal
 import socket
+import struct
 import subprocess
 import sys
 import textwrap
@@ -33,11 +34,13 @@ from conftest import (
     HARNESS_DIR,
     _wait_for_file,
     PORT_CLI,
+    PORT_CUT,
     PORT_EMITTER,
     PORT_EVENTS,
     PORT_EXPOSE,
     PORT_HTTPX,
     PORT_LISTEN,
+    PORT_RESET,
     PORT_RUST,
     PORT_SYNC,
     PORT_TARGETS,
@@ -1096,5 +1099,121 @@ def test_dial_after_shutdown_says_the_node_is_shut_down():
                 assert raised.value.code == "cancelled"
                 assert "shut down" in raised.value.message
                 assert "Run the operation again" not in raised.value.hint
+
+    asyncio.run(scenario())
+
+
+async def dial_tcp_published(
+    node: latchet.Node, name: str, port: int, timeout: float = DIAL_TIMEOUT
+) -> latchet.Conn:
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        try:
+            return await node.dial(name, port)
+        except latchet.LatchetError as error:
+            if error.code not in {"not_found", "port_not_published"}:
+                raise
+        await asyncio.sleep(0.25)
+    raise AssertionError(f"dialling {name}:{port} did not succeed in {timeout:.0f}s")
+
+
+@requires_lab
+def test_broken_connection_is_not_an_end():
+    """A published service that resets mid-stream raises peer_unreachable instead of EOF."""
+
+    async def handle_local(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        try:
+            # The node probes a published service without sending a byte.
+            how = await reader.read(1)
+            if not how:
+                return
+            writer.write(b"part")
+            await writer.drain()
+            # Break off only when the reader has the bytes.
+            await reader.read(1)
+            if how == b"b":
+                sock = writer.get_extra_info("socket")
+                if sock is not None:
+                    sock.setsockopt(
+                        socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0)
+                    )
+        finally:
+            writer.close()
+
+    async def scenario():
+        local = await asyncio.start_server(handle_local, "127.0.0.1", 0)
+        try:
+            local_port = server_port(local)
+            async with joined(unique("pycutsrv")) as srv, joined(unique("pycutcli")) as cli:
+                exposed = await srv.expose(PORT_CUT, f"127.0.0.1:{local_port}")
+                try:
+                    await wait_for_peer(cli, srv.name)
+                    for how in (b"e", b"b"):
+                        conn = await dial_tcp_published(cli, srv.name, PORT_CUT)
+                        await conn.write(how)
+                        assert await asyncio.wait_for(conn.readexactly(4), 10) == b"part"
+                        await conn.write(b"k")
+                        if how == b"e":
+                            assert await asyncio.wait_for(conn.read(-1), 10) == b""
+                            with pytest.raises(EOFError):
+                                await asyncio.wait_for(conn.readexactly(1), 10)
+                        else:
+                            with pytest.raises(latchet.LatchetError) as raised:
+                                await asyncio.wait_for(conn.read(-1), 10)
+                            assert raised.value.code == "peer_unreachable"
+                            assert raised.value.hint
+                            with pytest.raises(latchet.LatchetError) as again:
+                                await asyncio.wait_for(conn.readexactly(1), 10)
+                            assert again.value.code == "peer_unreachable"
+                        await conn.close()
+                finally:
+                    exposed.close()
+        finally:
+            local.close()
+            await local.wait_closed()
+
+    asyncio.run(scenario())
+
+
+@requires_lab
+def test_unclosed_drop_resets_stream_instead_of_eof():
+    """Dropping a Python stream without close() resets it instead of sending clean EOF."""
+
+    async def scenario():
+        async with joined(unique("pyrstsrv")) as srv, joined(unique("pyrstcli")) as cli:
+            listener = await srv.listen(PORT_RESET)
+            await wait_for_peer(cli, srv.name)
+
+            async def serve():
+                for _ in range(2):
+                    conn, _ = await listener.accept()
+                    how = await asyncio.wait_for(conn.readexactly(1), 10)
+                    await conn.write(b"part")
+                    await asyncio.wait_for(conn.readexactly(1), 10)
+                    if how == b"e":
+                        await conn.close()
+                        await asyncio.wait_for(conn.wait_closed(), 10)
+                    else:
+                        del conn
+                        gc.collect()
+
+            server_task = asyncio.create_task(serve())
+            try:
+                for how in (b"e", b"b"):
+                    conn = await dial_tcp_published(cli, srv.name, PORT_RESET)
+                    await conn.write(how)
+                    assert await asyncio.wait_for(conn.readexactly(4), 10) == b"part"
+                    await conn.write(b"k")
+                    if how == b"e":
+                        assert await asyncio.wait_for(conn.read(-1), 10) == b""
+                    else:
+                        with pytest.raises(latchet.LatchetError) as raised:
+                            await asyncio.wait_for(conn.read(-1), 10)
+                        assert raised.value.code == "peer_unreachable"
+                        assert raised.value.hint
+                    await conn.close()
+                await server_task
+            finally:
+                await listener.close()
 
     asyncio.run(scenario())
