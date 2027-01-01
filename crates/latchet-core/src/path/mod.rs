@@ -2891,6 +2891,11 @@ impl PathLayer {
             .store(pr.has_active_or_dual(), Ordering::Release);
     }
 
+    /// The server did not wake `peer` for `relay` because of a limit.
+    pub fn on_peer_relay_wake_refused(&self, relay: NodeId, peer: NodeId) {
+        self.lock_peer_relay().on_wake_refused(relay, peer);
+    }
+
     /// Immediately clears all hosted peer-relay sessions (e.g. on local `latchet set relay off`).
     #[cfg(feature = "daemon")]
     pub fn clear_peer_relay_host_sessions(&self) {

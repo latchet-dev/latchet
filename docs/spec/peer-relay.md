@@ -380,11 +380,14 @@ Behaviour:
   Top-4 asymmetry), the server first pushes an updated `peer_relays` event to
   `peer` adding `relay` with a fresh `peer-relay-ticket/1` (within the 8-entry
   `relays[]` ceiling), and then sends `peer_relay_punch` (kind `"wake"`) to
-  `peer`. The added entry stays for two hours after the last request for it, as
-  the caller may use `relay` for a long time. A caller that also has a direct path
-  to `peer` only measures `relay`: its entry stays for one hour, it gives way to
-  one of a pair without a direct path, and when all places are taken, the server
-  returns `rate_limited` instead of adding it.
+  `peer`. The added entry stays for one hour after the last request for it.
+* If the caller itself last reported a direct path to `peer` (section 5.2), it
+  only measures `relay`: the entry stays for 5 minutes, or for 20 minutes after
+  the caller has asked again while it was there. It gives way to one of a pair
+  without a direct path, and when all places are taken, the server returns
+  `rate_limited` instead of adding it. What `peer` reported does not count, as it
+  may notice later that the direct path is gone.
+* A request also prolongs an added entry for `relay` in the caller's own list.
 * The server sends `peer_relay_punch` (kind `"punch"`) to `relay` (if `relay`
   is online and hosting) and `peer_relay_punch` (kind `"wake"`) to `peer` (if
   `peer` is online and `peer_relay_capable`).
@@ -580,7 +583,12 @@ NOT count as a failover and does NOT trigger cooldown; the client retries its
 probe `PING` after 500 ms until `P` authenticates on `R` or the 3-second grace
 expires. If `peer_relay_wake` returns `unsupported`, the client marks `P` as
 non-peer-relay-capable for that control connection and stops attempting peer
-relays for `P`.
+relays for `P`. If it returns `rate_limited` and there is no direct path to `P`,
+the client asks again after 15 seconds.
+
+While the client sends to `P` over `R`, it repeats the request every 4 minutes, so
+that the server keeps `P` on `R` (section 5.3). These requests do not start the
+wake grace window.
 
 When no active QUIC connection uses `R` for 60 seconds, the client stops sending
 `KEEPALIVE` to `R` and lets the session expire naturally.
@@ -665,14 +673,15 @@ take part.
   that has waited longest goes first. They use at most 6 of the 10
   `peer_relay_wake` requests a minute (section 5.3); the others are left to peers
   without a direct path. While a relay is used, it and the two relays measured
-  last are probed.
+  last are probed, also during a cooldown of the relay in use.
 * **Changing:** the other path MUST be better in 10 comparisons in a row, in 2
   when the current path loses 20% or more (for a relay also within a single
   comparison), by at least 10 ms, 20% of the current
   cost, and the distance between the quartiles of either path's round trips. The
   round trip of a path is the median of its probes. Above 200 packets a second
   the traffic's own queue hides the round trip, and only a loss of 20% or more
-  counts.
+  within a single comparison counts, 4 times in a row: a transfer that begins
+  sends too much for some seconds. Its losses do not count afterwards.
 * **Trying:** the change is kept only if the real traffic confirms it. After 10
   to 60 seconds QUIC's round trip and loss MUST show at least a quarter of the
   promised gain, as the peer may still answer over the other path. The loss before
@@ -680,7 +689,8 @@ take part.
   none. A loss of 15%
   or more, and more than twice the loss before, ends the trial at once, and so
   does data that nobody has acknowledged after 10 seconds. Without enough traffic
-  to judge by, and during a bulk transfer, the change is kept.
+  to judge by the change is kept. During a bulk transfer it is kept if the new
+  path delivers at least 90% of the packets a second that the old one did.
 * **After the trial:** the cost of a peer relay counts the larger of the probes'
   round trip and QUIC's, as a relay can tell probes from traffic. A relay that
   then costs more than three times what its probes promise counts as failed when
@@ -696,7 +706,7 @@ take part.
   nothing tells against the path, and only its probes tell whether it is alive.
 * **Bulk transfers:** after 10 seconds of sending more than 200 packets a second
   over a peer relay, the direct path is tried as well, and kept if it carries
-  over 10% more packets a second.
+  over 10% more packets a second to the peer.
 
 **Without a working direct path**, peer relays and the platform relay are
 compared with each other. To prevent route oscillation under jitter:

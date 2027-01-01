@@ -4218,7 +4218,7 @@ async fn publish_loop(inner: Arc<Inner>, mut dirty: mpsc::Receiver<()>) {
         }
         let (batch, mut pending_paths) =
             collect_publish_batch(&inner, &mut reported_paths, last_paths_report);
-        for (method, raw, wake_peer) in batch {
+        for (method, raw, wake) in batch {
             let mut attempts = 0u32;
             loop {
                 if inner.is_stopped()
@@ -4250,8 +4250,8 @@ async fn publish_loop(inner: Arc<Inner>, mut dirty: mpsc::Receiver<()>) {
                         }
                         break;
                     }
-                    Err(error) if wake_peer.is_some() && error.code == ErrorCode::Unsupported => {
-                        if let (Some(peer), Some(path)) = (wake_peer, read(&inner.path).as_ref()) {
+                    Err(error) if wake.is_some() && error.code == ErrorCode::Unsupported => {
+                        if let (Some((_, peer)), Some(path)) = (wake, read(&inner.path).as_ref()) {
                             path.on_peer_relay_peer_unsupported(peer);
                         }
                         break;
@@ -4263,11 +4263,15 @@ async fn publish_loop(inner: Arc<Inner>, mut dirty: mpsc::Receiver<()>) {
                         last_paths_report = std::time::Instant::now();
                         break;
                     }
-                    Err(error)
-                        if wake_peer.is_none()
-                            && error.code == ErrorCode::RateLimited
-                            && attempts < 2 =>
-                    {
+                    Err(error) if error.code == ErrorCode::RateLimited && wake.is_some() => {
+                        if let (Some((relay, peer)), Some(path)) =
+                            (wake, read(&inner.path).as_ref())
+                        {
+                            path.on_peer_relay_wake_refused(relay, peer);
+                        }
+                        break;
+                    }
+                    Err(error) if error.code == ErrorCode::RateLimited && attempts < 2 => {
                         attempts += 1;
                         tokio::time::sleep(Duration::from_secs(1)).await;
                     }
@@ -4285,7 +4289,7 @@ type PathsReportSnapshot = (Vec<latchet_proto::control::DirectPeerPath>, bool);
 type PublishBatch = Vec<(
     latchet_proto::control::Method,
     Box<serde_json::value::RawValue>,
-    Option<NodeId>,
+    Option<(NodeId, NodeId)>,
 )>;
 
 #[inline(never)]
@@ -4338,7 +4342,7 @@ fn collect_publish_batch(
         for (relay, peer, nonce) in wakes {
             if let Ok(raw) = crate::control::encode_peer_relay_wake_nonce_params(relay, peer, nonce)
             {
-                batch.push((Method::PeerRelayWake, raw, Some(peer)));
+                batch.push((Method::PeerRelayWake, raw, Some((relay, peer))));
             }
         }
     }

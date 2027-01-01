@@ -6324,19 +6324,21 @@ impl Server {
             return Err(ErrorObject::from_code(ErrorCode::Unsupported));
         }
 
-        // Having asked before keeps the place for longer.
-        let has_direct = |from: NodeId, to: NodeId| {
-            hub.runtimes
-                .get(&from)
-                .is_some_and(|rt| rt.direct_peers.iter().any(|path| path.peer == to))
-        };
-        let direct = has_direct(caller, params.peer) || has_direct(params.peer, caller);
-        if let Some(peer_rt) = hub
+        // Only the caller's own report counts: the other end may not have
+        // noticed yet that the direct path is gone.
+        let direct = hub
             .runtimes
-            .get_mut(&params.peer)
-            .filter(|rt| rt.wake_relays.contains_key(&params.relay))
-        {
-            peer_rt.wake(params.relay, direct, now_inst);
+            .get(&caller)
+            .is_some_and(|rt| rt.direct_peers.iter().any(|path| path.peer == params.peer));
+        // Asking again keeps the place for longer, at both ends.
+        for end in [caller, params.peer] {
+            if let Some(rt) = hub
+                .runtimes
+                .get_mut(&end)
+                .filter(|rt| rt.wake_relays.contains_key(&params.relay))
+            {
+                rt.wake(params.relay, direct, now_inst);
+            }
         }
 
         // If target peer doesn't hold `relay` yet, add it as an on-demand wake
@@ -14199,6 +14201,78 @@ mod tests {
             assert!(server.is_peer_relay_hosting(id));
         });
         assert!(server.is_peer_relay_hosting(id));
+        fs::remove_dir_all(directory).unwrap();
+    }
+
+    /// The other end notices later that the direct path is gone.
+    #[test]
+    fn a_node_that_lost_its_direct_path_gets_a_place_from_a_measurement() {
+        use latchet_proto::control::DirectPeerPath;
+        const NODES: u32 = 30;
+        let (directory, server) = loaded_server("wake-after-direct", NODES);
+        let addr: SocketAddr = "198.51.100.10:40000".parse().unwrap();
+        for index in 1..=NODES {
+            let endpoints = SetEndpointsParams {
+                candidates: vec![Endpoint {
+                    kind: latchet_proto::netmap::EndpointKind::Host,
+                    addr: EndpointAddr::parse(&format!("198.51.100.{index}:50000")).unwrap(),
+                }],
+                home_relay: None,
+            };
+            server.set_endpoints(node_key(index), &endpoints).unwrap();
+            let relay = SetPeerRelayParams {
+                capable: true,
+                offer_host: true,
+            };
+            server.set_peer_relay(node_key(index), relay, addr).unwrap();
+        }
+        server.reconcile_peer_relays(false);
+        let id = |i: u32| NodeId::from_bytes(node_key(i));
+        let report = |from: u32, to: Option<u32>| {
+            let direct_peers = to.map(|to| DirectPeerPath {
+                peer: id(to),
+                rtt_ms: 120,
+            });
+            let params = ReportPathsParams {
+                direct_peers: direct_peers.into_iter().collect(),
+                udp_relay_ok: true,
+            };
+            server.report_paths(node_key(from), params).unwrap();
+        };
+        let assigned = |i: u32| {
+            let hub = server.peer_relay.lock().unwrap();
+            hub.runtimes[&id(i)].assigned_relays.clone()
+        };
+        let wake = |from: u32, relay: NodeId| {
+            let params = PeerRelayWakeParams {
+                relay,
+                peer: id(1),
+                nonce: "AAAAAAAAAAAAAAAAAAAAAA".into(),
+            };
+            server.peer_relay_wake(node_key(from), params)
+        };
+        for from in 2..=NODES {
+            report(from, Some(1));
+        }
+        report(1, Some(NODES));
+        for from in 2..NODES {
+            for relay in assigned(from) {
+                if relay != id(1) {
+                    let _ = wake(from, relay);
+                }
+            }
+        }
+        let has = assigned(1);
+        let mut free = assigned(NODES).into_iter();
+        let relay = free
+            .find(|relay| *relay != id(1) && !has.contains(relay))
+            .unwrap();
+        let refused = wake(NODES, relay).unwrap_err();
+        assert_eq!(refused.code, ErrorCode::RateLimited);
+        report(NODES, None);
+        wake(NODES, relay).unwrap();
+        assert!(assigned(1).contains(&relay));
+        drop(server);
         fs::remove_dir_all(directory).unwrap();
     }
 

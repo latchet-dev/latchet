@@ -79,19 +79,21 @@ pub struct RuntimeNodeState {
 
 impl RuntimeNodeState {
     /// Keep at most four extra relays. A pair that also has a `direct` path
-    /// only takes a free place, and gives it up to a pair that has none.
-    /// Returns whether the relay got one.
+    /// only takes a free place, and gives it up to a pair that has none. It
+    /// keeps the place for longer when it asks again, as it then uses the
+    /// relay and does not only measure it. Returns whether the relay got one.
     pub fn wake(&mut self, relay: NodeId, direct: bool, now: Instant) -> bool {
         self.wake_relays.retain(|_, exp| *exp > now);
         let most = MAX_PEER_RELAYS_EVENT - MAX_PEER_RELAYS_PROACTIVE;
-        if direct && self.wake_relays.len() >= most && !self.wake_relays.contains_key(&relay) {
+        let held = self.wake_relays.contains_key(&relay);
+        if direct && !held && self.wake_relays.len() >= most {
             return false;
         }
         // The first to expire is the first to go.
-        let ttl = if direct {
-            WAKE_RELAY_TTL
-        } else {
-            WAKE_RELAY_TTL * 2
+        let ttl = match (direct, held) {
+            (true, false) => WAKE_RELAY_TTL,
+            (true, true) => WAKE_RELAY_TTL * 4,
+            (false, _) => WAKE_RELAY_TTL * 12,
         };
         let until = self.wake_relays.entry(relay).or_insert(now);
         *until = (now + ttl).max(*until);
@@ -690,9 +692,10 @@ pub fn assignment_changed(
 /// Default TTL for peer-relay tickets when not overridden by server configuration.
 pub const DEFAULT_TICKET_TTL: Duration = Duration::from_secs(DEFAULT_PEER_RELAY_TICKET_TTL_SECS);
 
-/// How long an on-demand wake relay addition stays pinned in a woken peer's list,
-/// and twice as long for a pair without a direct path.
-pub const WAKE_RELAY_TTL: Duration = Duration::from_secs(3600);
+/// How long an on-demand wake relay addition that is only measured stays pinned in
+/// a woken peer's list. The next measurement begins later than that. One in use
+/// stays four times as long, and one of a pair without a direct path twelve times.
+pub const WAKE_RELAY_TTL: Duration = Duration::from_secs(300);
 
 /// Key used to deduplicate wake rate limits per `(caller, relay, peer)`.
 pub type WakeKey = (NodeId, NodeId);
@@ -977,21 +980,40 @@ mod tests {
     #[test]
     fn measurements_do_not_push_out_a_relay_in_use() {
         let id = |i: u8| NodeId::from_bytes([i; 32]);
+        let minute = Duration::from_secs(60);
         let now = Instant::now();
-        let later = now + Duration::from_secs(60);
         let mut hub = RuntimeNodeState::default();
-        for i in 1..=4 {
-            assert!(hub.wake(id(i), i > 1, now));
+        // One used without a direct path, one used beside it, and two measured.
+        assert!(hub.wake(id(1), false, now));
+        for at in [0, 1] {
+            assert!(hub.wake(id(2), true, now + minute * at));
         }
-        assert!(!hub.wake(id(5), true, later));
-        assert!(hub.wake(id(2), true, later));
-        // A pair without a direct path takes the place of a measurement.
-        assert!(hub.wake(id(6), false, later));
-        assert_eq!(hub.wake_relays.len(), 4);
-        for i in [1, 2, 6] {
-            assert!(hub.wake_relays.contains_key(&id(i)), "{i}");
+        for at in (4..60).step_by(4) {
+            let now = now + minute * at;
+            for i in [1, 2] {
+                assert!(hub.wake(id(i), i == 2, now));
+            }
+            for i in [3, 4] {
+                assert!(hub.wake(id(i + at as u8), true, now), "{i} {at}");
+            }
+            assert!(!hub.wake(id(100), true, now));
+            // A pair without a direct path takes the place of a measurement.
+            assert!(hub.wake(id(200), false, now));
+            assert_eq!(hub.wake_relays.len(), 4);
+            for i in [1, 2, 200] {
+                assert!(hub.wake_relays.contains_key(&id(i)), "{i} {at}");
+            }
+            hub.wake_relays.remove(&id(200));
+            hub.wake_relays
+                .retain(|relay, _| [1, 2].contains(&relay.as_bytes()[0]));
         }
         // The places are free again once nobody asks for them.
-        assert!(hub.wake(id(7), true, later + WAKE_RELAY_TTL));
+        let later = now + minute * 56;
+        for (wait, left) in [(19, 2), (21, 1), (61, 0)] {
+            let mut hub = hub.clone();
+            hub.wake_relays
+                .retain(|_, exp| *exp > later + minute * wait);
+            assert_eq!(hub.wake_relays.len(), left, "{wait}");
+        }
     }
 }

@@ -52,6 +52,9 @@ pub const DIRECT_PUNCH_DELAY: Duration = Duration::from_millis(300);
 pub const CHAINED_FALLBACK_DELAY: Duration = Duration::from_secs(1);
 /// Wake grace window after sending `peer_relay_wake`: `PEER_GONE` does not trigger cooldown (§7.1).
 pub const WAKE_GRACE_WINDOW: Duration = Duration::from_secs(3);
+/// How often the server is asked to keep the peer on the relay in use. It keeps it
+/// there for a multiple of this.
+const KEEP_INTERVAL: Duration = Duration::from_secs(240);
 /// Probe retry spacing while waiting for the peer to attach during wake grace (§7.1).
 pub const WAKE_PROBE_INTERVAL: Duration = Duration::from_millis(500);
 /// Steady-state probe interval on active/competing relayed paths.
@@ -456,6 +459,8 @@ pub struct PathMetrics {
     quic_baseline: Option<PeerQuicStats>,
     /// Relayed `PING`s that may still be answered, and when one last was.
     ping_answers: (f64, Option<Instant>),
+    /// The server did not wake the peer for this relay when last asked.
+    wake_refused: bool,
 }
 
 impl PathMetrics {
@@ -546,6 +551,8 @@ pub struct ActivePeerRelay {
     /// Grace window while Quinn steps MTU down from a higher prior-path MTU (e.g. 1350/1400)
     /// to <= 1280 bytes so locally dropped oversized packets are not blamed on the peer relay.
     pub oversized_drop_until: Option<Instant>,
+    /// When the server was last asked to keep the peer on this relay.
+    kept_at: Option<Instant>,
 }
 
 impl ActivePeerRelay {
@@ -558,6 +565,7 @@ impl ActivePeerRelay {
             acked: None,
             established: false,
             oversized_drop_until: None,
+            kept_at: None,
         }
     }
 }
@@ -781,6 +789,17 @@ impl PeerRelayManager {
         let p = self.peer_state_mut(peer);
         p.unsupported = true;
         p.active = None;
+    }
+
+    /// The server did not wake `peer` for `relay_key` because of a limit.
+    pub fn on_wake_refused(&mut self, relay_key: NodeId, peer: NodeId) {
+        if let Some((_, m)) = self
+            .metrics
+            .iter_mut()
+            .find(|(k, _)| *k == (relay_key, peer))
+        {
+            m.wake_refused = true;
+        }
     }
 
     /// Resets all cooldowns, relay sessions, and active peer-relay routes on a host network change (§7.4).
@@ -1083,6 +1102,7 @@ impl PeerRelayManager {
             }) => nonce,
             _ => random_nonce(),
         };
+        let mut woken = false;
         if send_wake && entry.can_wake(peer, now) {
             entry.set_wake(peer, now);
             push_action(
@@ -1093,6 +1113,7 @@ impl PeerRelayManager {
                     nonce: hello_nonce,
                 },
             );
+            woken = true;
         }
         if entry.is_idle() {
             send_hello_udp(&entry.candidate.udp, hello_nonce, local, actions);
@@ -1107,6 +1128,9 @@ impl PeerRelayManager {
             });
         } else if let Some(r) = &mut entry.ready {
             r.last_used = now;
+        }
+        if woken {
+            metrics_entry(&mut self.metrics, (relay_key, peer)).wake_refused = false;
         }
     }
 
@@ -1600,13 +1624,16 @@ impl PeerRelayManager {
                 push_action(&mut actions, ClientAction::DirectDelivers { peer, heard });
             }
 
+            // A cooldown for another peer does not end the use of a relay, and
+            // what is used has to be probed.
+            let active = ps.active.map(|active| active.relay_key);
             let mut eligible_buf = [NodeId::from_bytes([0u8; 32]); 8];
             let mut n_elig = 0usize;
             for e in &self.relays {
                 let k = e.key();
                 if k != peer
                     && self.candidate_allows_peer(&e.candidate, peer)
-                    && !self.is_in_cooldown(k, now)
+                    && (!self.is_in_cooldown(k, now) || input.direct_ready && active == Some(k))
                     && n_elig < eligible_buf.len()
                 {
                     eligible_buf[n_elig] = k;
@@ -1644,7 +1671,6 @@ impl PeerRelayManager {
             };
             // Probing an unused relay keeps its session alive, so beside a path
             // that works only those measured last are probed.
-            let active = ps.active.map(|active| active.relay_key);
             let probe = !input.direct_ready || measure.is_some() || active.is_some() && !input.idle;
             let group = match active {
                 _ if !input.direct_ready => None,
@@ -1657,14 +1683,38 @@ impl PeerRelayManager {
                         continue;
                     }
                     // A shared session can already be ready before this peer joins it.
+                    // Without a direct path the peer is asked for again. One that
+                    // is only measured gets its next turn.
                     if self.relay(&r).is_some_and(RelayEntry::is_idle)
-                        || self
-                            .metric(r, peer)
-                            .and_then(|m| m.last_probe_sent)
-                            .is_none_or(|at| elapsed_ge(now, at, IDLE_SESSION_TIMEOUT))
+                        || self.metric(r, peer).is_none_or(|m| {
+                            m.wake_refused && !input.direct_ready
+                                || m.last_probe_sent
+                                    .is_none_or(|at| elapsed_ge(now, at, IDLE_SESSION_TIMEOUT))
+                        })
                     {
                         self.activate_relay_into(r, peer, true, now, &mut actions);
                     }
+                }
+            }
+
+            if let Some(active) = self.peers[pidx].active.as_mut().filter(|active| {
+                !input.idle
+                    && active
+                        .kept_at
+                        .is_none_or(|at| elapsed_ge(now, at, KEEP_INTERVAL))
+            }) {
+                // Without a direct path the peer was only just woken.
+                let asked = active.kept_at.is_some() || input.direct_ready;
+                active.kept_at = Some(now);
+                if asked {
+                    push_action(
+                        &mut actions,
+                        ClientAction::ControlWake {
+                            relay: active.relay_key,
+                            peer,
+                            nonce: random_nonce(),
+                        },
+                    );
                 }
             }
 
@@ -3428,7 +3478,8 @@ mod tests {
         }
 
         /// One tick; probes through a relay take 40 ms.
-        fn tick(&mut self, now: Instant, inputs: &[PeerEvalInput]) {
+        /// Returns how often the server is asked to wake a peer.
+        fn tick(&mut self, now: Instant, inputs: &[PeerEvalInput]) -> usize {
             self.let_in(now);
             let (due, later): (Vec<_>, Vec<_>) = std::mem::take(&mut self.air)
                 .into_iter()
@@ -3437,7 +3488,9 @@ mod tests {
             for (at, addr, relay, bytes) in due {
                 self.mgr.on_udp_message(relay, addr, &bytes, at);
             }
+            let mut wakes = 0;
             for action in self.mgr.tick(now, inputs, &[]) {
+                wakes += usize::from(matches!(action, ClientAction::ControlWake { .. }));
                 let ClientAction::SendUdp { to, bytes } = action else {
                     continue;
                 };
@@ -3460,6 +3513,7 @@ mod tests {
                 self.air
                     .push((at, to, relay, Self::recv(dst, pong.encode())));
             }
+            wakes
         }
 
         fn input(&self, peer: usize, rtt: f64) -> PeerEvalInput {
@@ -3570,6 +3624,88 @@ mod tests {
             assert!(!silent || world.mgr.has_active_peer_relay(keys[1]), "{i}");
         }
         assert!(!world.mgr.has_active_peer_relay(keys[0]));
+    }
+
+    /// Runs for `seconds` and returns when the server was asked to wake the peer.
+    fn wakes(
+        world: &mut Relayed,
+        input: &mut PeerEvalInput,
+        start: Instant,
+        seconds: u64,
+    ) -> Vec<u64> {
+        let peer = *input.peer.as_bytes();
+        let mut wakes = Vec::new();
+        for second in 0..seconds {
+            let now = start + Duration::from_secs(second);
+            let quic = input.quic.as_mut().unwrap();
+            quic.sent_packets += 8;
+            quic.data_frames += 8;
+            quic.delivered += 8;
+            let relayed = world.mgr.has_active_peer_relay(peer);
+            quic.rtt_us = if relayed { 40_000 } else { 120_000 };
+            let asked = world.tick(now, &[*input]);
+            wakes.extend((0..asked).map(|_| second));
+        }
+        wakes
+    }
+
+    #[test]
+    fn a_peer_without_a_direct_path_is_asked_for_until_the_server_wakes_it() {
+        let mut world = Relayed::new(1, 1);
+        let peer = nid(&world.peers[0]);
+        let relay = world.relays[0].0;
+        let mut input = world.input(0, 120.0);
+        input.direct_ready = false;
+        input.platform_ready = true;
+        input.platform_rtt_ms = Some(30.0);
+        let start = Instant::now();
+        let mut asked = Vec::new();
+        for step in 0..6 {
+            let now = start + Duration::from_secs(10 * step);
+            asked.push(wakes(&mut world, &mut input, now, 10).len());
+            if step < 4 {
+                world.mgr.on_wake_refused(relay, peer);
+            }
+        }
+        // At once, and then no more often than every 15 seconds.
+        assert_eq!(asked, [1, 1, 0, 1, 1, 0]);
+    }
+
+    #[test]
+    fn a_relay_in_use_is_asked_for_again_and_again() {
+        let mut world = Relayed::new(1, 1);
+        let peer = *nid(&world.peers[0]).as_bytes();
+        let mut input = world.input(0, 120.0);
+        let start = Instant::now();
+        let asked = wakes(&mut world, &mut input, start, 1000);
+        assert!(world.mgr.has_active_peer_relay(peer));
+        // Once to measure, once when it is taken, and then every four minutes.
+        assert_eq!(asked.len(), 6, "{asked:?}");
+        assert!(asked[1] - asked[0] < 60, "{asked:?}");
+        assert!(
+            asked[1..].windows(2).all(|w| w[1] - w[0] == 240),
+            "{asked:?}"
+        );
+        input.idle = true;
+        let later = start + Duration::from_secs(1000);
+        assert!(wakes(&mut world, &mut input, later, 1000).is_empty());
+    }
+
+    #[test]
+    fn a_relay_in_use_is_probed_while_others_avoid_it() {
+        let mut world = Relayed::new(1, 1);
+        let peer = nid(&world.peers[0]);
+        let relay = world.relays[0].0;
+        let mut input = world.input(0, 120.0);
+        let start = Instant::now();
+        wakes(&mut world, &mut input, start, 120);
+        assert!(world.mgr.has_active_peer_relay(*peer.as_bytes()));
+        let now = start + Duration::from_secs(120);
+        world.mgr.penalize_relay(relay, now);
+        assert!(world.mgr.is_in_cooldown(relay, now));
+        wakes(&mut world, &mut input, now, 20);
+        let probed = world.mgr.metric(relay, peer).unwrap().last_probe_sent;
+        assert!(probed.unwrap() > now + Duration::from_secs(10));
     }
 
     #[test]
