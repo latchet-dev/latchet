@@ -1,4 +1,4 @@
-<!-- source-sha256: 33bb7d518f63f2f5b545e3052091c88080d8c0810cfbd96635b8f95fd08db9be -->
+<!-- source-sha256: 1440923468d236e72d20a124ce8f4e92b26a9d0b92419959ec6d10805051564c -->
 # 把装不了 Latchet 的设备接入网络
 
 `latchet-gateway` 运行在局域网里的一台 Linux 主机上，给每个设备一个自己的节点，有自己的名字、标签和访问规则。其他节点在任何地方都可以用名字访问它。两类设备可以用：
@@ -130,7 +130,7 @@ latchet-gateway add recorder-1 10.0.1.40 --tag device --forward tcp:5432=db:5432
 
 ### 修改机器
 
-要换地址、端口或转发，用 `change`。它的节点和写了它名字的访问规则都不变。`--publish` 会替换原来的全部端口，`--forward` 会替换全部转发，`--no-forward` 去掉所有转发。不再适用的连接会断开。
+要换地址、端口或转发，用 `change`。它的节点和写了它名字的访问规则都不变。`--publish` 会替换原来的全部端口，`--no-publish` 去掉所有端口，`--forward` 会替换全部转发，`--no-forward` 去掉所有转发。每台机器至少保留一个端口或转发；不再需要它时用 `forget`。不再适用的连接会断开。
 
 ```sh
 latchet-gateway change printer-1 --address 10.0.1.24
