@@ -2409,10 +2409,10 @@ impl SessionLayer {
         ))
     }
 
-    /// Makes the connection to a peer measure its route from the beginning.
-    pub(crate) fn route_changed(&self, peer: &NodeKey) {
+    /// Makes the connection to a peer measure its route again.
+    pub(crate) fn route_changed(&self, peer: &NodeKey, change: crate::path::RouteChange) {
         if let Some((conn, _state)) = self.inner.live_connection(peer) {
-            crate::transport::bbr::route_changed(conn.connection());
+            crate::transport::bbr::route_changed(conn.connection(), change);
         }
     }
 

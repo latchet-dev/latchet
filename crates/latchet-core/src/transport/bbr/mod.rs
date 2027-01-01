@@ -28,7 +28,7 @@
 mod min_max;
 
 use std::any::Any;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -36,6 +36,8 @@ use quinn::congestion::{Controller, ControllerFactory};
 use quinn_proto::RttEstimator;
 
 use min_max::MinMax;
+
+use crate::path::RouteChange;
 
 /// Builds a [`Bbr`] controller for every new connection.
 #[derive(Debug, Default)]
@@ -106,8 +108,9 @@ pub(crate) struct Bbr {
     /// xorshift64 state for the gain cycle's start, seeded once per
     /// connection; never zero.
     cycle_rng: u64,
-    /// Set by [`route_changed`]. Shared by the copies of one controller.
-    rerouted: Arc<AtomicBool>,
+    /// [`THERE`] and [`BACK`], set by [`route_changed`]. Shared by the copies
+    /// of one controller.
+    rerouted: Arc<AtomicU8>,
     /// When the controller last started over. Packets sent before took another
     /// route.
     restarted_at: Option<Instant>,
@@ -115,24 +118,38 @@ pub(crate) struct Bbr {
     probe: ProbeMetrics,
 }
 
-/// Tells a connection that its packets take another route from now on, so that
-/// it measures that one from the beginning.
+/// The packets sent take another route: start over.
+const THERE: u8 = 1;
+/// Only the acknowledgements do: the minimum round trip no longer holds.
+const BACK: u8 = 2;
+
+/// Tells a connection that its route changed, so that it measures the new one.
 ///
+/// When the packets it sends take another route, it starts from the beginning.
 /// The patched quinn-proto asks the controller for it (see `build.rs`), starts
 /// its own estimates over as well and probes the new route at once. With the
 /// stock one only the controller starts over, on the next acknowledgement.
-pub(crate) fn route_changed(connection: &quinn::Connection) {
+pub(crate) fn route_changed(connection: &quinn::Connection, change: RouteChange) {
     if let Ok(bbr) = connection.congestion_state().into_any().downcast::<Bbr>() {
-        bbr.rerouted.store(true, Ordering::Release);
+        if change == RouteChange::Back {
+            bbr.rerouted.fetch_or(BACK, Ordering::AcqRel);
+            return;
+        }
+        bbr.rerouted.fetch_or(THERE, Ordering::AcqRel);
         // The same limit as before; the call wakes the connection.
         connection.set_max_concurrent_uni_streams(0u32.into());
     }
 }
 
 impl Bbr {
-    /// Starts over if the route changed.
+    fn take_change(&self, change: u8) -> bool {
+        self.rerouted.load(Ordering::Acquire) & change != 0
+            && self.rerouted.fetch_and(!change, Ordering::AcqRel) & change != 0
+    }
+
+    /// Starts over if the packets sent take another route.
     fn restart_on_new_route(&mut self, now: Instant) -> bool {
-        let changed = self.rerouted.swap(false, Ordering::AcqRel);
+        let changed = self.take_change(THERE);
         if changed {
             *self = Self {
                 rerouted: Arc::clone(&self.rerouted),
@@ -649,6 +666,9 @@ impl Bbr {
     ) {
         if self.restarted_at.is_some_and(|at| sent < at) {
             return;
+        }
+        if self.take_change(BACK) {
+            self.min_rtt = Duration::ZERO;
         }
         let wait = now.saturating_duration_since(sent);
         self.max_bandwidth.on_ack(bytes, app_limited);

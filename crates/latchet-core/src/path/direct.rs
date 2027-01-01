@@ -124,6 +124,9 @@ pub const DUAL_SEND_WINDOW: Duration = Duration::from_secs(2);
 /// full dead-path window.
 pub const SUSPECT_WINDOW: Duration = Duration::from_secs(1);
 
+/// How long after the last QUIC packet the peer still counts as using a way.
+const ARRIVAL_WINDOW: Duration = Duration::from_secs(1);
+
 /// Consecutive unanswered probes before a candidate is backed off.
 const PROBE_FAILURES_BEFORE_BACKOFF: u32 = 4;
 
@@ -586,6 +589,22 @@ struct PeerState {
     fallback_reason: Option<FallbackReason>,
     /// True when the local host refused a direct UDP send to this peer.
     direct_send_error: bool,
+    /// When QUIC from the peer last came through a platform and a peer relay.
+    relayed_rx: [Option<Instant>; 2],
+    /// The way QUIC from the peer arrives.
+    arrival: Option<Arrival>,
+    /// The addresses in the peer's last CALLME, and how often all of them were
+    /// new: the peer is in another network then.
+    called_from: Vec<EndpointAddr>,
+    moves: u32,
+}
+
+/// The ways QUIC from a peer can arrive.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Arrival {
+    Direct,
+    Relay,
+    PeerRelay,
 }
 
 /// Two consecutive reads of a peer's authenticated QUIC progress.
@@ -636,6 +655,21 @@ impl PeerState {
             auth_read_at: None,
             fallback_reason: None,
             direct_send_error: false,
+            relayed_rx: [None; 2],
+            arrival: None,
+            called_from: Vec::new(),
+            moves: 0,
+        }
+    }
+
+    /// Takes note of the addresses in a CALLME of the peer.
+    fn called(&mut self, from: Vec<EndpointAddr>) {
+        if from.is_empty() {
+            return;
+        }
+        let before = std::mem::replace(&mut self.called_from, from);
+        if !before.is_empty() && !before.iter().any(|addr| self.called_from.contains(addr)) {
+            self.moves = self.moves.wrapping_add(1);
         }
     }
 }
@@ -1548,6 +1582,38 @@ impl DirectPath {
         }
         self.store_peer(state);
         out
+    }
+
+    /// QUIC from a peer arrived through a relay.
+    pub(super) fn note_relayed(&mut self, now: Instant, peer: NodeId, by: Arrival) {
+        if let Some(state) = self.peers.get_mut(&peer) {
+            state.relayed_rx[usize::from(by == Arrival::PeerRelay)] = Some(now);
+        }
+    }
+
+    /// The way QUIC from a peer arrives, and how often the peer moved to
+    /// another network. Small packets can come over two ways for a while, so a
+    /// new way counts once nothing comes over the old one.
+    pub(super) fn arrival(&mut self, now: Instant, peer: NodeId) -> (Option<Arrival>, u32) {
+        let Some(state) = self.peers.get_mut(&peer) else {
+            return (None, 0);
+        };
+        let direct = state.candidates.iter().filter_map(|c| c.last_quic_rx).max();
+        let ways = [
+            (direct, Arrival::Direct),
+            (state.relayed_rx[0], Arrival::Relay),
+            (state.relayed_rx[1], Arrival::PeerRelay),
+        ];
+        let recent = ways
+            .into_iter()
+            .filter_map(|(at, way)| Some((at?, way)))
+            .filter(|(at, _)| now.saturating_duration_since(*at) < ARRIVAL_WINDOW);
+        if !recent.clone().any(|(_, way)| Some(way) == state.arrival) {
+            if let Some((_, way)) = recent.max_by_key(|(at, _)| *at) {
+                state.arrival = Some(way);
+            }
+        }
+        (state.arrival, state.moves)
     }
 
     // ------------------------------------------------------------------
@@ -2476,6 +2542,7 @@ impl DirectPath {
             .peers
             .remove(&peer)
             .unwrap_or_else(|| PeerState::new(peer, now));
+        state.called(callme.candidates.iter().map(|c| c.addr).collect());
         // In the economy mode a connection without a flow stays on the relay:
         // a peer that wants a direct path for a new flow opens a stream, and
         // that makes this side flow too. A peer without a connection to us is
@@ -3045,6 +3112,45 @@ mod tests {
         assert!(!usable(endpoint("224.0.0.1:1000")));
         assert!(!usable(endpoint("255.255.255.255:1000")));
         assert!(usable(endpoint("203.0.113.7:1000")));
+    }
+
+    #[test]
+    fn a_new_way_of_arrival_counts_once_the_old_one_is_quiet() {
+        let local = NodeId::from_bytes([10; 32]);
+        let mut machine = DirectPath::new(local, [20; 32]);
+        let start = Instant::now();
+        let at = |ms| start + Duration::from_millis(ms);
+        let map = make_test_netmap(local, 1, 1);
+        let peer = map.peers[0].key;
+        machine.on_netmap(start, &map);
+        let _ = machine.on_peer_active(start, peer);
+        assert_eq!(machine.arrival(at(0), peer).0, None);
+        machine.peers.get_mut(&peer).expect("peer").candidates[0].last_quic_rx = Some(at(100));
+        assert_eq!(machine.arrival(at(200), peer).0, Some(Arrival::Direct));
+        // Small packets come over both for a while.
+        machine.note_relayed(at(600), peer, Arrival::Relay);
+        assert_eq!(machine.arrival(at(700), peer).0, Some(Arrival::Direct));
+        assert_eq!(machine.arrival(at(1200), peer).0, Some(Arrival::Relay));
+        machine.note_relayed(at(1900), peer, Arrival::PeerRelay);
+        assert_eq!(machine.arrival(at(2000), peer).0, Some(Arrival::PeerRelay));
+        // Nothing at all says nothing.
+        assert_eq!(machine.arrival(at(9000), peer).0, Some(Arrival::PeerRelay));
+    }
+
+    #[test]
+    fn a_peer_moved_when_it_calls_from_none_of_its_addresses() {
+        let mut state = PeerState::new(NodeId::from_bytes([1; 32]), Instant::now());
+        let (wifi, relayed) = (endpoint("192.0.2.1:1000"), endpoint("203.0.113.7:1000"));
+        for (from, moves) in [
+            (vec![wifi, relayed], 0),
+            (vec![wifi, endpoint("203.0.113.7:2000")], 0),
+            (Vec::new(), 0),
+            (vec![endpoint("198.51.100.9:1000")], 1),
+            (vec![endpoint("198.51.100.9:1000"), relayed], 1),
+        ] {
+            state.called(from);
+            assert_eq!(state.moves, moves);
+        }
     }
 
     #[test]

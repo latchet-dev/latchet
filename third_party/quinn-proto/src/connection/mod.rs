@@ -1736,6 +1736,7 @@ impl Connection {
         let largest_acked_packet = self.spaces[pn_space].largest_acked_packet.unwrap();
         let packet_threshold = self.config.packet_threshold as u64;
         let mut size_of_lost_packets = 0u64;
+        let mut lost_on_path = 0u64;
 
         // InPersistentCongestion: Determine if all packets in the time period before the newest
         // lost packet, including the edges, are marked lost. PTO computation must always
@@ -1826,6 +1827,7 @@ impl Connection {
                 }
                 self.spaces[pn_space].pending |= info.retransmits;
                 if info.path_generation == self.path.generation() {
+                    lost_on_path += u64::from(info.size);
                     self.path.mtud.on_non_probe_lost(packet, info.size);
                 }
             }
@@ -1847,7 +1849,7 @@ impl Connection {
                     now,
                     largest_lost_sent,
                     in_persistent_congestion,
-                    size_of_lost_packets,
+                    lost_on_path,
                 );
             }
         }

@@ -931,7 +931,7 @@ fn a_longer_path_keeps_its_rate_after_a_short_one() {
         // Later than every packet sent on the old route.
         sim.now = secs(5.0);
         sim.rtt = after;
-        sim.bbr.rerouted.store(true, Ordering::Release);
+        sim.bbr.rerouted.store(THERE, Ordering::Release);
         assert!(sim.bbr.restart_on_new_route(sim.base + sim.now));
         assert!(!sim.bbr.restart_on_new_route(sim.base + sim.now));
         // Packets of the old route are still being acknowledged, and the queue
@@ -944,5 +944,40 @@ fn a_longer_path_keeps_its_rate_after_a_short_one() {
             mbit(POLICED),
             sim.bbr.window()
         );
+    }
+}
+
+/// The peer's packets may move to another route before or after ours do.
+#[test]
+fn a_longer_way_back_keeps_the_rate() {
+    for (first, second, third) in [(2, 41, 80), (20, 20, 80), (150, 95, 150)] {
+        let ms = Duration::from_millis;
+        let mut sim = Sim::new(
+            ms(first),
+            Limit::Shaper {
+                rate: POLICED,
+                queue: 512 << 10,
+            },
+        );
+        sim.run(secs(5.0), |_, _| {});
+        sim.now = secs(5.0);
+        sim.rtt = ms(second);
+        sim.bbr.rerouted.store(THERE, Ordering::Release);
+        assert!(sim.bbr.restart_on_new_route(sim.base + sim.now));
+        sim.run(secs(10.0), |_, _| {});
+        sim.now = secs(10.0);
+        sim.rtt = ms(third);
+        sim.run(secs(11.0), |_, _| {});
+        sim.bbr.rerouted.store(BACK, Ordering::Release);
+        for (from, until) in [(13.0, 20.0), (60.0, 65.0)] {
+            let (_, rate) = sim.measure(secs(from), secs(until));
+            assert!(
+                rate * 10 >= POLICED * 8,
+                "{first}, {second}, {third} ms: {:.1} Mbit/s of {:.1}",
+                mbit(rate),
+                mbit(POLICED)
+            );
+        }
+        assert!(sim.bbr.min_rtt < ms(third) * 5 / 4, "{:?}", sim.bbr.min_rtt);
     }
 }

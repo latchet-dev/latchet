@@ -13,7 +13,7 @@ forgets its estimates, as it does after a migration, and probes at once. Packets
 sent before count neither for the new estimates nor for the window.
 
 --- a/src/congestion.rs	2027-01-01 11:29:07
-+++ b/src/congestion.rs	2027-01-01 12:07:42
++++ b/src/congestion.rs	2027-01-01 12:41:16
 @@ -62,6 +62,17 @@
      /// The known MTU for the current network path has been updated
      fn on_mtu_update(&mut self, new_mtu: u16);
@@ -33,18 +33,18 @@ sent before count neither for the new estimates nor for the window.
      fn window(&self) -> u64;
  
 --- a/src/connection/mod.rs	2027-01-01 11:29:07
-+++ b/src/connection/mod.rs	2027-01-01 12:07:42
-@@ -476,6 +476,10 @@
-             false => 1,
++++ b/src/connection/mod.rs	2027-01-01 12:41:16
+@@ -477,6 +477,10 @@
              true => max_datagrams,
          };
-+
+ 
 +        if self.state.is_established() && self.path.congestion.take_path_change(now) {
 +            self.rerouted(now);
 +        }
- 
++
          let mut num_datagrams = 0;
          // Position in `buf` of the first byte of the current UDP datagram. When coalescing QUIC
+         // packets, this can be earlier than the start of the current QUIC packet.
 @@ -1436,7 +1440,21 @@
      /// configuration in the [`TransportConfig`].
      pub fn path_changed(&mut self, now: Instant) {
@@ -112,19 +112,37 @@ sent before count neither for the new estimates nor for the window.
              // Only pass ACKs to the congestion controller if we are not validating the current
              // path, so as to ignore any ACKs from older paths still coming in.
              self.path.congestion.on_ack(
-@@ -1798,7 +1825,9 @@
+@@ -1709,6 +1736,7 @@
+         let largest_acked_packet = self.spaces[pn_space].largest_acked_packet.unwrap();
+         let packet_threshold = self.config.packet_threshold as u64;
+         let mut size_of_lost_packets = 0u64;
++        let mut lost_on_path = 0u64;
+ 
+         // InPersistentCongestion: Determine if all packets in the time period before the newest
+         // lost packet, including the edges, are marked lost. PTO computation must always
+@@ -1798,7 +1826,10 @@
                      self.streams.retransmit(frame);
                  }
                  self.spaces[pn_space].pending |= info.retransmits;
 -                self.path.mtud.on_non_probe_lost(packet, info.size);
 +                if info.path_generation == self.path.generation() {
++                    lost_on_path += u64::from(info.size);
 +                    self.path.mtud.on_non_probe_lost(packet, info.size);
 +                }
              }
  
              if self.path.mtud.black_hole_detected(now) {
+@@ -1818,7 +1849,7 @@
+                     now,
+                     largest_lost_sent,
+                     in_persistent_congestion,
+-                    size_of_lost_packets,
++                    lost_on_path,
+                 );
+             }
+         }
 --- a/src/connection/paths.rs	2027-01-01 11:29:07
-+++ b/src/connection/paths.rs	2027-01-01 12:07:42
++++ b/src/connection/paths.rs	2027-01-01 12:41:16
 @@ -154,6 +154,25 @@
          );
      }
@@ -152,7 +170,7 @@ sent before count neither for the new estimates nor for the window.
      /// received enough data from the peer to permit sending `bytes_to_send` additional bytes
      pub(super) fn anti_amplification_blocked(&self, bytes_to_send: u64) -> bool {
 --- a/src/tests/mod.rs	2027-01-01 11:29:07
-+++ b/src/tests/mod.rs	2027-01-01 12:07:42
++++ b/src/tests/mod.rs	2027-01-01 12:41:16
 @@ -2,7 +2,10 @@
      convert::TryInto,
      iter, mem,
