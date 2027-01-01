@@ -800,11 +800,14 @@ impl Gateway {
         })
     }
 
-    fn listed(&self, device: &Device) -> ApprovedDevice {
+    fn listed(&self, device: &Device, interfaces: Option<&Interfaces>) -> ApprovedDevice {
         let status = lock(&device.record).status;
         let fault = *lock(&device.kept.fault);
         let running = lock(&device.kept.node).is_some();
-        let refused = device.lan().and_then(refused_now);
+        let refused = device
+            .lan()
+            .zip(interfaces)
+            .and_then(|(address, found)| lan::check(address, found).err());
         let (state, error) = match (status, fault, running) {
             (Status::Joining, ..) => ("joining", fault.map(ErrorCode::as_str)),
             (Status::Active, Some(code), _) => ("failed", Some(code.as_str())),
@@ -815,16 +818,20 @@ impl Gateway {
             (Status::Active, None, true) => ("ready", None),
         };
         let mut shown = device.shown(&self.spki, state, error);
-        self.show_forwards(device, &mut shown);
+        self.show_forwards(device, &mut shown, interfaces);
         shown
     }
 
     /// Adds where the machine has to connect to, and what keeps it from there.
-    fn show_forwards(&self, device: &Device, shown: &mut ApprovedDevice) {
+    fn show_forwards(
+        &self,
+        device: &Device,
+        shown: &mut ApprovedDevice,
+        interfaces: Option<&Interfaces>,
+    ) {
         let (Some(machine), false) = (shown.address, shown.forwards.is_empty()) else {
             return;
         };
-        let interfaces = Interfaces::read().ok();
         shown.forward_address = interfaces.and_then(|found| found.address_facing(machine));
         let closed = shown.forward_address.and_then(|host| {
             let listening = lock(&self.listening);
@@ -836,25 +843,40 @@ impl Gateway {
     }
 
     pub(crate) fn devices(&self) -> Answer {
+        self.devices_with_interfaces(|| Interfaces::read().ok())
+    }
+
+    fn devices_with_interfaces(
+        &self,
+        read_interfaces: impl FnOnce() -> Option<Interfaces>,
+    ) -> Answer {
         let now = Instant::now();
-        let mut registry = self.registry();
-        let remaining = registry.claims.remaining(now);
-        let pending = registry
-            .claims
-            .pending(now)
+        let (remaining, pending, snapshot) = {
+            let mut registry = self.registry();
+            let remaining = registry.claims.remaining(now);
+            let pending = registry
+                .claims
+                .pending(now)
+                .iter()
+                .map(|entry| PendingDevice {
+                    code: code::claim_code(&entry.spki, &self.spki),
+                    fingerprint: code::fingerprint(&entry.spki),
+                    address: entry.address.to_string(),
+                    first_seen: entry.first_seen,
+                    last_seen: entry.last_seen,
+                })
+                .collect();
+            let snapshot: Vec<Arc<Device>> = registry.devices.values().cloned().collect();
+            (remaining, pending, snapshot)
+        };
+        let interfaces = snapshot
             .iter()
-            .map(|entry| PendingDevice {
-                code: code::claim_code(&entry.spki, &self.spki),
-                fingerprint: code::fingerprint(&entry.spki),
-                address: entry.address.to_string(),
-                first_seen: entry.first_seen,
-                last_seen: entry.last_seen,
-            })
-            .collect();
-        let mut approved: Vec<_> = registry
-            .devices
-            .values()
-            .map(|device| self.listed(device))
+            .any(|device| device.lan().is_some())
+            .then(read_interfaces)
+            .flatten();
+        let mut approved: Vec<_> = snapshot
+            .iter()
+            .map(|device| self.listed(device, interfaces.as_ref()))
             .collect();
         approved.sort_by(|a, b| a.name.cmp(&b.name));
         Answer::Devices(Devices {
@@ -1121,8 +1143,9 @@ impl Gateway {
         device.changed.send_replace(());
         self.forwards_changed.notify_one();
         info!(device = %name, identity = %device.identity(), "machine changed");
+        let interfaces = device.lan().and_then(|_| Interfaces::read().ok());
         Ok(Answer::Changed {
-            changed: self.listed(&device),
+            changed: self.listed(&device, interfaces.as_ref()),
         })
     }
 
@@ -1156,7 +1179,10 @@ impl Gateway {
         self.forwards_changed.notify_one();
         info!(device = %device.name(), identity = %device.identity(), "device approved");
         let mut shown = device.shown(&self.spki, state, None);
-        self.show_forwards(&device, &mut shown);
+        let interfaces = (shown.address.is_some() && !shown.forwards.is_empty())
+            .then(|| Interfaces::read().ok())
+            .flatten();
+        self.show_forwards(&device, &mut shown, interfaces.as_ref());
         Ok(Answer::Approved(shown))
     }
 
@@ -1985,6 +2011,150 @@ mod tests {
         release_tx.send(()).unwrap();
         delete.await.unwrap().unwrap();
         assert!(!dir.join("devices").join(&device.id).exists());
+
+        drop(gateway);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn devices_reads_interfaces_once_outside_registry_lock() {
+        let dir = std::env::temp_dir().join(format!("mcu-devices-lock-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let gateway = Gateway::open(&dir).unwrap();
+
+        let make_record =
+            |spki: &[u8], name: &str, lan: Option<IpAddr>, forwards: Vec<Forward>| Record {
+                key: hex::encode(spki),
+                name: name.to_owned(),
+                tags: vec!["device".to_owned()],
+                ports: vec![80],
+                status: Status::Active,
+                key_id: None,
+                address: None,
+                lan,
+                forwards,
+                hardware: None,
+            };
+
+        // Without any LAN devices, listing must not query host interfaces.
+        let mcu_spki = b"mcu-beta".to_vec();
+        let mcu = Device::new(
+            mcu_spki.clone(),
+            make_record(&mcu_spki, "beta", None, Vec::new()),
+        );
+        gateway
+            .registry()
+            .devices
+            .insert(mcu_spki.clone(), mcu.clone());
+
+        let mut calls = 0usize;
+        let Answer::Devices(only_mcu) = gateway.devices_with_interfaces(|| {
+            calls += 1;
+            Interfaces::read().ok()
+        }) else {
+            panic!("expected Devices answer");
+        };
+        assert_eq!(calls, 0);
+        assert_eq!(only_mcu.approved.len(), 1);
+        assert_eq!(only_mcu.approved[0].name, "beta");
+
+        // Add multiple LAN devices with forwards; interfaces must be read once
+        // and only after the registry mutex has been released.
+        let forward = Forward {
+            listen: 5432,
+            target: "db".to_owned(),
+            port: 5432,
+        };
+        let lan_entries = [
+            (
+                b"lan-zebra".as_slice(),
+                "zebra",
+                IpAddr::from([192, 0, 2, 11]),
+            ),
+            (
+                b"lan-alpha".as_slice(),
+                "alpha",
+                IpAddr::from([192, 0, 2, 12]),
+            ),
+            (
+                b"lan-middle".as_slice(),
+                "middle",
+                IpAddr::from([192, 0, 2, 13]),
+            ),
+        ];
+        for (spki, name, addr) in lan_entries {
+            let device = Device::new(
+                spki.to_vec(),
+                make_record(spki, name, Some(addr), vec![forward.clone()]),
+            );
+            if name == "alpha" {
+                device.set_forward_fault(Some("unreachable"));
+            }
+            gateway.registry().devices.insert(spki.to_vec(), device);
+        }
+
+        let mut calls = 0usize;
+        let Answer::Devices(listed) = gateway.devices_with_interfaces(|| {
+            calls += 1;
+            assert!(
+                gateway.shared.0.try_lock().is_ok(),
+                "registry mutex must not be held while reading interfaces"
+            );
+            assert!(!gateway.shared.admits(b"probe"));
+            Interfaces::read().ok()
+        }) else {
+            panic!("expected Devices answer");
+        };
+        assert_eq!(calls, 1);
+
+        let names: Vec<&str> = listed.approved.iter().map(|d| d.name.as_str()).collect();
+        assert_eq!(names, vec!["alpha", "beta", "middle", "zebra"]);
+
+        let Answer::Devices(direct) = gateway.devices() else {
+            panic!("expected Devices answer");
+        };
+        assert_eq!(listed.approved, direct.approved);
+
+        drop(gateway);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn devices_with_unavailable_interfaces_preserves_forward_fault() {
+        let dir = std::env::temp_dir().join(format!("mcu-devices-no-if-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let gateway = Gateway::open(&dir).unwrap();
+
+        let spki = b"lan-fault".to_vec();
+        let record = Record {
+            key: hex::encode(&spki),
+            name: "sensor".to_owned(),
+            tags: Vec::new(),
+            ports: vec![80],
+            status: Status::Active,
+            key_id: None,
+            address: None,
+            lan: Some(IpAddr::from([192, 0, 2, 50])),
+            forwards: vec![Forward {
+                listen: 5432,
+                target: "db".to_owned(),
+                port: 5432,
+            }],
+            hardware: None,
+        };
+        let device = Device::new(spki.clone(), record);
+        device.set_forward_fault(Some("port_in_use"));
+        gateway.registry().devices.insert(spki, device);
+
+        let Answer::Devices(listed) = gateway.devices_with_interfaces(|| None) else {
+            panic!("expected Devices answer");
+        };
+        assert_eq!(listed.approved.len(), 1);
+        let shown = &listed.approved[0];
+        assert_eq!(shown.state, "starting");
+        assert_eq!(shown.error, None);
+        assert_eq!(shown.forward_address, None);
+        assert_eq!(shown.forward_error.as_deref(), Some("port_in_use"));
 
         drop(gateway);
         let _ = std::fs::remove_dir_all(&dir);
