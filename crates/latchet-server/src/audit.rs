@@ -460,10 +460,20 @@ impl AuditLog {
                     "The approval log file could not be opened: {error}."
                 ))
             })?;
-        let length_before = file
+        let mut length_before = file
             .metadata()
             .map_err(|error| io_error(format!("The approval log file is not readable: {error}.")))?
             .len();
+        // A write that failed and could not be rolled back left bytes behind.
+        // An entry after them could not be read.
+        if length_before > self.bytes as u64 {
+            file.set_len(self.bytes as u64).map_err(|error| {
+                io_error(format!(
+                    "The approval log file could not be repaired: {error}."
+                ))
+            })?;
+            length_before = self.bytes as u64;
+        }
         if let Err(error) = file.write_all(&entry) {
             // A short write would leave a truncated entry that makes the whole
             // log unreadable on the next start; roll the file back instead.
@@ -961,6 +971,35 @@ mod tests {
         assert_eq!(reopened.audit_summary().leaves, 2);
         let bytes = std::fs::read(directory.join(naming::AUDIT_LEAVES_FILE)).expect("leaves");
         assert_eq!(parse_leaves_file(&bytes, 16).expect("entries").len(), 2);
+        let _ = std::fs::remove_dir_all(&directory);
+    }
+
+    #[test]
+    fn a_single_entry_replaces_what_a_failed_write_left_behind() {
+        let directory = test_directory("single-leftover");
+        std::fs::create_dir_all(&directory).expect("dir");
+        let mut log = AuditLog::create(&directory, "net-single").expect("create");
+        log.append_missing(&[child_leaf(1)]).expect("append");
+        let mut file = std::fs::OpenOptions::new()
+            .append(true)
+            .open(directory.join(naming::AUDIT_LEAVES_FILE))
+            .expect("open leaves");
+        file.write_all(&[0x00, 0x00, 0x00, 0x40, 0xde, 0xad, 0xbe])
+            .expect("write leftover");
+        drop(file);
+
+        log.append_node_tags(&latchet_audit::NodeTagsLeaf {
+            node: [0x11; 32],
+            before_sha256: [0x22; 32],
+            after_sha256: [0x33; 32],
+            operator_uid: 1000,
+            recorded_at: 1_760_000_000,
+        })
+        .expect("append tags");
+        drop(log);
+
+        let reopened = AuditLog::open(&directory, "net-single").expect("reopen");
+        assert_eq!(reopened.summary().leaves, 2);
         let _ = std::fs::remove_dir_all(&directory);
     }
 
