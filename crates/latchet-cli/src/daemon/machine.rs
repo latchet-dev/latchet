@@ -229,7 +229,11 @@ impl Machine {
     /// The exit node part of status. While the routing is in place the system
     /// is asked where it sends traffic, because another program can take it
     /// at any time. `through` is the network whose exit nodes are used.
-    pub(super) async fn exit_node_view(&self, through: Option<&DaemonState>) -> ExitNodeView {
+    pub(super) async fn exit_node_view(
+        &self,
+        through: Option<&DaemonState>,
+        routes: Option<&[view::RouteView]>,
+    ) -> ExitNodeView {
         let mode = self.exit.mode();
         let wanted = mode.is_enabled();
         let mut outcome = self.exit.outcome();
@@ -268,6 +272,16 @@ impl Machine {
             .unwrap_or_default(),
             None => Default::default(),
         };
+        let owned_routes;
+        let routes = match routes {
+            Some(routes) => routes,
+            None => {
+                owned_routes = through
+                    .map(|unit| route_views(&unit.inner.node))
+                    .unwrap_or_default();
+                &owned_routes
+            }
+        };
         view::exit_node_view(
             &mode,
             pinned_name.as_deref(),
@@ -276,9 +290,7 @@ impl Machine {
             &taken,
             fake_ip,
             ipv6_leak.as_deref(),
-            &through
-                .map(|unit| route_views(&unit.inner.node))
-                .unwrap_or_default(),
+            routes,
         )
     }
 }

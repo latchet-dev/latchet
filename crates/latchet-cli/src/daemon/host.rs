@@ -1286,24 +1286,43 @@ impl Host {
             }
             Method::Set => self.set(&decode(params)?, named.as_deref()).await,
             Method::Status => {
-                let mut status = match self.away(named.as_deref())? {
-                    Some(place) => self.away_status(&place).status("connecting"),
-                    None => self.choose(method, named.as_deref(), &params)?.status(),
+                let (mut status, precomputed_routes) = match self.away(named.as_deref())? {
+                    Some(place) => (self.away_status(&place).status("connecting"), None),
+                    None => {
+                        let unit = self.choose(method, named.as_deref(), &params)?;
+                        let routes = route_views(&unit.inner.node);
+                        let status = unit.status_with_routes(&routes);
+                        (status, Some((unit.inner.network, routes)))
+                    }
                 };
                 self.complete_status(&mut status, named.as_deref())?;
                 status.settings = machine
                     .settings_view(self.root_unit().as_ref(), &self.units())
                     .ok();
-                status.exit_node = Some(self.exit_node_view().await);
+                status.exit_node = Some(
+                    self.exit_node_view(
+                        precomputed_routes
+                            .as_ref()
+                            .map(|(network, routes)| (*network, routes.as_slice())),
+                    )
+                    .await,
+                );
                 value(status)
             }
             Method::Doctor => {
-                let exit_node = self.exit_node_view().await;
-                let mut snapshot = match self.away(named.as_deref())? {
-                    Some(place) => self.away_status(&place).snapshot("connecting"),
-                    None => self.choose(method, named.as_deref(), &params)?.doctor(),
+                let (mut snapshot, inspected_network) = match self.away(named.as_deref())? {
+                    Some(place) => (self.away_status(&place).snapshot("connecting"), None),
+                    None => {
+                        let unit = self.choose(method, named.as_deref(), &params)?;
+                        (unit.doctor(), Some(unit.inner.network))
+                    }
                 };
                 self.complete_status(&mut snapshot.status, named.as_deref())?;
+                let exit_node = self
+                    .exit_node_view(
+                        inspected_network.map(|network| (network, snapshot.routes.as_slice())),
+                    )
+                    .await;
                 // Sockets keep the mark after the exit node was switched off,
                 // when no rule looks at it any more.
                 if !exit_node.enabled {
@@ -1466,7 +1485,10 @@ impl Host {
         Ok(inactive)
     }
 
-    async fn exit_node_view(&self) -> ExitNodeView {
+    async fn exit_node_view(
+        &self,
+        precomputed: Option<(NetworkId, &[view::RouteView])>,
+    ) -> ExitNodeView {
         let through = self
             .inner
             .networks
@@ -1479,7 +1501,15 @@ impl Host {
                 .filter(|_| !self.inner.machine.exit.wanted())
         };
         let through = through.or_else(next);
-        self.inner.machine.exit_node_view(through.as_ref()).await
+        let routes = through.as_ref().and_then(|unit| {
+            precomputed
+                .filter(|(network, _)| *network == unit.inner.network)
+                .map(|(_, routes)| routes)
+        });
+        self.inner
+            .machine
+            .exit_node_view(through.as_ref(), routes)
+            .await
     }
 
     fn networks_view(&self) -> Vec<NetworkStateView> {

@@ -5,6 +5,7 @@
 //! only added when both sides of the tool ship together. The human output is
 //! rendered from the same values, so the two cannot drift apart.
 
+use std::collections::{HashMap, HashSet};
 use std::net::IpAddr;
 use std::path::Path;
 
@@ -423,46 +424,68 @@ pub fn exit_node_list_view(
     mode: &crate::sys::tun_bridge::exit::ExitMode,
     outcome: &crate::sys::tun_bridge::exit::ExitOutcome,
 ) -> ExitNodeListView {
-    use crate::sys::tun_bridge::exit::{is_default_route, ExitMode};
-
     let status = node.status();
-    let paths: std::collections::HashMap<_, _> = status
+    let paths: HashMap<_, _> = status
         .peers
         .iter()
         .map(|peer| (peer.peer.key, (peer.online, peer.path.clone())))
         .collect();
-    let peers = node
-        .netmap()
-        .map(|map| map.peers.clone())
-        .unwrap_or_default();
+    let netmap = node.netmap();
+    let peers = netmap
+        .as_deref()
+        .map_or(&[][..], |map| map.peers.as_slice());
+    let routes = node.routes();
+    exit_node_list_view_from(
+        peers,
+        &routes,
+        &paths,
+        |key| node.router_failed(key),
+        mode,
+        outcome,
+    )
+}
 
+fn exit_node_list_view_from(
+    peers: &[Peer],
+    routes: &[latchet_proto::routes::RouteOut],
+    paths: &HashMap<latchet_proto::identity::NodeId, (bool, Option<PathInfo>)>,
+    router_failed: impl Fn(latchet_proto::identity::NodeId) -> bool,
+    mode: &crate::sys::tun_bridge::exit::ExitMode,
+    outcome: &crate::sys::tun_bridge::exit::ExitOutcome,
+) -> ExitNodeListView {
+    use crate::sys::tun_bridge::exit::{is_default_route, ExitMode};
+
+    let mut peer_by_key: HashMap<latchet_proto::identity::NodeId, &Peer> =
+        HashMap::with_capacity(peers.len());
+    for peer in peers {
+        peer_by_key.entry(peer.key).or_insert(peer);
+    }
+
+    let mut seen_set = HashSet::new();
     let mut seen = Vec::new();
-    for route in node.routes().into_iter().filter(is_default_route) {
+    for route in routes.iter().filter(|route| is_default_route(route)) {
         for key in route.routers() {
-            if !seen.contains(&key) {
+            if seen_set.insert(key) {
                 seen.push(key);
             }
         }
     }
 
     let is_ready = |key: latchet_proto::identity::NodeId| {
-        peers
-            .iter()
-            .find(|peer| peer.key == key)
-            .is_some_and(|peer| {
-                let online = paths
-                    .get(&key)
-                    .map(|(online, _)| *online)
-                    .unwrap_or(peer.online);
-                peer.offers.router() && online && !peer.paused && !node.router_failed(key)
-            })
+        peer_by_key.get(&key).is_some_and(|peer| {
+            let online = paths
+                .get(&key)
+                .map(|(online, _)| *online)
+                .unwrap_or(peer.online);
+            peer.offers.router() && online && !peer.paused && !router_failed(key)
+        })
     };
 
     let active_key = if outcome.installed {
         match mode {
             ExitMode::Off | ExitMode::PinnedName(_) => None,
             ExitMode::Auto => seen.iter().copied().find(|key| is_ready(*key)),
-            ExitMode::Pinned(key) => (seen.contains(key) && is_ready(*key)).then_some(*key),
+            ExitMode::Pinned(key) => (seen_set.contains(key) && is_ready(*key)).then_some(*key),
         }
     } else {
         None
@@ -471,7 +494,7 @@ pub fn exit_node_list_view(
     let exit_nodes = seen
         .into_iter()
         .map(|key| {
-            let peer = peers.iter().find(|peer| peer.key == key);
+            let peer = peer_by_key.get(&key).copied();
             let (online, path) = paths
                 .get(&key)
                 .cloned()
@@ -1000,18 +1023,24 @@ pub struct RouterView {
 
 /// The routes of a node in the authored terms the command shows.
 pub fn route_views(node: &Node) -> Vec<RouteView> {
-    let peers = node
-        .netmap()
-        .map(|map| map.peers.clone())
-        .unwrap_or_default();
-    let name_of = |key: latchet_proto::identity::NodeId| {
-        peers
-            .iter()
-            .find(|peer| peer.key == key)
-            .map(|peer| peer.name.to_string())
-            .unwrap_or_else(|| key.short())
-    };
-    node.routes()
+    let netmap = node.netmap();
+    let peers = netmap
+        .as_deref()
+        .map_or(&[][..], |map| map.peers.as_slice());
+    route_views_from(peers, node.routes(), |key| node.router_failed(key))
+}
+
+fn route_views_from(
+    peers: &[Peer],
+    routes: Vec<latchet_proto::routes::RouteOut>,
+    router_failed: impl Fn(latchet_proto::identity::NodeId) -> bool,
+) -> Vec<RouteView> {
+    let mut peer_by_key: HashMap<latchet_proto::identity::NodeId, &Peer> =
+        HashMap::with_capacity(peers.len());
+    for peer in peers {
+        peer_by_key.entry(peer.key).or_insert(peer);
+    }
+    routes
         .into_iter()
         .map(|route| {
             // The same order a request takes: ready routers first.
@@ -1019,16 +1048,19 @@ pub fn route_views(node: &Node) -> Vec<RouteView> {
             let mut routers: Vec<RouterView> = route
                 .routers()
                 .map(|key| {
-                    let peer = peers.iter().find(|peer| peer.key == key);
+                    let peer = peer_by_key.get(&key).copied();
                     let state = match peer {
                         Some(peer) if !peer.offers.router() => "router_off",
-                        Some(peer) if peer.online && !peer.paused && !node.router_failed(key) => {
+                        Some(peer) if peer.online && !peer.paused && !router_failed(key) => {
                             "standby"
                         }
                         _ => "down",
                     };
+                    let name = peer
+                        .map(|peer| peer.name.to_string())
+                        .unwrap_or_else(|| key.short());
                     RouterView {
-                        name: name_of(key),
+                        name,
                         key: Some(key.to_hex()),
                         state: state.to_owned(),
                     }
@@ -1038,7 +1070,12 @@ pub fn route_views(node: &Node) -> Vec<RouteView> {
                 first.state = "in_use".to_owned();
                 in_use = Some(first.name.clone());
             }
-            let via = in_use.unwrap_or_else(|| name_of(route.via));
+            let via = in_use.unwrap_or_else(|| {
+                peer_by_key
+                    .get(&route.via)
+                    .map(|peer| peer.name.to_string())
+                    .unwrap_or_else(|| route.via.short())
+            });
             let router_enabled = routers
                 .iter()
                 .find(|router| router.name == via)
@@ -1382,6 +1419,29 @@ pub fn status_view(
     tun: Option<&TunView>,
     started_unix: u64,
 ) -> StatusView {
+    let routes = route_views(node);
+    status_view_with_routes(
+        node,
+        state_dir,
+        socket,
+        publications,
+        tun,
+        started_unix,
+        &routes,
+    )
+}
+
+/// Builds the status view of a running node using precomputed route views so
+/// callers that also need the routes do not resolve them twice.
+pub fn status_view_with_routes(
+    node: &Node,
+    state_dir: &Path,
+    socket: &str,
+    publications: &Publications,
+    tun: Option<&TunView>,
+    started_unix: u64,
+    routes: &[RouteView],
+) -> StatusView {
     let status = node.status();
     StatusView {
         replicas: Default::default(),
@@ -1410,11 +1470,7 @@ pub fn status_view(
         socket: socket.to_owned(),
         started_unix,
         router: node.is_router(),
-        routes_waiting: route_views(node)
-            .into_iter()
-            .filter(|route| !route.router_enabled)
-            .map(|route| route.name)
-            .collect(),
+        routes_waiting: routes_waiting_from(routes),
         tun: tun.cloned(),
         access: AccessView::default(),
         saved: publications.saved_listed(),
@@ -1423,6 +1479,14 @@ pub fn status_view(
         exit_node: None,
         inactive: Vec::new(),
     }
+}
+
+fn routes_waiting_from(routes: &[RouteView]) -> Vec<String> {
+    routes
+        .iter()
+        .filter(|route| !route.router_enabled)
+        .map(|route| route.name.clone())
+        .collect()
 }
 
 /// Builds the peer list of a running node. `names` gives the local address of
@@ -1582,15 +1646,25 @@ pub fn doctor_snapshot(
         }
     });
     let (outbound_proxy, outbound_proxy_has_auth, outbound_no_proxy) = daemon_outbound_proxy();
+    let routes = route_views(node);
+    let status = status_view_with_routes(
+        node,
+        state_dir,
+        socket,
+        publications,
+        tun,
+        started_unix,
+        &routes,
+    );
     DoctorSnapshot {
-        status: status_view(node, state_dir, socket, publications, tun, started_unix),
+        status,
         self_node,
         relays,
         peers: peer_views(node, names),
         expose: publications.expose_views(),
         forward: publications.forward_views(),
         proxy: publications.proxy_view(),
-        routes: route_views(node),
+        routes,
         tun_check: if tun.is_some() {
             None
         } else {
@@ -2236,5 +2310,453 @@ mod tests {
         });
         assert_eq!(proxy.http_url, "http://127.0.0.1:42119");
         assert_eq!(proxy.socks5_url, "socks5h://127.0.0.1:42119");
+    }
+
+    fn test_peer(
+        template: &Peer,
+        key: latchet_proto::identity::NodeId,
+        name: &str,
+        online: bool,
+        paused: bool,
+        router: bool,
+    ) -> Peer {
+        let mut peer = template.clone();
+        peer.key = key;
+        peer.name = latchet_proto::identity::NodeName::parse(name).expect("peer name");
+        peer.online = online;
+        peer.paused = paused;
+        peer.offers = latchet_proto::netmap::Offers::with_router(router);
+        peer
+    }
+
+    fn node_id_from_index(index: u32) -> latchet_proto::identity::NodeId {
+        let mut bytes = [0u8; 32];
+        bytes[..4].copy_from_slice(&index.to_be_bytes());
+        latchet_proto::identity::NodeId::from_bytes(bytes)
+    }
+
+    fn test_route(
+        name: &str,
+        via: latchet_proto::identity::NodeId,
+        standby: Vec<latchet_proto::identity::NodeId>,
+        target: &str,
+    ) -> latchet_proto::routes::RouteOut {
+        latchet_proto::routes::RouteOut {
+            name: name.to_owned(),
+            via,
+            targets: vec![latchet_proto::routes::RouteTarget::parse(target).expect("target")],
+            ports: latchet_proto::policy::AllowList::canonicalise(vec![
+                latchet_proto::policy::PortSpec::Any,
+            ]),
+            standby,
+        }
+    }
+
+    #[test]
+    fn route_views_and_waiting_routes_cover_all_router_states() {
+        let template = latchet_tun::dns::block_fixture().2.peers[0].clone();
+        let key_ready_a = node_id_from_index(1);
+        let key_ready_b = node_id_from_index(2);
+        let key_offline = node_id_from_index(3);
+        let key_paused = node_id_from_index(4);
+        let key_failed = node_id_from_index(5);
+        let key_router_off = node_id_from_index(6);
+        let key_missing = node_id_from_index(7);
+
+        let peers = vec![
+            test_peer(&template, key_ready_a, "gw-a", true, false, true),
+            test_peer(&template, key_ready_b, "gw-b", true, false, true),
+            test_peer(&template, key_offline, "gw-off", false, false, true),
+            test_peer(&template, key_paused, "gw-paused", true, true, true),
+            test_peer(&template, key_failed, "gw-failed", true, false, true),
+            test_peer(&template, key_router_off, "gw-norouter", true, false, false),
+        ];
+
+        let routes = vec![
+            // First ready router is promoted to in_use; later ready router stays standby.
+            test_route(
+                "ha-failover",
+                key_offline,
+                vec![
+                    key_paused,
+                    key_failed,
+                    key_router_off,
+                    key_missing,
+                    key_ready_a,
+                    key_ready_b,
+                ],
+                "10.10.0.0/16",
+            ),
+            // Primary router has router role off and no ready standby -> waiting route.
+            test_route(
+                "waiting-router-off",
+                key_router_off,
+                vec![key_offline],
+                "10.20.0.0/16",
+            ),
+            // Primary router is missing from netmap -> falls back to short key, state down.
+            test_route("missing-via", key_missing, Vec::new(), "10.30.0.0/16"),
+        ];
+
+        let views = route_views_from(&peers, routes, |key| key == key_failed);
+        assert_eq!(views.len(), 3);
+
+        let ha = &views[0];
+        assert_eq!(ha.name, "ha-failover");
+        assert_eq!(ha.via, "gw-a");
+        assert!(ha.router_enabled);
+        let states: Vec<(&str, &str)> = ha
+            .routers
+            .iter()
+            .map(|r| (r.name.as_str(), r.state.as_str()))
+            .collect();
+        let missing_short = key_missing.short();
+        assert_eq!(
+            states,
+            vec![
+                ("gw-off", "down"),
+                ("gw-paused", "down"),
+                ("gw-failed", "down"),
+                ("gw-norouter", "router_off"),
+                (missing_short.as_str(), "down"),
+                ("gw-a", "in_use"),
+                ("gw-b", "standby"),
+            ]
+        );
+
+        let waiting = &views[1];
+        assert_eq!(waiting.name, "waiting-router-off");
+        assert_eq!(waiting.via, "gw-norouter");
+        assert!(!waiting.router_enabled);
+
+        let missing = &views[2];
+        assert_eq!(missing.name, "missing-via");
+        assert_eq!(missing.via, missing_short);
+        assert!(missing.router_enabled);
+        assert_eq!(missing.routers[0].state, "down");
+
+        // Status and doctor derive routes_waiting from the same RouteView slice.
+        assert_eq!(
+            routes_waiting_from(&views),
+            vec![String::from("waiting-router-off")]
+        );
+    }
+
+    #[test]
+    fn exit_node_list_view_covers_states_dedup_order_and_modes() {
+        use crate::sys::tun_bridge::exit::{ExitMode, ExitOutcome};
+
+        let template = latchet_tun::dns::block_fixture().2.peers[0].clone();
+        let key_off = node_id_from_index(11);
+        let key_paused = node_id_from_index(12);
+        let key_failed = node_id_from_index(13);
+        let key_router_off = node_id_from_index(14);
+        let key_ready_a = node_id_from_index(15);
+        let key_ready_b = node_id_from_index(16);
+        let key_missing = node_id_from_index(17);
+        let key_non_exit = node_id_from_index(18);
+
+        let peers = vec![
+            test_peer(&template, key_off, "gw-off", false, false, true),
+            test_peer(&template, key_paused, "gw-paused", true, true, true),
+            test_peer(&template, key_failed, "gw-failed", true, false, true),
+            test_peer(&template, key_router_off, "gw-norouter", true, false, false),
+            test_peer(&template, key_ready_a, "gw-a", true, false, true),
+            test_peer(&template, key_ready_b, "gw-b", false, false, true),
+            test_peer(&template, key_non_exit, "corp-gw", true, false, true),
+        ];
+
+        // Two default routes with overlapping router keys plus one non-default route.
+        let routes = vec![
+            test_route("corp", key_non_exit, Vec::new(), "10.0.0.0/8"),
+            test_route(
+                "exit-1",
+                key_off,
+                vec![key_paused, key_failed, key_router_off, key_ready_a],
+                "0.0.0.0/0",
+            ),
+            test_route(
+                "exit-2",
+                key_ready_a,
+                vec![key_ready_b, key_missing, key_off],
+                "0.0.0.0/0",
+            ),
+        ];
+
+        let direct_path = PathInfo {
+            kind: latchet_proto::netmap::PathKind::Direct,
+            rtt_ms: Some(12),
+            fallback_reason: None,
+        };
+        let mut paths = HashMap::new();
+        // Override gw-b as online via live path, and verify offline peer strips path.
+        paths.insert(key_ready_b, (true, Some(direct_path.clone())));
+        paths.insert(key_off, (false, Some(direct_path)));
+
+        let installed = ExitOutcome {
+            wanted: true,
+            installed: true,
+            ..ExitOutcome::default()
+        };
+
+        let auto_view = exit_node_list_view_from(
+            &peers,
+            &routes,
+            &paths,
+            |key| key == key_failed,
+            &ExitMode::Auto,
+            &installed,
+        );
+        let names: Vec<&str> = auto_view
+            .exit_nodes
+            .iter()
+            .map(|n| n.name.as_str())
+            .collect();
+        let missing_short = key_missing.short();
+        // First-seen deduplicated order across default routes only (corp-gw excluded).
+        assert_eq!(
+            names,
+            vec![
+                "gw-off",
+                "gw-paused",
+                "gw-failed",
+                "gw-norouter",
+                "gw-a",
+                "gw-b",
+                missing_short.as_str(),
+            ]
+        );
+        assert!(auto_view.exit_nodes[0].path.is_none());
+        assert!(!auto_view.exit_nodes[0].online);
+        assert!(auto_view.exit_nodes[1].paused);
+        assert!(!auto_view.exit_nodes[3].router_enabled);
+        assert!(auto_view.exit_nodes[4].active);
+        assert!(!auto_view.exit_nodes[5].active);
+        assert!(auto_view.exit_nodes[5].online);
+        assert_eq!(auto_view.exit_nodes[5].rtt_ms, Some(12));
+        assert!(!auto_view.exit_nodes[6].online);
+        assert!(!auto_view.exit_nodes[6].router_enabled);
+
+        // Pinned mode selects the pinned ready router even when an earlier router is ready.
+        let pinned_b = exit_node_list_view_from(
+            &peers,
+            &routes,
+            &paths,
+            |key| key == key_failed,
+            &ExitMode::Pinned(key_ready_b),
+            &installed,
+        );
+        assert!(!pinned_b.exit_nodes[4].active);
+        assert!(pinned_b.exit_nodes[5].active);
+        assert!(pinned_b.exit_nodes[5].pinned);
+
+        // Pinned mode for a router not in any default route activates nothing.
+        let pinned_non_exit = exit_node_list_view_from(
+            &peers,
+            &routes,
+            &paths,
+            |key| key == key_failed,
+            &ExitMode::Pinned(key_non_exit),
+            &installed,
+        );
+        assert!(pinned_non_exit.exit_nodes.iter().all(|n| !n.active));
+    }
+
+    #[test]
+    fn indexed_views_match_linear_reference_on_large_mesh() {
+        use crate::sys::tun_bridge::exit::{is_default_route, ExitMode, ExitOutcome};
+        use std::time::Instant;
+
+        let template = latchet_tun::dns::block_fixture().2.peers[0].clone();
+        let peer_count: u32 = 1_500;
+        let route_count: u32 = 300;
+        let peers: Vec<Peer> = (0..peer_count)
+            .map(|i| {
+                test_peer(
+                    &template,
+                    node_id_from_index(i + 1),
+                    &format!("node-{i:04}"),
+                    !i.is_multiple_of(7),
+                    i.is_multiple_of(13),
+                    !i.is_multiple_of(11),
+                )
+            })
+            .collect();
+
+        let routes: Vec<latchet_proto::routes::RouteOut> = (0..route_count)
+            .map(|r| {
+                let base = (r * 5) % peer_count;
+                let via = node_id_from_index(base + 1);
+                let standby = vec![
+                    node_id_from_index(((base + 1) % peer_count) + 1),
+                    node_id_from_index(((base + 2) % peer_count) + 1),
+                    node_id_from_index(((base + 3) % peer_count) + 1),
+                ];
+                let target = if r.is_multiple_of(2) {
+                    "0.0.0.0/0".to_owned()
+                } else {
+                    format!("10.{}.{}.0/24", r / 256, r % 256)
+                };
+                test_route(&format!("route-{r:04}"), via, standby, &target)
+            })
+            .collect();
+
+        let paths: HashMap<latchet_proto::identity::NodeId, (bool, Option<PathInfo>)> =
+            HashMap::new();
+        let router_failed =
+            |key: latchet_proto::identity::NodeId| key.as_bytes()[3].is_multiple_of(19);
+        let mode = ExitMode::Pinned(node_id_from_index(peer_count - 1));
+        let outcome = ExitOutcome {
+            wanted: true,
+            installed: true,
+            ..ExitOutcome::default()
+        };
+
+        // Reference implementation matching the previous clone + linear scan behavior.
+        let linear_route_views = |peers: &[Peer], routes: Vec<latchet_proto::routes::RouteOut>| {
+            let peers = peers.to_vec();
+            let name_of = |key: latchet_proto::identity::NodeId| {
+                peers
+                    .iter()
+                    .find(|peer| peer.key == key)
+                    .map(|peer| peer.name.to_string())
+                    .unwrap_or_else(|| key.short())
+            };
+            routes
+                .into_iter()
+                .map(|route| {
+                    let mut in_use = None;
+                    let mut routers: Vec<RouterView> = route
+                        .routers()
+                        .map(|key| {
+                            let peer = peers.iter().find(|peer| peer.key == key);
+                            let state = match peer {
+                                Some(peer) if !peer.offers.router() => "router_off",
+                                Some(peer)
+                                    if peer.online && !peer.paused && !router_failed(key) =>
+                                {
+                                    "standby"
+                                }
+                                _ => "down",
+                            };
+                            RouterView {
+                                name: name_of(key),
+                                key: Some(key.to_hex()),
+                                state: state.to_owned(),
+                            }
+                        })
+                        .collect();
+                    if let Some(first) = routers.iter_mut().find(|router| router.state == "standby")
+                    {
+                        first.state = "in_use".to_owned();
+                        in_use = Some(first.name.clone());
+                    }
+                    let via = in_use.unwrap_or_else(|| name_of(route.via));
+                    let router_enabled = routers
+                        .iter()
+                        .find(|router| router.name == via)
+                        .is_some_and(|router| router.state != "router_off");
+                    RouteView {
+                        name: route.name,
+                        via,
+                        targets: route.targets.iter().map(ToString::to_string).collect(),
+                        ports: route
+                            .ports
+                            .as_slice()
+                            .iter()
+                            .map(ToString::to_string)
+                            .collect(),
+                        router_enabled,
+                        routers,
+                    }
+                })
+                .collect::<Vec<_>>()
+        };
+
+        let linear_exit_list = |peers: &[Peer], routes: &[latchet_proto::routes::RouteOut]| {
+            let peers = peers.to_vec();
+            let mut seen = Vec::new();
+            for route in routes.iter().filter(|route| is_default_route(route)) {
+                for key in route.routers() {
+                    if !seen.contains(&key) {
+                        seen.push(key);
+                    }
+                }
+            }
+            let is_ready = |key: latchet_proto::identity::NodeId| {
+                peers
+                    .iter()
+                    .find(|peer| peer.key == key)
+                    .is_some_and(|peer| {
+                        let online = paths
+                            .get(&key)
+                            .map(|(online, _)| *online)
+                            .unwrap_or(peer.online);
+                        peer.offers.router() && online && !peer.paused && !router_failed(key)
+                    })
+            };
+            let active_key = match &mode {
+                ExitMode::Pinned(key) if outcome.installed => {
+                    (seen.contains(key) && is_ready(*key)).then_some(*key)
+                }
+                _ => None,
+            };
+            let exit_nodes = seen
+                .into_iter()
+                .map(|key| {
+                    let peer = peers.iter().find(|peer| peer.key == key);
+                    let (online, path) = paths
+                        .get(&key)
+                        .cloned()
+                        .unwrap_or_else(|| (peer.is_some_and(|p| p.online), None));
+                    let path = path.filter(|_| online);
+                    ExitRouterView {
+                        name: peer
+                            .map(|p| p.name.as_str().to_owned())
+                            .unwrap_or_else(|| key.short()),
+                        key: key.to_hex(),
+                        online,
+                        paused: peer.is_some_and(|p| p.paused),
+                        router_enabled: peer.is_some_and(|p| p.offers.router()),
+                        active: active_key == Some(key),
+                        pinned: mode.pinned_key() == Some(key),
+                        path: path.as_ref().map(path_text),
+                        rtt_ms: path.as_ref().and_then(rtt_ms),
+                    }
+                })
+                .collect();
+            ExitNodeListView {
+                mode: mode.label().to_owned(),
+                pinned: mode.pinned_key().map(|key| key.to_hex()),
+                exit_nodes,
+                routing_installed: outcome.installed,
+                hint_network: None,
+            }
+        };
+
+        let t0 = Instant::now();
+        let expected_routes = linear_route_views(&peers, routes.clone());
+        let linear_route_elapsed = t0.elapsed();
+
+        let t1 = Instant::now();
+        let actual_routes = route_views_from(&peers, routes.clone(), router_failed);
+        let indexed_route_elapsed = t1.elapsed();
+
+        let t2 = Instant::now();
+        let expected_exits = linear_exit_list(&peers, &routes);
+        let linear_exit_elapsed = t2.elapsed();
+
+        let t3 = Instant::now();
+        let actual_exits =
+            exit_node_list_view_from(&peers, &routes, &paths, router_failed, &mode, &outcome);
+        let indexed_exit_elapsed = t3.elapsed();
+
+        assert_eq!(actual_routes, expected_routes);
+        assert_eq!(actual_exits, expected_exits);
+        eprintln!(
+            "large mesh ({peer_count} peers, {route_count} routes): \
+             route_views linear={linear_route_elapsed:?} indexed={indexed_route_elapsed:?}; \
+             exit_node_list_view linear={linear_exit_elapsed:?} indexed={indexed_exit_elapsed:?}"
+        );
     }
 }

@@ -57,9 +57,10 @@ use crate::daemon::publications::{
 };
 use crate::daemon::server::{decode, BoxedStream, Handler, HandlerFuture, StreamHandlerFuture};
 use crate::daemon::view::{
-    doctor_snapshot, peer_views, route_views, services_view, status_view, AccessRequestItemView,
-    AccessRequestSubmitView, AccessRequestsView, ControlView, DialCheckView, EventView, EventsView,
-    ExitNodeView, ExposeView, ForwardView, LocalDnsView, LocalProxyView, PingView, StatusView,
+    doctor_snapshot, peer_views, route_views, services_view, status_view_with_routes,
+    AccessRequestItemView, AccessRequestSubmitView, AccessRequestsView, ControlView, DialCheckView,
+    EventView, EventsView, ExitNodeView, ExposeView, ForwardView, LocalDnsView, LocalProxyView,
+    PingView, StatusView,
 };
 use crate::k8s_secret::{K8sSecretStore, K8sStatusPublisher, NodeStatusSnapshot, StateDigest};
 use crate::sys::{socket, tun_bridge};
@@ -2329,15 +2330,21 @@ impl DaemonState {
     }
 
     fn status(&self) -> StatusView {
+        let routes = route_views(&self.inner.node);
+        self.status_with_routes(&routes)
+    }
+
+    fn status_with_routes(&self, routes: &[view::RouteView]) -> StatusView {
         let mut view = {
             let publications = self.inner.publications.lock().expect("publications");
-            status_view(
+            status_view_with_routes(
                 &self.inner.node,
                 &self.inner.state_dir,
                 &self.inner.machine.socket_address,
                 &publications,
                 self.inner.machine.access.tun_view().as_ref(),
                 self.inner.machine.started_unix,
+                routes,
             )
         };
         view.replicas = self.inner.node.chosen_replicas();
