@@ -68,6 +68,7 @@ use tracing::debug;
 
 #[cfg(feature = "router")]
 use crate::cut::{carry, LocalStream};
+use crate::cut::{Carried, Undelivered};
 use crate::foreign::ForeignPeers;
 use crate::node::UdpDropReason;
 #[cfg(feature = "router")]
@@ -781,6 +782,15 @@ impl StreamShared {
 
     pub(crate) fn failure(&self) -> Option<StreamFailure> {
         StreamFailure::from_u8(self.failure.load(Ordering::SeqCst))
+    }
+
+    /// Why the stream ended early; a peer that only refused to take more has not
+    /// failed it.
+    fn error_code(&self) -> Option<ErrorCode> {
+        let refused = self.send_end() == SendEnd::Stopped;
+        self.failure()
+            .or(refused.then_some(StreamFailure::Unreachable))
+            .map(|failure| failure.error().code())
     }
 
     fn reset_code(&self) -> u32 {
@@ -4042,7 +4052,7 @@ impl Inner {
             target: target.clone(),
         }
         .encode();
-        let (_conn, send, recv, status, state, _dial_guard) =
+        let (conn, send, recv, status, state, _dial_guard) =
             self.open_dial(via, header, true).await?;
         if !status.is_success() {
             reset_dial_stream(send, 0);
@@ -4053,7 +4063,7 @@ impl Inner {
             self.streams
                 .register_via(via, Proto::Tcp, port, Direction::Dialed, target, state);
         self.widen(&shared.connection);
-        Ok(TcpStream::new(shared, send, recv, self.spawner()))
+        Ok(TcpStream::new(shared, send, recv, &conn, self.spawner()))
     }
 
     async fn dial_tcp_via_any(
@@ -4207,7 +4217,7 @@ impl Inner {
         let key = *peer.as_bytes();
         self.dial_target(key, Proto::Tcp, port)?;
         let header = StreamHeader::TcpConnect { port }.encode();
-        let (_conn, send, recv, status, state, _dial_guard) =
+        let (conn, send, recv, status, state, _dial_guard) =
             match self.open_dial(key, header, retry_session).await {
                 Ok(found) => found,
                 Err(error) => {
@@ -4229,7 +4239,7 @@ impl Inner {
             .streams
             .register(key, Proto::Tcp, port, Direction::Dialed, state);
         self.widen(&shared.connection);
-        Ok(TcpStream::new(shared, send, recv, self.spawner()))
+        Ok(TcpStream::new(shared, send, recv, &conn, self.spawner()))
     }
 
     async fn associate_udp(
@@ -4622,7 +4632,7 @@ impl Inner {
         permit.send(IncomingTcp {
             port,
             backend,
-            stream: TcpStream::new(shared, send, recv, self.spawner()),
+            stream: TcpStream::new(shared, send, recv, &conn, self.spawner()),
             peer: peer_info,
         });
     }
@@ -4934,7 +4944,7 @@ impl Inner {
         if !answer_status(&mut send, StreamStatus::Success).await {
             return;
         }
-        let app = TcpStream::new(shared, send, recv, self.spawner());
+        let app = TcpStream::new(shared, send, recv, &conn, self.spawner());
         let mut app = app.reset_unless_finished();
         let _ = carry(&mut LocalStream::new(stream), &mut app).await;
     }
@@ -5439,16 +5449,28 @@ pub struct TcpStream {
     class: StreamClass,
     spawn: Spawn,
     reset_unless_finished: bool,
+    connection: quinn::Connection,
+    /// See [Carried::undelivered]: how much was written when it was last asked,
+    /// and how much the connection will have sent once that has left.
+    waiting: (u64, u64),
 }
 
 impl TcpStream {
-    fn new(shared: Arc<StreamShared>, send: SendStream, recv: RecvStream, spawn: Spawn) -> Self {
+    fn new(
+        shared: Arc<StreamShared>,
+        send: SendStream,
+        recv: RecvStream,
+        conn: &PeerConn,
+        spawn: Spawn,
+    ) -> Self {
         shared.attach_tcp(send, recv);
         Self {
             shared,
             class: StreamClass::new(Instant::now()),
             spawn,
             reset_unless_finished: false,
+            connection: conn.connection().clone(),
+            waiting: (0, 0),
         }
     }
 
@@ -5508,7 +5530,7 @@ impl TcpStream {
 
     /// The error code of a stream that was revoked locally, when there is one.
     pub fn error_code(&self) -> Option<ErrorCode> {
-        self.shared.failure().map(|failure| failure.error().code())
+        self.shared.error_code()
     }
 
     /// Resets both directions of the stream instead of sending a clean FIN.
@@ -5554,7 +5576,7 @@ impl SendAck {
 
     /// Why the stream broke off, as [TcpStream::error_code] reports it.
     pub fn error_code(&self) -> Option<ErrorCode> {
-        self.shared.failure().map(|failure| failure.error().code())
+        self.shared.error_code()
     }
 }
 
@@ -5564,6 +5586,36 @@ impl fmt::Debug for TcpStream {
             .field("peer", &self.shared.peer_id().short())
             .field("port", &self.shared.port)
             .finish()
+    }
+}
+
+impl Carried for TcpStream {
+    /// The transport does not tell what one stream still has to deliver. Its
+    /// connection sends stream data while there is any, and the peer raises a
+    /// limit as it reads. With other streams on the connection that never ends,
+    /// so it counts until all of them have had their turn with what this one
+    /// can have waiting.
+    fn undelivered(&mut self) -> Undelivered {
+        let written = self.shared.bytes_out.load(Ordering::Relaxed);
+        if written == 0 || self.shared.failure().is_some() || lock(&self.shared.send).is_none() {
+            return Undelivered::Bytes(0);
+        }
+        let stats = self.connection.stats();
+        let streams = self
+            .shared
+            .connection
+            .active_streams
+            .load(Ordering::Relaxed) as u64;
+        let sent = stats.udp_tx.bytes;
+        if self.waiting.0 != written {
+            let most = written.min(crate::transport::CONNECTION_SEND_WINDOW);
+            self.waiting = (written, sent + streams * (most + most / 4));
+        }
+        if streams > 1 && sent > self.waiting.1 {
+            return Undelivered::Moving(0);
+        }
+        let read = stats.frame_rx.max_stream_data + stats.frame_rx.max_data;
+        Undelivered::Moving(stats.frame_tx.stream + read)
     }
 }
 
@@ -5677,13 +5729,14 @@ impl AsyncWrite for TcpStream {
                 let withdrawn = u64::from(STREAM_ERROR_NOT_ALLOWED);
                 let stopped = this.shared.failure().is_none()
                     && matches!(error, quinn::WriteError::Stopped(code) if code.into_inner() != withdrawn);
-                this.shared.fail(StreamFailure::Unreachable);
                 if stopped {
+                    // What the peer still sends, such as the reason, stays readable.
                     return Poll::Ready(Err(io::Error::new(
                         io::ErrorKind::BrokenPipe,
                         StreamFailure::Unreachable.error(),
                     )));
                 }
+                this.shared.fail(StreamFailure::Unreachable);
                 Poll::Ready(Err(io_error(
                     this.shared
                         .failure()
@@ -5746,7 +5799,7 @@ impl UdpAssociation {
 
     /// The error code of an association that was revoked, when there is one.
     pub fn error_code(&self) -> Option<ErrorCode> {
-        self.shared.failure().map(|failure| failure.error().code())
+        self.shared.error_code()
     }
 
     /// Sends one UDP packet, fragmenting it when the path requires it.
@@ -5980,7 +6033,8 @@ fn read_failure(error: &quinn::ReadError) -> StreamFailure {
     match error {
         quinn::ReadError::Reset(code) => match code.into_inner() {
             code if code == u64::from(STREAM_ERROR_NOT_ALLOWED) => StreamFailure::PolicyDenied,
-            code if code <= 0x02 => StreamFailure::Protocol,
+            // A node resets with 0 what it cannot finish.
+            0x01 | 0x02 => StreamFailure::Protocol,
             _ => StreamFailure::Unreachable,
         },
         _ => StreamFailure::Unreachable,

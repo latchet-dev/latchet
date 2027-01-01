@@ -58,6 +58,35 @@ pub fn try_lock_exclusive(file: &std::fs::File) -> Result<(), std::fs::TryLockEr
     }
 }
 
+/// Bytes written to a TCP socket that its other end has not acknowledged.
+///
+/// 0 also where the system does not tell.
+#[cfg(unix)]
+pub fn unacknowledged(socket: RawSocket) -> u64 {
+    #[allow(unused_mut)]
+    let mut bytes: libc::c_int = 0;
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    // SAFETY: the caller owns the socket for the duration of the call, and the
+    // kernel writes one c_int to the pointer.
+    unsafe {
+        libc::ioctl(socket, libc::TIOCOUTQ, &mut bytes);
+    }
+    #[cfg(target_vendor = "apple")]
+    // SAFETY: as above; the option is one c_int, which is the length given.
+    unsafe {
+        let mut length = std::mem::size_of_val(&bytes) as libc::socklen_t;
+        libc::getsockopt(
+            socket,
+            libc::SOL_SOCKET,
+            libc::SO_NWRITE,
+            (&mut bytes as *mut libc::c_int).cast(),
+            &mut length,
+        );
+    }
+    let _ = socket;
+    u64::try_from(bytes).unwrap_or(0)
+}
+
 /// The platform's raw socket handle type.
 #[cfg(unix)]
 pub type RawSocket = std::os::fd::RawFd;

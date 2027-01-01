@@ -12,7 +12,7 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use crate::cut::carry;
+use crate::cut::{carry, Carried};
 use crate::node::Target;
 use latchet_proto::errors::{ErrorCode, ErrorObject};
 use tokio::sync::{watch, Semaphore};
@@ -117,6 +117,9 @@ fn bind_error(path: &Path, error: &io::Error) -> ErrorObject {
         ),
     )
 }
+
+/// What it holds outlives the socket.
+impl Carried for tokio::net::UnixStream {}
 
 async fn forward_loop(
     session: Arc<dyn ServiceHost>,

@@ -88,7 +88,7 @@ func (n *Node) serveProxy(client *net.TCPConn, token string, stop func() bool) {
 	_ = client.SetDeadline(time.Time{})
 	if len(leftover) > 0 {
 		if _, err := remote.Write(leftover); err != nil {
-			remote.Close()
+			closeSide(remote, false)
 			closeSide(client, false)
 			return
 		}
@@ -96,7 +96,8 @@ func (n *Node) serveProxy(client *net.TCPConn, token string, stop func() bool) {
 	if stop() {
 		n.splice(client, remote, 0)
 	} else {
-		remote.Close()
+		// It has the first bytes, and the rest is not coming.
+		closeSide(remote, false)
 	}
 }
 

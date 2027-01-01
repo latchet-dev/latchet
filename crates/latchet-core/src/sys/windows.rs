@@ -542,6 +542,35 @@ pub(crate) fn set_reuse_port(_socket: &socket2::Socket) -> io::Result<()> {
     ))
 }
 
+/// See [crate::cut::Carried::undelivered]. Windows only counts what it has
+/// sent. A reset there also takes what the other end has received and not read.
+pub(crate) fn undelivered(stream: &tokio::net::TcpStream) -> crate::cut::Undelivered {
+    use std::os::windows::io::AsRawSocket;
+    use windows_sys::Win32::Networking::WinSock::{TCP_INFO_v0, WSAIoctl, SIO_TCP_INFO, SOCKET};
+
+    let version = 0u32;
+    let mut info = TCP_INFO_v0::default();
+    let mut returned = 0;
+    // SAFETY: the socket is live for the call. Winsock reads one u32 from
+    // version and writes at most the size given to info, plain integers that are
+    // valid whatever it writes. Without an overlapped structure nothing outlives
+    // the call.
+    unsafe {
+        WSAIoctl(
+            stream.as_raw_socket() as SOCKET,
+            SIO_TCP_INFO,
+            (&version as *const u32).cast(),
+            size_of::<u32>() as u32,
+            (&mut info as *mut TCP_INFO_v0).cast(),
+            size_of::<TCP_INFO_v0>() as u32,
+            &mut returned,
+            std::ptr::null_mut(),
+            None,
+        );
+    }
+    crate::cut::Undelivered::Moving(info.BytesOut)
+}
+
 /// Makes Windows fail an oversized send instead of fragmenting it.
 ///
 /// The path socket carries QUIC, whose path MTU probes only mean something when

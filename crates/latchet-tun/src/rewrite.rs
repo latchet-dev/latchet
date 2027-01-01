@@ -50,7 +50,6 @@ use crate::probe::{
 };
 use crate::source::HostSources;
 
-use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::sync::mpsc;
 use tracing::debug;
 
@@ -132,9 +131,7 @@ impl RewriteTarget {
 }
 
 /// A bidirectional byte stream to one peer.
-pub trait PeerStream: AsyncRead + AsyncWrite + Send + Unpin {}
-
-impl<T: AsyncRead + AsyncWrite + Send + Unpin> PeerStream for T {}
+pub use latchet_core::cut::Carried as PeerStream;
 
 /// The two bounded pipes of one node UDP association.
 ///

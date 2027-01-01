@@ -746,6 +746,40 @@ async fn a_peer_that_stops_reading_is_told_apart_from_a_lost_one() {
     assert_eq!(ends, [BrokenPipe, ConnectionAborted, ConnectionAborted]);
 }
 
+/// A peer that wants no more of a request can say why, and one that breaks off
+/// is a connection that was lost, not a violation of the protocol.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_refused_write_leaves_the_answer_readable_and_a_break_is_no_violation() {
+    let (node, raws) =
+        acceptor_and_many_raw(NodePlan::new("acceptor").allow_in(vec![tcp(9407)]), 1).await;
+    let mut listener = node.layer.listen_tcp(9407).expect("listen");
+    let conn = raws[0].connect(node.id()).await;
+    for breaks in [false, true] {
+        let (mut send, mut recv) = conn.connection().open_bi().await.expect("open");
+        send.write_all(&[STREAM_TCP_CONNECT, 0x24, 0xbf])
+            .await
+            .expect("write");
+        assert_eq!(read_status(&mut recv).await, 0);
+        let (mut stream, _) = listener.accept().await.expect("accept");
+        let mut got = Vec::new();
+        if breaks {
+            send.reset(0u32.into()).expect("reset");
+            let error = timeout(STEP, stream.read_to_end(&mut got)).await.unwrap();
+            error.expect_err("the peer broke off");
+        } else {
+            recv.stop(0u32.into()).expect("stop");
+            let refused = async { while stream.write_all(b"data").await.is_ok() {} };
+            timeout(STEP, refused).await.expect("the write ends");
+            send.write_all(b"denied").await.expect("answer");
+            send.finish().expect("finish");
+            let end = timeout(STEP, stream.read_to_end(&mut got)).await.unwrap();
+            end.expect("the answer");
+            assert_eq!(got, b"denied");
+        }
+        assert_eq!(stream.error_code(), Some(ErrorCode::PeerUnreachable));
+    }
+}
+
 /// What limited the sending of a connection can end without a new stream.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_connection_sends_with_the_full_window_again() {

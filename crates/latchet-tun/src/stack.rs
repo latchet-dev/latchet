@@ -14,7 +14,7 @@
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use smoltcp::iface::{Config as IfaceConfig, Interface, SocketHandle, SocketSet, SocketStorage};
@@ -29,7 +29,7 @@ use smoltcp::wire::{
 use tokio::sync::mpsc;
 
 use crate::dns::{self, Records, Responder};
-use crate::flow::{bridge, DirtyWake, TcpFlow, UdpFlow};
+use crate::flow::{bridge, DirtyWake, SocketState, TcpFlow, UdpFlow};
 use crate::mapping::MappingTable;
 use crate::resets::{self, Reset, Resets};
 use crate::source::HostSources;
@@ -96,8 +96,10 @@ struct Connection {
     app_write_closed: bool,
     close_sent: bool,
     abort: mpsc::Receiver<()>,
-    /// Tells the flow that the application broke off, see [TcpFlow].
-    cut: Arc<AtomicBool>,
+    /// Shared with the [TcpFlow].
+    state: Arc<SocketState>,
+    /// Bytes of the flow that the socket took.
+    sent: u64,
     /// Its route goes, see [Stack::reset].
     reset: bool,
     last_active_ms: u64,
@@ -106,8 +108,10 @@ struct Connection {
 impl Drop for Connection {
     fn drop(&mut self) {
         if self.to_app.is_some() {
-            self.cut.store(true, Ordering::Release);
+            self.state.cut.store(true, Ordering::Release);
         }
+        // Nothing that was written can arrive any more.
+        self.state.received.store(u64::MAX, Ordering::Relaxed);
     }
 }
 
@@ -910,6 +914,7 @@ impl Stack {
                     }
                     Ok(n) => {
                         progressed = true;
+                        connection.sent += n as u64;
                         if offset + n < data.len() {
                             connection.tx_pending = Some((data, offset + n));
                             break;
@@ -918,6 +923,9 @@ impl Stack {
                     Err(_) => break,
                 }
             }
+
+            let received = connection.sent - socket.send_queue() as u64;
+            connection.state.received.store(received, Ordering::Relaxed);
 
             if connection.app_write_closed
                 && connection.tx_pending.is_none()
@@ -1047,7 +1055,7 @@ impl Stack {
             let (to_app_tx, to_app_rx) = mpsc::channel(self.config.flow_channel_len);
             let (from_app_tx, from_app_rx) = mpsc::channel(self.config.flow_channel_len);
             let (abort_tx, abort_rx) = mpsc::channel(1);
-            let cut = Arc::new(AtomicBool::new(false));
+            let state = Arc::<SocketState>::default();
             tokio::spawn(bridge(
                 stack_side,
                 to_app_rx,
@@ -1066,7 +1074,8 @@ impl Stack {
                     app_write_closed: false,
                     close_sent: false,
                     abort: abort_rx,
-                    cut: cut.clone(),
+                    state: state.clone(),
+                    sent: 0,
                     reset: false,
                     last_active_ms: 0,
                 },
@@ -1078,7 +1087,7 @@ impl Stack {
                 remote_addr,
                 app,
                 abort_tx,
-                cut,
+                state,
                 pending.handle,
                 Arc::clone(&self.wake),
             ));
@@ -2845,6 +2854,33 @@ mod tests {
         stack.reset(|address| address == remote.ip());
         assert_eq!(resets(&mut stack), [42_000, 42_001]);
         assert!(stack.connections.is_empty() && stack.deferred_syn.is_empty());
+    }
+
+    /// What was written counts as undelivered until the application has it.
+    #[tokio::test]
+    async fn a_flow_knows_what_the_application_has_received() {
+        use latchet_core::cut::{Carried, Undelivered::Bytes};
+        use tokio::io::AsyncWriteExt;
+        let mut stack = Stack::new(Config::new(Ipv4Addr::new(100, 64, 0, 0), 10)).expect("stack");
+        let (mut flow, local, remote, seq, ack) = establish_tcp(&mut stack, 42_103, 0);
+        flow.write_all(b"data").await.expect("write");
+        assert_eq!(flow.undelivered(), Bytes(4));
+        let none = smoltcp::wire::TcpControl::None;
+        for now in 1..100 {
+            tokio::task::yield_now().await;
+            stack.poll(now, &mut |_| {});
+        }
+        assert_eq!(flow.undelivered(), Bytes(4));
+        stack.ingest(
+            &tcp_segment(local, remote, none, seq, Some(ack + 4), &[]),
+            100,
+        );
+        stack.poll(100, &mut |_| {});
+        assert_eq!(flow.undelivered(), Bytes(0));
+        flow.write_all(b"more").await.expect("write");
+        assert_eq!(flow.undelivered(), Bytes(4));
+        stack.connections.clear();
+        assert_eq!(flow.undelivered(), Bytes(0));
     }
 
     /// The node at the other end must not take half a transfer for the whole.

@@ -263,6 +263,13 @@ impl Machine {
         Ok(())
     }
 
+    /// The interface public IPv6 traffic leaves through instead of the TUN device.
+    pub(super) async fn ipv6_leak(&self) -> Option<String> {
+        let device = self.access.tun_view()?.device;
+        let leak = move || crate::sys::host_net::public_ipv6_egress(&device);
+        tokio::task::spawn_blocking(leak).await.ok()?.ok()?
+    }
+
     /// The exit node part of status. While the routing is in place the system
     /// is asked where it sends traffic, because another program can take it
     /// at any time. `through` is the network whose exit nodes are used.

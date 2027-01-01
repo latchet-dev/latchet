@@ -111,7 +111,7 @@ const NODE_WINDOW_BUDGET: u64 = if crate::sys::MEMORY_FIRST {
     64 * 1024 * 1024
 };
 /// The default send window of quinn.
-const CONNECTION_SEND_WINDOW: u64 = 10_000_000;
+pub(crate) const CONNECTION_SEND_WINDOW: u64 = 10_000_000;
 
 /// The window of each connection that sends while a node has this many of them,
 /// and the receive window of the last of this many. It moves in powers of two, so

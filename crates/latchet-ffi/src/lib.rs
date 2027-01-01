@@ -633,7 +633,7 @@ fn spawn_bridge<S>(
     wanted: bool,
 ) -> Result<Bridged, FfiError>
 where
-    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
+    S: latchet_core::cut::Carried + 'static,
 {
     let runtime = runtime()?;
     // This runs on the caller's thread, not on a runtime worker, and wrapping a
@@ -663,7 +663,9 @@ where
         // Record failure before dropping the stream can finish a short send.
         let sent = async {
             if let Some(ack) = ack {
-                let _ = ack.wait().await;
+                // This runs once the caller is gone. A peer that reads nothing
+                // would otherwise keep the stream for good.
+                let _ = tokio::time::timeout(latchet_core::cut::DRAIN_TIME, ack.wait()).await;
             }
         };
         if bridge::run(&mut stream, local, sent).await.is_err() {

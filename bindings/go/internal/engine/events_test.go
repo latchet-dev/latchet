@@ -6,6 +6,7 @@ import (
 	"crypto/ed25519"
 	"crypto/rand"
 	"encoding/json"
+	"io"
 	"net"
 	"path/filepath"
 	"slices"
@@ -553,6 +554,38 @@ func TestDialPassesAReplicaWhoseMembershipExpired(t *testing.T) {
 	admission.ResumeAfter(2, nil, &own, nil)
 	if _, derr := node.Dial(ctx, "svc", 80); derr == nil || derr.Code != wire.CodePolicyDenied {
 		t.Fatalf("own expired membership: got %v", derr)
+	}
+}
+
+// The peer must not take the first bytes of a request for all of it.
+func TestAProxyThatStopsDuringTheSetupBreaksTheTunnelOff(t *testing.T) {
+	serverSess, clientSess, _, clientID, _, netmap := newTestLoopbackPair(t, "svc", []map[string]any{{"proto": "tcp", "port": 80}}, "")
+	listener, err := serverSess.ListenTCP(80, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer listener.Close()
+	node := &Node{identity: clientID, session: clientSess, netmap: netmap, admission: session.NewAdmission(), ctx: t.Context()}
+	program, client := tcpPair(t)
+	head := connectHead("svc:80", testToken+":"+testToken)
+	if _, err := io.WriteString(program, head+"half"); err != nil {
+		t.Fatal(err)
+	}
+	go func() {
+		_, _ = program.Read(make([]byte, 64))
+	}()
+	node.serveProxy(client, testToken, func() bool {
+		// The peer has the bytes by the time the node stops.
+		time.Sleep(200 * time.Millisecond)
+		return false
+	})
+	in, failure := listener.Accept(nil)
+	if failure != nil {
+		t.Fatal(failure)
+	}
+	defer in.Stream.Close()
+	if got, err := io.ReadAll(in.Stream); err == nil {
+		t.Fatalf("%q looks complete", got)
 	}
 }
 
