@@ -33,6 +33,8 @@ pub(super) const HEAVY_LOSS: f64 = 0.2;
 const LOSS_PACKETS: u64 = 300;
 /// The same for a loss of [`HEAVY_LOSS`].
 const HEAVY_LOSS_PACKETS: u64 = 40;
+/// The same when half of them or more are lost.
+const DEAD_LOSS_PACKETS: u64 = 8;
 /// Packets a second above which the traffic's own queue hides the path's
 /// round trip.
 const BUSY_RATE: f64 = 200.0;
@@ -388,10 +390,12 @@ impl Choice {
         let rate = sent as f64 / seconds;
         let busy = rate + received as f64 / seconds > BUSY_RATE;
         let datagrams = quic.datagrams > before.datagrams;
+        let lost = quic.lost_packets.saturating_sub(before.lost_packets);
         self.halves[0].0 += sent;
-        self.halves[0].1 += quic.lost_packets.saturating_sub(before.lost_packets);
-        self.steps += 1;
-        if self.steps >= LOSS_STEPS {
+        self.halves[0].1 += lost;
+        self.steps = self.steps.saturating_add(1);
+        // Sparse traffic needs longer until its loss can be told.
+        if self.steps >= LOSS_STEPS && self.halves[0].0 >= HEAVY_LOSS_PACKETS / 2 {
             self.steps = 0;
             self.halves = [(0, 0), self.halves[0]];
         }
@@ -411,7 +415,15 @@ impl Choice {
             return Some(trial.from);
         }
 
-        let loss = self.loss();
+        let mut loss = self.loss();
+        let share = lost as f64 / sent.max(1) as f64;
+        if current.relay.is_some()
+            && (sent >= HEAVY_LOSS_PACKETS && share >= HEAVY_LOSS
+                || sent >= DEAD_LOSS_PACKETS && share >= 0.5)
+        {
+            // What the relay carried before must not hide that it stopped.
+            loss = loss.max(share);
+        }
         let trial = Trial {
             from: current.relay,
             since: now,
@@ -422,7 +434,17 @@ impl Choice {
             rate,
             broke: false,
         };
-        if busy && loss < HEAVY_LOSS {
+        let middle = current.rtts.middle();
+        let promised = middle.map_or(f64::MAX, |(rtt, _)| {
+            score(rtt, current.loss, datagrams, current.bias_ms)
+        });
+        // A relay can tell probes from traffic and treat them differently.
+        // Hardly anything can be worse than one that does.
+        let relayed = current.relay.is_some();
+        let rtt_quic = if relayed { trial.rtt_ms } else { 0.0 };
+        let seen = loss.max(current.loss);
+        let broke = relayed && score(rtt_quic, seen, datagrams, current.bias_ms) > promised * 3.0;
+        if busy && loss < HEAVY_LOSS && !broke {
             // The queue of this much traffic is not the path's, so only the
             // throughput can be compared. The relay's link may be the narrower.
             self.wins = 0;
@@ -442,16 +464,9 @@ impl Choice {
         }
         self.busy = 0;
 
-        let (mut rtt, spread) = current.rtts.middle()?;
-        let promised = score(rtt, current.loss, datagrams, current.bias_ms);
-        if current.relay.is_some() {
-            // A relay can tell probes from traffic and treat them differently.
-            rtt = rtt.max(quic.rtt_us as f64 / 1000.0);
-        }
-        let cost = score(rtt, loss.max(current.loss), datagrams, current.bias_ms);
+        let (rtt, spread) = middle?;
+        let cost = score(rtt.max(rtt_quic), seen, datagrams, current.bias_ms);
         let losing = loss >= HEAVY_LOSS;
-        // Hardly anything can be worse than a path like this.
-        let broke = current.relay.is_some() && cost > promised * 3.0;
         let mut best: Option<(Option<NodeId>, f64, f64)> = None;
         for other in others {
             let (Some((_, spread)), Some(score)) = (other.rtts.middle(), other.score(datagrams))
@@ -538,7 +553,7 @@ impl Trial {
         let loss = if lost >= 2 { loss } else { 0.0 };
         let before = score(self.rtt_ms, self.loss, datagrams, 0.0);
         let after = score(quic.rtt_us as f64 / 1000.0, loss, datagrams, 0.0);
-        Some(busy || acks < TRIAL_ACKS || after <= before - gain / 4.0)
+        Some(busy && !self.broke || acks < TRIAL_ACKS || after <= before - gain / 4.0)
     }
 }
 
@@ -851,6 +866,54 @@ mod tests {
                 bad += u64::from(evil);
             }
             assert!(bad < HOUR / 8, "{loss} {delay} {bad} {:?}", world.moves);
+        }
+    }
+
+    #[test]
+    fn a_relay_that_stops_carrying_larger_packets_is_left_within_seconds() {
+        let mut world = World::new();
+        world.run(300, path(120.0, 0.0), path(40.0, 0.0), 40.0);
+        assert!(world.on.is_some());
+        let stalled = Path {
+            hidden: 0.6,
+            ..path(40.0, 0.0)
+        };
+        world.run(7, path(120.0, 0.0), stalled, 10.0);
+        assert!(world.on.is_none(), "{:?}", world.moves);
+    }
+
+    /// A node that downloads sends few packets itself, and packets a second
+    /// say nothing about how long each takes.
+    #[test]
+    fn a_relay_that_delays_a_download_is_left() {
+        let start = Instant::now();
+        let (mut short, mut long) = (Rtts::default(), Rtts::default());
+        for _ in 0..RTTS {
+            short.push(30.0);
+            long.push(100.0);
+        }
+        let probed = |relay, rtts, bias_ms| Probed {
+            relay,
+            rtts,
+            loss: 0.0,
+            bias_ms,
+        };
+        for (rtt, stays) in [(40_000, true), (1_900_000, false)] {
+            let mut choice = Choice::default();
+            let mut quic = PeerQuicStats::default();
+            let left = (0..600u64).find(|second| {
+                quic.sent_packets += 100;
+                quic.data_frames += 1;
+                quic.delivered += 100;
+                quic.received_packets += 400;
+                quic.rtt_us = rtt;
+                let current = probed(Some(relay()), &short, 5.0);
+                let others = [probed(None, &long, 0.0)];
+                let now = start + Duration::from_secs(*second);
+                choice.step(now, &current, &others, quic).is_some()
+            });
+            assert_eq!(left.is_none(), stays, "{rtt} {left:?}");
+            assert!(left.is_none_or(|second| second <= 30), "{left:?}");
         }
     }
 

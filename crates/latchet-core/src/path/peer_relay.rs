@@ -1538,6 +1538,7 @@ impl PeerRelayManager {
             let pidx = self.peer_idx_mut(peer);
             if self.peers[pidx].unsupported {
                 self.peers[pidx].active = None;
+                self.peers[pidx].choice.due = None;
                 continue;
             }
             let direct_newly_verified = input.direct_ready && !self.peers[pidx].had_direct;
@@ -1585,6 +1586,7 @@ impl PeerRelayManager {
             if std::mem::replace(&mut ps.delivered, delivered) < delivered
                 && input.direct_ready
                 && ps.active.is_none()
+                && ps.failover_dual_until.is_none()
             {
                 push_action(&mut actions, ClientAction::DirectDelivers { peer });
             }
@@ -1924,11 +1926,11 @@ impl PeerRelayManager {
         now: Instant,
     ) {
         let peer = self.peers[pidx].peer;
+        // A cooldown says that the relay failed for some peer, maybe one that
+        // went to sleep. It keeps others from moving there, no more.
         let usable = |key: NodeId| {
             self.relay(&key).is_some_and(|entry| {
-                entry.is_ready()
-                    && self.candidate_allows_peer(&entry.candidate, peer)
-                    && !self.is_in_cooldown(key, now)
+                entry.is_ready() && self.candidate_allows_peer(&entry.candidate, peer)
             })
         };
         let active = self.peers[pidx].active.map(|active| active.relay_key);
@@ -3067,7 +3069,8 @@ mod tests {
         assert!(mgr.active_path_info(peer).is_none());
 
         // Now the direct path is used, and the peer's packets take the relay.
-        let now = t0 + Duration::from_secs(23);
+        // At first small packets take both, so what arrives tells nothing.
+        let now = t0 + Duration::from_secs(26);
         one_sided[0].quic.as_mut().unwrap().delivered += 1;
         let delivers = |actions: Vec<ClientAction>| {
             actions
@@ -3519,6 +3522,31 @@ mod tests {
                 assert_eq!(answers.len(), 1, "{second}");
             }
         }
+    }
+
+    #[test]
+    fn a_peer_that_goes_silent_does_not_take_the_relay_from_others() {
+        let mut world = Relayed::new(1, 2);
+        let keys = [0, 1].map(|i| *nid(&world.peers[i]).as_bytes());
+        let mut inputs = [world.input(0, 120.0), world.input(1, 120.0)];
+        let mut now = Instant::now();
+        for i in 0..4 * 400 {
+            now += QUARTER;
+            let silent = i > 4 * 200;
+            for (at, input) in inputs.iter_mut().enumerate() {
+                let relayed = world.mgr.has_active_peer_relay(keys[at]);
+                let quic = input.quic.as_mut().unwrap();
+                quic.sent_packets += 8;
+                quic.data_frames += 8;
+                quic.rtt_us = if relayed { 40_000 } else { 120_000 };
+                if at == 1 || !silent {
+                    quic.delivered += 8;
+                }
+            }
+            world.tick(now, &inputs);
+            assert!(!silent || world.mgr.has_active_peer_relay(keys[1]), "{i}");
+        }
+        assert!(!world.mgr.has_active_peer_relay(keys[0]));
     }
 
     #[test]

@@ -1867,6 +1867,14 @@ impl DirectPath {
     /// own packets take another one.
     pub(super) fn on_delivered(&mut self, now: Instant, peer: NodeId) {
         if let Some(state) = self.peers.get_mut(&peer) {
+            // Small packets also take the relay while the path is in doubt, and
+            // their acknowledgements arrive a little later.
+            let copied = state
+                .dual_until
+                .is_some_and(|until| now < until + SUSPECT_WINDOW);
+            if copied || state.suspect_since.is_some() {
+                return;
+            }
             Self::reset_quic_progress(state);
             let selected = state.selected;
             if let Some(candidate) = state
@@ -3625,6 +3633,47 @@ mod tests {
                 assert_eq!(pings, 4);
             }
         }
+    }
+
+    /// The peer moved to a network without a direct way and asks for probes
+    /// every five seconds. Small packets that also take the relay are
+    /// acknowledged, which says nothing about the direct path.
+    #[test]
+    fn acknowledged_copies_do_not_keep_a_dead_direct_path() {
+        let local = NodeId::from_bytes([10; 32]);
+        let mut machine = DirectPath::new(local, [20; 32]);
+        let start = Instant::now();
+        let map = make_test_netmap(local, 1, 1);
+        let peer = map.peers[0].key;
+        machine.on_netmap(start, &map);
+        let _ = machine.on_peer_active(start, peer);
+        {
+            let state = machine.peers.get_mut(&peer).expect("peer state");
+            state.candidates[0].status = CandidateStatus::Verified;
+            state.candidates[0].verified_at = Some(start);
+            state.candidates[0].last_rx = Some(start);
+        }
+        let _ = machine.tick(start);
+        let left = (1..240).find(|quarter| {
+            let now = start + Duration::from_millis(250 * quarter);
+            if quarter % 20 == 1 {
+                let mut state = machine.peers.remove(&peer).unwrap();
+                machine.suspect_selected(&mut state, now, &mut Vec::new());
+                machine.store_peer(state);
+            }
+            machine.on_direct_send(peer);
+            let copied = |until| now < until;
+            if machine
+                .direct_send_target(peer)
+                .and_then(|target| target.1)
+                .is_some_and(copied)
+            {
+                machine.on_delivered(now, peer);
+            }
+            let _ = machine.tick(now);
+            machine.path_to(peer) != Some(PathKind::Direct)
+        });
+        assert!(left.is_some_and(|quarter| quarter <= 8), "{left:?}");
     }
 
     fn make_test_netmap(local: NodeId, peer_count: usize, endpoints_per_peer: usize) -> Netmap {

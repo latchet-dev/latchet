@@ -78,15 +78,29 @@ pub struct RuntimeNodeState {
 }
 
 impl RuntimeNodeState {
-    /// Keep at most four extra, most recently requested relays.
-    pub fn wake(&mut self, relay: NodeId, now: Instant) {
+    /// Keep at most four extra relays. A pair that also has a `direct` path
+    /// only takes a free place, and gives it up to a pair that has none.
+    /// Returns whether the relay got one.
+    pub fn wake(&mut self, relay: NodeId, direct: bool, now: Instant) -> bool {
         self.wake_relays.retain(|_, exp| *exp > now);
-        self.wake_relays.insert(relay, now + WAKE_RELAY_TTL);
-        if self.wake_relays.len() > MAX_PEER_RELAYS_EVENT - MAX_PEER_RELAYS_PROACTIVE {
+        let most = MAX_PEER_RELAYS_EVENT - MAX_PEER_RELAYS_PROACTIVE;
+        if direct && self.wake_relays.len() >= most && !self.wake_relays.contains_key(&relay) {
+            return false;
+        }
+        // The first to expire is the first to go.
+        let ttl = if direct {
+            WAKE_RELAY_TTL
+        } else {
+            WAKE_RELAY_TTL * 2
+        };
+        let until = self.wake_relays.entry(relay).or_insert(now);
+        *until = (now + ttl).max(*until);
+        if self.wake_relays.len() > most {
             if let Some((&old, _)) = self.wake_relays.iter().min_by_key(|(_, exp)| **exp) {
                 self.wake_relays.remove(&old);
             }
         }
+        true
     }
 }
 
@@ -676,7 +690,8 @@ pub fn assignment_changed(
 /// Default TTL for peer-relay tickets when not overridden by server configuration.
 pub const DEFAULT_TICKET_TTL: Duration = Duration::from_secs(DEFAULT_PEER_RELAY_TICKET_TTL_SECS);
 
-/// How long an on-demand wake relay addition stays pinned in a woken peer's list.
+/// How long an on-demand wake relay addition stays pinned in a woken peer's list,
+/// and twice as long for a pair without a direct path.
 pub const WAKE_RELAY_TTL: Duration = Duration::from_secs(3600);
 
 /// Key used to deduplicate wake rate limits per `(caller, relay, peer)`.
@@ -957,5 +972,26 @@ mod tests {
         // 1800 - 600 = 1200, 1800 / 2 = 900 -> max is 1200.
         assert_eq!(ticket_refresh_interval_secs(600), 300);
         assert_eq!(ticket_refresh_interval_secs(60), 30);
+    }
+
+    #[test]
+    fn measurements_do_not_push_out_a_relay_in_use() {
+        let id = |i: u8| NodeId::from_bytes([i; 32]);
+        let now = Instant::now();
+        let later = now + Duration::from_secs(60);
+        let mut hub = RuntimeNodeState::default();
+        for i in 1..=4 {
+            assert!(hub.wake(id(i), i > 1, now));
+        }
+        assert!(!hub.wake(id(5), true, later));
+        assert!(hub.wake(id(2), true, later));
+        // A pair without a direct path takes the place of a measurement.
+        assert!(hub.wake(id(6), false, later));
+        assert_eq!(hub.wake_relays.len(), 4);
+        for i in [1, 2, 6] {
+            assert!(hub.wake_relays.contains_key(&id(i)), "{i}");
+        }
+        // The places are free again once nobody asks for them.
+        assert!(hub.wake(id(7), true, later + WAKE_RELAY_TTL));
     }
 }

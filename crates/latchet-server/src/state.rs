@@ -6324,6 +6324,21 @@ impl Server {
             return Err(ErrorObject::from_code(ErrorCode::Unsupported));
         }
 
+        // Having asked before keeps the place for longer.
+        let has_direct = |from: NodeId, to: NodeId| {
+            hub.runtimes
+                .get(&from)
+                .is_some_and(|rt| rt.direct_peers.iter().any(|path| path.peer == to))
+        };
+        let direct = has_direct(caller, params.peer) || has_direct(params.peer, caller);
+        if let Some(peer_rt) = hub
+            .runtimes
+            .get_mut(&params.peer)
+            .filter(|rt| rt.wake_relays.contains_key(&params.relay))
+        {
+            peer_rt.wake(params.relay, direct, now_inst);
+        }
+
         // If target peer doesn't hold `relay` yet, add it as an on-demand wake
         // entry and push an updated peer_relays event BEFORE sending "wake".
         if peer_online
@@ -6333,7 +6348,9 @@ impl Server {
                 .is_some_and(|rt| rt.assigned_relays.contains(&params.relay))
         {
             if let Some(peer_rt) = hub.runtimes.get_mut(&params.peer) {
-                peer_rt.wake(params.relay, now_inst);
+                if !peer_rt.wake(params.relay, direct, now_inst) {
+                    return Err(ErrorObject::from_code(ErrorCode::RateLimited));
+                }
             }
             let PeerRelayHub {
                 index, runtimes, ..
