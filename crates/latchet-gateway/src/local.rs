@@ -52,8 +52,9 @@ pub enum Command {
     Change {
         name: String,
         address: Option<IpAddr>,
+        /// An empty list takes them all away.
         #[serde(default)]
-        ports: Vec<u16>,
+        ports: Option<Vec<u16>>,
         /// An empty list takes them all away.
         #[serde(default)]
         forwards: Option<Vec<Forward>>,
@@ -67,6 +68,13 @@ pub enum Command {
 pub struct ClaimMode {
     pub open: bool,
     pub seconds_left: u64,
+}
+
+/// Why one forward of a machine failed to open or connect.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ForwardError {
+    pub forward: Forward,
+    pub code: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -91,6 +99,9 @@ pub struct ApprovedDevice {
     /// failed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub forward_error: Option<String>,
+    /// Per-forward bind or dial faults for this machine.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub forward_errors: Vec<ForwardError>,
     /// `joining`, `starting`, `ready` or `failed`.
     pub state: String,
     /// The error code of a device that is not served because of it.
@@ -173,7 +184,7 @@ impl Failure {
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Reply {
-    Ok(Answer),
+    Ok(Box<Answer>),
     Error(Failure),
 }
 
@@ -219,7 +230,7 @@ async fn run(gateway: &Arc<Gateway>, command: Command) -> Result<Answer, Failure
             forwards,
         } => {
             gateway
-                .change(&name, address, &ports, forwards.as_deref())
+                .change(&name, address, ports.as_deref(), forwards.as_deref())
                 .await
         }
         Command::Forget { name } => gateway.forget(&name).await,
@@ -235,7 +246,7 @@ async fn connection(gateway: Arc<Gateway>, mut stream: sys::LocalStream) -> io::
     let reply = match serde_json::from_slice(&line) {
         // A change that started runs to its end even if the client leaves.
         Ok(command) => match run(&gateway, command).await {
-            Ok(answer) => Reply::Ok(answer),
+            Ok(answer) => Reply::Ok(Box::new(answer)),
             Err(failure) => Reply::Error(failure),
         },
         Err(_) => Reply::Error(Failure::invalid(
@@ -291,7 +302,7 @@ pub async fn call(state_dir: &Path, command: &Command) -> Result<Answer, Failure
         serde_json::from_slice::<Reply>(&line).map_err(io::Error::other)
     };
     match exchange.await.map_err(failed)? {
-        Reply::Ok(answer) => Ok(answer),
+        Reply::Ok(answer) => Ok(*answer),
         Reply::Error(failure) => Err(failure),
     }
 }
@@ -316,5 +327,49 @@ mod tests {
         ] {
             assert!(serde_json::from_str::<Command>(text).is_err(), "{text}");
         }
+    }
+
+    #[test]
+    fn change_ports_distinguishes_omitted_empty_and_present() {
+        let omitted: Command =
+            serde_json::from_str(r#"{"command":"change","name":"printer","address":null}"#)
+                .unwrap();
+        assert_eq!(
+            omitted,
+            Command::Change {
+                name: "printer".to_owned(),
+                address: None,
+                ports: None,
+                forwards: None,
+            }
+        );
+
+        let cleared: Command = serde_json::from_str(
+            r#"{"command":"change","name":"printer","address":null,"ports":[]}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            cleared,
+            Command::Change {
+                name: "printer".to_owned(),
+                address: None,
+                ports: Some(Vec::new()),
+                forwards: None,
+            }
+        );
+
+        let replaced: Command = serde_json::from_str(
+            r#"{"command":"change","name":"printer","address":null,"ports":[631]}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            replaced,
+            Command::Change {
+                name: "printer".to_owned(),
+                address: None,
+                ports: Some(vec![631]),
+                forwards: None,
+            }
+        );
     }
 }
