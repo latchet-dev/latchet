@@ -2596,8 +2596,17 @@ async fn authenticate(
 /// opens a control connection, waits for registration, sends logout, and clears
 /// the local registration only when the server confirms or reports the identity
 /// as already removed. A transport failure leaves the registration untouched.
+/// The connection goes through the outbound proxy the environment names.
 pub async fn logout_saved(
     location: &crate::state::StateLocation,
+) -> Result<SavedLogout, ErrorObject> {
+    logout_saved_through(location, crate::node::proxy_settings(None, None)?).await
+}
+
+/// [logout_saved] through the proxy a node was configured with.
+pub(crate) async fn logout_saved_through(
+    location: &crate::state::StateLocation,
+    proxy: Option<ProxySettings>,
 ) -> Result<SavedLogout, ErrorObject> {
     let Some(saved) = crate::state::load(location)? else {
         return Ok(SavedLogout::Nothing);
@@ -2605,7 +2614,8 @@ pub async fn logout_saved(
     let identity = crate::state::load_or_create_identity(location)?;
     let mut endpoints = saved.endpoints()?;
     let endpoint = endpoints.remove(0);
-    let config = ControlConfig::from_saved(endpoint, endpoints, saved.server_key, identity);
+    let config = ControlConfig::from_saved(endpoint, endpoints, saved.server_key, identity)
+        .with_proxy(proxy.map(Arc::new));
     let (sender, mut events) = mpsc::channel(8);
     let handle = ControlClient::new(config).spawn(sender);
     let registered = tokio::time::timeout(Duration::from_secs(20), async {
