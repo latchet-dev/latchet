@@ -40,6 +40,10 @@ What changed for users, newest release first. [What is stable](stability.md) say
 - `latchet status` says why a node may list no peers.
 - Node.js and Python SDKs: a read on a broken connection now reports
   `peer_unreachable` or `policy_denied` instead of `io_error`.
+- While a self-hosted network has many access requests waiting, each node can
+  have only one of them.
+- A self-hosted server refuses new access requests once its log of them reaches
+  64 MiB, and says when it could not write to that log.
 
 ### Fixed
 
@@ -83,6 +87,10 @@ What changed for users, newest release first. [What is stable](stability.md) say
 - With several networks, `latchet forward list` and `latchet expose list` show
   what is saved for a network that is not connected, and `latchet status` says
   when a network removed this device.
+- A self-hosted server repairs its approval log after a failed write before it
+  adds a tag or cross-organization entry. Before, it might not start again.
+- A self-hosted server no longer holds up other nodes when a persistent child
+  joins while the approval log is being written.
 
 ## 0.2.8 (2026-12-31)
 
