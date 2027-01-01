@@ -30,7 +30,7 @@ use crate::guard::{HandshakeSlot, Handshakes, Sessions};
 use crate::lan;
 use crate::limits::*;
 use crate::local::{Answer, ApprovedDevice, ClaimMode, Devices, Failure, PendingDevice};
-use crate::outbound::{check_forwards, Forward};
+use crate::outbound::{check_forwards, Forward, LanCache};
 use crate::relay::{relay, PeerStream};
 use crate::request::{is_name, parse, Parsed, Request};
 use crate::store::{device_id, lan_key, Record, Status, Store};
@@ -157,7 +157,7 @@ pub(crate) fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 }
 
 impl Device {
-    fn new(spki: Vec<u8>, record: Record) -> Arc<Self> {
+    pub(crate) fn new(spki: Vec<u8>, record: Record) -> Arc<Self> {
         Arc::new(Self {
             id: device_id(&spki),
             spki,
@@ -357,6 +357,7 @@ pub struct Gateway {
     /// open.
     pub(crate) listening: Mutex<HashMap<SocketAddr, Option<&'static str>>>,
     pub(crate) forwards_changed: Notify,
+    pub(crate) lan_cache: LanCache,
     _state_lock: sys::StateLock,
 }
 
@@ -395,6 +396,7 @@ impl Gateway {
             device_link: AtomicBool::new(true),
             listening: Mutex::default(),
             forwards_changed: Notify::new(),
+            lan_cache: LanCache::new(),
             _state_lock: state_lock,
         }))
     }

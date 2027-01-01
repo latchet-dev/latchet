@@ -116,12 +116,23 @@ pub fn user_timeout(stream: &tokio::net::TcpStream) -> io::Result<()> {
     Ok(())
 }
 
+/// Reads and parses the kernel's ARP table on Linux.
+#[cfg(target_os = "linux")]
+pub fn arp_table() -> io::Result<super::ArpTable> {
+    let table = fs::read_to_string("/proc/self/net/arp")?;
+    Ok(super::ArpTable::parse(&table))
+}
+
+#[cfg(not(target_os = "linux"))]
+pub fn arp_table() -> io::Result<super::ArpTable> {
+    Err(io::ErrorKind::Unsupported.into())
+}
+
 /// The hardware address of a machine that this host has just talked to over one
 /// of `interfaces`.
 #[cfg(target_os = "linux")]
 pub fn hardware_address(address: IpAddr, interfaces: &[&str]) -> io::Result<String> {
-    let table = fs::read_to_string("/proc/self/net/arp")?;
-    hardware_address_in(&table, address, interfaces)
+    arp_table()?.lookup(address, interfaces)
 }
 
 #[cfg(not(target_os = "linux"))]
@@ -132,23 +143,9 @@ pub fn hardware_address(_: IpAddr, _: &[&str]) -> io::Result<String> {
 /// Reads the address from the kernel's table: IP address, type, flags, hardware
 /// address, mask and device. Other interfaces are left out, as anyone there can
 /// claim the address. Two of `interfaces` that disagree say nothing.
-#[cfg(any(target_os = "linux", test))]
+#[cfg(test)]
 fn hardware_address_in(table: &str, address: IpAddr, interfaces: &[&str]) -> io::Result<String> {
-    /// The kernel knows the hardware address.
-    const COMPLETE: u32 = 0x2;
-    let mut found = table.lines().skip(1).filter_map(|line| {
-        let mut fields = line.split_ascii_whitespace();
-        let ip: IpAddr = fields.next()?.parse().ok()?;
-        let flags = fields.nth(1)?.strip_prefix("0x")?;
-        let flags = u32::from_str_radix(flags, 16).ok()?;
-        let hardware = fields.next()?;
-        let here = interfaces.contains(&fields.nth(1)?);
-        (ip == address && here && flags & COMPLETE != 0).then_some(hardware)
-    });
-    match found.next() {
-        Some(first) if found.all(|other| other == first) => Ok(first.to_ascii_lowercase()),
-        _ => Err(io::ErrorKind::NotFound.into()),
-    }
+    super::ArpTable::parse(table).lookup(address, interfaces)
 }
 
 /// A second handle on a socket, to ask for its error while TLS owns it.

@@ -36,6 +36,8 @@ pub const MAX_PUBLISHED_PORTS: usize = 4;
 pub const MAX_FORWARDS: usize = 4;
 /// Connections one machine without a key gets at a time, and as many it opens.
 pub const MACHINE_CONNECTIONS: usize = 64;
+/// How long a parsed ARP snapshot stays fresh for outbound hardware checks.
+pub const ARP_SNAPSHOT_TTL: Duration = Duration::from_secs(2);
 /// Maximum number of `--from` source ranges allowed on `--listen`.
 pub const MAX_FROM: usize = 16;
 /// Idle time before the first TCP keepalive probe.

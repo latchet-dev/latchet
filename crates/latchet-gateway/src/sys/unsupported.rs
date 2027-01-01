@@ -67,6 +67,9 @@ pub fn keepalive(_: &TcpStream) -> io::Result<()> {
 pub fn user_timeout(_: &TcpStream) -> io::Result<()> {
     unsupported()
 }
+pub fn arp_table() -> io::Result<super::ArpTable> {
+    unsupported()
+}
 pub fn hardware_address(_: IpAddr, _: &[&str]) -> io::Result<String> {
     unsupported()
 }
