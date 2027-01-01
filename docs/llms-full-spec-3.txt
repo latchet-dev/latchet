@@ -399,7 +399,8 @@ Behaviour:
   prolongs an added entry for `relay` in the caller's own list.
 * A request with `in_use` also keeps `relay` for the same time in the lists of both
   ends where it is one of the proactive entries, in case other relays become
-  shorter. That takes none of the 4 places for added entries.
+  shorter. That takes none of the 4 places for added entries. If not all of them fit
+  into the list, those that stay the longest go first.
 * The server returns `rate_limited` whenever `relay` gets no place in the list of
   `peer`.
 * The server sends `peer_relay_punch` (kind `"punch"`) to `relay` (if `relay`
@@ -599,7 +600,9 @@ expires. If `peer_relay_wake` returns `unsupported`, the client marks `P` as
 non-peer-relay-capable for that control connection and stops attempting peer
 relays for `P`. If it returns `rate_limited` and there is no direct path to `P`,
 the client asks again after 15 seconds, or after 60 seconds while it reaches `P`
-over another path. Those 60 seconds double each time in a row, up to 16 minutes.
+over another path. Those 60 seconds double each time in a row, up to 16 minutes, and
+each wait is up to twice as long, so that many clients do not ask again at once. A
+request after 15 seconds does not double them.
 
 When the client begins to send to `P` over `R`, it sends the request with `in_use`,
 so that the server keeps `P` on `R` (section 5.3), and repeats it every 4 minutes
@@ -726,7 +729,8 @@ take part.
   in use loses 20% or more, or costs more than three times what its probes
   promise, the direct path waits 30 seconds at most.
 * **Idle:** a connection that carried nothing for 30 seconds goes back to the direct
-  path, as the peer may have left the relay by then.
+  path, as the peer may have left the relay by then. When it is used again, the
+  relays are measured without the pause.
 * **One-sided use:** while the two ends use different paths, each hears nothing
   on its own. QUIC ACK progress then shows that the path works, for a direct path
   as well as for a relay. An end that sends only ACKs is owed no answer: then

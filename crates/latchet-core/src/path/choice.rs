@@ -279,9 +279,11 @@ impl Choice {
     /// Whether the connection carries datagrams. A trial must not see that
     /// change because of a pause between two of them.
     pub fn datagrams(&mut self, sent: u64, now: Instant) -> bool {
-        if sent != self.datagrams.0 {
-            self.datagrams = (sent, Some(now));
+        // Another connection counts from the beginning.
+        if sent > self.datagrams.0 {
+            self.datagrams.1 = Some(now);
         }
+        self.datagrams.0 = sent;
         self.datagrams
             .1
             .is_some_and(|at| now.saturating_duration_since(at) < TRIAL_MAX)
@@ -340,6 +342,13 @@ impl Choice {
         self.measured = Some((now, cost));
         self.rounds += 1;
         Some((self.rounds - 1) % groups)
+    }
+
+    /// Measures the relays measured last once more, as soon as it is its turn.
+    pub fn measure_again(&mut self) {
+        if self.measured.take().is_some() {
+            self.rounds -= 1;
+        }
     }
 
     /// Whether a measurement begins now.
@@ -635,7 +644,7 @@ impl Trial {
         }
         let Some(gain) = self.gain_ms else {
             let faster = acks as f64 / past.as_secs_f64() > self.rate * 1.1;
-            if !faster && data < BUSY_RATE / 10.0 {
+            if !faster && data < BUSY_RATE / 10.0 && loss < HEAVY_LOSS {
                 return Some(Verdict::Open);
             }
             return keep(faster);
@@ -707,6 +716,16 @@ mod tests {
         acks: u64,
         /// Seconds from one datagram to the next, or 0 without any.
         datagrams: u64,
+    }
+
+    #[test]
+    fn a_new_connection_without_datagrams_carries_none() {
+        let mut choice = Choice::default();
+        let start = Instant::now();
+        assert!(!choice.datagrams(0, start));
+        assert!(choice.datagrams(7, start));
+        assert!(choice.datagrams(0, start + Duration::from_secs(50)));
+        assert!(!choice.datagrams(0, start + Duration::from_secs(70)));
     }
 
     fn relay() -> NodeId {

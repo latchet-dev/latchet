@@ -576,7 +576,10 @@ impl RelayIndex {
                     break;
                 }
             }
-            for (&r, &exp) in rt.wake_relays.iter().chain(&rt.used_relays) {
+            // What is in use is held for longer than what is only measured.
+            let mut added: Vec<_> = rt.wake_relays.iter().chain(&rt.used_relays).collect();
+            added.sort_unstable_by(|a, b| b.1.cmp(a.1).then(a.0.cmp(b.0)));
+            for (&r, &exp) in added {
                 if exp > now
                     && r != client
                     && self.hosts.contains(&position(net, r))

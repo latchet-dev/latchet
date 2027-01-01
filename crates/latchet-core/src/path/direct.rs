@@ -487,8 +487,10 @@ impl CandidateState {
     fn is_silent(&self, now: Instant) -> bool {
         self.last_rx.is_none_or(|last| {
             let silent = now.saturating_duration_since(last);
+            let answered = |at| now.saturating_duration_since(at) >= self.answer_wait();
             silent >= DIRECT_DEAD_AFTER
-                && (self.unheard >= 2 || silent >= DIRECT_DEAD_AFTER + SUSPECT_WINDOW * 2)
+                && (self.unheard >= 2 && self.last_probe.is_some_and(answered)
+                    || silent >= DIRECT_DEAD_AFTER + SUSPECT_WINDOW * 2)
         })
     }
 
@@ -3824,6 +3826,18 @@ mod tests {
         world.run(10, true);
         assert_eq!(world.run(120, true), 480);
         assert_eq!(world.loss(), 0.0);
+    }
+
+    #[test]
+    fn one_lost_answer_does_not_end_a_direct_path_with_a_long_round_trip() {
+        let mut world = Answering::new(Duration::from_millis(600));
+        world.run(10, true);
+        let mut direct = 0;
+        for _ in 0..40 {
+            direct += world.run(1, false) + world.run(16, true);
+        }
+        assert_eq!(direct, 40 * 17 * 4);
+        assert!(world.loss() > 0.0);
     }
 
     fn make_test_netmap(local: NodeId, peer_count: usize, endpoints_per_peer: usize) -> Netmap {

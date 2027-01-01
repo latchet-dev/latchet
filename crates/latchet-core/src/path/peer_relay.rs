@@ -496,9 +496,15 @@ impl PathMetrics {
         } else {
             KEEP_ALONE_INTERVAL
         };
+        let early = self
+            .woken
+            .is_some_and(|(at, wait)| !elapsed_ge(now, at, wait));
         self.woken = Some((now, wait));
         if !std::mem::take(&mut self.wake_refused) {
             self.refusals = 0;
+        } else if early {
+            // What is asked before its time does not prolong the time.
+            self.refusals = self.refusals.saturating_sub(1);
         }
     }
 
@@ -838,7 +844,11 @@ impl PeerRelayManager {
         {
             m.wake_refused = true;
             if let Some((_, wait)) = &mut m.woken {
-                *wait = REFUSED_INTERVAL * (1 << m.refusals);
+                let least = REFUSED_INTERVAL * (1 << m.refusals);
+                // Many peers refused at once must not all ask again at once.
+                let at = usize::from(m.refusals);
+                let spread = relay_key.as_bytes()[at] ^ peer.as_bytes()[at];
+                *wait = least + least * u32::from(spread) / 256;
             }
             m.refusals = (m.refusals + 1).min(MAX_REFUSALS);
         }
@@ -1658,10 +1668,12 @@ impl PeerRelayManager {
                 }
                 // The peer leaves a relay that carries nothing for some time, not
                 // even probes, and may not be there when the connection is used.
+                // One that is used again after a trial was not probed meanwhile.
                 let probed = self.metric(relay_key, peer).and_then(|m| m.last_probe_sent);
-                if input.direct_ready && probed.is_some_and(|at| elapsed_ge(now, at, PROBES_STALE))
-                {
+                let stale = probed.is_some_and(|at| elapsed_ge(now, at, PROBES_STALE));
+                if input.direct_ready && input.idle && stale {
                     self.peers[pidx].active = None;
+                    self.peers[pidx].choice.measure_again();
                 }
             }
 
@@ -2118,7 +2130,9 @@ impl PeerRelayManager {
         now: Instant,
     ) {
         let choice = &mut self.peers[pidx].choice;
-        let datagrams = choice.datagrams(input.quic.map_or(0, |quic| quic.datagrams), now);
+        let datagrams = input
+            .quic
+            .is_some_and(|quic| choice.datagrams(quic.datagrams, now));
         let waits = choice.direct_waits(now);
         let cur_active = self.peers[pidx].active;
         if input.direct_ready {
@@ -3707,7 +3721,7 @@ mod tests {
 
     #[test]
     fn a_peer_without_a_direct_path_is_asked_for_until_the_server_wakes_it() {
-        for (platform, expected) in [(false, 9), (true, 3)] {
+        for (platform, expected) in [(false, 9), (true, 2)] {
             let mut world = Relayed::new(1, 1);
             let peer = nid(&world.peers[0]);
             let relay = world.relays[0].0;
@@ -3878,6 +3892,70 @@ mod tests {
         world.mgr.fail_peer_path(peer, active.relay_key, now);
         let asked = world.run(&mut now, &mut input, 3, false);
         assert_eq!(asked.len(), 1, "{asked:?}");
+    }
+
+    /// A trial of the direct path can take longer than probes stay fresh.
+    #[test]
+    fn a_relay_that_was_not_probed_during_a_trial_is_used_again() {
+        let mut world = Relayed::new(1, 1);
+        let peer = *nid(&world.peers[0]).as_bytes();
+        let mut now = Instant::now();
+        let mut input = world.input(0, 120.0);
+        world.run(&mut now, &mut input, 120, false);
+        assert!(world.mgr.has_active_peer_relay(peer));
+        now += PROBES_STALE + Duration::from_secs(10);
+        world.run(&mut now, &mut input, 20, false);
+        assert!(world.mgr.has_active_peer_relay(peer));
+    }
+
+    #[test]
+    fn a_connection_that_paused_gets_its_relay_back_soon() {
+        let mut world = Relayed::new(8, 1);
+        let peer = *nid(&world.peers[0]).as_bytes();
+        let mut now = Instant::now();
+        let mut input = world.input(0, 120.0);
+        world.run(&mut now, &mut input, 120, false);
+        assert!(world.mgr.has_active_peer_relay(peer));
+        let used = world.mgr.peer_state(input.peer).unwrap().active.unwrap();
+        input.idle = true;
+        world.run(&mut now, &mut input, 60, false);
+        assert!(!world.mgr.has_active_peer_relay(peer));
+        input.idle = false;
+        world.run(&mut now, &mut input, 60, false);
+        let active = world.mgr.peer_state(input.peer).unwrap().active.unwrap();
+        assert_eq!(active.relay_key, used.relay_key);
+    }
+
+    /// Only the platform relay comes back, so the next request may wait. What
+    /// was asked for every 15 seconds before does not make that longer.
+    #[test]
+    fn urgent_requests_do_not_prolong_the_wait_after_them() {
+        let mut world = Relayed::new(1, 1);
+        let mut now = Instant::now();
+        let mut input = world.input(0, 120.0);
+        input.direct_ready = false;
+        let asked = world.run(&mut now, &mut input, 120, true);
+        assert!(asked.len() >= 6, "{asked:?}");
+        input.platform_ready = true;
+        input.platform_rtt_ms = Some(30.0);
+        let asked = world.run(&mut now, &mut input, 130, true);
+        assert!(!asked.is_empty());
+    }
+
+    #[test]
+    fn peers_that_were_refused_together_ask_again_at_different_times() {
+        let mut world = Relayed::new(1, 40);
+        let relay = world.relays[0].0;
+        let now = Instant::now();
+        let mut waits = std::collections::BTreeSet::new();
+        for peer in world.peers.iter().map(nid) {
+            metrics_entry(&mut world.mgr.metrics, (relay, peer)).asked(false, now);
+            world.mgr.on_wake_refused(relay, peer);
+            let (_, wait) = world.mgr.metric(relay, peer).unwrap().woken.unwrap();
+            assert!(wait >= REFUSED_INTERVAL && wait < REFUSED_INTERVAL * 2);
+            waits.insert(wait.as_secs() / 10);
+        }
+        assert_eq!(waits.len(), 6);
     }
 
     /// The server allows ten requests a minute for all peers together.

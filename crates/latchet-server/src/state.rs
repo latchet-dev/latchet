@@ -6395,6 +6395,13 @@ impl Server {
                     );
                 }
             }
+            let held = hub
+                .runtimes
+                .get(&params.peer)
+                .is_some_and(|rt| rt.assigned_relays.contains(&params.relay));
+            if !held {
+                return Err(ErrorObject::from_code(ErrorCode::RateLimited));
+            }
         }
 
         // Send "punch" to relay R if R is online and hosting.
@@ -14363,6 +14370,14 @@ mod tests {
                 in_use,
             };
             server.peer_relay_wake(node_key(1), params).unwrap();
+        }
+        // Relays that are only measured do not take its place.
+        for end in [1, 2] {
+            let mut hub = server.peer_relay.lock().unwrap();
+            let runtime = hub.runtimes.get_mut(&id(end)).unwrap();
+            for relay in [3, 4, 11, 12] {
+                assert!(runtime.wake(id(relay), true, false, Instant::now()));
+            }
         }
         for from in 7..=10 {
             report(from, 5);
