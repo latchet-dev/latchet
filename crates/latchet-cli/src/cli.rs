@@ -679,7 +679,10 @@ pub enum Command {
         /// Install this release instead of the latest, which can be an older one.
         #[arg(long, value_name = "VERSION")]
         version: Option<String>,
-        /// Show the current version, target version, and install scope without updating.
+        /// Verify the target release manifest and signature without changing anything.
+        ///
+        /// Fails when this machine or release cannot update, and reports the install
+        /// scope and whether elevation is needed.
         #[arg(long)]
         dry_run: bool,
     },
@@ -12471,5 +12474,34 @@ mod tests {
                 dry_run: true,
             } if version == "0.2.8"
         ));
+    }
+
+    #[test]
+    fn update_help_describes_dry_run_verification_failure_and_elevation() {
+        let help = render_cli_help(&["latchet", "update", "--help"]);
+        let normalized = help.split_whitespace().collect::<Vec<_>>().join(" ");
+        assert!(help.contains("--dry-run"), "{help}");
+        assert!(
+            normalized.contains("Verify the target release manifest and signature"),
+            "expected release verification in --help:\n{help}"
+        );
+        assert!(
+            normalized.contains("Fails when this machine or release cannot update"),
+            "expected failure parity in --help:\n{help}"
+        );
+        assert!(
+            normalized.contains("whether elevation is needed"),
+            "expected elevation reporting in --help:\n{help}"
+        );
+
+        let short_help = render_cli_help(&["latchet", "update", "-h"]);
+        let short_normalized = short_help.split_whitespace().collect::<Vec<_>>().join(" ");
+        assert!(short_help.contains("--dry-run"), "{short_help}");
+        assert!(
+            short_normalized.contains(
+                "Verify the target release manifest and signature without changing anything"
+            ),
+            "expected concise summary in -h:\n{short_help}"
+        );
     }
 }
