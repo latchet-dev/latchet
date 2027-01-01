@@ -28,7 +28,7 @@ command must print `OK`. To check the signature as well, see
 arch=$(uname -m | sed 's/x86_64/amd64/; s/aarch64/arm64/')
 curl -fsSLO "https://get.latchet.dev/latchet-gateway-linux-$arch.tar.gz"
 curl -fsSL https://get.latchet.dev/SHA256SUMS | grep "gateway-linux-$arch" | sha256sum -c
-sudo tar -xzf "latchet-gateway-linux-$arch.tar.gz" -C /usr/local/bin
+sudo tar --no-same-owner -xzf "latchet-gateway-linux-$arch.tar.gz" -C /usr/local/bin
 ```
 
 To upgrade later, run the same commands and restart the gateway.

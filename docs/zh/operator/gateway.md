@@ -1,4 +1,4 @@
-<!-- source-sha256: 1440923468d236e72d20a124ce8f4e92b26a9d0b92419959ec6d10805051564c -->
+<!-- source-sha256: 260de20901ce2a5d27c364b01e1933cd5f30d0e056bb515a3e9e572f283e3258 -->
 # 把装不了 Latchet 的设备接入网络
 
 `latchet-gateway` 运行在局域网里的一台 Linux 主机上，给每个设备一个自己的节点，有自己的名字、标签和访问规则。其他节点在任何地方都可以用名字访问它。两类设备可以用：
@@ -20,7 +20,7 @@
 arch=$(uname -m | sed 's/x86_64/amd64/; s/aarch64/arm64/')
 curl -fsSLO "https://get.latchet.dev/latchet-gateway-linux-$arch.tar.gz"
 curl -fsSL https://get.latchet.dev/SHA256SUMS | grep "gateway-linux-$arch" | sha256sum -c
-sudo tar -xzf "latchet-gateway-linux-$arch.tar.gz" -C /usr/local/bin
+sudo tar --no-same-owner -xzf "latchet-gateway-linux-$arch.tar.gz" -C /usr/local/bin
 ```
 
 以后升级时，再运行一遍这些命令，然后重启网关。
