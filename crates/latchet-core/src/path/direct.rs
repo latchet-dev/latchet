@@ -431,7 +431,7 @@ struct CandidateState {
     /// Smoothed round trip time in milliseconds, once measured.
     srtt_ms: Option<u32>,
     rtts: Rtts,
-    /// Probes since the address was verified.
+    /// Probes since the address was verified, without those of an outage.
     answers: Answers,
     /// Probes sent since something last arrived.
     unheard: u8,
@@ -490,6 +490,12 @@ impl CandidateState {
             silent >= DIRECT_DEAD_AFTER
                 && (self.unheard >= 2 || silent >= DIRECT_DEAD_AFTER + SUSPECT_WINDOW * 2)
         })
+    }
+
+    /// How long an answer to a probe can take. The next probe replaces it.
+    fn answer_wait(&self) -> Duration {
+        let rtt = Duration::from_millis(u64::from(self.srtt_ms.unwrap_or(0)));
+        (rtt * 2).clamp(SUSPECT_WINDOW, PROBE_INTERVAL)
     }
 
     fn new(addr: EndpointAddr, now: Instant) -> Self {
@@ -1808,7 +1814,7 @@ impl DirectPath {
                 let unanswered = state.selected == Some(candidate.addr)
                     && candidate.last_rx < candidate.last_probe;
                 let interval = if unanswered {
-                    SUSPECT_WINDOW
+                    candidate.answer_wait()
                 } else {
                     PROBE_INTERVAL
                 };
@@ -2178,11 +2184,12 @@ impl DirectPath {
             return false;
         }
         // Retransmitting after an unanswered RTT window retires the aged probe;
-        // keeping sub-second probes alive prevents concurrent reactive probes
+        // keeping younger probes alive prevents concurrent reactive probes
         // (e.g. from an inbound PING) from invalidating an in-flight PONG.
+        let answer_wait = candidate.answer_wait();
         if let Some(position) = state.pending.iter().position(|probe| {
             probe.addr == candidate.addr
-                && now.saturating_duration_since(probe.sent_at) >= SUSPECT_WINDOW
+                && now.saturating_duration_since(probe.sent_at) >= answer_wait
         }) {
             state.pending.remove(position);
             self.note_probe_failure(peer, candidate, now);
@@ -2217,7 +2224,7 @@ impl DirectPath {
         }
         if let (Some(last), Some(_)) = (candidate.last_probe, candidate.verified_at) {
             // One that was sent just now may still be answered.
-            if now.saturating_duration_since(last) >= SUSPECT_WINDOW {
+            if now.saturating_duration_since(last) >= answer_wait {
                 let answered = candidate.last_pong_rx.is_some_and(|pong| pong >= last);
                 candidate.answers.push(answered);
             }
@@ -2475,6 +2482,9 @@ impl DirectPath {
                 }
             });
             candidate.rtts.push(f64::from(sample));
+            if newly_verified {
+                candidate.answers.skip_outage();
+            }
             candidate.status = CandidateStatus::Verified;
             candidate.last_rx = Some(now);
             candidate.last_pong_rx = Some(now);
@@ -3715,6 +3725,105 @@ mod tests {
             machine.path_to(peer) != Some(PathKind::Direct)
         });
         assert!(left.is_some_and(|quarter| quarter <= 8), "{left:?}");
+    }
+
+    /// One peer whose PONGs arrive `rtt` after the PING while `up`.
+    struct Answering {
+        machine: DirectPath,
+        peer: NodeId,
+        key: Ed25519KeyPair,
+        now: Instant,
+        rtt: Duration,
+        air: Vec<(Instant, EndpointAddr, Vec<u8>)>,
+    }
+
+    impl Answering {
+        fn new(rtt: Duration) -> Self {
+            use ring::signature::KeyPair;
+            let key = Ed25519KeyPair::from_seed_unchecked(&[30; 32]).unwrap();
+            let peer = NodeId::from_slice(key.public_key().as_ref()).unwrap();
+            let local = NodeId::from_bytes([10; 32]);
+            let mut map = make_test_netmap(local, 1, 1);
+            map.peers[0].key = peer;
+            let now = Instant::now();
+            let mut machine = DirectPath::new(local, [20; 32]);
+            machine.on_netmap(now, &map);
+            let mut world = Self {
+                machine,
+                peer,
+                key,
+                now,
+                rtt,
+                air: Vec::new(),
+            };
+            let sent = world.machine.on_peer_active(now, peer);
+            world.answer(sent, true);
+            world
+        }
+
+        fn answer(&mut self, sent: Vec<Outbound>, up: bool) {
+            for out in sent {
+                let Outbound::Direct { to, datagram } = out else {
+                    continue;
+                };
+                if let (true, Ok(ping)) = (up, Ping::decode(&datagram)) {
+                    let mut pong =
+                        Pong::new(ping.tx_id, self.peer, ping.from, endpoint("192.0.2.9:9"));
+                    let sig = self.key.sign(&pong.signing_bytes());
+                    pong.sig.copy_from_slice(sig.as_ref());
+                    self.air.push((self.now + self.rtt, to, pong.encode()));
+                }
+            }
+        }
+
+        /// Runs for `seconds` and returns for how many quarters of a second the
+        /// direct path was in use.
+        fn run(&mut self, seconds: u64, up: bool) -> u64 {
+            let mut direct = 0;
+            for _ in 0..seconds * 4 {
+                self.now += Duration::from_millis(250);
+                let (due, later): (Vec<_>, Vec<_>) = std::mem::take(&mut self.air)
+                    .into_iter()
+                    .partition(|message| message.0 <= self.now);
+                self.air = later;
+                for (at, from, bytes) in due {
+                    self.machine.on_path_datagram(at, from, &bytes);
+                }
+                let sent = self.machine.tick(self.now);
+                self.answer(sent, up);
+                direct += u64::from(self.machine.path_to(self.peer) == Some(PathKind::Direct));
+            }
+            direct
+        }
+
+        fn loss(&self) -> f64 {
+            self.machine.last_probes(self.peer).unwrap().1.loss()
+        }
+    }
+
+    #[test]
+    fn an_outage_is_no_loss_of_the_direct_path_that_comes_back() {
+        let mut world = Answering::new(Duration::from_millis(60));
+        world.run(200, true);
+        world.run(120, false);
+        assert!(world.run(40, true) > 0);
+        assert_eq!(world.loss(), 0.0);
+        // What it lost while it worked still counts.
+        for _ in 0..12 {
+            world.run(3, false);
+            world.run(11, true);
+        }
+        world.run(120, false);
+        assert!(world.run(40, true) > 0);
+        assert!(world.loss() > 0.02, "{}", world.loss());
+    }
+
+    #[test]
+    fn a_direct_path_with_a_long_round_trip_stays() {
+        let mut world = Answering::new(Duration::from_millis(1200));
+        world.run(10, true);
+        assert_eq!(world.run(120, true), 480);
+        assert_eq!(world.loss(), 0.0);
     }
 
     fn make_test_netmap(local: NodeId, peer_count: usize, endpoints_per_peer: usize) -> Netmap {

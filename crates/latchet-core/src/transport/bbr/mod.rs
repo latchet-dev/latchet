@@ -130,7 +130,7 @@ const BACK: u8 = 2;
 /// When the packets it sends take another route, it starts from the beginning.
 /// The patched quinn-proto asks the controller for it (see `build.rs`), starts
 /// its own estimates over as well and probes the new route at once. With the
-/// stock one only the controller starts over, on the next acknowledgement.
+/// stock one only the controller starts over, with the next packet it sends.
 pub(crate) fn route_changed(connection: &quinn::Connection, change: RouteChange) {
     if let Ok(bbr) = connection.congestion_state().into_any().downcast::<Bbr>() {
         if change == RouteChange::Back {
@@ -701,7 +701,11 @@ impl Bbr {
 }
 
 impl Controller for Bbr {
-    fn on_sent(&mut self, _now: Instant, _bytes: u64, last_packet_number: u64) {
+    fn on_sent(&mut self, now: Instant, _bytes: u64, last_packet_number: u64) {
+        // The first packet on the new route counts for it.
+        if !cfg!(patched_quinn_proto) {
+            self.restart_on_new_route(now);
+        }
         self.max_sent_packet_number = last_packet_number;
     }
 
@@ -713,8 +717,6 @@ impl Controller for Bbr {
         app_limited: bool,
         rtt: &RttEstimator,
     ) {
-        #[cfg(not(patched_quinn_proto))]
-        self.restart_on_new_route(now);
         self.on_packet_acked(now, sent, bytes, app_limited, rtt.get());
         #[cfg(feature = "transport-probe")]
         self.record_probe_rtt(rtt);

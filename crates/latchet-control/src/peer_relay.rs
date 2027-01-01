@@ -73,6 +73,9 @@ pub struct RuntimeNodeState {
     pub last_candidates: Vec<CandidatePlan>,
     /// On-demand wake additions `(relay_id -> expires_at)`, capped at 4 extra.
     pub wake_relays: HashMap<NodeId, Instant>,
+    /// Assigned relays that carry traffic, and until when they stay if others
+    /// become shorter. They take no place from `wake_relays`.
+    pub used_relays: HashMap<NodeId, Instant>,
     /// When tickets were last issued for this node.
     pub tickets_issued_at: Option<Instant>,
 }
@@ -88,22 +91,45 @@ impl RuntimeNodeState {
         if direct && self.wake_relays.len() >= most && !self.wake_relays.contains_key(&relay) {
             return false;
         }
-        // The first to expire is the first to go.
-        let ttl = match (direct, in_use) {
-            (true, false) => WAKE_RELAY_TTL,
-            (true, true) => WAKE_RELAY_TTL * 4,
-            (false, false) => WAKE_RELAY_TTL * 5,
-            (false, true) => WAKE_RELAY_TTL * 12,
-        };
-        let until = self.wake_relays.entry(relay).or_insert(now);
-        *until = (now + ttl).max(*until);
-        if self.wake_relays.len() > most {
-            if let Some((&old, _)) = self.wake_relays.iter().min_by_key(|(_, exp)| **exp) {
-                self.wake_relays.remove(&old);
-            }
-        }
-        true
+        hold(
+            &mut self.wake_relays,
+            most,
+            relay,
+            now + ttl(direct, in_use),
+        )
     }
+
+    /// Keeps a relay that is in use while it is assigned anyway.
+    pub fn keep(&mut self, relay: NodeId, direct: bool, now: Instant) {
+        self.used_relays.retain(|_, exp| *exp > now);
+        let until = now + ttl(direct, true);
+        hold(&mut self.used_relays, MAX_PEER_RELAYS_EVENT, relay, until);
+    }
+}
+
+fn ttl(direct: bool, in_use: bool) -> Duration {
+    match (direct, in_use) {
+        (true, false) => WAKE_RELAY_TTL,
+        (true, true) => WAKE_RELAY_TTL * 4,
+        (false, false) => WAKE_RELAY_TTL * 5,
+        (false, true) => WAKE_RELAY_TTL * 12,
+    }
+}
+
+/// Holds `relay` until then. The first of more than `most` to expire has to go,
+/// which may be the new one. Returns whether it stayed.
+fn hold(relays: &mut HashMap<NodeId, Instant>, most: usize, relay: NodeId, until: Instant) -> bool {
+    let held = relays.entry(relay).or_insert(until);
+    *held = until.max(*held);
+    if relays.len() > most {
+        let first = relays
+            .iter()
+            .min_by_key(|(key, exp)| (**exp, **key == relay));
+        if let Some(old) = first.map(|(key, _)| *key) {
+            relays.remove(&old);
+        }
+    }
+    relays.contains_key(&relay)
 }
 
 /// Extracted valid unicast UDP addresses for a peer-relay host (`1..=4`, unique),
@@ -550,7 +576,7 @@ impl RelayIndex {
                     break;
                 }
             }
-            for (&r, &exp) in &rt.wake_relays {
+            for (&r, &exp) in rt.wake_relays.iter().chain(&rt.used_relays) {
                 if exp > now
                     && r != client
                     && self.hosts.contains(&position(net, r))
@@ -1028,5 +1054,18 @@ mod tests {
                 .retain(|_, exp| *exp > later + minute * wait);
             assert_eq!(hub.wake_relays.len(), left, "{wait}");
         }
+    }
+
+    #[test]
+    fn a_relay_that_gets_no_place_is_refused() {
+        let id = |i: u8| NodeId::from_bytes([i; 32]);
+        let now = Instant::now();
+        let mut hub = RuntimeNodeState::default();
+        for i in 1..5 {
+            assert!(hub.wake(id(i), false, true, now));
+        }
+        assert!(!hub.wake(id(5), false, false, now));
+        assert_eq!(hub.wake_relays.len(), 4);
+        assert!(hub.wake(id(5), false, true, now));
     }
 }

@@ -1379,6 +1379,11 @@ impl PathLayer {
         }
     }
 
+    /// Whether a direct path to a peer works, also while another one is in use.
+    pub fn has_direct_path(&self, peer: NodeId) -> bool {
+        lock_unpoison(&self.direct).path_to(peer) == Some(PathKind::Direct)
+    }
+
     /// What path is in use for one peer.
     pub fn path_info(&self, peer: PeerKey) -> Option<PathInfo> {
         let mut direct_fallback = None;

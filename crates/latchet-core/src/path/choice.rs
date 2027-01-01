@@ -12,6 +12,8 @@ use latchet_proto::identity::NodeId;
 
 use super::multihop::PeerQuicStats;
 
+/// Probes lost in a row on a path that carries nothing any more.
+const DEAD_PROBES: u32 = 3;
 /// How often the paths are compared.
 const STEP: Duration = Duration::from_secs(2);
 /// Round trips kept of each path.
@@ -116,9 +118,20 @@ impl Answers {
         self.len = (self.len + 1).min(64);
     }
 
+    /// Forgets the last probes if they were lost. They tell when the path was
+    /// down, and not what it loses while it works.
+    pub fn skip_outage(&mut self) {
+        let lost = self.bits.trailing_ones();
+        self.bits = self.bits.checked_shr(lost).unwrap_or(0);
+        self.len = self.len.saturating_sub(lost as u8);
+    }
+
     /// The share of packets lost one way. One missing answer says nothing, and
-    /// neither do a few probes.
+    /// neither do a few probes, but after several in a row nothing gets through.
     pub fn loss(&self) -> f64 {
+        if self.bits.trailing_ones() >= DEAD_PROBES {
+            return 1.0;
+        }
         let lost = self.bits.count_ones();
         if lost < 2 || self.len < 8 {
             return 0.0;
@@ -231,6 +244,10 @@ pub struct Choice {
     /// their way.
     on: Option<NodeId>,
     settling: bool,
+    /// Whether the last step was busy. What it lost may only be noticed now.
+    was_busy: bool,
+    /// The datagrams sent so far, and when that last changed.
+    datagrams: (u64, Option<Instant>),
     waits: Vec<Wait>,
     /// When measuring the relays began, and the score of the direct path then.
     measured: Option<(Instant, f64)>,
@@ -250,7 +267,24 @@ impl Choice {
         self.steps = 0;
         self.wins = 0;
         self.busy = 0;
+        self.was_busy = false;
         self.trial = None;
+    }
+
+    /// Starts over after a time in which the paths were not compared.
+    pub fn restart(&mut self) {
+        self.moved(self.on);
+    }
+
+    /// Whether the connection carries datagrams. A trial must not see that
+    /// change because of a pause between two of them.
+    pub fn datagrams(&mut self, sent: u64, now: Instant) -> bool {
+        if sent != self.datagrams.0 {
+            self.datagrams = (sent, Some(now));
+        }
+        self.datagrams
+            .1
+            .is_some_and(|at| now.saturating_duration_since(at) < TRIAL_MAX)
     }
 
     /// The share of packets lost on the current path.
@@ -306,6 +340,11 @@ impl Choice {
         self.measured = Some((now, cost));
         self.rounds += 1;
         Some((self.rounds - 1) % groups)
+    }
+
+    /// Whether a measurement begins now.
+    pub fn measure_begins(&self, now: Instant) -> bool {
+        self.measured.is_some_and(|(since, _)| since == now)
     }
 
     /// The group of relays measured last.
@@ -399,10 +438,12 @@ impl Choice {
         let seconds = past.as_secs_f64();
         let rate = sent as f64 / seconds;
         let busy = rate + received as f64 / seconds > BUSY_RATE;
-        let datagrams = quic.datagrams > before.datagrams;
+        let data = quic.data_frames.saturating_sub(before.data_frames) as f64 / seconds;
+        let datagrams = self.datagrams(quic.datagrams, now);
         let lost = quic.lost_packets.saturating_sub(before.lost_packets);
         let delivered = quic.delivered.saturating_sub(before.delivered) as f64 / seconds;
-        if !busy {
+        let quiet = !std::mem::replace(&mut self.was_busy, busy) && !busy;
+        if quiet {
             self.halves[0].0 += sent;
             self.halves[0].1 += lost;
         }
@@ -415,20 +456,30 @@ impl Choice {
 
         if let Some(trial) = &mut self.trial {
             trial.most = trial.most.max(delivered);
-            let sending = rate > BUSY_RATE;
+            let sending = data > BUSY_RATE;
             trial.sent = u8::from(sending) * trial.sent.saturating_add(1);
+            if !quiet && !trial.broke {
+                // What a transfer loses by sending too much is not the path's.
+                trial.base.sent_packets += sent;
+                trial.base.lost_packets += lost;
+            }
         }
         if let Some(trial) = self.trial {
-            let keep = trial.verdict(now, &before, &quic, datagrams, busy)?;
+            let verdict = trial.verdict(now, &before, &quic, datagrams, busy, data)?;
             self.trial = None;
-            if keep {
+            if verdict == Verdict::Keep {
                 let left = others.iter().find(|other| other.relay == trial.from);
                 let score = left.and_then(|left| left.score(datagrams));
                 let score = (!trial.broke).then(|| score.unwrap_or(0.0));
                 self.wait(trial.from, score, now);
                 return None;
             }
-            self.wait(current.relay, None, now);
+            // Without a verdict it waits as long as before, whatever its score.
+            self.wait(
+                current.relay,
+                (verdict == Verdict::Open).then_some(-1.0),
+                now,
+            );
             self.moved(trial.from);
             return Some(trial.from);
         }
@@ -454,7 +505,7 @@ impl Choice {
             gain_ms: None,
             rate: delivered,
             most: 0.0,
-            sending: rate > BUSY_RATE,
+            sending: data > BUSY_RATE,
             sent: 0,
             broke: false,
         };
@@ -475,7 +526,7 @@ impl Choice {
             self.busy = (self.busy + 1).min(BUSY_STEPS);
             let direct = others.iter().find(|other| other.relay.is_none());
             if self.busy >= BUSY_STEPS
-                && rate > BUSY_RATE
+                && data > BUSY_RATE
                 && direct.is_some_and(|direct| {
                     direct.loss < HEAVY_LOSS && !self.waiting(direct.relay, 0.0, false, now)
                 })
@@ -546,8 +597,17 @@ impl Choice {
     }
 }
 
+/// How a trial ends.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Verdict {
+    Keep,
+    Failed,
+    /// The transfer ended, so the throughput stays unknown.
+    Open,
+}
+
 impl Trial {
-    /// Whether to keep the new path, or `None` while that is open.
+    /// Whether to keep the new path, or `None` while the trial goes on.
     fn verdict(
         &self,
         now: Instant,
@@ -555,13 +615,15 @@ impl Trial {
         quic: &PeerQuicStats,
         datagrams: bool,
         busy: bool,
-    ) -> Option<bool> {
+        data: f64,
+    ) -> Option<Verdict> {
+        let keep = |keep| Some(if keep { Verdict::Keep } else { Verdict::Failed });
         let past = now.saturating_duration_since(self.since);
         let sent = quic.sent_packets.saturating_sub(self.base.sent_packets);
         let lost = quic.lost_packets.saturating_sub(self.base.lost_packets);
         let loss = lost as f64 / sent.max(1) as f64;
         if !busy && sent >= 20 && lost >= 3 && loss >= (self.loss * 2.0).max(0.15) {
-            return Some(false);
+            return keep(false);
         }
         if past < TRIAL_MIN {
             return None;
@@ -569,19 +631,26 @@ impl Trial {
         let acks = quic.delivered.saturating_sub(self.base.delivered);
         // Data of a step ago would have been acknowledged by now.
         if acks == 0 && before.data_frames > self.base.data_frames {
-            return Some(false);
+            return keep(false);
         }
         let Some(gain) = self.gain_ms else {
-            return Some(acks as f64 / past.as_secs_f64() > self.rate * 1.1);
+            let faster = acks as f64 / past.as_secs_f64() > self.rate * 1.1;
+            if !faster && data < BUSY_RATE / 10.0 {
+                return Some(Verdict::Open);
+            }
+            return keep(faster);
         };
         if busy && !self.broke {
             // The queue of a transfer hides the round trip of the path. Only one
             // that was sent before tells how much got through there.
             if !self.sending || self.most >= self.rate * 0.9 {
-                return Some(true);
+                return keep(true);
             }
             // It may have begun within the last step.
-            return (self.sent > 1 || past >= TRIAL_MAX).then_some(self.sent < 2);
+            if self.sent < 2 && past < TRIAL_MAX {
+                return None;
+            }
+            return keep(self.sent < 2);
         }
         let enough = acks >= TRIAL_ACKS && (self.loss == 0.0 || sent >= LOSS_PACKETS);
         if !enough && past < TRIAL_MAX {
@@ -592,7 +661,7 @@ impl Trial {
         let loss = if lost >= 2 { loss } else { 0.0 };
         let before = score(self.rtt_ms, self.loss, datagrams, 0.0);
         let after = score(quic.rtt_us as f64 / 1000.0, loss, datagrams, 0.0);
-        Some(acks < TRIAL_ACKS || after <= before - gain / 4.0)
+        keep(acks < TRIAL_ACKS || after <= before - gain / 4.0)
     }
 }
 
@@ -633,8 +702,11 @@ mod tests {
         turns: Turns,
         /// Milliseconds the relay adds to traffic, but not to probes.
         delay: f64,
-        /// Packets that come in a second.
+        /// Packets that come in a second, and the ones that only acknowledge them.
         received: u64,
+        acks: u64,
+        /// Seconds from one datagram to the next, or 0 without any.
+        datagrams: u64,
     }
 
     fn relay() -> NodeId {
@@ -657,6 +729,8 @@ mod tests {
                 turns: Turns::default(),
                 delay: 0.0,
                 received: 0,
+                acks: 0,
+                datagrams: 0,
             }
         }
 
@@ -678,12 +752,17 @@ mod tests {
         fn run(&mut self, seconds: u64, direct: Path, other: Path, wanted: f64) {
             for _ in 0..seconds {
                 self.quic.received_packets += self.received;
+                self.quic.sent_packets += self.acks;
                 self.at += 1;
+                if self.datagrams > 0 && self.at.is_multiple_of(self.datagrams) {
+                    self.quic.datagrams += 1;
+                }
                 self.now += Duration::from_secs(1);
                 let on = if self.on.is_some() { other } else { direct };
                 let rate = wanted.min(on.rate);
                 for _ in 0..rate as u64 {
                     self.quic.sent_packets += 1;
+                    self.quic.data_frames += 1;
                     let lost = self.random() < on.loss + on.hidden;
                     self.quic.lost_packets += u64::from(lost);
                     self.quic.delivered += u64::from(!lost);
@@ -1124,5 +1203,94 @@ mod tests {
             .collect();
         assert_eq!(seen[..5], [Some(0), Some(0), Some(1), Some(1), None]);
         assert_eq!(seen[18..20], [None, Some(0)]);
+    }
+
+    /// A change is tried, and a transfer that begins then drops a lot.
+    #[test]
+    fn a_short_transfer_does_not_end_the_trial_of_a_good_path() {
+        let (slow, good) = (path(120.0, 0.0), path(40.0, 0.0));
+        let drops = Path {
+            hidden: 0.4,
+            ..good
+        };
+        for seconds in 1..6 {
+            let mut world = World::new();
+            while world.on.is_none() {
+                world.run(1, slow, good, 30.0);
+            }
+            world.run(3, slow, good, 30.0);
+            world.run(seconds, slow, drops, 3000.0);
+            world.run(60, slow, good, 30.0);
+            assert_eq!(world.moves.len(), 1, "{seconds} {:?}", world.moves);
+        }
+    }
+
+    #[test]
+    fn losses_that_are_noticed_after_a_transfer_count_as_its_own() {
+        for quiet in [1, 2] {
+            let (direct, other) = (path(50.0, 0.0), path(45.0, 0.0));
+            let mut world = World::new();
+            world.run(60, direct, other, 30.0);
+            world.run(4, direct, other, 1000.0);
+            world.run(quiet, direct, other, 30.0);
+            world.quic.lost_packets += 300;
+            world.run(60, direct, other, 30.0);
+            assert!(world.moves.is_empty(), "{quiet} {:?}", world.moves);
+        }
+    }
+
+    #[test]
+    fn an_upload_that_ends_during_the_trial_says_nothing_about_the_path() {
+        let (slow, good) = (path(120.0, 0.0), path(40.0, 0.0));
+        let mut world = World::new();
+        world.run(300, slow, good, 30.0);
+        assert_eq!(world.moves.len(), 1);
+        for _ in 0..40 {
+            world.run(14, slow, good, 2000.0);
+            world.run(60, slow, good, 3.0);
+        }
+        let tries = world.moves.iter().filter(|(_, relayed)| !relayed).count();
+        assert!((10..=21).contains(&tries), "{:?}", world.moves);
+        assert!(world.on.is_some());
+    }
+
+    /// It sends many packets, but they only acknowledge what comes in.
+    #[test]
+    fn a_download_does_not_try_the_direct_path_for_its_throughput() {
+        let (slow, good) = (path(120.0, 0.0), path(40.0, 0.0));
+        let mut world = World::new();
+        world.run(300, slow, good, 30.0);
+        assert_eq!(world.moves.len(), 1);
+        (world.received, world.acks) = (8000, 2000);
+        world.run(300, slow, good, 3.0);
+        assert_eq!(world.moves.len(), 1, "{:?}", world.moves);
+    }
+
+    #[test]
+    fn a_pause_between_datagrams_does_not_undo_a_change() {
+        let (lossy, good) = (path(60.0, 0.03), path(80.0, 0.0));
+        let mut world = World::new();
+        world.datagrams = 1;
+        while world.on.is_none() {
+            world.run(1, lossy, good, 30.0);
+        }
+        world.datagrams = 0;
+        world.run(40, lossy, good, 30.0);
+        assert_eq!(world.moves.len(), 1, "{:?}", world.moves);
+    }
+
+    #[test]
+    fn several_probes_lost_in_a_row_mean_that_nothing_gets_through() {
+        let mut answers = Answers::default();
+        for _ in 0..64 {
+            answers.push(true);
+        }
+        answers.push(false);
+        answers.push(false);
+        assert!(answers.loss() < 0.05);
+        answers.push(false);
+        assert_eq!(answers.loss(), 1.0);
+        answers.push(true);
+        assert!(answers.loss() < 0.05);
     }
 }

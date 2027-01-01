@@ -397,6 +397,11 @@ Behaviour:
   later that the direct path is gone.
 * A request with `in_use`, or from a caller without a direct path to `peer`, also
   prolongs an added entry for `relay` in the caller's own list.
+* A request with `in_use` also keeps `relay` for the same time in the lists of both
+  ends where it is one of the proactive entries, in case other relays become
+  shorter. That takes none of the 4 places for added entries.
+* The server returns `rate_limited` whenever `relay` gets no place in the list of
+  `peer`.
 * The server sends `peer_relay_punch` (kind `"punch"`) to `relay` (if `relay`
   is online and hosting) and `peer_relay_punch` (kind `"wake"`) to `peer` (if
   `peer` is online and `peer_relay_capable`).
@@ -594,13 +599,16 @@ expires. If `peer_relay_wake` returns `unsupported`, the client marks `P` as
 non-peer-relay-capable for that control connection and stops attempting peer
 relays for `P`. If it returns `rate_limited` and there is no direct path to `P`,
 the client asks again after 15 seconds, or after 60 seconds while it reaches `P`
-over another path.
+over another path. Those 60 seconds double each time in a row, up to 16 minutes.
 
-When the client begins to send to `P` over `R`, and then every 4 minutes, it sends
-the request with `in_use`, so that the server keeps `P` on `R` (section 5.3).
+When the client begins to send to `P` over `R`, it sends the request with `in_use`,
+so that the server keeps `P` on `R` (section 5.3), and repeats it every 4 minutes
+beside a direct path and every 20 minutes without one.
 Without a direct path the first of them may wait until 4 minutes after the last
-request for `R`. These requests do not start the wake grace window. Without a direct path to `P` it
-repeats the request every 20 minutes for relays that it does not use.
+request for `R`. These requests do not start the wake grace window. Without a direct
+path to `P` it repeats the request every 20 minutes for relays that it does not use,
+and 4 minutes after one that it sent beside a direct path or when that broke. It
+also sends the request whenever it begins to measure `R` (section 7.3).
 
 When no active QUIC connection uses `R` for 60 seconds, the client stops sending
 `KEEPALIVE` to `R` and lets the session expire naturally.
@@ -613,7 +621,10 @@ packet loss percentage (`loss_pct` in `0.0..100.0`):
 * **Direct UDP:** measured via direct `PING`/`PONG` and live QUIC stats. The
   last 9 round trips and whether each of the last 64 probes was answered are
   kept, for a peer relay as well. With at least 8 probes and 2 of them lost, the
-  share `q` of lost probes gives the loss one way, `1 - sqrt(1 - q)`.
+  share `q` of lost probes gives the loss one way, `1 - sqrt(1 - q)`. Three lost in a
+  row count as a loss of everything. When a direct path comes back, the probes lost
+  since it stopped do not count. An unanswered probe of the direct path in use is
+  repeated after twice the round trip, but not before 1 and not after 5 seconds.
 * **Relayed end-to-end probes (peer relay and platform relay):**
   * To measure end-to-end RTT and loss through a
     peer relay `R` (or platform relay `P_r`), the sender sends a signed path
@@ -654,9 +665,9 @@ p       = loss_pct / 100
 cost_ms = rtt_ms + rtt_ms * 8 * p / max(1 - 6 * p, 0.1) + datagrams + class_bias_ms
 ~~~
 
-`datagrams` is `2500 * p` while the connection carries QUIC datagrams, which are
-not sent again, and `0` otherwise. A lost stream packet costs round trips, so
-loss weighs more on a long path. The wait doubles each time the same data is
+`datagrams` is `2500 * p` if the connection sent QUIC datagrams in the last 60
+seconds, which are not sent again, and `0` otherwise. A lost stream packet costs
+round trips, so loss weighs more on a long path. The wait doubles each time the same data is
 lost, and small packets that get through hide part of the loss, which is why the
 cost rises steeply.
 
@@ -693,7 +704,8 @@ take part.
   round trip of a path is the median of its probes. Above 200 packets a second
   the traffic's own queue hides the round trip, and only a loss of 20% or more
   within a single comparison counts, 4 times in a row: a transfer that begins
-  sends too much for some seconds. Its losses do not count afterwards.
+  sends too much for some seconds. Its losses do not count afterwards, nor in a
+  trial.
 * **Trying:** the change is kept only if the real traffic confirms it. After 10
   to 60 seconds QUIC's round trip and loss MUST show at least a quarter of the
   promised gain, as the peer may still answer over the other path. The loss before
@@ -713,13 +725,16 @@ take part.
   left for a better one is free sooner if its cost falls to half. When the relay
   in use loses 20% or more, or costs more than three times what its probes
   promise, the direct path waits 30 seconds at most.
+* **Idle:** a connection that carried nothing for 30 seconds goes back to the direct
+  path, as the peer may have left the relay by then.
 * **One-sided use:** while the two ends use different paths, each hears nothing
   on its own. QUIC ACK progress then shows that the path works, for a direct path
   as well as for a relay. An end that sends only ACKs is owed no answer: then
   nothing tells against the path, and only its probes tell whether it is alive.
-* **Bulk transfers:** after 10 seconds of sending more than 200 packets a second
-  over a peer relay, the direct path is tried as well, and kept if it carries
-  over 10% more packets a second to the peer.
+* **Bulk transfers:** after 10 seconds of sending more than 200 packets with data a
+  second over a peer relay, the direct path is tried as well, and kept if it carries
+  over 10% more packets a second to the peer. If the transfer ends before that is
+  known, the relay is used again and the time the direct path waits does not double.
 
 **Without a working direct path**, peer relays and the platform relay are
 compared with each other. To prevent route oscillation under jitter:
@@ -740,7 +755,9 @@ compared with each other. To prevent route oscillation under jitter:
   once confirmed — bypassing both the 30-second hold window and the 20% / 10 ms
   hysteresis margin — and upgrades whenever `direct_cost_ms <= active_cost_ms`
   (so a healthy direct path always replaces a peer relay, while a severely lossy
-  direct path does not displace a clean peer relay).
+  direct path does not displace a clean peer relay). A direct path that still has to
+  wait after a failed trial does not. From then on both are compared as above, and
+  what was counted before does not count.
 
 ### 7.4 Fast failover and cooldown
 

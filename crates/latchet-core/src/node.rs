@@ -437,6 +437,19 @@ impl fmt::Display for Target {
     }
 }
 
+/// How well a kind of path is to be reached by; lower is better. A node relay in
+/// use beside a direct path that works was better than that.
+fn path_rank(kind: Option<&PathKind>, direct: impl Fn() -> bool) -> u8 {
+    match kind {
+        Some(PathKind::Direct) => 0,
+        Some(PathKind::PeerRelay(_) | PathKind::PeerRelayChained(_)) if direct() => 0,
+        Some(PathKind::PeerRelay(_)) => 1,
+        Some(PathKind::PeerRelayChained(_)) => 2,
+        Some(_) => 3,
+        None => 4,
+    }
+}
+
 fn not_visible(what: &str) -> ErrorObject {
     ErrorObject::new(
         ErrorCode::NotFound,
@@ -1735,13 +1748,10 @@ impl Node {
             (
                 !online,
                 !unpaused,
-                match path.as_ref().map(|info| &info.kind) {
-                    Some(PathKind::Direct) => 0u8,
-                    Some(PathKind::PeerRelay(_)) => 1,
-                    Some(PathKind::PeerRelayChained(_)) => 2,
-                    Some(_) => 3,
-                    None => 4,
-                },
+                path_rank(path.as_ref().map(|info| &info.kind), || {
+                    let path = read(&self.inner.path);
+                    path.as_ref().is_some_and(|path| path.has_direct_path(*key))
+                }),
                 path.and_then(|info| info.rtt_ms).unwrap_or(u32::MAX),
             )
         };
@@ -4744,6 +4754,15 @@ impl Node {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_relay_that_beats_a_direct_path_ranks_like_one() {
+        let relay = latchet_proto::netmap::peer_relay_id(NodeId::from_bytes([7; 32]));
+        let relayed = PathKind::PeerRelay(relay);
+        assert_eq!(path_rank(Some(&PathKind::Direct), || true), 0);
+        assert_eq!(path_rank(Some(&relayed), || true), 0);
+        assert_eq!(path_rank(Some(&relayed), || false), 1);
+    }
 
     #[test]
     fn a_map_does_not_bring_back_the_state_of_a_node_that_was_logged_out() {

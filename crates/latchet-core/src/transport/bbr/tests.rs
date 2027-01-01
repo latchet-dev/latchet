@@ -981,3 +981,20 @@ fn a_longer_way_back_keeps_the_rate() {
         assert!(sim.bbr.min_rtt < ms(third) * 5 / 4, "{:?}", sim.bbr.min_rtt);
     }
 }
+
+/// The patched quinn-proto asks for a change before it sends, and the stock one
+/// never does.
+#[test]
+fn the_first_packet_on_a_new_route_counts_for_it() {
+    let ms = Duration::from_millis;
+    let (start, mut bbr) = (Instant::now(), Bbr::new(1200));
+    bbr.rerouted.store(THERE, Ordering::Release);
+    let sent = start + ms(10);
+    #[cfg(patched_quinn_proto)]
+    assert!(bbr.take_path_change(sent));
+    bbr.on_sent(sent, 1200, 1);
+    bbr.on_packet_acked(start + ms(50), start, 1200, false, ms(40));
+    assert_eq!(bbr.delivered, 0);
+    bbr.on_packet_acked(start + ms(50), sent, 1200, false, ms(40));
+    assert_eq!(bbr.delivered, 1);
+}
