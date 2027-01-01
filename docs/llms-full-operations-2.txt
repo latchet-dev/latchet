@@ -52,6 +52,9 @@ What changed for users, newest release first. [What is stable](stability.md) say
 - Go, Swift and Kotlin SDKs, and the C library: a program that closes a
   connection while the other side is still sending no longer loses the end of
   what it wrote.
+- Uploads recover their speed when the route to the other node gets longer while
+  a connection is open, for example after leaving the local network. Before, the
+  connection could stay well below what the link carries.
 
 ## 0.2.8 (2026-12-31)
 

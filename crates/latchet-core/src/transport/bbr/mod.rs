@@ -82,6 +82,10 @@ pub(crate) struct Bbr {
     exit_probe_rtt_at: Option<Instant>,
     probe_rtt_last_started_at: Option<Instant>,
     min_rtt: Duration,
+    /// Lowest round trip since the last ProbeRtt. Measured over the whole time
+    /// between two of them, other connections' queues do not pass for a longer
+    /// path.
+    next_min_rtt: Duration,
     max_acked_packet_number: u64,
     max_sent_packet_number: u64,
     end_recovery_at_packet_number: u64,
@@ -133,6 +137,7 @@ impl Bbr {
             exit_probe_rtt_at: None,
             probe_rtt_last_started_at: None,
             min_rtt: Duration::ZERO,
+            next_min_rtt: Duration::MAX,
             max_acked_packet_number: 0,
             max_sent_packet_number: 0,
             end_recovery_at_packet_number: 0,
@@ -508,6 +513,7 @@ impl Bbr {
             }
             Some(exit_at) if is_round_start && now >= exit_at => {
                 self.probe_rtt_last_started_at = Some(now);
+                self.min_rtt = std::mem::replace(&mut self.next_min_rtt, Duration::MAX);
                 if self.is_at_full_bandwidth {
                     self.enter_probe_bandwidth_mode(now);
                 } else {
@@ -608,24 +614,22 @@ impl Bbr {
         sent: Instant,
         bytes: u64,
         app_limited: bool,
-        min_rtt: Duration,
         smoothed_rtt: Duration,
     ) {
+        let wait = now.saturating_duration_since(sent);
         self.max_bandwidth.on_ack(bytes, app_limited);
         self.acked_bytes += bytes;
         self.smoothed_rtt = smoothed_rtt;
-        self.round_wait_ns += now.saturating_duration_since(sent).as_nanos() * u128::from(bytes);
+        self.round_wait_ns += wait.as_nanos() * u128::from(bytes);
         self.round_wait_bytes += bytes;
-        // Anchor the 10-second min-RTT expiry on the first sample (and whenever
-        // a strictly lower min_rtt arrives) instead of probing immediately on
-        // the first non-app-limited ACK. Refreshing on expiry leaves
-        // `probe_rtt_last_started_at` untouched until `maybe_enter_or_exit_probe_rtt`
-        // consumes it.
-        if self.min_rtt.is_zero() || min_rtt < self.min_rtt {
-            self.min_rtt = min_rtt;
+        self.next_min_rtt = self.next_min_rtt.min(wait);
+        // quinn's own minimum covers the connection's whole life and never
+        // rises, so the minimum is kept here. Its 10-second expiry is anchored
+        // on the first sample and on every lower one, instead of probing on
+        // the first ACK that is not application limited.
+        if self.min_rtt.is_zero() || wait < self.min_rtt {
+            self.min_rtt = wait;
             self.probe_rtt_last_started_at = Some(now);
-        } else if self.is_min_rtt_expired(now, app_limited) {
-            self.min_rtt = min_rtt;
         } else if self.probe_rtt_last_started_at.is_none() {
             self.probe_rtt_last_started_at = Some(now);
         }
@@ -645,7 +649,7 @@ impl Controller for Bbr {
         app_limited: bool,
         rtt: &RttEstimator,
     ) {
-        self.on_packet_acked(now, sent, bytes, app_limited, rtt.min(), rtt.get());
+        self.on_packet_acked(now, sent, bytes, app_limited, rtt.get());
         #[cfg(feature = "transport-probe")]
         self.record_probe_rtt(rtt);
     }
