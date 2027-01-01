@@ -18,6 +18,46 @@ import (
 // the node's counters for drops that occur after the call accepts a payload.
 const MaxUDPPayload = 65_507
 
+// readDeadlineState holds a thread-safe read deadline shared by UDPListener
+// and UDPSocket.
+type readDeadlineState struct {
+	mu       sync.Mutex
+	deadline time.Time
+}
+
+func (d *readDeadlineState) set(deadline time.Time) {
+	d.mu.Lock()
+	d.deadline = deadline
+	d.mu.Unlock()
+}
+
+func (d *readDeadlineState) callTimeout() (int32, bool) {
+	d.mu.Lock()
+	deadline := d.deadline
+	d.mu.Unlock()
+	if deadline.IsZero() {
+		return int32(maxTimeout.Milliseconds()), false
+	}
+	remaining := time.Until(deadline)
+	if remaining <= 0 {
+		return 0, true
+	}
+	millis := remaining.Milliseconds()
+	if millis < 1 {
+		millis = 1
+	}
+	if millis > maxTimeout.Milliseconds() {
+		millis = maxTimeout.Milliseconds()
+	}
+	return int32(millis), false
+}
+
+func (d *readDeadlineState) expired() bool {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	return !d.deadline.IsZero() && !time.Now().Before(d.deadline)
+}
+
 // UDPListener is a UDP port published to the network.
 //
 // The port stays published until Close is called. Receives and sends take one
@@ -28,8 +68,7 @@ type UDPListener struct {
 	handle uint64
 	port   uint16
 
-	deadlineMu   sync.Mutex
-	readDeadline time.Time
+	readDeadline readDeadlineState
 
 	closed    atomic.Bool
 	closeOnce sync.Once
@@ -72,7 +111,7 @@ func (l *UDPListener) RecvFrom() ([]byte, Peer, error) {
 		if l.closed.Load() {
 			return nil, Peer{}, net.ErrClosed
 		}
-		timeout, expired := l.callTimeout()
+		timeout, expired := l.readDeadline.callTimeout()
 		if expired {
 			return nil, Peer{}, os.ErrDeadlineExceeded
 		}
@@ -90,7 +129,7 @@ func (l *UDPListener) RecvFrom() ([]byte, Peer, error) {
 		if failure.Timeout() {
 			// A timeout without a deadline is the ABI's own bound: keep waiting,
 			// because the SDK's receive has no deadline of its own.
-			if l.deadlineExpired() {
+			if l.readDeadline.expired() {
 				return nil, Peer{}, os.ErrDeadlineExceeded
 			}
 			continue
@@ -127,9 +166,7 @@ func (l *UDPListener) SendTo(peer Peer, data []byte) error {
 // A zero time removes the deadline. An expired deadline makes RecvFrom report
 // os.ErrDeadlineExceeded, like any net.Conn.
 func (l *UDPListener) SetReadDeadline(deadline time.Time) error {
-	l.deadlineMu.Lock()
-	l.readDeadline = deadline
-	l.deadlineMu.Unlock()
+	l.readDeadline.set(deadline)
 	return nil
 }
 
@@ -149,33 +186,6 @@ func (l *UDPListener) Close() error {
 		l.node.forgetUDPListener(l)
 	})
 	return l.closeErr
-}
-
-func (l *UDPListener) callTimeout() (int32, bool) {
-	l.deadlineMu.Lock()
-	deadline := l.readDeadline
-	l.deadlineMu.Unlock()
-	if deadline.IsZero() {
-		return int32(maxTimeout.Milliseconds()), false
-	}
-	remaining := time.Until(deadline)
-	if remaining <= 0 {
-		return 0, true
-	}
-	millis := remaining.Milliseconds()
-	if millis < 1 {
-		millis = 1
-	}
-	if millis > maxTimeout.Milliseconds() {
-		millis = maxTimeout.Milliseconds()
-	}
-	return int32(millis), false
-}
-
-func (l *UDPListener) deadlineExpired() bool {
-	l.deadlineMu.Lock()
-	defer l.deadlineMu.Unlock()
-	return !l.readDeadline.IsZero() && !time.Now().Before(l.readDeadline)
 }
 
 // udpDialOutcome is the result of opening an association on its own goroutine,
@@ -198,8 +208,7 @@ type UDPSocket struct {
 	handle uint64
 	peer   Peer
 
-	deadlineMu   sync.Mutex
-	readDeadline time.Time
+	readDeadline readDeadlineState
 
 	closed    atomic.Bool
 	closeOnce sync.Once
@@ -307,7 +316,7 @@ func (s *UDPSocket) Recv() ([]byte, error) {
 		if s.closed.Load() {
 			return nil, io.EOF
 		}
-		timeout, expired := s.callTimeout()
+		timeout, expired := s.readDeadline.callTimeout()
 		if expired {
 			return nil, os.ErrDeadlineExceeded
 		}
@@ -322,7 +331,7 @@ func (s *UDPSocket) Recv() ([]byte, error) {
 			return nil, io.EOF
 		}
 		if failure.Timeout() {
-			if s.deadlineExpired() {
+			if s.readDeadline.expired() {
 				return nil, os.ErrDeadlineExceeded
 			}
 			continue
@@ -336,9 +345,7 @@ func (s *UDPSocket) Recv() ([]byte, error) {
 // A zero time removes the deadline. An expired deadline makes Recv report
 // os.ErrDeadlineExceeded, like any net.Conn.
 func (s *UDPSocket) SetReadDeadline(deadline time.Time) error {
-	s.deadlineMu.Lock()
-	s.readDeadline = deadline
-	s.deadlineMu.Unlock()
+	s.readDeadline.set(deadline)
 	return nil
 }
 
@@ -358,33 +365,6 @@ func (s *UDPSocket) Close() error {
 		s.node.forgetUDPSocket(s)
 	})
 	return s.closeErr
-}
-
-func (s *UDPSocket) callTimeout() (int32, bool) {
-	s.deadlineMu.Lock()
-	deadline := s.readDeadline
-	s.deadlineMu.Unlock()
-	if deadline.IsZero() {
-		return int32(maxTimeout.Milliseconds()), false
-	}
-	remaining := time.Until(deadline)
-	if remaining <= 0 {
-		return 0, true
-	}
-	millis := remaining.Milliseconds()
-	if millis < 1 {
-		millis = 1
-	}
-	if millis > maxTimeout.Milliseconds() {
-		millis = maxTimeout.Milliseconds()
-	}
-	return int32(millis), false
-}
-
-func (s *UDPSocket) deadlineExpired() bool {
-	s.deadlineMu.Lock()
-	defer s.deadlineMu.Unlock()
-	return !s.readDeadline.IsZero() && !time.Now().Before(s.readDeadline)
 }
 
 // checkDatagramSize refuses a payload the protocol cannot carry, with the same
