@@ -91,6 +91,9 @@ pub struct IcmpSupport {
     pub fix_hint: Option<String>,
 }
 
+#[cfg(all(feature = "daemon", not(test)))]
+pub(crate) use latchet_sys::lookup_ipv4;
+
 #[cfg(unix)]
 mod unix;
 #[cfg(all(unix, feature = "daemon"))]

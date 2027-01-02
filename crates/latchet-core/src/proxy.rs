@@ -222,8 +222,8 @@ impl fmt::Display for TargetAddr {
 /// that a logged configuration cannot leak them.
 #[derive(Clone)]
 struct ProxyAuth {
-    user: String,
-    password: String,
+    user: Vec<u8>,
+    password: Vec<u8>,
 }
 
 impl fmt::Debug for ProxyAuth {
@@ -292,6 +292,7 @@ impl ProxyUrl {
         let auth = match auth {
             Some(auth) => {
                 let (user, password) = auth.split_once(':').unwrap_or((auth, ""));
+                let (user, password) = (percent_decode(user), percent_decode(password));
                 if user.len() > MAX_SOCKS_CREDENTIAL_LEN
                     || password.len() > MAX_SOCKS_CREDENTIAL_LEN
                 {
@@ -299,10 +300,7 @@ impl ProxyUrl {
                         reason: "the proxy user name or password is too long",
                     });
                 }
-                Some(ProxyAuth {
-                    user: user.to_owned(),
-                    password: password.to_owned(),
-                })
+                Some(ProxyAuth { user, password })
             }
             None => None,
         };
@@ -349,6 +347,31 @@ impl fmt::Display for ProxyUrl {
         };
         write!(f, "{}://{host}:{}", self.scheme, self.port)
     }
+}
+
+/// Decodes the %XX escapes a proxy URL carries in its user name and password,
+/// as curl does. A '%' that starts no escape stays, so a password written
+/// without escapes keeps working.
+fn percent_decode(text: &str) -> Vec<u8> {
+    let mut parts = text.split('%');
+    let mut decoded = parts.next().unwrap_or_default().as_bytes().to_vec();
+    for part in parts {
+        let escape = part
+            .get(..2)
+            .filter(|hex| hex.bytes().all(|b| b.is_ascii_hexdigit()))
+            .and_then(|hex| u8::from_str_radix(hex, 16).ok());
+        match escape {
+            Some(byte) => {
+                decoded.push(byte);
+                decoded.extend_from_slice(&part.as_bytes()[2..]);
+            }
+            None => {
+                decoded.push(b'%');
+                decoded.extend_from_slice(part.as_bytes());
+            }
+        }
+    }
+    decoded
 }
 
 /// Splits host:port and requires the port.
@@ -561,9 +584,13 @@ fn parse_no_proxy_entry(text: &str) -> Result<NoProxyEntry, ProxyError> {
         return Ok(NoProxyEntry::Range { range, port: None });
     }
     let (rest, port) = match text.rsplit_once(':') {
-        // A bare IPv6 literal has many colons and no port; a host name with one
-        // colon has a port only when the tail is numeric.
-        Some((head, tail)) if !tail.is_empty() && tail.bytes().all(|b| b.is_ascii_digit()) => {
+        // A bare IPv6 literal has many colons and no port; anything else has a
+        // port when the tail is numeric.
+        Some((head, tail))
+            if !tail.is_empty()
+                && tail.bytes().all(|b| b.is_ascii_digit())
+                && text.parse::<Ipv6Addr>().is_err() =>
+        {
             let port: u16 = tail.parse().map_err(|_| ProxyError::InvalidUrl {
                 reason: "a NO_PROXY port is not a number",
             })?;
@@ -755,7 +782,7 @@ async fn http_connect(
     let authority = target.authority();
     let mut request = format!("CONNECT {authority} HTTP/1.1\r\nHost: {authority}\r\n");
     if let Some(auth) = &proxy.auth {
-        let encoded = BASE64.encode(format!("{}:{}", auth.user, auth.password));
+        let encoded = BASE64.encode([&auth.user[..], b":", &auth.password].concat());
         request.push_str(&format!("Proxy-Authorization: Basic {encoded}\r\n"));
     }
     request.push_str("\r\n");
@@ -940,9 +967,9 @@ async fn socks5_connect(
             let mut message = Vec::with_capacity(3 + auth.user.len() + auth.password.len());
             message.push(0x01);
             message.push(auth.user.len() as u8);
-            message.extend_from_slice(auth.user.as_bytes());
+            message.extend_from_slice(&auth.user);
             message.push(auth.password.len() as u8);
-            message.extend_from_slice(auth.password.as_bytes());
+            message.extend_from_slice(&auth.password);
             write(stream, &message, "the SOCKS5 credentials").await?;
             let mut reply = [0u8; 2];
             read_exact(stream, &mut reply, "the SOCKS5 authentication answer").await?;

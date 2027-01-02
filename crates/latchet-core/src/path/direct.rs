@@ -126,8 +126,24 @@ pub const DUAL_SEND_WINDOW: Duration = Duration::from_secs(2);
 /// full dead-path window.
 pub const SUSPECT_WINDOW: Duration = Duration::from_secs(1);
 
+/// Probes in a row without an answer after which a path that carries traffic
+/// counts as dead. Less is common where a fifth of the packets gets lost.
+const PROBES_BEFORE_DEAD: u8 = 3;
+
+/// A path left for that reason that answers within this time was not dead, but
+/// the peer or the way takes seconds to answer.
+const HASTY_WINDOW: Duration = Duration::from_secs(10);
+
+/// How long only the full dead-path window then ends a path of that peer, so it
+/// does not go back and forth.
+const PATIENCE: Duration = Duration::from_secs(600);
+
 /// How long after the last QUIC packet the peer still counts as using a way.
 const ARRIVAL_WINDOW: Duration = Duration::from_secs(1);
+
+/// Probes to one address that may be answered. Until one is, both nodes answer
+/// each probe with another one, so several are on a long way at a time.
+const MAX_PENDING_PER_ADDRESS: usize = 8;
 
 /// Consecutive unanswered probes before a candidate is backed off.
 const PROBE_FAILURES_BEFORE_BACKOFF: u32 = 4;
@@ -183,6 +199,9 @@ const CALLME_OUT_BURST: f64 = 2.0;
 /// a small, recent set is kept instead of letting old observations crowd out
 /// the addresses the path layer reports.
 const MAX_LEARNED_REFLEXIVE: usize = 8;
+
+/// How long an address no peer reports any more keeps its place.
+const LEARNED_REFLEXIVE_AGE: Duration = Duration::from_secs(60);
 
 /// Where an outbound path control message must be sent.
 ///
@@ -496,8 +515,16 @@ impl CandidateState {
 
     /// How long an answer to a probe can take. The next probe replaces it.
     fn answer_wait(&self) -> Duration {
-        let rtt = Duration::from_millis(u64::from(self.srtt_ms.unwrap_or(0)));
-        (rtt * 2).clamp(SUSPECT_WINDOW, PROBE_INTERVAL)
+        self.two_round_trips().clamp(SUSPECT_WINDOW, PROBE_INTERVAL)
+    }
+
+    fn two_round_trips(&self) -> Duration {
+        Duration::from_millis(u64::from(self.rtts.longest())) * 2
+    }
+
+    /// Enough probes were lost since something last arrived.
+    fn lost_probes(&self) -> bool {
+        self.unheard >= PROBES_BEFORE_DEAD && self.last_rx < self.last_probe
     }
 
     fn new(addr: EndpointAddr, now: Instant) -> Self {
@@ -604,6 +631,12 @@ struct PeerState {
     direct_quic_tx_seen: u64,
     /// First tick that saw direct QUIC sends with no inbound QUIC packet since.
     direct_quic_first_tx: Option<Instant>,
+    /// True when that tick saw several of them.
+    direct_quic_burst: bool,
+    /// The path left before the full dead-path window was over, and when.
+    hasty: Option<(EndpointAddr, Instant)>,
+    /// See [PATIENCE].
+    patient_until: Option<Instant>,
     /// Second tick that saw further direct QUIC sends without inbound QUIC;
     /// requiring a second send tick avoids treating a lone trailing delayed
     /// ACK before an idle period as a black hole.
@@ -678,6 +711,9 @@ impl PeerState {
             direct_quic_tx: 0,
             direct_quic_tx_seen: 0,
             direct_quic_first_tx: None,
+            direct_quic_burst: false,
+            hasty: None,
+            patient_until: None,
             direct_quic_second_tx: None,
             auth: None,
             auth_read_at: None,
@@ -789,6 +825,10 @@ pub struct DirectPath {
     /// Economy mode: connected peers without a flow are not probed and get no
     /// CALLME, so an idle node sends nothing on their behalf.
     economy: bool,
+    /// QUIC datagrams sent over direct paths, and how many of them the last
+    /// periodic step knew.
+    sent: (u64, u64),
+    restless: bool,
     #[cfg(feature = "transport-probe")]
     disabled: bool,
     stats: Stats,
@@ -835,6 +875,8 @@ impl DirectPath {
             observed_ips: BTreeSet::new(),
             network_epoch: None,
             economy: false,
+            sent: (0, 0),
+            restless: false,
             #[cfg(feature = "transport-probe")]
             disabled: false,
             stats: Stats::default(),
@@ -1061,6 +1103,9 @@ impl DirectPath {
             state.pending.clear();
             state.fallback_reason = None;
             state.direct_send_error = false;
+            // How slowly the peer answered says nothing about the new network.
+            state.hasty = None;
+            state.patient_until = None;
             for candidate in &mut state.candidates {
                 candidate.last_probe = None;
                 // Reflexive mappings and prior black-hole flags belong to the
@@ -1270,6 +1315,8 @@ impl DirectPath {
             return Vec::new();
         }
         let mut out = Vec::new();
+        self.restless = self.sent.0 != self.sent.1;
+        self.sent.1 = self.sent.0;
         let keys: Vec<NodeId> = self.busy.iter().copied().collect();
         self.stats.tick_visits += keys.len() as u64;
         for key in keys {
@@ -1286,9 +1333,18 @@ impl DirectPath {
                 self.check_selected_alive(&mut state, now);
                 state.next_callme = None;
             }
+            // By then every round trip counts as too long.
+            let later = now + SUSPECT_WINDOW;
+            self.restless |= Self::unanswered_since(&state, later).is_some();
             self.store_peer(state);
         }
         out
+    }
+
+    /// True when the next [`DirectPath::tick`] should come soon: direct paths
+    /// carry traffic, or one in use does not answer.
+    pub fn restless(&self) -> bool {
+        self.restless
     }
 
     // ------------------------------------------------------------------
@@ -1365,6 +1421,7 @@ impl DirectPath {
         if let Some(state) = self.peers.get_mut(&peer) {
             if state.selected.is_some() {
                 state.direct_quic_tx = state.direct_quic_tx.wrapping_add(1);
+                self.sent.0 = self.sent.0.wrapping_add(1);
             }
         }
     }
@@ -1559,7 +1616,10 @@ impl DirectPath {
             if state.selected == Some(source) {
                 state.fallback_reason = None;
                 state.direct_send_error = false;
-                Self::reset_quic_progress(state);
+                // The engine may confirm a packet after others were sent in vain.
+                if state.direct_quic_first_tx <= Some(seen) {
+                    Self::reset_quic_progress(state);
+                }
             }
             self.reselect(state, now);
         }
@@ -1580,17 +1640,26 @@ impl DirectPath {
             self.store_peer(state);
             return out;
         };
+        let patient = state.patient_until > Some(now);
         let should_fallback = state
             .candidates
             .iter()
             .find(|c| c.addr == selected)
             .is_some_and(|candidate| {
-                let settled = candidate.verified_at.is_some_and(|verified| {
-                    now.saturating_duration_since(verified) >= SUSPECT_WINDOW
-                });
+                // What a slow peer sent before it came back is still on its way.
+                let quiet = if patient {
+                    candidate
+                        .two_round_trips()
+                        .clamp(SUSPECT_WINDOW, DIRECT_DEAD_AFTER)
+                } else {
+                    SUSPECT_WINDOW
+                };
+                let settled = candidate
+                    .verified_at
+                    .is_some_and(|verified| now.saturating_duration_since(verified) >= quiet);
                 let no_recent_quic = candidate
                     .last_quic_rx
-                    .is_none_or(|quic| now.saturating_duration_since(quic) >= SUSPECT_WINDOW);
+                    .is_none_or(|quic| now.saturating_duration_since(quic) >= quiet);
                 settled && no_recent_quic
             });
         if should_fallback {
@@ -1606,6 +1675,7 @@ impl DirectPath {
                 false,
                 FallbackReason::DirectBlackhole,
             );
+            state.hasty = Some((selected, now));
             if self.probes(&state) && self.send_callme(&mut state, now, &mut out) {
                 state.next_callme = Some(now + CALLME_FAST_INTERVAL);
             }
@@ -1810,8 +1880,16 @@ impl DirectPath {
         self.check_selected_alive(state, now);
         self.reselect(state, now);
 
+        let doubt = Self::unanswered_since(state, now);
         for index in 0..state.candidates.len() {
-            let due = {
+            // The other addresses are often gone together with the one in use.
+            let quick = {
+                let candidate = &state.candidates[index];
+                candidate.status == CandidateStatus::Verified
+                    && doubt.is_some_and(|since| candidate.last_rx < Some(since))
+                    && !candidate.lost_probes()
+            };
+            let due = quick || {
                 let candidate = &state.candidates[index];
                 let unanswered = state.selected == Some(candidate.addr)
                     && candidate.last_rx < candidate.last_probe;
@@ -1827,25 +1905,7 @@ impl DirectPath {
                 interval_due && backoff_due
             };
             if due {
-                self.send_ping(state, index, now, false, false, out);
-            }
-        }
-
-        // Probe the selected candidate once QUIC sends have crossed two ticks
-        // without inbound QUIC progress, so black-hole detection learns whether
-        // small probes still answer before the 5 s keepalive interval arrives.
-        if let (Some(selected), Some(first), Some(_)) = (
-            state.selected,
-            state.direct_quic_first_tx,
-            state.direct_quic_second_tx,
-        ) {
-            if let Some(index) = state.candidates.iter().position(|c| c.addr == selected) {
-                let candidate = &state.candidates[index];
-                let pong_since_stall = candidate.last_pong_rx.is_some_and(|pong| pong >= first);
-                let probed_since_stall = candidate.last_probe.is_some_and(|probe| probe >= first);
-                if !pong_since_stall && !probed_since_stall {
-                    self.send_ping(state, index, now, true, false, out);
-                }
+                self.send_ping(state, index, now, quick, quick, out);
             }
         }
 
@@ -1863,6 +1923,23 @@ impl DirectPath {
         }
     }
 
+    /// Since when neither QUIC nor a PONG arrived on the selected path although
+    /// QUIC keeps being sent, once that is longer than an answer takes. Probes
+    /// then tell a dead path from one that only drops large packets and from a
+    /// peer that has nothing to say.
+    fn unanswered_since(state: &PeerState, now: Instant) -> Option<Instant> {
+        let first = state.direct_quic_first_tx?;
+        // Nobody answers a last acknowledgement.
+        if !state.direct_quic_burst && state.direct_quic_second_tx.is_none() {
+            return None;
+        }
+        let selected = state.selected?;
+        let candidate = state.candidates.iter().find(|c| c.addr == selected)?;
+        let wait = candidate.two_round_trips().min(SUSPECT_WINDOW);
+        (candidate.last_rx < Some(first) && now.saturating_duration_since(first) >= wait)
+            .then_some(first)
+    }
+
     /// Resets the direct QUIC progress tracker whenever the selected path changes
     /// or receives a QUIC datagram.
     fn reset_quic_progress(state: &mut PeerState) {
@@ -1876,6 +1953,16 @@ impl DirectPath {
     /// acknowledge: that hides no black hole, but it is no sign of life either.
     pub(super) fn on_delivered(&mut self, now: Instant, peer: NodeId, heard: bool) {
         if let Some(state) = self.peers.get_mut(&peer) {
+            // While the peer does send over it, its packets tell sooner.
+            let arrives = |c: &CandidateState| {
+                Some(c.addr) == state.selected
+                    && !c.quic_unproven
+                    && c.last_quic_rx
+                        .is_some_and(|at| now.saturating_duration_since(at) < ARRIVAL_WINDOW)
+            };
+            if state.candidates.iter().any(arrives) {
+                return;
+            }
             if !heard {
                 Self::reset_quic_progress(state);
                 return;
@@ -1906,10 +1993,14 @@ impl DirectPath {
         let Some(selected) = state.selected else {
             return;
         };
-        if state.direct_quic_tx != state.direct_quic_tx_seen {
+        let sent = state.direct_quic_tx.wrapping_sub(state.direct_quic_tx_seen);
+        if sent > 0 {
             state.direct_quic_tx_seen = state.direct_quic_tx;
             match (state.direct_quic_first_tx, state.direct_quic_second_tx) {
-                (None, _) => state.direct_quic_first_tx = Some(now),
+                (None, _) => {
+                    state.direct_quic_first_tx = Some(now);
+                    state.direct_quic_burst = sent > 2;
+                }
                 (Some(first), None)
                     if now.saturating_duration_since(first) >= DIRECT_DEAD_AFTER =>
                 {
@@ -1917,6 +2008,7 @@ impl DirectPath {
                     // idle period must not pair with the first packet of a much
                     // later burst to trigger an immediate stall.
                     state.direct_quic_first_tx = Some(now);
+                    state.direct_quic_burst = sent > 2;
                 }
                 (Some(_), None) => state.direct_quic_second_tx = Some(now),
                 (Some(_), Some(_)) => {}
@@ -1929,6 +2021,9 @@ impl DirectPath {
             }
             _ => false,
         };
+        let patient = state.patient_until > Some(now);
+        let mut unanswered = !patient && Self::unanswered_since(state, now).is_some();
+        let mut doubted = false;
         let silent = match state.candidates.iter().find(|c| c.addr == selected) {
             Some(candidate) => {
                 let dead = candidate.is_silent(now);
@@ -1940,10 +2035,15 @@ impl DirectPath {
                 if heard_since_doubt {
                     state.suspect_since = None;
                 }
-                let doubted_and_quiet = state
-                    .suspect_since
-                    .is_some_and(|since| now.saturating_duration_since(since) >= SUSPECT_WINDOW);
-                dead || doubted_and_quiet
+                doubted = !patient
+                    && state.suspect_since.is_some_and(|since| {
+                        now.saturating_duration_since(since) >= SUSPECT_WINDOW
+                    });
+                unanswered &= candidate.lost_probes()
+                    && candidate.last_probe.is_some_and(|at| {
+                        now.saturating_duration_since(at) >= candidate.answer_wait()
+                    });
+                dead || doubted || unanswered
             }
             None => true,
         };
@@ -1981,7 +2081,13 @@ impl DirectPath {
                 "direct path went silent; using the relay again"
             );
         }
-        let reason = if quic_stalled {
+        state.hasty = (doubted || unanswered).then_some((selected, now));
+        for candidate in &mut state.candidates {
+            if candidate.status == CandidateStatus::Verified && candidate.lost_probes() {
+                candidate.status = CandidateStatus::Stale;
+            }
+        }
+        let reason = if quic_stalled || unanswered {
             FallbackReason::DirectBlackhole
         } else if state.direct_send_error {
             FallbackReason::DirectSendError
@@ -2109,6 +2215,12 @@ impl DirectPath {
             state.suspect_since = None;
             Self::reset_quic_progress(state);
             if let Some(addr) = next {
+                let hasty = state.hasty.take().is_some_and(|(left, at)| {
+                    left == addr && now.saturating_duration_since(at) < HASTY_WINDOW
+                });
+                if hasty {
+                    state.patient_until = Some(now + PATIENCE);
+                }
                 state.fallback_reason = None;
                 state.direct_send_error = false;
                 debug!(peer = %state.key.short(), addr = %addr, "using a direct path");
@@ -2167,12 +2279,15 @@ impl DirectPath {
         // Probes that answer a peer (its PING or CALLME) draw from their own
         // budget: background probing of a large map would otherwise use the
         // shared one up and leave a newly arrived peer's path one-sided.
+        // The path in use needs its probes to stay in use, and its own limit
+        // below is enough for it.
+        let in_use = state.selected == Some(state.candidates[index].addr);
         let budget = if reactive {
             &mut self.reactive_pings
         } else {
             &mut self.outbound_pings
         };
-        if !budget.allow(now) {
+        if !in_use && !budget.allow(now) {
             self.stats.dropped_rate_limited += 1;
             return false;
         }
@@ -2201,7 +2316,7 @@ impl DirectPath {
             .iter()
             .filter(|probe| probe.addr == candidate.addr)
             .count();
-        if for_addr >= 2 {
+        if for_addr >= MAX_PENDING_PER_ADDRESS {
             if let Some(position) = state
                 .pending
                 .iter()
@@ -2506,8 +2621,9 @@ impl DirectPath {
         // same family; otherwise a peer could publish an arbitrary address in
         // our name.
         if self.observed_ips.contains(&pong.observed_addr.ip()) {
+            // Only to publish: the address is not new, just unknown so far.
             if self.learn_reflexive(pong.observed_addr, now) {
-                self.on_local_change(now);
+                self.local_changed = true;
             }
         } else if !pong.observed_addr.is_unspecified() {
             self.stats.dropped_unconfirmed_reflexive += 1;
@@ -2872,12 +2988,26 @@ impl DirectPath {
 
     /// Adds a reflexive address learned from a PONG and reports a change.
     fn learn_reflexive(&mut self, addr: EndpointAddr, now: Instant) -> bool {
+        let learned = &mut self.learned_reflexive;
+        if let Some(known) = learned.iter_mut().find(|(known, _)| *known == addr) {
+            known.1 = now;
+            return false;
+        }
         if !usable(addr) || self.local_candidates.iter().any(|known| known.addr == addr) {
             return false;
         }
-        self.learned_reflexive.retain(|(known, _)| *known != addr);
-        self.learned_reflexive.insert(0, (addr, now));
-        self.learned_reflexive.truncate(MAX_LEARNED_REFLEXIVE);
+        if learned.len() >= MAX_LEARNED_REFLEXIVE {
+            // A NAT with a port for each destination has more than fit; they
+            // must not take turns.
+            let oldest = (0..learned.len()).min_by_key(|index| learned[*index].1);
+            match oldest.filter(|index| {
+                now.saturating_duration_since(learned[*index].1) >= LEARNED_REFLEXIVE_AGE
+            }) {
+                Some(index) => learned.remove(index),
+                None => return false,
+            };
+        }
+        learned.insert(0, (addr, now));
         self.rebuild_local_candidates()
     }
 
@@ -2913,7 +3043,7 @@ impl DirectPath {
             // and the candidate change that follows it (the relay reporting
             // the new reflexive address) must not undo that work.
             let epoch = self.network_epoch;
-            let current = |at: Instant| epoch.is_some_and(|epoch| at >= epoch);
+            let current = |at: Instant| epoch.is_none_or(|epoch| at >= epoch);
             state.pending.retain(|probe| current(probe.sent_at));
             let keep_selected = state
                 .selected
@@ -3838,6 +3968,544 @@ mod tests {
         }
         assert_eq!(direct, 40 * 17 * 4);
         assert!(world.loss() > 0.0);
+    }
+
+    /// A packet of a transfer in [`World`].
+    #[derive(Clone)]
+    enum Wire {
+        Path(Vec<u8>),
+        /// Number, and whether the peer has to acknowledge it.
+        Quic(u64, usize),
+        Ack(u64),
+    }
+
+    /// What a node of [`World`] sends over QUIC.
+    #[derive(Clone, Copy, PartialEq)]
+    enum Load {
+        Nothing,
+        /// As much as a window of packets allows.
+        Bulk,
+        /// One packet every so many milliseconds.
+        Every(u64),
+    }
+
+    /// One direction of a way between the nodes.
+    #[derive(Clone, Copy)]
+    struct Way {
+        up: bool,
+        loss: f64,
+        delay: u64,
+        /// Packets a second a policer lets through.
+        limit: f64,
+        tokens: f64,
+    }
+
+    /// A node with a small model of QUIC: numbered packets, acknowledgements,
+    /// and probes after a timeout that doubles.
+    struct End {
+        machine: DirectPath,
+        id: NodeId,
+        addrs: Vec<EndpointAddr>,
+        load: Load,
+        next: u64,
+        /// Sent and not acknowledged: number, time, size.
+        flight: Vec<(u64, u64, usize)>,
+        timeouts: u32,
+        srtt: u64,
+        last_sent: u64,
+        /// Packets of the peer, without copies.
+        got: HashSet<u64>,
+        got_at: Vec<u64>,
+        frames: u64,
+        indirect: u64,
+        /// As the peer relay manager keeps them.
+        delivered: u64,
+        data: u64,
+        seen: (u64, u64),
+        tick_at: u64,
+        full_at: u64,
+        ticks: u64,
+        pings: u64,
+        left: Vec<u64>,
+        was_direct: bool,
+        /// This node sends its QUIC packets through a relay.
+        relayed: bool,
+        /// Everything it does takes so much longer.
+        slow: u64,
+    }
+
+    /// The receiving end, the addresses on a direct way, and the packet.
+    type Cargo = (usize, Option<(EndpointAddr, EndpointAddr)>, Wire);
+
+    /// Two nodes with direct ways and a relay between them, in steps of a
+    /// millisecond.
+    struct World {
+        start: Instant,
+        now: u64,
+        ends: [End; 2],
+        direct: [Way; 2],
+        relay: Way,
+        air: BTreeSet<(u64, u64)>,
+        count: u64,
+        cargo: HashMap<u64, Cargo>,
+        random: u64,
+    }
+
+    impl World {
+        fn new(rtt: u64, loss: f64, loads: [Load; 2], addresses: usize, seed: u64) -> Self {
+            use ring::signature::KeyPair;
+            let start = Instant::now();
+            let addrs = [1, 2].map(|net| {
+                (0..addresses)
+                    .map(|i| endpoint(&format!("203.0.{net}.{}:5000", i + 1)))
+                    .collect::<Vec<_>>()
+            });
+            let ids = [1, 2].map(|seed: u8| {
+                let key = Ed25519KeyPair::from_seed_unchecked(&[seed; 32]).unwrap();
+                NodeId::from_slice(key.public_key().as_ref()).unwrap()
+            });
+            let ends = [0usize, 1].map(|me| {
+                let mut machine = DirectPath::new(ids[me], [me as u8 + 1; 32]);
+                let mut map = make_test_netmap(ids[me], 1, 1);
+                map.peers[0].key = ids[1 - me];
+                let own = |addr: &EndpointAddr| Endpoint {
+                    addr: *addr,
+                    kind: EndpointKind::Host,
+                };
+                map.peers[0].endpoints = addrs[1 - me].iter().map(own).collect();
+                machine.on_netmap(start, &map);
+                machine.set_local_candidates(start, addrs[me].iter().map(own).collect());
+                End {
+                    machine,
+                    id: ids[me],
+                    addrs: addrs[me].clone(),
+                    load: loads[me],
+                    next: 0,
+                    flight: Vec::new(),
+                    timeouts: 0,
+                    srtt: rtt,
+                    last_sent: 0,
+                    got: HashSet::new(),
+                    got_at: Vec::new(),
+                    frames: 0,
+                    indirect: 0,
+                    delivered: 0,
+                    data: 0,
+                    seen: (0, 0),
+                    tick_at: 100 + 377 * me as u64,
+                    full_at: 0,
+                    ticks: 0,
+                    pings: 0,
+                    left: Vec::new(),
+                    was_direct: false,
+                    relayed: false,
+                    slow: 0,
+                }
+            });
+            let way = Way {
+                up: true,
+                loss,
+                delay: rtt / 2,
+                limit: 0.0,
+                tokens: 0.0,
+            };
+            let mut world = Self {
+                start,
+                now: 0,
+                ends,
+                direct: [way; 2],
+                relay: Way {
+                    loss: 0.0,
+                    delay: 40,
+                    ..way
+                },
+                air: BTreeSet::new(),
+                count: 0,
+                cargo: HashMap::new(),
+                random: seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1,
+            };
+            for me in 0..2 {
+                let peer = world.ends[1 - me].id;
+                let out = world.ends[me].machine.on_peer_active(start, peer);
+                world.dispatch(me, out);
+            }
+            world
+        }
+
+        fn chance(&mut self) -> f64 {
+            self.random ^= self.random << 13;
+            self.random ^= self.random >> 7;
+            self.random ^= self.random << 17;
+            (self.random >> 11) as f64 / (1u64 << 53) as f64
+        }
+
+        fn at(&self) -> Instant {
+            self.start + Duration::from_millis(self.now)
+        }
+
+        /// Puts a packet on the way; `route` is its source and destination on a
+        /// direct one.
+        fn put(&mut self, from: usize, route: Option<(EndpointAddr, EndpointAddr)>, wire: Wire) {
+            let lost = self.chance();
+            let way = match route {
+                Some(_) => &mut self.direct[from],
+                None => &mut self.relay,
+            };
+            if way.limit > 0.0 {
+                way.tokens -= 1.0;
+            }
+            if !way.up || lost < way.loss || way.tokens < 0.0 {
+                way.tokens = way.tokens.max(0.0);
+                return;
+            }
+            let at = self.now + way.delay + self.ends[from].slow;
+            self.count += 1;
+            let id = self.count;
+            self.air.insert((at, id));
+            self.cargo.insert(id, (1 - from, route, wire));
+        }
+
+        fn dispatch(&mut self, from: usize, out: Vec<Outbound>) {
+            for message in out {
+                match message {
+                    Outbound::Direct { to, datagram } => {
+                        self.ends[from].pings += u64::from(Ping::decode(&datagram).is_ok());
+                        let source = self.ends[from].addrs[0];
+                        self.put(from, Some((source, to)), Wire::Path(datagram));
+                    }
+                    Outbound::Relay { datagram, .. } => {
+                        self.put(from, None, Wire::Path(datagram));
+                    }
+                }
+            }
+        }
+
+        fn is_direct(&self, me: usize) -> bool {
+            let end = &self.ends[me];
+            end.machine.path_to(self.ends[1 - me].id) == Some(PathKind::Direct)
+        }
+
+        fn send(&mut self, from: usize, wire: Wire, size: usize) {
+            let (peer, now) = (self.ends[1 - from].id, self.at());
+            let end = &mut self.ends[from];
+            if !end.relayed {
+                if let Some((to, both)) = end.machine.direct_send_target(peer) {
+                    end.machine.on_direct_send(peer);
+                    let source = end.addrs[0];
+                    self.put(from, Some((source, to)), wire.clone());
+                    if size > 300 || both.is_none_or(|until| now >= until) {
+                        return;
+                    }
+                }
+            }
+            self.put(from, None, wire);
+        }
+
+        fn send_data(&mut self, from: usize, size: usize) {
+            let now = self.now;
+            let end = &mut self.ends[from];
+            let number = end.next;
+            end.next += 1;
+            end.data += 1;
+            end.last_sent = now;
+            end.flight.push((number, now, size));
+            self.send(from, Wire::Quic(number, size), size);
+        }
+
+        fn arrive(&mut self, me: usize, route: Option<(EndpointAddr, EndpointAddr)>, wire: Wire) {
+            let (now, peer) = (self.at(), self.ends[1 - me].id);
+            let end = &mut self.ends[me];
+            let size = match &wire {
+                Wire::Path(bytes) => {
+                    let relay = endpoint("192.0.2.200:7000");
+                    let mut out = match route {
+                        Some((from, _)) => end.machine.on_path_datagram(now, from, bytes),
+                        None => end.machine.on_relay_datagram(now, relay, peer, bytes),
+                    };
+                    // An answer leaves from the address that was asked.
+                    if let (Some((from, to)), Ok(_)) = (route, Ping::decode(bytes)) {
+                        let pong = out.iter().position(|o| {
+                            matches!(o, Outbound::Direct { to, datagram }
+                                if *to == from && Pong::decode(datagram).is_ok())
+                        });
+                        if let Some(Outbound::Direct { datagram, .. }) =
+                            pong.map(|index| out.remove(index))
+                        {
+                            self.put(me, Some((to, from)), Wire::Path(datagram));
+                        }
+                    }
+                    self.dispatch(me, out);
+                    return;
+                }
+                Wire::Quic(_, size) => *size,
+                Wire::Ack(_) => 60,
+            };
+            match route {
+                Some((from, _)) => {
+                    if end.machine.on_direct_quic(now, from, size).is_some() {
+                        let read = Some((end.frames, end.indirect));
+                        end.machine.on_quic_authenticated(now, peer, read);
+                    }
+                }
+                None => {
+                    end.indirect += size as u64;
+                    if size > 300 {
+                        let out = end.machine.on_relay_quic(now, peer);
+                        self.dispatch(me, out);
+                    }
+                }
+            }
+            let end = &mut self.ends[me];
+            end.frames += 1;
+            match wire {
+                Wire::Quic(number, _) => {
+                    if end.got.insert(number) {
+                        end.got_at.push(self.now);
+                    }
+                    self.send(me, Wire::Ack(number), 60);
+                }
+                Wire::Ack(number) => {
+                    let Some(index) = end.flight.iter().position(|sent| sent.0 == number) else {
+                        return;
+                    };
+                    let sample = self.now - end.flight.remove(index).1;
+                    end.srtt = (end.srtt * 7 + sample) / 8;
+                    end.delivered += 1;
+                    end.timeouts = 0;
+                    let lost: Vec<_> = end
+                        .flight
+                        .iter()
+                        .filter(|p| p.0 + 3 < number)
+                        .copied()
+                        .collect();
+                    end.flight.retain(|packet| packet.0 + 3 >= number);
+                    for packet in lost {
+                        self.send_data(me, packet.2);
+                    }
+                }
+                Wire::Path(_) => {}
+            }
+        }
+
+        /// What the loop of the path layer does, and the peer relay manager
+        /// with it.
+        fn tick(&mut self, me: usize) {
+            let (at, now, peer) = (self.at(), self.now, self.ends[1 - me].id);
+            let end = &mut self.ends[me];
+            end.ticks += 1;
+            if now >= end.full_at {
+                end.full_at = now + 1000;
+                for key in end.machine.peers_to_authenticate(at) {
+                    let read = Some((end.frames, end.indirect));
+                    end.machine.on_quic_authenticated(at, key, read);
+                }
+            }
+            let out = end.machine.tick(at);
+            let soon = end.machine.restless();
+            end.tick_at = now + if soon { 251 } else { 1002 };
+            let heard = end.seen.0 < end.delivered;
+            if heard {
+                end.seen = (end.delivered, end.data);
+            }
+            if heard || end.data == end.seen.1 {
+                end.machine.on_delivered(at, peer, heard);
+            }
+            self.dispatch(me, out);
+        }
+
+        fn run(&mut self, seconds: u64) {
+            self.run_ms(seconds * 1000);
+        }
+
+        fn run_ms(&mut self, steps: u64) {
+            for _ in 0..steps {
+                self.now += 1;
+                let now = self.now;
+                for way in &mut self.direct {
+                    way.tokens = (way.tokens + way.limit / 1000.0).min(way.limit / 20.0);
+                }
+                while let Some(&(at, id)) = self.air.first().filter(|next| next.0 <= now) {
+                    self.air.remove(&(at, id));
+                    let (to, route, wire) = self.cargo.remove(&id).unwrap();
+                    self.arrive(to, route, wire);
+                }
+                for me in 0..2 {
+                    if now >= self.ends[me].tick_at {
+                        self.tick(me);
+                    }
+                    let direct = self.is_direct(me);
+                    let end = &mut self.ends[me];
+                    if direct != end.was_direct {
+                        end.was_direct = direct;
+                        // QUIC is told about the new route and probes it.
+                        end.timeouts = 0;
+                        end.last_sent = now - (end.srtt * 2 + 30).min(now);
+                        if !direct {
+                            end.left.push(now);
+                        }
+                    }
+                    let wait = (end.srtt * 2 + 30) << end.timeouts.min(10);
+                    if !end.flight.is_empty() && now >= end.last_sent + wait {
+                        end.timeouts += 1;
+                        let size = end.flight[0].2;
+                        for _ in 0..2 {
+                            self.send_data(me, size);
+                        }
+                    }
+                    let end = &self.ends[me];
+                    match end.load {
+                        Load::Bulk if end.flight.len() < 20 => self.send_data(me, 1200),
+                        Load::Every(pause)
+                            if now.is_multiple_of(pause) && end.flight.len() < 20 =>
+                        {
+                            self.send_data(me, 200);
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+
+        /// Breaks the direct ways and returns how long each node gets nothing
+        /// new from the other one.
+        fn interruption(&mut self, broken: [bool; 2]) -> [u64; 2] {
+            let cut = self.now;
+            for (way, broken) in self.direct.iter_mut().zip(broken) {
+                way.up &= !broken;
+            }
+            self.run(20);
+            [0, 1].map(|me| {
+                let got = &self.ends[me].got_at;
+                let after = got.partition_point(|at| *at <= cut);
+                got[after.saturating_sub(1)..]
+                    .windows(2)
+                    .map(|pair| pair[1] - pair[0])
+                    .max()
+                    .unwrap_or(0)
+            })
+        }
+
+        fn left(&self) -> [usize; 2] {
+            [0, 1].map(|me| self.ends[me].left.len())
+        }
+    }
+
+    const TRANSFERS: [[Load; 2]; 4] = [
+        [Load::Bulk, Load::Nothing],
+        [Load::Bulk, Load::Bulk],
+        [Load::Every(300), Load::Nothing],
+        [Load::Every(300), Load::Every(300)],
+    ];
+
+    /// A world whose nodes use the direct way. `lap` moves the events to other
+    /// points between two ticks.
+    fn settled(rtt: u64, loss: f64, loads: [Load; 2], lap: u64) -> World {
+        let mut world = World::new(rtt, loss, loads, 1, lap + 1);
+        world.run_ms(20_000 + lap * 53);
+        assert!(world.is_direct(0) && world.is_direct(1));
+        world.ends.iter_mut().for_each(|end| end.left.clear());
+        world
+    }
+
+    #[test]
+    fn traffic_moves_to_the_relay_soon_after_the_direct_way_breaks() {
+        // Only a few packets one way: the other node notices last.
+        for (loads, more) in TRANSFERS.into_iter().zip([0, 0, 1_000, 0]) {
+            for (rtt, most) in [(20, 2_700), (100, 2_700), (300, 3_600)] {
+                let gaps = (0..5).map(|lap| {
+                    let gap = settled(rtt, 0.0, loads, lap * 4).interruption([true; 2]);
+                    gap[0].max(gap[1])
+                });
+                let mean = gaps.sum::<u64>() / 5;
+                assert!(mean <= most + more, "{mean} ms at {rtt} ms");
+            }
+        }
+    }
+
+    #[test]
+    fn a_direct_way_that_still_works_is_kept() {
+        for loads in TRANSFERS {
+            for (rtt, loss) in [(20, 0.2), (300, 0.1)] {
+                let mut world = settled(rtt, loss, loads, 0);
+                world.run(300);
+                assert_eq!(world.left(), [0, 0], "{loss} lost at {rtt} ms");
+            }
+            let mut world = settled(100, 0.0, loads, 0);
+            for way in &mut world.direct {
+                way.up = false;
+            }
+            world.run_ms(1000);
+            for way in &mut world.direct {
+                way.up = true;
+            }
+            world.run(10);
+            world.ends[1].slow = 1000;
+            world.run(60);
+            assert_eq!(world.left(), [0, 0], "a pause or a slow peer");
+            world.ends[1].slow = 0;
+            for way in &mut world.direct {
+                way.limit = 20.0;
+            }
+            world.run(60);
+            assert_eq!(world.left(), [0, 0], "a limited way");
+        }
+    }
+
+    /// A world in which both nodes left a working direct way too early once.
+    fn settled_with_patience(loads: [Load; 2]) -> World {
+        let mut world = settled(50, 0.0, loads, 0);
+        let until = Some(world.at() + PATIENCE);
+        for end in &mut world.ends {
+            let state = end.machine.peers.values_mut().next().unwrap();
+            state.patient_until = until;
+        }
+        world
+    }
+
+    #[test]
+    fn patience_ends_with_the_network_it_was_learned_on() {
+        let mut world = settled_with_patience([Load::Every(300), Load::Nothing]);
+        for way in &mut world.direct {
+            way.up = false;
+        }
+        let now = world.at();
+        let keep = world.ends[0].machine.selected_paths();
+        let own = world.ends[0]
+            .addrs
+            .iter()
+            .map(|addr| Endpoint {
+                addr: *addr,
+                kind: EndpointKind::Host,
+            })
+            .collect();
+        let out = world.ends[0].machine.network_changed(now, own, &keep);
+        world.dispatch(0, out);
+        world.run_ms(2500);
+        assert!(!world.is_direct(0), "the kept path is dead");
+    }
+
+    #[test]
+    fn a_patient_receiver_follows_the_sender_to_the_relay() {
+        let mut world = settled_with_patience([Load::Bulk, Load::Nothing]);
+        for way in &mut world.direct {
+            way.up = false;
+        }
+        world.run_ms(4500);
+        assert!(!world.is_direct(0) && !world.is_direct(1));
+    }
+
+    #[test]
+    fn a_peer_that_takes_seconds_to_answer_does_not_move_back_and_forth() {
+        for loads in TRANSFERS {
+            let mut world = settled(20, 0.0, loads, 0);
+            world.ends[1].slow = 2500;
+            world.run(300);
+            assert!(
+                world.left().iter().all(|left| *left <= 2),
+                "{:?}",
+                world.left()
+            );
+        }
     }
 
     fn make_test_netmap(local: NodeId, peer_count: usize, endpoints_per_peer: usize) -> Netmap {

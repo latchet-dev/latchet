@@ -8,7 +8,7 @@
 use std::fs;
 use std::io;
 use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -53,10 +53,18 @@ pub async fn forward_unix(
 /// Creates the socket file with mode 0600.
 fn bind_socket(path: &Path) -> Result<tokio::net::UnixListener, ErrorObject> {
     check_path(path)?;
-    let socket = tokio::net::UnixSocket::new_stream().map_err(|error| bind_error(path, &error))?;
-    socket
-        .bind(path)
-        .map_err(|error| bind_error(path, &error))?;
+    let bind = || {
+        let socket = tokio::net::UnixSocket::new_stream()?;
+        socket.bind(path).map(|()| socket)
+    };
+    let socket = match bind() {
+        Err(error) if error.kind() == io::ErrorKind::AddrInUse && is_left_behind(path) => {
+            let _ = fs::remove_file(path);
+            bind()
+        }
+        bound => bound,
+    }
+    .map_err(|error| bind_error(path, &error))?;
     if let Err(error) = fs::set_permissions(path, fs::Permissions::from_mode(0o600)) {
         // Nothing is listening yet, so the file is ours to remove.
         let _ = fs::remove_file(path);
@@ -74,14 +82,31 @@ fn bind_socket(path: &Path) -> Result<tokio::net::UnixListener, ErrorObject> {
     })
 }
 
+/// True for a socket of this user that nothing listens on: a killed daemon
+/// does not remove its own.
+fn is_left_behind(path: &Path) -> bool {
+    let Ok(file) = fs::symlink_metadata(path) else {
+        return false;
+    };
+    // The credentials of a socket pair are the ones of this process.
+    let ours = tokio::net::UnixStream::pair()
+        .and_then(|(one, _)| one.peer_cred())
+        .is_ok_and(|own| own.uid() == file.uid());
+    file.file_type().is_socket()
+        && ours
+        && std::os::unix::net::UnixStream::connect(path)
+            .is_err_and(|error| error.kind() == io::ErrorKind::ConnectionRefused)
+}
+
 fn check_path(path: &Path) -> Result<(), ErrorObject> {
     let bytes = path.as_os_str().as_bytes();
     if bytes.is_empty() {
-        return Err(ErrorObject::new(
-            ErrorCode::InvalidArgument,
-            "The Unix socket path is empty.",
-        )
-        .with_hint("Pass the path of the socket to create, for example --unix /run/user/1000/latchet-db.sock."));
+        return Err(
+            ErrorObject::new(ErrorCode::InvalidArgument, "The Unix socket path is empty.")
+                .with_hint(
+                "Pass the path of the socket to create, for example --unix /run/latchet/db.sock.",
+            ),
+        );
     }
     if bytes.len() > MAX_SOCKET_PATH {
         return Err(ErrorObject::new(
@@ -129,6 +154,7 @@ async fn forward_loop(
     mut shutdown: watch::Receiver<bool>,
 ) {
     let permits = Arc::new(Semaphore::new(FORWARD_CONNECTIONS));
+    let mut warned = None;
     loop {
         tokio::select! {
             _ = shutdown.changed() => return,
@@ -138,7 +164,9 @@ async fn forward_loop(
                     Err(error) => { crate::services::accept_failed(error).await; continue }
                 };
                 let Ok(permit) = permits.clone().try_acquire_owned() else {
-                    debug!("unix forward connection limit reached");
+                    if crate::services::limit_warning_due(&mut warned) {
+                        tracing::warn!(limit = FORWARD_CONNECTIONS, "unix forward is full: new connections are closed");
+                    }
                     continue;
                 };
                 let session = session.clone();let peer=peer.clone();
@@ -212,6 +240,17 @@ mod tests {
         assert_eq!(error.code, ErrorCode::InvalidArgument);
         assert!(!error.hint.is_empty());
         assert_eq!(fs::read(&path).expect("file kept"), b"not a socket");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn a_socket_a_killed_daemon_left_is_replaced() {
+        let dir = scratch_dir("left");
+        let path = dir.join("f.sock");
+        let live = bind_socket(&path).expect("bound");
+        bind_socket(&path).expect_err("one that is served stays");
+        drop(live);
+        bind_socket(&path).expect("nothing listens on it");
         let _ = fs::remove_dir_all(&dir);
     }
 

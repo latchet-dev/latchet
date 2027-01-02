@@ -678,6 +678,9 @@ pub struct PeerRelayManager {
     last_applied_version: u64,
     host_allowed: bool,
     server_supported: bool,
+    /// Whether the server keeps a peer on a relay that is in use. Version 0.2.8
+    /// refuses to, and a relay may leave such a peer after five minutes.
+    server_keeps: bool,
     relays: Vec<RelayEntry>,
     /// Per-peer metrics on each peer relay: `((relay_key, peer), PathMetrics)`.
     metrics: Vec<((NodeId, NodeId), PathMetrics)>,
@@ -730,6 +733,7 @@ impl PeerRelayManager {
             last_applied_version: 0,
             host_allowed: false,
             server_supported: true,
+            server_keeps: true,
             relays: Vec::new(),
             metrics: Vec::new(),
             peers: Vec::new(),
@@ -775,6 +779,7 @@ impl PeerRelayManager {
     pub fn on_control_reconnected(&mut self) {
         self.last_applied_version = 0;
         self.server_supported = true;
+        self.server_keeps = true;
         for p in &mut self.peers {
             p.unsupported = false;
         }
@@ -833,6 +838,15 @@ impl PeerRelayManager {
         let p = self.peer_state_mut(peer);
         p.unsupported = true;
         p.active = None;
+    }
+
+    /// The server does not know how to keep a peer on a relay that is in use.
+    pub fn on_server_cannot_keep(&mut self) {
+        self.server_keeps = false;
+        for p in self.peers.iter_mut().filter(|p| p.had_direct) {
+            p.active = None;
+            p.choice.restart();
+        }
     }
 
     /// The server did not wake `peer` for `relay_key` because of a limit.
@@ -1023,6 +1037,19 @@ impl PeerRelayManager {
         }
         swap_retain!(&mut self.metrics, |((relay_key, _), _)| valid_slice
             .contains(relay_key));
+        // A peer that was only offline looks like one without support to the
+        // server; a newer list that covers it is worth another try.
+        for index in 0..self.peers.len() {
+            let peer = self.peers[index].peer;
+            if self.peers[index].unsupported
+                && self
+                    .relays
+                    .iter()
+                    .any(|e| self.candidate_allows_peer(&e.candidate, peer))
+            {
+                self.peers[index].unsupported = false;
+            }
+        }
 
         Some(self.host_allowed)
     }
@@ -1733,7 +1760,8 @@ impl PeerRelayManager {
                 bias_ms: BIAS_DIRECT_MS,
             };
             let groups = eligible_relays.len().div_ceil(RELAYS_MEASURED);
-            let measure = if input.direct_ready && ps.active.is_none() && !input.idle {
+            let worth = self.server_keeps || ps.choice.loses_much(input.direct_loss);
+            let measure = if input.direct_ready && ps.active.is_none() && !input.idle && worth {
                 ps.choice
                     .measure(&direct, groups, &mut self.turns, peer, now)
             } else {
@@ -1804,7 +1832,7 @@ impl PeerRelayManager {
                             relay,
                             peer,
                             nonce: random_nonce(),
-                            in_use: true,
+                            in_use: self.server_keeps,
                         },
                     );
                 }
@@ -2084,6 +2112,11 @@ impl PeerRelayManager {
         if gone {
             self.peers[pidx].active = None;
         } else if !self.peers[pidx].choice.step_due(now) {
+            return;
+        }
+        // A relay that may leave again is only better than a bad path.
+        let choice = &self.peers[pidx].choice;
+        if active.is_none() && !self.server_keeps && !choice.loses_much(direct.loss) {
             return;
         }
         let mut current = direct;
@@ -2406,6 +2439,11 @@ impl PeerRelayManager {
     #[inline(never)]
     fn penalize_relay(&mut self, relay_key: NodeId, now: Instant) {
         let existing_pos = self.cooldowns.iter().position(|(k, _)| *k == relay_key);
+        let previous = existing_pos.map(|pos| self.cooldowns[pos].1);
+        // One outage stalls every peer on the relay and counts once.
+        if previous.is_some_and(|c| now < c.until) {
+            return;
+        }
         if existing_pos.is_none() && self.cooldowns.len() >= MAX_COOLDOWN_ENTRIES {
             if let Some((pos, _)) = self
                 .cooldowns
@@ -2416,9 +2454,10 @@ impl PeerRelayManager {
                 self.cooldowns.swap_remove(pos);
             }
         }
-        let dur = existing_pos
-            .map(|pos| self.cooldowns[pos].1.next_duration)
-            .unwrap_or(COOLDOWN_INITIAL);
+        // Failures far apart are not consecutive ones.
+        let dur = previous
+            .filter(|c| now.saturating_duration_since(c.until) <= COOLDOWN_MAX)
+            .map_or(COOLDOWN_INITIAL, |c| c.next_duration);
         let next = (dur * 2).min(COOLDOWN_MAX);
         let cd = Cooldown {
             until: now + dur,
@@ -2701,6 +2740,48 @@ mod tests {
         });
         assert!((m.loss_pct - 25.0).abs() < 0.01);
         assert!(m.is_degraded());
+    }
+
+    #[test]
+    fn one_outage_counts_once_and_a_later_failure_starts_over() {
+        let trust = ServerKeyTrust::new(nid(&kp(1)), None);
+        let mut mgr = PeerRelayManager::new(nid(&kp(2)), &[2u8; 32], trust);
+        let relay = nid(&kp(3));
+        let t0 = Instant::now();
+        for _ in 0..6 {
+            mgr.penalize_relay(relay, t0);
+        }
+        assert!(!mgr.is_in_cooldown(relay, t0 + COOLDOWN_INITIAL));
+        // Again right after it: twice as long.
+        let t1 = t0 + COOLDOWN_INITIAL;
+        mgr.penalize_relay(relay, t1);
+        assert!(mgr.is_in_cooldown(relay, t1 + COOLDOWN_INITIAL));
+        let t2 = t1 + COOLDOWN_INITIAL * 2 + COOLDOWN_MAX + Duration::from_secs(1);
+        mgr.penalize_relay(relay, t2);
+        assert!(!mgr.is_in_cooldown(relay, t2 + COOLDOWN_INITIAL));
+    }
+
+    #[test]
+    fn a_new_relay_list_gives_a_peer_marked_unsupported_another_try() {
+        let mut world = Relayed::new(1, 1);
+        let peer = nid(&world.peers[0]);
+        world.mgr.mark_peer_unsupported(peer);
+        assert!(world.mgr.peer_state(peer).unwrap().unsupported);
+        let (relay, addr) = world.relays[0];
+        let net = NetworkId::from_bytes([0xEE; 16]);
+        world.mgr.apply_peer_relays(PeerRelaysEvent {
+            version: 2,
+            host_allowed: false,
+            relays: vec![PeerRelayCandidate {
+                id: peer_relay_id(relay),
+                key: relay,
+                udp: vec![EndpointAddr::from_socket_addr(addr).unwrap()],
+                home_relay: None,
+                peers: vec![],
+                ticket: sign_ticket(&kp(1), nid(&kp(2)), net, relay, unix_secs() + 1800),
+            }],
+        });
+        assert!(!world.mgr.peer_state(peer).unwrap().unsupported);
     }
 
     #[test]
@@ -3783,6 +3864,29 @@ mod tests {
         input.idle = true;
         let later = start + Duration::from_secs(1000);
         assert!(wakes(&mut world, &mut input, later, 1000).is_empty());
+    }
+
+    #[test]
+    fn a_server_that_cannot_keep_relays_leaves_a_working_direct_path_alone() {
+        let mut world = Relayed::new(1, 1);
+        let peer = *nid(&world.peers[0]).as_bytes();
+        let mut input = world.input(0, 120.0);
+        let start = Instant::now();
+        wakes(&mut world, &mut input, start, 120);
+        assert!(world.mgr.has_active_peer_relay(peer));
+        world.mgr.on_server_cannot_keep();
+        assert!(!world.mgr.has_active_peer_relay(peer));
+        let later = start + Duration::from_secs(120);
+        assert!(wakes(&mut world, &mut input, later, 2000).is_empty());
+        // One that loses a fifth of its packets is still worth leaving.
+        input.direct_loss = 0.3;
+        let later = later + Duration::from_secs(2000);
+        assert!(!wakes(&mut world, &mut input, later, 1000).is_empty());
+        world.mgr.on_control_reconnected();
+        input.direct_loss = 0.0;
+        let later = later + Duration::from_secs(1000);
+        wakes(&mut world, &mut input, later, 2000);
+        assert!(world.mgr.has_active_peer_relay(peer));
     }
 
     #[test]

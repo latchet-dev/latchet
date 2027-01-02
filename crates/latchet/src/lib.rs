@@ -618,6 +618,16 @@ impl Node {
         self.inner.set_power_mode(mode.to_core());
     }
 
+    /// Tell the node that the host's network changed, for example from a mobile
+    /// operating system's connectivity callback.
+    ///
+    /// The node connects to its relays again and probes its peers at once.
+    /// Desktop and server hosts do not need this: the node watches the system
+    /// itself.
+    pub fn network_changed(&self) {
+        self.inner.network_changed();
+    }
+
     /// Round trip a small message to another node.
     ///
     /// This opens the session to the peer if there is none, so it checks the
