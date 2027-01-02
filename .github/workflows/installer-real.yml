@@ -13,6 +13,12 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
+  temporary:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - run: pwsh -NoProfile -File scripts/test-get-ps1.ps1
+
   server-linux:
     name: Static Linux control server for WSL
     runs-on: ubuntu-latest
