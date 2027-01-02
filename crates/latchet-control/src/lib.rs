@@ -607,6 +607,9 @@ impl PeerFilter for AcceptAnyKey {
     }
 }
 
+/// How long a close waits for a peer that may never read it.
+const SHUTDOWN_WAIT: Duration = Duration::from_secs(5);
+
 /// One active registered control session tracked per node key.
 #[derive(Debug, Clone)]
 pub(crate) struct ActiveSession {
@@ -632,6 +635,7 @@ pub struct ControlServer<H: Handler> {
     delegation_limits: Arc<std::sync::Mutex<session::DelegationLimitMap>>,
     /// Registers per source address the handler answered "not current" for.
     current_misses: Arc<std::sync::Mutex<HashMap<IpAddr, (u32, Instant)>>>,
+    current_lookups: Arc<session::Lookups>,
 }
 
 impl<H: Handler> ControlServer<H> {
@@ -656,6 +660,7 @@ impl<H: Handler> ControlServer<H> {
                 Instant::now(),
             ))),
             current_misses: Arc::new(std::sync::Mutex::new(HashMap::new())),
+            current_lookups: Arc::default(),
         }
     }
 
@@ -815,13 +820,14 @@ impl<H: Handler> ControlServer<H> {
         // under the ALPN.
         if tls.get_ref().1.alpn_protocol() != Some(naming::CONTROL_ALPN) {
             let mut tls = tls;
-            let _ = tls.shutdown().await;
+            let _ = tokio::time::timeout(SHUTDOWN_WAIT, tls.shutdown()).await;
             return Err(session::ConnectionError::NoAlpn);
         }
         debug!(node = %session::short_key(&key), %peer, "control connection accepted");
 
         let session_id = self.next_session_id.fetch_add(1, Ordering::Relaxed) + 1;
         let mut session = session::Session::new(session_id, key, peer, tls);
+        session.idle_timeout = self.config.idle_timeout;
         session.stages.accepted = accepted;
         session.stages.handshake = Some(accepted.elapsed());
         let result = self.run_session(&mut session, &mut pending).await;
@@ -843,7 +849,7 @@ impl<H: Handler> ControlServer<H> {
             }
         }
         // Send close_notify so a well behaved peer sees a clean shutdown.
-        let _ = session.tls.shutdown().await;
+        let _ = tokio::time::timeout(SHUTDOWN_WAIT, session.tls.shutdown()).await;
         self.handler.disconnected(key, session.counted).await;
         result
     }

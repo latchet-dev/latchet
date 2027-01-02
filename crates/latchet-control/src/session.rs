@@ -35,6 +35,9 @@ const DUPLICATE_KEY_NOTICE: &str = "Possible duplicate node key: another connect
 /// A little more than the interval at which a connected node pings: a session
 /// that has been silent for longer is one that a lost network left behind.
 const DUPLICATE_ACTIVITY_WINDOW: Duration = Duration::from_secs(35);
+/// A node pings every 30 s; one silent for longer than that and a request
+/// timeout has lost its connection.
+const SILENT_SESSION: Duration = Duration::from_secs(45);
 
 /// A per-connection protocol state.
 pub(super) struct Session {
@@ -42,6 +45,8 @@ pub(super) struct Session {
     pub(super) key: NodeKey,
     pub(super) peer: SocketAddr,
     pub(super) tls: TlsStream<TcpStream>,
+    /// The listener's idle timeout, which also bounds a write.
+    pub(super) idle_timeout: Duration,
     pub(super) decoder: FrameDecoder,
     pub(super) registered: bool,
     /// True once this connection's registration was accepted, so the handler
@@ -147,6 +152,7 @@ impl Session {
             key,
             peer,
             tls,
+            idle_timeout: super::limits::IDLE_TIMEOUT,
             decoder: FrameDecoder::new(),
             registered: false,
             counted: false,
@@ -217,11 +223,25 @@ impl Session {
     pub(super) async fn respond(&mut self, response: Response) -> Result<(), ConnectionError> {
         let payload = response.encode().map_err(|_| ConnectionError::Encoding)?;
         let frame = encode_frame(&payload).map_err(|_| ConnectionError::Encoding)?;
-        self.tls
-            .write_all(&frame)
-            .await
-            .map_err(ConnectionError::Io)?;
-        self.tls.flush().await.map_err(ConnectionError::Io)
+        self.send(&frame).await
+    }
+
+    /// Writes one frame. A peer that stopped reading would otherwise hold the
+    /// session open, as nothing else is looked at while a write waits.
+    async fn send(&mut self, frame: &[u8]) -> Result<(), ConnectionError> {
+        // The floor is for a node that was heard long ago only because the
+        // server was busy writing to it.
+        let limit = self
+            .idle_timeout
+            .saturating_sub(self.last_frame.elapsed())
+            .max(self.idle_timeout / 3);
+        tokio::time::timeout(limit, async {
+            self.tls.write_all(frame).await?;
+            self.tls.flush().await
+        })
+        .await
+        .map_err(|_| ConnectionError::Idle)?
+        .map_err(ConnectionError::Io)
     }
 
     pub(super) async fn respond_error(
@@ -236,11 +256,7 @@ impl Session {
     pub(super) async fn push_event(&mut self, event: PushEvent) -> Result<(), ConnectionError> {
         let payload = event.encode().map_err(|_| ConnectionError::Encoding)?;
         let frame = encode_frame(&payload).map_err(|_| ConnectionError::Encoding)?;
-        self.tls
-            .write_all(&frame)
-            .await
-            .map_err(ConnectionError::Io)?;
-        self.tls.flush().await.map_err(ConnectionError::Io)
+        self.send(&frame).await
     }
 }
 
@@ -575,24 +591,44 @@ impl<H: Handler> ControlServer<H> {
     /// Asks the server whether `key` is current, counting a "no" against the
     /// source address's misses.
     ///
-    /// The budget is reserved before the lookup, not after it resolves: a
-    /// burst of concurrent registers from one address all read the same
-    /// "under budget" state before any of their lookups finishes, so counting
-    /// only on the way out would let the whole burst through regardless of
-    /// its size. A key found current returns its slot, so legitimate churn
-    /// behind one NAT address is not charged for it.
+    /// A lookup in flight holds a place in that budget: a burst of concurrent
+    /// registers would otherwise all pass the check before any of them finishes.
+    /// One that finds no place free waits for a lookup to end, so that the
+    /// nodes of one site can all come back at once.
     async fn is_current_node(&self, key: NodeKey, ip: std::net::IpAddr) -> bool {
         let ip = source_prefix(ip);
-        {
-            let mut map = self.current_misses.lock().unwrap();
-            if !count_per_minute(&mut map, ip, super::limits::CURRENT_MISSES_PER_MINUTE) {
-                return false;
+        let (lookups, done) = &*self.current_lookups;
+        loop {
+            let mut finished = std::pin::pin!(done.notified());
+            finished.as_mut().enable();
+            {
+                let mut lookups = lookups.lock().unwrap();
+                let misses = self.current_misses.lock().unwrap();
+                let limit = super::limits::CURRENT_MISSES_PER_MINUTE;
+                if !under_per_minute(&misses, &ip, limit) {
+                    return false;
+                }
+                let missed = misses
+                    .get(&ip)
+                    .filter(|(_, started)| started.elapsed() < Duration::from_secs(60))
+                    .map_or(0, |(count, _)| *count);
+                let running = lookups.entry(ip).or_insert(0);
+                if missed.saturating_add(*running) < limit {
+                    *running += 1;
+                    break;
+                }
             }
+            finished.await;
         }
+        // Gives the place back however the lookup ends.
+        let _place = LookupPlace {
+            lookups: &self.current_lookups,
+            ip,
+        };
         let current = self.handler.is_current_node(key).await;
-        if current {
-            let mut map = self.current_misses.lock().unwrap();
-            release_per_minute(&mut map, &ip);
+        if !current {
+            let mut misses = self.current_misses.lock().unwrap();
+            count_per_minute(&mut misses, ip, super::limits::CURRENT_MISSES_PER_MINUTE);
         }
         current
     }
@@ -634,7 +670,15 @@ impl<H: Handler> ControlServer<H> {
                 let (too_many, duplicate_peer, active_count) = {
                     let mut map = self.connections.lock().unwrap();
                     let sessions = map.entry(session.key).or_default();
-                    if sessions.len() >= self.config.max_connections_per_node as usize {
+                    let limit = self.config.max_connections_per_node as usize;
+                    // A node that changed network leaves connections behind
+                    // that will never speak again. They must not keep it out.
+                    if sessions.len() >= limit {
+                        if let Some(at) = stalest(sessions) {
+                            sessions.remove(at);
+                        }
+                    }
+                    if sessions.len() >= limit {
                         (true, None, sessions.len())
                     } else {
                         let duplicate_peer = sessions
@@ -1207,13 +1251,8 @@ impl<H: Handler> ControlServer<H> {
         // newer version than a delta would. Whatever it returns is written.
         session.last_sent_netmap = push.version;
         for frame in &push.frames {
-            session
-                .tls
-                .write_all(frame)
-                .await
-                .map_err(ConnectionError::Io)?;
+            session.send(frame).await?;
         }
-        session.tls.flush().await.map_err(ConnectionError::Io)?;
         #[cfg(feature = "lab-counters")]
         self.handler
             .netmap_push_written(push.frames.iter().map(|frame| frame.len() as u64).sum());
@@ -1529,20 +1568,32 @@ fn count_per_minute<K: std::hash::Hash + Eq>(
     entry.0 <= limit
 }
 
-/// Returns a slot `count_per_minute` reserved, once the attempt it gated
-/// turned out not to need it.
-///
-/// A window that rolled over between the reservation and this call already
-/// started counting the new one from zero, so `saturating_sub` only ever
-/// gives back the slot this call itself holds.
-fn release_per_minute<K: std::hash::Hash + Eq>(
-    map: &mut std::collections::HashMap<K, (u32, Instant)>,
-    key: &K,
-) {
-    if let Some(entry) = map.get_mut(key) {
-        entry.0 = entry.0.saturating_sub(1);
+/// One lookup's place in the budget of its source address.
+struct LookupPlace<'a> {
+    lookups: &'a Lookups,
+    ip: std::net::IpAddr,
+}
+
+impl Drop for LookupPlace<'_> {
+    fn drop(&mut self) {
+        let (lookups, done) = self.lookups;
+        let mut lookups = lookups.lock().unwrap_or_else(|error| error.into_inner());
+        if let Some(running) = lookups.get_mut(&self.ip) {
+            *running -= 1;
+            if *running == 0 {
+                lookups.remove(&self.ip);
+            }
+        }
+        drop(lookups);
+        done.notify_waiters();
     }
 }
+
+/// The lookups in flight per source address, and the wake for one that ended.
+pub(crate) type Lookups = (
+    std::sync::Mutex<std::collections::HashMap<std::net::IpAddr, u32>>,
+    tokio::sync::Notify,
+);
 
 async fn recv_peer_relay(
     rx: &mut Option<tokio::sync::mpsc::Receiver<PushEvent>>,
@@ -1551,6 +1602,16 @@ async fn recv_peer_relay(
         Some(rx) => rx.recv().await,
         None => wait_forever().await,
     }
+}
+
+/// The longest silent session among those that missed their ping.
+fn stalest(sessions: &[ActiveSession]) -> Option<usize> {
+    sessions
+        .iter()
+        .enumerate()
+        .filter(|(_, session)| session.last_activity.elapsed() > SILENT_SESSION)
+        .min_by_key(|(_, session)| session.last_activity)
+        .map(|(at, _)| at)
 }
 
 /// Whether `id` spoke although a session that registered after it is open, which

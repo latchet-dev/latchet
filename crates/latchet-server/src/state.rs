@@ -439,6 +439,13 @@ pub struct ProposalRecord {
     pub policy_json: String,
     /// SHA-256 of those bytes.
     pub policy_sha256: String,
+    /// SHA-256 of the policy that was active when the document was made.
+    #[serde(default)]
+    pub base_policy_sha256: String,
+    /// The one rule an approved access request asked for, so that the
+    /// proposal can be made again from a newer policy.
+    #[serde(default)]
+    pub requested_rule: Option<latchet_proto::policy::Rule>,
     /// Reachability difference against the policy it replaces.
     pub diff: PolicyDiff,
     /// Whether the proposal widens access.
@@ -664,6 +671,16 @@ pub enum StartupError {
     },
 }
 
+/// A start that failed for want of space or access must not read as damaged
+/// data: restoring a backup over intact files would lose what came after it.
+fn startup_error(error: ErrorObject) -> StartupError {
+    if error.code == ErrorCode::IoError {
+        StartupError::Io(io::Error::other(error.message))
+    } else {
+        StartupError::Corrupt(error.message)
+    }
+}
+
 impl StartupError {
     /// The error object shown by the command that failed to start.
     pub fn to_error_object(&self) -> ErrorObject {
@@ -671,7 +688,8 @@ impl StartupError {
             StartupError::Io(error) => ErrorObject::new(
                 ErrorCode::IoError,
                 format!("The data directory could not be read or written: {error}."),
-            ),
+            )
+            .with_hint("Check free space and write access on the data directory, then start again."),
             StartupError::Corrupt(message) => {
                 ErrorObject::new(ErrorCode::StateCorrupt, message.clone())
             }
@@ -680,7 +698,7 @@ impl StartupError {
                 "The policy file was changed by something other than the server.",
             )
             .with_hint(
-                "Restore the policy file, or apply the same policy again through a proposal; only the server may write it.",
+                "The policy inside server.json was edited. Restore a backup: latchet-server --data <dir> restore --from <file> --force.",
             ),
             StartupError::Key(error) => ErrorObject::new(
                 ErrorCode::IoError,
@@ -1212,6 +1230,11 @@ pub struct Server {
     compile_count: std::sync::atomic::AtomicU64,
     #[cfg(test)]
     compile_threshold_nanos: AtomicU64,
+    /// Where the clock of the ephemeral grace started, in UNIX milliseconds.
+    /// It then runs on the monotonic clock, so that a wall clock set forward
+    /// after a start does not use the grace up at once.
+    clock_base_ms: AtomicU64,
+    clock_started: Instant,
     registrations: Mutex<RegistrationQueue>,
     /// Wakes the writer as soon as a registration is queued; the one-second
     /// tick is a fallback, not the latency of every join.
@@ -1372,8 +1395,18 @@ struct ApprovalSnapshot {
     child_leaves: Vec<Vec<u8>>,
 }
 
+/// How long peer relaying waits for a node to come back: for a host whose
+/// control connection ended, and after a start for the first path reports.
+const PEER_RELAY_GRACE: Duration = Duration::from_secs(if cfg!(test) { 0 } else { 10 });
+
 #[derive(Default)]
 struct PeerRelayHub {
+    /// [PEER_RELAY_GRACE]; the tests that are about it set their own.
+    grace: Duration,
+    /// Hosts without a control connection, and until when they stay hosts.
+    departed: HashMap<NodeId, Instant>,
+    /// Until when after a start nothing takes a relay or the right to host away.
+    settle_until: Option<Instant>,
     index: RelayIndex,
     runtimes: HashMap<NodeId, RuntimeNodeState>,
     subscribers: HashMap<NodeId, Vec<tokio::sync::mpsc::Sender<PushEvent>>>,
@@ -1434,23 +1467,32 @@ impl Server {
         }
 
         // A restart loses every control connection, so every node starts
-        // offline and an ephemeral node starts its deletion timer now.
-        let now = unix_now();
+        // offline. A paused one stays paused and kept; an ephemeral one gets
+        // longer than usual, because after an outage its next attempt may be a
+        // full backoff away.
+        let clock_base_ms = unix_millis();
+        let clock_started = Instant::now();
+        let now = clock_base_ms / 1000;
         for node in &mut state.nodes {
             node.online = false;
-            node.paused = false;
-            node.offline_since = Some(now);
+            node.offline_since = (!node.paused).then(|| now + EPHEMERAL_GRACE_SECS);
         }
         // The map counter must move past anything a node may have applied
-        // before the crash, because the state file may lag behind what was
-        // actually sent.
-        state.netmap_version = state.netmap_version.saturating_add(RESTART_VERSION_MARGIN);
+        // before: running nodes ignore a map that is not newer than theirs.
+        // After a crash the state file only lags by the margin, but a restored
+        // backup can be far behind, which only the clock in milliseconds is
+        // sure to pass, as the counter moves once per change.
+        state.netmap_version = state
+            .netmap_version
+            .saturating_add(RESTART_VERSION_MARGIN)
+            .max(clock_base_ms);
 
+        // A new network has no relays to lose.
+        let settle_until = (!state.nodes.is_empty()).then(|| clock_started + PEER_RELAY_GRACE);
         let version = state.netmap_version;
         let mut audit = crate::audit::AuditLog::open(data_dir, &state.network.id.to_text())
-            .map_err(|error| StartupError::Corrupt(error.message))?;
-        Self::reconcile_unless_full(&mut state, &mut audit)
-            .map_err(|error| StartupError::Corrupt(error.message))?;
+            .map_err(startup_error)?;
+        Self::reconcile_unless_full(&mut state, &mut audit).map_err(startup_error)?;
         let server = Arc::new_cyclic(|self_ref| Self {
             self_ref: self_ref.clone(),
             data_dir: data_dir.to_path_buf(),
@@ -1468,6 +1510,8 @@ impl Server {
             compile_count: std::sync::atomic::AtomicU64::new(0),
             #[cfg(test)]
             compile_threshold_nanos: AtomicU64::new(POLICY_COMPILE_THRESHOLD.as_nanos() as u64),
+            clock_base_ms: AtomicU64::new(clock_base_ms),
+            clock_started,
             registrations: Mutex::default(),
             registration_wake: tokio::sync::Notify::new(),
             commit_gate: Mutex::new(()),
@@ -1512,21 +1556,21 @@ impl Server {
             lab_counters: LabCounters::default(),
             build_times: Mutex::new(BuildTimes::new()),
             relay_sessions: Mutex::new(None),
-            peer_relay: Mutex::new(PeerRelayHub::default()),
+            peer_relay: Mutex::new(PeerRelayHub {
+                grace: PEER_RELAY_GRACE,
+                settle_until,
+                ..PeerRelayHub::default()
+            }),
         });
         {
             // Reap first, then persist once: the bumped counter has to reach the
             // file so a second restart starts from a stable value, and a node
             // that expired while the server was down must not come back.
             let mut guard = server.lock();
-            server
-                .reap_locked(&mut guard, now)
-                .map_err(|error| StartupError::Corrupt(error.message))?;
+            server.reap_locked(&mut guard, now).map_err(startup_error)?;
             server.publish_node_counts(&guard);
             drop(guard);
-            server
-                .flush()
-                .map_err(|error| StartupError::Corrupt(error.message))?;
+            server.flush().map_err(startup_error)?;
             let _ = server.log_child_leaves();
         }
         Ok(server)
@@ -2093,7 +2137,16 @@ impl Server {
         // one waits, or a registration burst would compile back to back and
         // starve everything else. The wait is remembered so the reaper can pull
         // the map again when the wait is over, even on an idle network.
-        if entry.cost >= self.expensive_build() {
+        // A router that left is another matter: its routes would name a node the
+        // map does not have, and every node using them would reject the map.
+        let router_left = || {
+            entry.compiled.routes().iter().any(|route| {
+                route
+                    .routers()
+                    .any(|router| !state.nodes.iter().any(|node| node.id == router))
+            })
+        };
+        if entry.cost >= self.expensive_build() && !router_left() {
             let spacing = POLICY_COMPILE_SPACING.max(entry.cost);
             let elapsed = entry.finished_at.elapsed();
             if elapsed < spacing {
@@ -2170,6 +2223,17 @@ impl Server {
                 "The data directory already contains an initialized server.".to_owned(),
             )
             .with_hint("Use a different directory, or start the existing server with `run`."));
+        }
+        // Nodes read a signed policy with the default port range, so a locked
+        // network could never sign one that uses a lower port.
+        if options.lock
+            && options.ingress_port_min < latchet_proto::policy::DEFAULT_INGRESS_PORT_MIN
+        {
+            return Err(ErrorObject::new(
+                ErrorCode::InvalidArgument,
+                "A locked network does not support public ports below 1024.",
+            )
+            .with_hint("Leave out --ingress-port-min, or initialise the network without --lock."));
         }
         fs::create_dir_all(data_dir)
             .map_err(|error| init_path_error("created", data_dir, error))?;
@@ -2952,7 +3016,7 @@ impl Server {
                     None => truncate_label(&sanitize_name(&params.hostname)) == target.as_str(),
                 };
                 let found = if !matches_request
-                    || policy_node_names(&state.policy_document).contains(target.as_str())
+                    || reserved_policy_names(state).contains(target.as_str())
                     || service_labels(&state.names, &state.network.suffix)
                         .iter()
                         .any(|label| label == target.as_str())
@@ -3015,15 +3079,13 @@ impl Server {
                             // name, and hostname) just logged out or expired
                             // (not admin-removed), allow it to reclaim its own
                             // policy-referenced name.
-                            let recently_owned = state.tombstones.iter().any(|t| {
-                                t.reason == TombstoneReason::Expired
-                                    && now.saturating_sub(t.at) < TOMBSTONE_RETENTION_SECS
-                                    && t.ephemeral_owner.as_ref().is_some_and(|owner| {
-                                        owner.name == *requested
-                                            && owner.join_key_id == join_key.id
-                                            && owner.hostname == params.hostname
-                                    })
-                            });
+                            let recently_owned = ephemeral_owned(
+                                state,
+                                requested,
+                                join_key.id,
+                                &params.hostname,
+                                now,
+                            );
                             (None, recently_owned)
                         }
                     }
@@ -3163,6 +3225,18 @@ impl Server {
                 {
                     return Err(name_taken_locked());
                 }
+                // A name the policy uses carries its access. Only a grant that
+                // fixes it, or the node that had it, may take it.
+                if !verified.fixed_name
+                    && reserved_policy_names(state).contains(verified.name.as_str())
+                    && !state
+                        .nodes
+                        .iter()
+                        .any(|node| node.id == node_id && node.name == verified.name)
+                    && !ephemeral_owned(state, &verified.name, join_key.id, &params.hostname, now)
+                {
+                    return Err(name_taken_locked());
+                }
                 verified.name.clone()
             }
             None => {
@@ -3178,7 +3252,7 @@ impl Server {
                 // policy stops naming it — except when an ephemeral workload
                 // replaces its own currently-present record under the same join key
                 // and service hostname.
-                let mut policy_names = policy_node_names(&state.policy_document);
+                let mut policy_names = reserved_policy_names(state);
                 if replace_policy_name {
                     if let Some(requested) = params.name.as_ref() {
                         policy_names.remove(requested.as_str());
@@ -3260,6 +3334,32 @@ impl Server {
                 now,
                 latchet_audit::NODE_OPERATOR_UID,
             );
+        }
+        // A custom name follows the node that takes over another one's name.
+        let previous: Vec<NodeId> = replace_target
+            .into_iter()
+            .chain(
+                state
+                    .tombstones
+                    .iter()
+                    .filter(|t| {
+                        t.ephemeral_owner.as_ref().is_some_and(|owner| {
+                            owner.name == node.name
+                                && owner.join_key_id == join_key.id
+                                && owner.hostname == node.hostname
+                        })
+                    })
+                    .map(|t| t.id),
+            )
+            .collect();
+        for entry in &mut state.names {
+            for target in &mut entry.targets {
+                if matches!(target, NameSource::Node { key } if previous.contains(key)) {
+                    *target = NameSource::Node { key: node.id };
+                }
+            }
+            entry.targets.sort();
+            entry.targets.dedup();
         }
         // Consume or invalidate any prior ephemeral reclaim claim for this
         // name so a previous ephemeral owner cannot later hijack a name taken
@@ -3468,7 +3568,7 @@ impl Server {
         if let Some(node) = guard.nodes.iter_mut().find(|node| node.id == node_id) {
             if node.online && !node.paused {
                 node.online = false;
-                node.offline_since = Some(now);
+                node.offline_since = Some(self.grace_now(now));
                 changed = true;
             }
         }
@@ -3504,17 +3604,27 @@ impl Server {
                 let node = &mut state.nodes[index];
                 node.online = false;
                 node.paused = false;
-                node.offline_since = Some(now);
+                node.offline_since = Some(self.grace_now(now));
                 node.last_seen = now;
                 Ok(true)
             }
         })?;
         if permanent {
+            // Logging out is not a lost connection: it stops hosting at once.
+            if let Some(rt) = self
+                .peer_relay
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .runtimes
+                .get_mut(&node_id)
+            {
+                rt.offer_host = false;
+            }
             let mut guard = self.lock();
             if let Some(node) = guard.nodes.iter_mut().find(|node| node.id == node_id) {
                 node.online = false;
                 node.paused = false;
-                node.offline_since = Some(now);
+                node.offline_since = Some(self.grace_now(now));
                 node.last_seen = node.last_seen.max(now);
                 self.publish_node_counts(&guard);
                 guard.netmap_version = guard.netmap_version.saturating_add(1);
@@ -3812,7 +3922,7 @@ impl Server {
         let now = unix_now();
         let has_work = {
             let guard = self.lock();
-            has_reapable_work(&guard, now)
+            has_reapable_work(&guard, now, self.grace_now(now))
         };
         let mut added = false;
         let changes = if has_work {
@@ -3836,6 +3946,16 @@ impl Server {
         self.retry_lagging_builds();
         self.retry_peer_relays();
         changes
+    }
+
+    /// `now` without what the wall clock jumped since the server started.
+    fn grace_now(&self, now: u64) -> u64 {
+        let steady = self
+            .clock_base_ms
+            .load(Ordering::Relaxed)
+            .saturating_add(self.clock_started.elapsed().as_millis() as u64);
+        let jumped = (unix_millis() as i64 - steady as i64) / 1000;
+        now.saturating_add_signed(-jumped)
     }
 
     /// Raises the map generation once a deferred build may run again.
@@ -3886,8 +4006,9 @@ impl Server {
         // Collect first: removing a node also removes its children, so an
         // index walk would skip the node that moved into the freed slot.
         let mut gone = Vec::new();
+        let grace_now = self.grace_now(now);
         for node in &state.nodes {
-            if node_is_reapable(node, now) {
+            if node_is_reapable(node, now, grace_now) {
                 gone.push(node.id);
             }
         }
@@ -4718,6 +4839,8 @@ impl Server {
                 document: prepared.document,
                 policy_json: prepared.policy_json,
                 policy_sha256: prepared.policy_sha256,
+                base_policy_sha256: state.policy_sha256.clone(),
+                requested_rule: None,
                 diff: prepared.diff,
                 widening: summary.widening,
                 warnings: prepared.warnings,
@@ -4751,21 +4874,72 @@ impl Server {
     }
 
     /// The full difference of one proposal.
+    ///
+    /// A pending one is computed again, because nodes and their tags decide
+    /// what a document allows and may have changed since it was proposed.
     pub fn proposal_diff(&self, id: u64) -> Result<ProposalDiffReport, ErrorObject> {
+        self.refresh_request_proposal(id)?;
         let guard = self.lock();
         let proposal = guard
             .proposals
             .iter()
             .find(|proposal| proposal.id == id)
             .ok_or_else(|| ErrorObject::from_code(ErrorCode::NotFound))?;
+        let (diff, warnings) = if proposal.status == ProposalStatus::Pending {
+            if proposal.base_policy_sha256 != guard.policy_sha256 {
+                return Err(stale_proposal(id));
+            }
+            let prepared =
+                self.prepare_policy(&guard, proposal.policy_json.as_bytes(), unix_now())?;
+            (prepared.diff, prepared.warnings)
+        } else {
+            (proposal.diff.clone(), proposal.warnings.clone())
+        };
         Ok(ProposalDiffReport {
             id: proposal.id,
-            widening: proposal.widening,
-            reason: proposal.diff.widening_reason(),
-            diff: proposal.diff.clone(),
-            warnings: proposal.warnings.clone(),
+            widening: diff.widening,
+            reason: diff.widening_reason(),
+            diff,
+            warnings,
             policy_sha256: proposal.policy_sha256.clone(),
             status: proposal.status,
+        })
+    }
+
+    /// Makes the proposal of an approved access request again when the policy
+    /// changed under it: a request cannot be approved a second time.
+    fn refresh_request_proposal(&self, id: u64) -> Result<(), ErrorObject> {
+        let stale = |state: &ServerState| {
+            state.proposals.iter().position(|proposal| {
+                proposal.id == id
+                    && proposal.status == ProposalStatus::Pending
+                    && proposal.requested_rule.is_some()
+                    && proposal.base_policy_sha256 != state.policy_sha256
+            })
+        };
+        if stale(&self.lock()).is_none() {
+            return Ok(());
+        }
+        self.update(true, false, |state| {
+            let Some(index) = stale(state) else {
+                return Ok(());
+            };
+            let Some(rule) = state.proposals[index].requested_rule.clone() else {
+                return Ok(());
+            };
+            let now = unix_now();
+            let bytes = access_requests::with_rule(&state.policy_document, rule, now)?;
+            let prepared = self.prepare_policy(state, &bytes, now)?;
+            let base = state.policy_sha256.clone();
+            let proposal = &mut state.proposals[index];
+            proposal.document = prepared.document;
+            proposal.policy_json = prepared.policy_json;
+            proposal.policy_sha256 = prepared.policy_sha256;
+            proposal.base_policy_sha256 = base;
+            proposal.widening = prepared.diff.widening;
+            proposal.diff = prepared.diff;
+            proposal.warnings = prepared.warnings;
+            Ok(())
         })
     }
 
@@ -4971,9 +5145,13 @@ impl Server {
     /// tooling signs the same bytes the server will store, so a compromised
     /// server cannot substitute a wider document.
     pub fn locked_policy_material(&self, id: u64) -> Result<LockedPolicyMaterial, ErrorObject> {
+        self.refresh_request_proposal(id)?;
         let guard = self.lock();
         let lock = guard.lock.as_ref().ok_or_else(locked_required)?;
         let proposal = &guard.proposals[pending_proposal(&guard, id)?];
+        if proposal.base_policy_sha256 != guard.policy_sha256 {
+            return Err(stale_proposal(id));
+        }
         let (revoked_grants, revoked_nodes) = lock.pending_revocations()?;
         Ok(LockedPolicyMaterial {
             policy_json: proposal.policy_json.clone(),
@@ -4981,6 +5159,7 @@ impl Server {
             revoked_grants,
             revoked_nodes,
             active_digest: sha256_hex(&lock.verified_policy()?.sign_bytes()),
+            active_policy: lock.signed_policy.clone(),
             revoked_before: lock.verified_policy()?.revoked_before,
             policy_sha256: proposal.policy_sha256.clone(),
         })
@@ -5010,6 +5189,11 @@ impl Server {
                         "The proposal digest does not match the stored proposal.",
                     ));
                 }
+            }
+            // The document and its review were made from one policy; on any
+            // other it would silently undo what was applied since.
+            if proposal.base_policy_sha256 != state.policy_sha256 {
+                return Err(stale_proposal(id));
             }
             // The signer may have reserved versions that never reached the server.
             if let Some((_, signed_policy)) = &signed {
@@ -5044,9 +5228,16 @@ impl Server {
                 let (grants, nodes) = lock.pending_revocations()?;
                 let resets_nodes = signed_policy.revoked_before > active.revoked_before
                     && signed_policy.revoked_nodes.is_empty();
-                if signed_policy.revoked_grants != grants
+                // More than the server knows of is fine: after a restore the
+                // operator's signing state remembers later revocations.
+                if grants
+                    .iter()
+                    .any(|id| !signed_policy.revoked_grants.contains(id))
                     || signed_policy.revoked_before < active.revoked_before
-                    || (!resets_nodes && signed_policy.revoked_nodes != nodes)
+                    || (!resets_nodes
+                        && nodes
+                            .iter()
+                            .any(|id| !signed_policy.revoked_nodes.contains(id)))
                 {
                     return Err(ErrorObject::new(
                         ErrorCode::InvalidArgument,
@@ -6209,6 +6400,7 @@ impl Server {
                 .peer_relay
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
+            hub.departed.remove(&node_id);
             let rt = hub.runtimes.entry(node_id).or_default();
             let was_capable = rt.capable;
             rt.capable = params.capable;
@@ -6393,11 +6585,14 @@ impl Server {
                         peer_rt.last_candidates = assignment.candidates.clone();
                         peer_rt.tickets_issued_at = Some(now_inst);
                     }
-                    send_peer_relay_event(
+                    let sent = send_peer_relay_event(
                         &mut hub.subscribers,
                         params.peer,
                         PushEvent::PeerRelays(Box::new(event)),
                     );
+                    if !sent {
+                        resend_peer_relays(&mut hub, params.peer);
+                    }
                 }
             }
             let held = hub
@@ -6477,6 +6672,22 @@ impl Server {
             }
         }
         if let Some(snapshot) = snapshot {
+            // A host that only lost its control connection still forwards.
+            // Taking it out of the lists at once would cut every pair on it.
+            let hosting = hub
+                .runtimes
+                .get(&node_id)
+                .is_some_and(|rt| rt.capable && rt.offer_host);
+            let stays = snapshot
+                .2
+                .iter()
+                .any(|node| node.id == node_id && !node.paused && !node.admin_excluded);
+            if hosting && stays && !hub.grace.is_zero() {
+                let until = Instant::now() + hub.grace;
+                hub.departed.insert(node_id, until);
+                return;
+            }
+            hub.departed.remove(&node_id);
             hub.runtimes.remove(&node_id);
             drop(live);
             // No planner may see a host without its runtime. Keep the current
@@ -6508,6 +6719,7 @@ impl Server {
 
     /// Runs a rebuild that was put off, once the wait is over.
     fn retry_peer_relays(&self) {
+        self.drop_departed_hosts(Instant::now());
         {
             let mut hub = self
                 .peer_relay
@@ -6521,6 +6733,29 @@ impl Server {
             hub.rebuild_due = false;
         }
         self.reconcile_peer_relays_spaced();
+    }
+
+    /// Forgets the hosts that did not come back in time.
+    fn drop_departed_hosts(&self, now: Instant) {
+        let live = self
+            .live_connections
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut hub = self
+            .peer_relay
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let hub = &mut *hub;
+        hub.departed.retain(|node_id, until| {
+            if *until > now {
+                return true;
+            }
+            if !live.contains_key(node_id) {
+                hub.runtimes.remove(node_id);
+                hub.rebuild_due = true;
+            }
+            false
+        });
     }
 
     fn rebuild_peer_relays(
@@ -6562,10 +6797,15 @@ impl Server {
     fn replan_peer_relays(
         &self,
         hub: &mut PeerRelayHub,
-        (net, enabled, nodes): (NetworkId, bool, Vec<NodeSnapshot>),
+        (net, enabled, mut nodes): (NetworkId, bool, Vec<NodeSnapshot>),
         force_ticket_refresh: bool,
     ) {
         let started = Instant::now();
+        for node in &mut nodes {
+            if !node.paused && hub.departed.contains_key(&node.id) {
+                node.online = true;
+            }
+        }
         let assignments = hub
             .index
             .rebuild(net, enabled, nodes, &hub.runtimes, started);
@@ -6605,6 +6845,22 @@ impl Server {
             if !needs_initial && !changed && !refresh_due {
                 continue;
             }
+            // Right after a start a node looks unable to host, and a list lacks
+            // relays, only because the others have not reported yet. An
+            // exclusion and the network switch still apply at once.
+            let unsettled = needs_initial
+                && hub.settle_until.is_some_and(|until| now_inst < until)
+                && (assignment.candidates.is_empty()
+                    || (rt.offer_host && !assignment.host_allowed))
+                && hub.index.enabled()
+                && hub
+                    .index
+                    .node(node_id)
+                    .is_some_and(|node| !node.admin_excluded);
+            if unsettled {
+                hub.rebuild_due = true;
+                continue;
+            }
             let next_ver = rt.last_version.saturating_add(1);
             let Some(event) = build_peer_relays_event(next_ver, &assignment, |relay| {
                 self.keys
@@ -6620,11 +6876,14 @@ impl Server {
                 rt.last_candidates = assignment.candidates.clone();
                 rt.tickets_issued_at = Some(now_inst);
             }
-            send_peer_relay_event(
+            let sent = send_peer_relay_event(
                 &mut hub.subscribers,
                 node_id,
                 PushEvent::PeerRelays(Box::new(event)),
             );
+            if !sent {
+                resend_peer_relays(hub, node_id);
+            }
         }
     }
 
@@ -6685,14 +6944,25 @@ fn send_peer_relay_event(
     subscribers: &mut HashMap<NodeId, Vec<tokio::sync::mpsc::Sender<PushEvent>>>,
     target: NodeId,
     event: PushEvent,
-) {
+) -> bool {
     let Some(list) = subscribers.get_mut(&target) else {
-        return;
+        return true;
     };
     list.retain(|sender| !sender.is_closed());
+    let mut sent = true;
     for sender in list.iter() {
-        let _ = sender.try_send(event.clone());
+        sent &= sender.try_send(event.clone()).is_ok();
     }
+    sent
+}
+
+/// Marks a list that did not fit a node's queue as not delivered, so that a
+/// later rebuild sends it again.
+fn resend_peer_relays(hub: &mut PeerRelayHub, node_id: NodeId) {
+    if let Some(rt) = hub.runtimes.get_mut(&node_id) {
+        rt.last_host_allowed = None;
+    }
+    hub.rebuild_due = true;
 }
 
 impl crate::control::Handler for Server {
@@ -7026,6 +7296,8 @@ pub struct LockedPolicyMaterial {
     pub revoked_nodes: Vec<NodeId>,
     /// SHA-256 of the canonical active signing input.
     pub active_digest: String,
+    /// The active signed policy object itself.
+    pub active_policy: String,
     /// SHA-256 of the proposal document, in hex.
     pub policy_sha256: String,
 }
@@ -7324,6 +7596,49 @@ fn policy_limits(config: &ServerConfig) -> Result<PolicyLimits, ErrorObject> {
         .map_err(|error| error.to_error_object())
 }
 
+/// The error for a proposal made from a policy that is no longer active.
+fn stale_proposal(id: u64) -> ErrorObject {
+    ErrorObject::new(
+        ErrorCode::InvalidRequest,
+        format!(
+            "The active policy changed after proposal {id} was made, so applying it would undo that change."
+        ),
+    )
+    .with_hint("Reject this proposal, then propose your change again from the current policy.")
+}
+
+/// The names no newcomer may take: those of the policy in force and of every
+/// proposal still waiting, so that approved access cannot move to another key.
+fn reserved_policy_names(state: &ServerState) -> BTreeSet<String> {
+    let mut names = policy_node_names(&state.policy_document);
+    for proposal in &state.proposals {
+        if proposal.status == ProposalStatus::Pending {
+            names.extend(policy_node_names(&proposal.document));
+        }
+    }
+    names
+}
+
+/// Whether this same ephemeral workload held `name` until it logged out or
+/// expired, which lets it come back to a name the policy still uses.
+fn ephemeral_owned(
+    state: &ServerState,
+    name: &NodeName,
+    join_key_id: u64,
+    hostname: &str,
+    now: u64,
+) -> bool {
+    state.tombstones.iter().any(|t| {
+        t.reason == TombstoneReason::Expired
+            && now.saturating_sub(t.at) < TOMBSTONE_RETENTION_SECS
+            && t.ephemeral_owner.as_ref().is_some_and(|owner| {
+                owner.name == *name
+                    && owner.join_key_id == join_key_id
+                    && owner.hostname == hostname
+            })
+    })
+}
+
 /// Every name a policy document references through a node: selector.
 fn policy_node_names(document: &PolicyDocument) -> BTreeSet<String> {
     let names = policy::node_names(document);
@@ -7544,20 +7859,24 @@ fn check_delegation(
     Ok(parent.expires_at)
 }
 
-fn node_is_reapable(node: &NodeRecord, now: u64) -> bool {
+fn node_is_reapable(node: &NodeRecord, now: u64, grace_now: u64) -> bool {
     let expired = node.expires_at.is_some_and(|expires_at| now >= expires_at);
     let ephemeral_gone = node.ephemeral
         && !node.paused
         && node
             .offline_since
-            .is_some_and(|since| now >= since.saturating_add(EPHEMERAL_GRACE_SECS));
+            .is_some_and(|since| grace_now >= since.saturating_add(EPHEMERAL_GRACE_SECS));
     expired || ephemeral_gone
 }
 
 /// Checks whether a reaper pass has any expired nodes, excess inactive child
 /// join keys, or expired tombstones to remove, without cloning state.
-fn has_reapable_work(state: &ServerState, now: u64) -> bool {
-    if state.nodes.iter().any(|node| node_is_reapable(node, now)) {
+fn has_reapable_work(state: &ServerState, now: u64, grace_now: u64) -> bool {
+    if state
+        .nodes
+        .iter()
+        .any(|node| node_is_reapable(node, now, grace_now))
+    {
         return true;
     }
     let mut inactive_child_keys = 0;
@@ -14738,6 +15057,16 @@ mod tests {
         let second = server
             .propose(make_policy(9090).as_bytes())
             .expect("propose second");
+        // The second is meant to follow the first, as one proposed after it
+        // would; one made from the baseline is refused.
+        let first_sha = first.policy_sha256.clone();
+        server
+            .update(true, false, |state| {
+                let proposal = state.proposals.iter_mut().find(|p| p.id == second.id);
+                proposal.expect("second").base_policy_sha256 = first_sha;
+                Ok(())
+            })
+            .expect("rebase the second");
 
         let start_second = Arc::new((Mutex::new(false), Condvar::new()));
         let second_wrote = Arc::new((Mutex::new(false), Condvar::new()));
@@ -15674,5 +16003,358 @@ mod tests {
         let events = verified_child_events(&server, &directory);
         assert_eq!(events.len(), 3);
         let _ = fs::remove_dir_all(&directory);
+    }
+
+    #[test]
+    fn a_proposal_made_from_an_older_policy_is_refused() {
+        let (directory, _) = initialized("stale-proposal");
+        let server = Server::open(&directory).expect("open");
+        let older = server
+            .propose(br#"{"rules":[{"src":["*"],"dst":["*"],"ports":["tcp:1"]}],"tests":[],"endpoints":[]}"#)
+            .expect("older");
+        apply_test_policy(&server, r#"{"rules":[],"tests":[],"endpoints":[]}"#);
+        let review = server.proposal_diff(older.id).expect_err("stale review");
+        assert_eq!(review.code, ErrorCode::InvalidRequest);
+        let applied = server
+            .apply_proposal(older.id, &older.policy_sha256, unix_now(), 0)
+            .expect_err("stale apply");
+        assert_eq!(applied.code, ErrorCode::InvalidRequest);
+        assert!(server.snapshot().policy_document.rules.is_empty());
+        let _ = fs::remove_dir_all(&directory);
+    }
+
+    #[test]
+    fn a_pending_proposal_is_reviewed_against_the_nodes_of_now() {
+        let (directory, report) = initialized("review-now");
+        let secret = secret_from_token(&report.token);
+        let server = Server::open(&directory).expect("open");
+        apply_test_policy(&server, r#"{"rules":[],"tests":[],"endpoints":[]}"#);
+        let proposal = server
+            .propose(br#"{"rules":[{"src":["*"],"dst":["*"],"ports":["tcp:5432"]}],"tests":[],"endpoints":[]}"#)
+            .expect("proposal");
+        assert!(server
+            .proposal_diff(proposal.id)
+            .expect("diff")
+            .diff
+            .added
+            .is_empty());
+        register_node(&server, 1, "app", secret.as_str());
+        register_node(&server, 2, "db", secret.as_str());
+        let report = server.proposal_diff(proposal.id).expect("diff");
+        assert!(!report.diff.added.is_empty());
+        assert!(report.widening);
+        let _ = fs::remove_dir_all(&directory);
+    }
+
+    #[test]
+    fn a_name_in_a_pending_proposal_stays_reserved() {
+        let (directory, report) = initialized("pending-name");
+        let secret = secret_from_token(&report.token);
+        let server = Server::open(&directory).expect("open");
+        register_node(&server, 1, "job", secret.as_str());
+        server
+            .propose(br#"{"rules":[{"src":["node:job"],"dst":["*"],"ports":["tcp:1"]}],"tests":[],"endpoints":[]}"#)
+            .expect("proposal");
+        server
+            .remove_node(&NodeName::parse("job").expect("name"), 0)
+            .expect("remove");
+        let other = register_node(&server, 2, "job", secret.as_str());
+        assert_eq!(other.name.as_str(), "job-2");
+        let _ = fs::remove_dir_all(&directory);
+    }
+
+    #[test]
+    fn a_locked_grant_without_a_fixed_name_cannot_take_a_policy_name() {
+        let (directory, _report, key_file) = locked_initialized("lock-policy-name");
+        let server = Server::open(&directory).expect("open");
+        let new_grant = crate::lock::new_grant(
+            &key_file,
+            vec![Tag::parse("svc").expect("tag")],
+            false,
+            None,
+            3,
+            1,
+            None,
+        )
+        .expect("grant");
+        let signed_grant =
+            latchet_proto::b64::encode(&new_grant.grant.encode_signed(&new_grant.grant_signature));
+        let (_, secret) = server
+            .create_locked_join_key(
+                JoinKeyRequest {
+                    tags: Vec::new(),
+                    ephemeral: false,
+                    reusable: true,
+                    ttl_secs: None,
+                    max_uses: None,
+                    delegable: None,
+                },
+                signed_grant,
+            )
+            .expect("key");
+        let material = latchet_proto::identity::LockMaterial {
+            network_key: server.snapshot().lock.expect("lock").network_key,
+            grant: new_grant.grant,
+            grant_signature: new_grant.grant_signature,
+            admission_key: new_grant.admission_key,
+        };
+        let join = |pair: u8| {
+            server.register(
+                key(pair),
+                locked_registration(
+                    Some(secret.as_str()),
+                    Some(proof_for(&material, NodeId::from_bytes(key(pair)))),
+                ),
+                "127.0.0.1:1000".parse().expect("address"),
+            )
+        };
+        join(1).expect("first");
+        server
+            .propose(br#"{"rules":[{"src":["node:api"],"dst":["tag:svc"],"ports":["tcp:1"]}],"tests":[],"endpoints":[]}"#)
+            .expect("proposal");
+        server
+            .remove_node(&NodeName::parse("api").expect("name"), 0)
+            .expect("remove");
+        assert_eq!(join(2).expect_err("reserved").code, ErrorCode::NameTaken);
+        cleanup_locked(&directory, &key_file);
+    }
+
+    #[test]
+    fn a_custom_name_follows_a_replaced_ephemeral_node() {
+        let (directory, _) = initialized("name-follows");
+        let server = Server::open(&directory).expect("open");
+        let (_, secret) = server
+            .create_join_key(JoinKeyRequest {
+                tags: vec![],
+                ephemeral: true,
+                reusable: true,
+                ttl_secs: None,
+                max_uses: None,
+                delegable: None,
+            })
+            .expect("ephemeral key");
+        register_node(&server, 1, "web", secret.as_str());
+        server
+            .name_add(
+                "shop.example.internal",
+                &[NodeName::parse("web").expect("name")],
+                &[],
+            )
+            .expect("name");
+        server.offline(key(1));
+        register_node(&server, 2, "web", secret.as_str());
+        let targets = server.snapshot().names[0].targets.clone();
+        assert_eq!(
+            targets,
+            vec![NameSource::Node {
+                key: NodeId::from_bytes(key(2))
+            }]
+        );
+        let _ = fs::remove_dir_all(&directory);
+    }
+
+    #[test]
+    fn a_restart_keeps_paused_ephemeral_nodes_and_waits_for_the_others() {
+        let (directory, _) = initialized("restart-ephemeral");
+        let server = Server::open(&directory).expect("open");
+        let (_, secret) = server
+            .create_join_key(JoinKeyRequest {
+                tags: vec![],
+                ephemeral: true,
+                reusable: true,
+                ttl_secs: None,
+                max_uses: None,
+                delegable: None,
+            })
+            .expect("ephemeral key");
+        register_node(&server, 1, "paused", secret.as_str());
+        register_node(&server, 2, "gone", secret.as_str());
+        server.pause(key(1)).expect("pause");
+        server.flush().expect("flush");
+        drop(server);
+        let server = Server::open(&directory).expect("reopen");
+        let reap = |after: u64| {
+            server
+                .reap_locked(&mut server.lock(), unix_now() + after)
+                .expect("reap")
+        };
+        assert_eq!(reap(EPHEMERAL_GRACE_SECS + 1), 0);
+        assert_eq!(reap(2 * EPHEMERAL_GRACE_SECS + 1), 1);
+        assert_eq!(server.snapshot().nodes[0].id, NodeId::from_bytes(key(1)));
+        let _ = fs::remove_dir_all(&directory);
+    }
+
+    #[test]
+    fn a_wall_clock_set_forward_does_not_use_up_the_ephemeral_grace() {
+        let (directory, _) = initialized("clock-jump");
+        let server = Server::open(&directory).expect("open");
+        let (_, secret) = server
+            .create_join_key(JoinKeyRequest {
+                tags: vec![],
+                ephemeral: true,
+                reusable: true,
+                ttl_secs: None,
+                max_uses: None,
+                delegable: None,
+            })
+            .expect("ephemeral key");
+        register_node(&server, 1, "job", secret.as_str());
+        server.offline(key(1));
+        // As if the wall clock had since moved an hour ahead of the server's.
+        server.clock_base_ms.fetch_sub(3_600_000, Ordering::Relaxed);
+        let removed = server
+            .reap_locked(&mut server.lock(), unix_now() + 3600)
+            .expect("reap");
+        assert_eq!(removed, 0);
+        let _ = fs::remove_dir_all(&directory);
+    }
+
+    #[test]
+    fn a_start_that_cannot_write_does_not_call_the_data_damaged() {
+        let (directory, _) = initialized("start-unwritable");
+        fs::create_dir(directory.join("server.json.tmp")).expect("block the write");
+        let error = Server::open(&directory).err().expect("start fails");
+        assert_eq!(error.to_error_object().code, ErrorCode::IoError);
+        let _ = fs::remove_dir_all(&directory);
+    }
+
+    #[test]
+    fn removing_a_router_does_not_serve_the_lagging_compile() {
+        let (directory, report) = initialized("router-left");
+        let secret = secret_from_token(&report.token);
+        let server = Server::open(&directory).expect("open");
+        register_node(&server, 1, "source", secret.as_str());
+        register_node(&server, 2, "router", secret.as_str());
+        apply_test_policy(
+            &server,
+            r#"{"rules":[],"tests":[],"endpoints":[],"routes":[{"name":"db","via":"node:router","targets":["10.20.0.5"],"ports":["tcp:5432"],"src":["node:source"]}]}"#,
+        );
+        server.compile_threshold_nanos.store(1, Ordering::Relaxed);
+        server.netmap_for(key(1)).expect("map");
+        server
+            .remove_node(&NodeName::parse("router").expect("name"), 0)
+            .expect("remove");
+        server.netmap_for(key(1)).expect("map without the router");
+        let _ = fs::remove_dir_all(&directory);
+    }
+
+    /// A node that offers to host and could: it has a public address.
+    fn offer_relay(server: &Server, pair: u8, host: bool) {
+        server
+            .set_endpoints(
+                key(pair),
+                &SetEndpointsParams {
+                    candidates: vec![Endpoint {
+                        kind: latchet_proto::netmap::EndpointKind::Host,
+                        addr: EndpointAddr::parse(&format!("198.51.100.{pair}:50000")).unwrap(),
+                    }],
+                    home_relay: None,
+                },
+            )
+            .expect("endpoints");
+        server
+            .set_peer_relay(
+                key(pair),
+                SetPeerRelayParams {
+                    capable: true,
+                    offer_host: host,
+                },
+                "198.51.100.10:40000".parse().unwrap(),
+            )
+            .expect("peer relay");
+    }
+
+    #[test]
+    fn a_relay_list_that_did_not_fit_the_queue_is_sent_again() {
+        let (directory, report) = initialized("relay-queue-full");
+        let secret = secret_from_token(&report.token);
+        let server = Server::open(&directory).expect("open");
+        register_node(&server, 1, "node", secret.as_str());
+        let (sender, mut receiver) = tokio::sync::mpsc::channel(1);
+        sender
+            .try_send(PushEvent::PeerRelays(Box::new(
+                latchet_proto::control::PeerRelaysEvent {
+                    version: 1,
+                    host_allowed: false,
+                    relays: Vec::new(),
+                },
+            )))
+            .expect("fill");
+        server
+            .peer_relay
+            .lock()
+            .unwrap()
+            .subscribers
+            .insert(NodeId::from_bytes(key(1)), vec![sender]);
+        offer_relay(&server, 1, true);
+        receiver.try_recv().expect("the event that filled it");
+        assert!(receiver.try_recv().is_err());
+        server.reap().expect("reap");
+        receiver.try_recv().expect("sent again");
+        let _ = fs::remove_dir_all(&directory);
+    }
+
+    #[test]
+    fn a_relay_host_keeps_its_place_while_it_reconnects() {
+        let (directory, report) = initialized("relay-departed");
+        let secret = secret_from_token(&report.token);
+        let server = Server::open(&directory).expect("open");
+        server.peer_relay.lock().unwrap().grace = Duration::from_secs(10);
+        register_node(&server, 1, "host", secret.as_str());
+        register_node(&server, 2, "client", secret.as_str());
+        offer_relay(&server, 1, true);
+        offer_relay(&server, 2, false);
+        server.reconcile_peer_relays(false);
+        let listed = || {
+            let hub = server.peer_relay.lock().unwrap();
+            hub.runtimes[&NodeId::from_bytes(key(2))]
+                .assigned_relays
+                .contains(&NodeId::from_bytes(key(1)))
+        };
+        assert!(listed());
+        server.connection_closed(key(1), true);
+        server.cleanup_peer_relay_connection(key(1), || {});
+        server.reconcile_peer_relays(false);
+        assert!(listed());
+        server.drop_departed_hosts(Instant::now() + Duration::from_secs(11));
+        server.reap().expect("reap");
+        assert!(!listed());
+        let _ = fs::remove_dir_all(&directory);
+    }
+
+    #[test]
+    fn nothing_takes_a_relay_away_before_the_reports_are_in_after_a_start() {
+        let (directory, report) = initialized("relay-settle");
+        let secret = secret_from_token(&report.token);
+        let server = Server::open(&directory).expect("open");
+        register_node(&server, 1, "client", secret.as_str());
+        let mut events = server
+            .subscribe_peer_relay(&server.snapshot().network.id, key(1))
+            .expect("events");
+        server.peer_relay.lock().unwrap().settle_until =
+            Some(Instant::now() + Duration::from_secs(60));
+        offer_relay(&server, 1, false);
+        server.reap().expect("reap");
+        assert!(events.try_recv().is_err());
+        server.peer_relay.lock().unwrap().settle_until = None;
+        server.reap().expect("reap");
+        events.try_recv().expect("the list once settled");
+        let _ = fs::remove_dir_all(&directory);
+    }
+
+    #[test]
+    fn a_locked_network_refuses_a_lower_ingress_port_minimum() {
+        let directory = test_directory("lock-low-port");
+        let mut options = InitOptions::new(
+            directory.clone(),
+            "127.0.0.1:7300".to_owned(),
+            "127.0.0.1".to_owned(),
+        );
+        options.lock = true;
+        options.network_key_out = Some(directory.with_extension("key"));
+        options.ingress_port_min = 443;
+        let error = Server::init(&options).expect_err("refused");
+        assert_eq!(error.code, ErrorCode::InvalidArgument);
+        assert!(!directory.exists());
     }
 }

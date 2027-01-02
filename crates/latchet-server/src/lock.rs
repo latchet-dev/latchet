@@ -291,6 +291,20 @@ impl PolicySigner {
         Ok(policy)
     }
 
+    /// Takes the server's policy as the active one when it is an older one this
+    /// key signed, as after a restored backup. The nodes already hold the newer
+    /// one, so signing has to go on above it.
+    pub fn accept_restored(&mut self, active: &str) -> Result<(), ErrorObject> {
+        let latest = self.verified(&self.state.latest)?;
+        if self
+            .verified(active)
+            .is_ok_and(|policy| policy.version < latest.version)
+        {
+            self.state.active = active.to_owned();
+        }
+        Ok(())
+    }
+
     /// Allocates a candidate version and computes changes from the locally signed policy.
     pub fn review(
         &self,
@@ -320,6 +334,17 @@ impl PolicySigner {
             )
             .with_hint("Fetch the proposal again before signing."));
         }
+        // What was once signed as revoked stays revoked, also when the server
+        // was restored to a time before it heard of it.
+        policy.revoked_grants.extend(&latest.revoked_grants);
+        policy.revoked_grants.sort_unstable();
+        policy.revoked_grants.dedup();
+        if policy.revoked_before <= latest.revoked_before {
+            policy.revoked_before = latest.revoked_before;
+            policy.revoked_nodes.extend(&latest.revoked_nodes);
+            policy.revoked_nodes.sort_unstable();
+            policy.revoked_nodes.dedup();
+        }
         policy.version = latest.version;
         if policy != latest || current.version == latest.version {
             policy.version = latest
@@ -331,23 +356,6 @@ impl PolicySigner {
         let mut encoded = sign_bytes.clone();
         encoded.extend_from_slice(&[0; SIGNATURE_LEN]);
         SignedPolicy::decode_signed(&encoded).map_err(|_| corrupt_lock())?;
-        if latest
-            .revoked_grants
-            .iter()
-            .any(|id| policy.revoked_grants.binary_search(id).is_err())
-            || policy.revoked_before < latest.revoked_before
-            || (policy.revoked_before == latest.revoked_before
-                && latest
-                    .revoked_nodes
-                    .iter()
-                    .any(|id| policy.revoked_nodes.binary_search(id).is_err()))
-        {
-            return Err(ErrorObject::new(
-                ErrorCode::InvalidRequest,
-                "The proposal drops a previously signed revocation.",
-            )
-            .with_hint("Add the missing revocations before signing."));
-        }
         let changes = serde_json::json!({
             "version": policy.version,
             "active": policy_changes(current, &policy)?,
@@ -670,6 +678,7 @@ impl LockState {
         match lock::check_chain_claims(&check) {
             ChainStatus::Valid(data) => Ok(VerifiedMemberData {
                 name: data.name,
+                fixed_name: grant.name.is_some(),
                 grant_id: data.grant_id,
                 tags: data.tags,
                 ephemeral: data.ephemeral,
@@ -745,6 +754,8 @@ impl LockState {
 pub struct VerifiedMemberData {
     /// The name the member declaration signed.
     pub name: latchet_proto::identity::NodeName,
+    /// Whether the grant itself names it, rather than the holder of the grant.
+    pub fixed_name: bool,
     /// The grant that admitted the node.
     pub grant_id: [u8; GRANT_ID_LEN],
     /// The grant's tags; in a locked network these are the node's tags.
@@ -926,6 +937,51 @@ mod tests {
         let review = signer.review(&active, changed, &body).unwrap();
         assert_eq!(review.changes["version"], 3);
         assert_ne!(review.digest, approved);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_restored_server_can_be_signed_for_again() {
+        let dir = directory("signer-restored");
+        let path = key_file(&dir);
+        let network = NetworkId::parse("u7Ql2mYb9Xe4Tz1pRc3aBw").expect("network");
+        generate_network_key(network, &path).expect("generate");
+        let initial = SignedPolicy {
+            version: 1,
+            policy_bytes: br#"{"rules":[],"tests":[],"endpoints":[]}"#.to_vec(),
+            revoked_grants: Vec::new(),
+            revoked_nodes: Vec::new(),
+            not_after: None,
+            revoked_before: 0,
+        };
+        let restored =
+            encode_signed_policy(&initial, &sign_policy(&path, &initial).unwrap()).unwrap();
+        init_policy_signer(&path, &restored).unwrap();
+        let body = crate::state::sha256_hex(&initial.policy_bytes);
+        let mut digest = crate::state::sha256_hex(&initial.sign_bytes());
+        let removed = NodeId::from_bytes([1; 32]);
+        // Two later policies, the first of which removes a node.
+        for revoked_nodes in [vec![removed], vec![removed, NodeId::from_bytes([2; 32])]] {
+            let signer = PolicySigner::open(&path).unwrap();
+            let next = SignedPolicy {
+                revoked_nodes,
+                ..initial.clone()
+            };
+            let review = signer.review(&digest, next, &body).unwrap();
+            digest = review.digest.clone();
+            signer.sign(review, &digest).unwrap();
+        }
+
+        let mut signer = PolicySigner::open(&path).unwrap();
+        signer.accept_restored(&restored).unwrap();
+        let old = crate::state::sha256_hex(&initial.sign_bytes());
+        let next = SignedPolicy {
+            not_after: Some(u64::from(u32::MAX)),
+            ..initial
+        };
+        let review = signer.review(&old, next, &body).unwrap();
+        assert_eq!(review.policy.version, 4);
+        assert_eq!(review.policy.revoked_nodes.len(), 2);
         let _ = fs::remove_dir_all(&dir);
     }
 

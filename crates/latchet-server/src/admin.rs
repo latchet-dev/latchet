@@ -42,6 +42,10 @@ use crate::state::{unix_now, PolicyCheck, ProposalDiffReport, Server};
 
 /// Largest accepted admin request payload, in bytes.
 pub const MAX_ADMIN_FRAME: usize = MAX_CONTROL_FRAME;
+/// Largest answer. Lists of every node or event and the diff of a broad rule
+/// are far past a request in a network within its limits, and only the owner
+/// of the data directory can ask.
+const MAX_ADMIN_RESPONSE: usize = 64 * MAX_ADMIN_FRAME;
 /// Deadline for one admin request and its answer.
 pub const ADMIN_TIMEOUT: Duration = Duration::from_secs(30);
 
@@ -67,15 +71,24 @@ async fn read_frame<R: AsyncReadExt + Unpin>(stream: &mut R) -> io::Result<Optio
     Ok(Some(value))
 }
 
-/// Writes one length prefixed JSON payload to an async stream.
+/// Writes one answer to an async stream.
+///
+/// One that is too large is replaced by an error that says so, because a closed
+/// socket tells the operator nothing.
 async fn write_frame<W: AsyncWriteExt + Unpin>(stream: &mut W, value: &Value) -> io::Result<()> {
-    let payload = serde_json::to_vec(value)
-        .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "admin frame is not encodable"))?;
-    if payload.len() > MAX_ADMIN_FRAME {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "admin frame is larger than the limit",
-        ));
+    let encode = |value: &Value| {
+        serde_json::to_vec(value)
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "admin frame is not encodable"))
+    };
+    let mut payload = encode(value)?;
+    if payload.len() > MAX_ADMIN_RESPONSE {
+        let error = ErrorObject::new(
+            ErrorCode::ResourceLimit,
+            "The answer is too large for the admin socket.",
+        )
+        .with_hint("Ask for less, such as one node or a smaller policy change.");
+        let id = value.get("id").and_then(Value::as_u64).unwrap_or(0);
+        payload = encode(&error_response(id, error))?;
     }
     stream
         .write_all(&(payload.len() as u32).to_be_bytes())
@@ -1050,6 +1063,8 @@ pub struct PolicySignableResponse {
     pub revoked_nodes: Vec<String>,
     /// SHA-256 of the canonical active signing input.
     pub active_digest: String,
+    /// The active signed policy object itself.
+    pub active_policy: String,
     /// SHA-256 of the proposal document, in hex.
     pub policy_sha256: String,
 }
@@ -1069,6 +1084,7 @@ fn policy_signable(server: &Server, params: Value) -> Result<Value, ErrorObject>
             .collect(),
         revoked_nodes: material.revoked_nodes.iter().map(NodeId::to_hex).collect(),
         active_digest: material.active_digest,
+        active_policy: material.active_policy,
         policy_sha256: material.policy_sha256,
     })
     .map_err(|_| internal())
@@ -1610,7 +1626,7 @@ pub fn request_blocking(
     let mut prefix = [0u8; 4];
     stream.read_exact(&mut prefix).map_err(io_error)?;
     let length = u32::from_be_bytes(prefix) as usize;
-    if !(2..=MAX_ADMIN_FRAME).contains(&length) {
+    if !(2..=MAX_ADMIN_RESPONSE).contains(&length) {
         return Err(ErrorObject::new(
             ErrorCode::IoError,
             "The server sent an admin response with an invalid length.",
@@ -3011,5 +3027,19 @@ mod tests {
         let _ = shutdown.send(true);
         let _ = tokio::time::timeout(Duration::from_secs(5), task).await;
         let _ = std::fs::remove_dir_all(&directory);
+    }
+
+    #[tokio::test]
+    async fn an_answer_past_the_limit_is_an_error_and_not_a_closed_socket() {
+        let mut written = Vec::new();
+        let large = serde_json::json!({ "id": 7, "result": "x".repeat(MAX_ADMIN_RESPONSE) });
+        write_frame(&mut written, &large).await.expect("write");
+        let answer: Value = serde_json::from_slice(&written[4..]).expect("json");
+        assert_eq!(answer["id"], 7);
+        assert_eq!(answer["error"]["code"], "resource_limit");
+        written.clear();
+        let mid = serde_json::json!({ "id": 8, "result": "x".repeat(2 * MAX_ADMIN_FRAME) });
+        write_frame(&mut written, &mid).await.expect("write");
+        assert!(written.len() > 2 * MAX_ADMIN_FRAME);
     }
 }
