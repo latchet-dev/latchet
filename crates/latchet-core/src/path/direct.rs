@@ -1125,7 +1125,9 @@ impl DirectPath {
             }
             if let Some(selected) = state.selected {
                 if keep.contains(&selected) {
-                    state.suspect_since = Some(now);
+                    // An earlier doubt goes on: where container networks come
+                    // and go every second, a dead path would never end.
+                    state.suspect_since.get_or_insert(now);
                 } else {
                     if let Some(candidate) =
                         state.candidates.iter_mut().find(|c| c.addr == selected)
@@ -4462,12 +4464,8 @@ mod tests {
         world
     }
 
-    #[test]
-    fn patience_ends_with_the_network_it_was_learned_on() {
-        let mut world = settled_with_patience([Load::Every(300), Load::Nothing]);
-        for way in &mut world.direct {
-            way.up = false;
-        }
+    /// The host's network changes, and its selected path is kept.
+    fn change_network(world: &mut World) {
         let now = world.at();
         let keep = world.ends[0].machine.selected_paths();
         let own = world.ends[0]
@@ -4480,8 +4478,40 @@ mod tests {
             .collect();
         let out = world.ends[0].machine.network_changed(now, own, &keep);
         world.dispatch(0, out);
+    }
+
+    #[test]
+    fn patience_ends_with_the_network_it_was_learned_on() {
+        let mut world = settled_with_patience([Load::Every(300), Load::Nothing]);
+        for way in &mut world.direct {
+            way.up = false;
+        }
+        change_network(&mut world);
         world.run_ms(2500);
         assert!(!world.is_direct(0), "the kept path is dead");
+    }
+
+    #[test]
+    fn addresses_that_keep_changing_do_not_hide_a_dead_path() {
+        let mut world = settled(50, 0.0, [Load::Every(20), Load::Nothing], 0);
+        for way in &mut world.direct {
+            way.up = false;
+        }
+        for _ in 0..10 {
+            change_network(&mut world);
+            world.run_ms(300);
+        }
+        assert!(!world.is_direct(0));
+    }
+
+    #[test]
+    fn addresses_that_keep_changing_leave_a_slow_path_alone() {
+        let mut world = settled(200, 0.0, [Load::Every(20), Load::Nothing], 0);
+        for _ in 0..60 {
+            change_network(&mut world);
+            world.run_ms(300);
+        }
+        assert_eq!(world.left(), [0, 0]);
     }
 
     #[test]
