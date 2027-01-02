@@ -10,9 +10,7 @@ The policy is a **full document**, not a patch. A proposal replaces it:
 - if no rule in the document matches a connection, access is denied;
 - there are no deny rules and no rule order. The union of rules is the policy.
 
-**Starting policy:** a new hosted network starts with no rules. A network made
-with `latchet-server init` starts with one rule that lets every node reach every
-published port. On a hosted network, **Connect two
+**Starting policy:** a new hosted network starts with no rules. **Connect two
 nodes** in the panel makes two join keys and one rule between their tags. A
 device you approve in the browser can be given access to every node: it gets the
 tag `full-access`, and one rule lets that tag reach everything. The tag is
@@ -276,7 +274,9 @@ See [Guardrails](guardrails.md) for denial handling rules.
 
 On a self-hosted `latchet-server`, the administrator sets `SERVER_DATA_DIR` to the running
 server's data directory and runs policy commands on the administration machine
-(see [Operate a Latchet server](<DOCS_URL>/operator/server.md)):
+(see [Operate a Latchet server](<DOCS_URL>/operator/server.md)).
+A network made with `latchet-server init` starts with one rule that lets every
+node reach every published port; replace it the same way:
 
 ```sh
 latchet-server --json --data "$SERVER_DATA_DIR" admin policy check latchet-policy.json

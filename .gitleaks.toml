@@ -21,9 +21,9 @@ regexTarget = "secret"
 regexes = ['^6bffa5b9e5b0c957f982e52486d500c1a50a0027ad4aafbfeb8e54a1be0382b3$']
 
 [[rules.allowlists]]
-description = "The installer smoke test joins with the published example key of a domain that does not resolve."
+description = "The installer tests join with the published example key of a domain that does not resolve."
 condition = "AND"
-paths = ['^\.github/workflows/ci\.yml$']
+paths = ['^(\.github/workflows/ci\.yml|scripts/installer-check-(macos\.sh|windows\.ps1))$']
 regexTarget = "secret"
 regexes = ['^latchet1_aebagbafaydqqcikbmga2dqpca\.lropxugvofkmpwcqqufmu5pmde\.join\.invalid$']
 

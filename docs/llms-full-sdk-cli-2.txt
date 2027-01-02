@@ -629,9 +629,8 @@ latchet expose del all
 `expose add all` publishes every TCP port of the machine, each forwarded to the
 same port of `127.0.0.1`. That includes services started later and services that
 listen only on `127.0.0.1` because they trust local users, such as a database
-without a password. The network policy still decides who may connect, and a network
-made with `latchet-server init` starts with a policy that allows every node, so
-check the policy first.
+without a password. The network policy still decides who may connect, and it may
+allow every node, so check it first.
 
 - Nothing is published until you run it. It is saved like any other port and
   comes back at the next start; `expose del all` ends it.

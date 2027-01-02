@@ -125,6 +125,7 @@ case_a() {
     # A stopped service: the command the CLI names brings it back.
     sudo launchctl bootout system/com.latchet.daemon
     for _ in $(seq 1 30); do loaded || break; sleep 1; done
+    # shellcheck disable=SC2024 # the file belongs to this user
     sudo "$BIN" status > "$W/out" 2>&1 && fail 'status succeeded with the service stopped'
     cat "$W/out"
     grep -q 'sudo latchet up' "$W/out" || fail 'the message does not say how to start the service'
