@@ -29,7 +29,7 @@ helm install latchet-operator oci://ghcr.io/latchet-dev/charts/latchet-operator 
 | `image.tag` | `Chart.appVersion` (`0.2.8`) | Operator image tag |
 | `proxyImage.repository` | `ghcr.io/latchet-dev/latchet` | Proxy node image repository |
 | `proxyImage.tag` | `Chart.appVersion` (`0.2.8`) | Proxy node image tag |
-| `clusterName` | `default` | Cluster name reported in proxy hostnames (`k8s-svc:<cluster>/<ns>/<svc>`). Must be set to an explicit, unique value (other than `default`) when `cloud.enabled` is true with `injection.namespace` or `connectors.enabled`. |
+| `clusterName` | `default` | Cluster name reported in proxy hostnames (`k8s-svc:<cluster>/<ns>/<svc>`). Must be unique among the clusters on one network, or they remove each other's nodes. `default` is refused when `cloud.enabled` is true with `injection.namespace` or `connectors.enabled`. |
 | `watchNamespace` | `""` | Empty watches all namespaces; set one namespace to restrict RBAC to a `Role` |
 | `joinSecret.name` | `latchet-operator-join` | Pre-created Secret holding the reusable ephemeral join key |
 | `joinSecret.key` | `LATCHET_JOIN` | Secret key name holding the join token |
