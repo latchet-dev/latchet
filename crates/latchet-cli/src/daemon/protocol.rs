@@ -1141,7 +1141,12 @@ mod tests {
         assert!(sys_joined
             .hint
             .contains(&crate::sys::state_dir::system_start_command()));
-        assert!(!sys_joined.hint.contains("latchet up"));
+        // On macOS `sudo latchet up` is that command; a bare `latchet up` would
+        // start a second node as the caller.
+        assert!(!sys_joined
+            .hint
+            .replace("sudo latchet up", "")
+            .contains("latchet up"));
 
         let user_unjoined = not_running_error_with(
             user_dir,
