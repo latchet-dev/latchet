@@ -128,7 +128,9 @@ async with await httpx_client(node) as client:
 
 `httpx_client` needs the `socks` extra for `httpx`. The peer dictionary is
 `{"key", "name", "tags", "ip6", "shared"}` or `None` when the request did not
-come through the exposed service.
+come through the exposed service. `None` means the caller is unknown: never
+treat it as local or trusted. Run uvicorn with `--no-proxy-headers`, or a peer
+sending `X-Forwarded-For` replaces the address it is identified by.
 
 ## UDP
 

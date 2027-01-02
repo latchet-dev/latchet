@@ -425,6 +425,12 @@ try {
 } finally {
     $env:Path = $oldPath
 }
+# Later blocks that change a stored PATH get an empty stand-in for the registry.
+function Open-LatchetEnvironmentKey {
+    $key = [pscustomobject]@{}
+    $key | Add-Member -MemberType ScriptMethod -Name GetValue -Value { param($n, $d) $d }
+    $key | Add-Member -MemberType ScriptMethod -Name SetValue -Value { } -PassThru
+}
 # The account the daemon may grant its pipe to is one account SID and nothing else.
 $sidStart = $text.IndexOf('# True for the text of one local, domain or Microsoft Entra account SID')
 $sidEnd = $text.IndexOf('# Starts the administrator copy of the installer.')
@@ -902,6 +908,81 @@ if (-not $out) {
 } else {
     Write-Output "FAIL ps1 other-daemon ephemeral: $out"; $failures++
 }
+# One connected network of several is enough.
+. ([scriptblock]::Create($text.Substring($text.IndexOf('function Wait-LatchetStatus'), $text.IndexOf('function Initialize-LatchetMachineDirectory') - $text.IndexOf('function Wait-LatchetStatus'))))
+function Get-TestStatus { $global:LASTEXITCODE = 0; '{"control":{"state":"reconnecting"},"networks":[{"control":{"state":"registered"}}]}' }
+$connected = $false
+try { $connected = [bool](Wait-LatchetStatus 'Get-TestStatus' $root $null) } catch { }
+if ($connected) { Write-Output 'PASS ps1 status: another network connected counts' } else { Write-Output 'FAIL ps1 status: only the first network is read'; $failures++ }
+# A node that joined before is left running when it does not connect in time.
+$loopStart = $text.IndexOf('        for ($attempt = 0; $attempt -lt 2; $attempt++) {')
+$loopEnd = $text.IndexOf('        Write-LatchetResult $status', $loopStart)
+$loop = [scriptblock]::Create($text.Substring($loopStart, $loopEnd - $loopStart))
+foreach ($joined in $true, $false) {
+    & {
+        $script:killed = $false
+        $registered = $joined
+        $hadInitialJoinKey = $false; $Ephemeral = $false; $Key = ''; $nodeName = ''; $exe = 'x'; $daemonLog = Join-Path $root 'none.log'; $restartUser = $false
+        function Start-Process {
+            $p = [pscustomobject]@{ HasExited = $false }
+            $p | Add-Member -MemberType ScriptMethod -Name Kill -Value { $script:killed = $true } -PassThru
+        }
+        function Wait-LatchetStatus { throw 'Timed out after 60s waiting to connect.' }
+        function Test-LatchetRemovedOnServer { $false }
+        function Get-LatchetDaemonError { }
+        function Get-LatchetCommandText { 'latchet status' }
+        try { & $loop | Out-Null } catch { }
+        if ($script:killed -ne $joined) { Write-Output "PASS ps1 user start: joined=$joined" } else { Write-Output "FAIL ps1 user start: joined=$joined killed=$($script:killed)"; $script:failures++ }
+    }
+}
+# A system upgrade: a launcher waiting between starts is ended with its task,
+# and a failure after the stop starts the node again.
+$upStart = $text.IndexOf('    $previous = Get-ScheduledTask -TaskName $taskName')
+$upEnd = $text.IndexOf('    # PowerShell needs to search the folder and run the CLI', $upStart)
+$lastStart = $text.LastIndexOf("} finally {")
+$lastEnd = $text.IndexOf('# The checks above leave the exit code', $lastStart)
+$upgrade = [scriptblock]::Create("try {`n" + $text.Substring($upStart, $upEnd - $upStart) + $text.Substring($lastStart, $lastEnd - $lastStart))
+& {
+    $taskName = 'Latchet'; $restartTask = $false; $restartUser = $false
+    $machineState = ''; $state = $root; $oldProtocol = [Net.ServicePointManager]::SecurityProtocol; $oldJoin = $env:LATCHET_JOIN
+    $download = Join-Path $root 'download-test'
+    $task = @{ State = 'Running'; started = 0; tries = 0 }
+    function Get-ScheduledTask {
+        if (++$task.tries -gt 20) { throw 'the task never stopped' }
+        [pscustomobject]@{ State = $task.State }
+    }
+    function Invoke-LatchetTaskCommand { @{ stopped = $true } }
+    function Get-LatchetDaemonsOf { }
+    function Stop-ScheduledTask { $task.State = 'Ready' }
+    function Start-ScheduledTask { $task.started++ }
+    function Start-Sleep { }
+    function Install-LatchetProgram { throw 'disk full' }
+    $failure = ''
+    try { & $upgrade | Out-Null } catch { $failure = $_.Exception.Message }
+    if ($failure -eq 'disk full' -and $task.started -eq 1) { Write-Output 'PASS ps1 upgrade: a waiting launcher is stopped and a failed upgrade starts the node again' } else { Write-Output "FAIL ps1 upgrade: '$failure' started $($task.started)"; $script:failures++ }
+}
+# A stored PATH keeps its %VARIABLE% entries and its registry kind.
+$script:fakeKey = [pscustomobject]@{ value = '%SystemRoot%\system32;%JAVA_HOME%\bin'; written = $null; kind = $null }
+$script:fakeKey | Add-Member -MemberType ScriptMethod -Name GetValue -Value { param($n, $d, $o) if ($o -eq 'DoNotExpandEnvironmentNames') { $this.value } else { 'expanded' } }
+$script:fakeKey | Add-Member -MemberType ScriptMethod -Name GetValueKind -Value { 'ExpandString' }
+$script:fakeKey | Add-Member -MemberType ScriptMethod -Name SetValue -Value { param($n, $v, $k) $this.written = $v; $this.value = $v; $this.kind = $k }
+& {
+    . ([scriptblock]::Create($text.Substring($pathStart, $pathEnd - $pathStart)))
+    function Open-LatchetEnvironmentKey { $script:fakeKey }
+    Update-LatchetPath 'C:\Latchet' Machine
+    $added = "$($script:fakeKey.written)|$($script:fakeKey.kind)"
+    Update-LatchetPath 'C:\Latchet' Machine -Remove
+    if ($added -ceq '%SystemRoot%\system32;%JAVA_HOME%\bin;C:\Latchet|ExpandString' -and $script:fakeKey.written -ceq '%SystemRoot%\system32;%JAVA_HOME%\bin') {
+        Write-Output 'PASS ps1 path: other entries are written back unexpanded'
+    } else { Write-Output "FAIL ps1 path registry: $added then $($script:fakeKey.written)"; $script:failures++ }
+}
+# After an uninstall that kept the settings, no command of the removed program is printed.
+$joinedStart = $text.IndexOf("if (`$registered) {`n    if (`$Key) {")
+$joinedEnd = $text.IndexOf('# Whether the node serves the local proxy and runs TUN after this run')
+$joinedBlock = [scriptblock]::Create("param(`$registered, `$Key, `$exe, `$state, `$stateFile)`n" + $text.Substring($joinedStart, $joinedEnd - $joinedStart))
+$said = ''
+try { & $joinedBlock $true 'k' (Join-Path $root 'gone/latchet.exe') $staleDir (Join-Path $staleDir 'state.json') } catch { $said = $_.Exception.Message }
+if ($said -like '*Remove-Item*' -and $said -notlike '*latchet.exe*') { Write-Output 'PASS ps1 already a node: a step that works after an uninstall' } else { Write-Output "FAIL ps1 already a node: $said"; $failures++ }
 Remove-Item -LiteralPath $root -Recurse -Force
 if ($failures) { exit 1 }
 Write-Output 'get.ps1 tests passed'

@@ -320,6 +320,15 @@ if [ "$ephemeral" = false ] && is_joined; then
         fi
         who='a node'
         if [ -n "$name" ]; then who="the node $name"; fi
+        # An uninstall that kept the settings also removed the program the
+        # commands below would run.
+        if ! state_run test -x "$bin_dir/latchet"; then
+            forget="rm -r $(quoted "$state_dir")"
+            if [ "$user_mode" = false ]; then forget="sudo $forget"; fi
+            fail "This machine still has the settings of $who from an earlier install." '' \
+                'To bring that node back, run the installer again without a key.' '' \
+                'To delete those settings and join with the new key, run this, then the installer again:' '' "    $forget"
+        fi
         fail "This machine is already $who." '' \
             "$rejoin" '' "    $logout" '' \
             'To join another network and stay in this one, run:' '' "    $login"
@@ -383,9 +392,16 @@ if [ "$user_mode" = true ]; then bootstrap_file=$state_dir/join.env; fi
 new_binary=
 resume_user=
 new_autostart=false
+# restore: what ran this node when the installer began, service or process.
+# stopped: this run has stopped it and not started it again yet.
+restore=
+stopped=false
 cleanup() {
+    # Every step runs, whatever the one before it did.
+    set +e
     if [ -n "$resume_user" ]; then
         stop_service_for_login
+        stopped=true
         if [ "$new_autostart" = true ]; then
             case "$mode" in
                 systemd) as_root systemctl disable latchet.service ;;
@@ -395,10 +411,19 @@ cleanup() {
     fi
     case "$resume_user" in
         systemd) prev_systemctl start latchet.service ;;
-        launchd) launchctl bootstrap "gui/$prev_uid" "$prev_service" ;;
+        launchd)
+            launchd_wait_gone env "gui/$prev_uid/$agent_label"
+            launchd_bootstrap env "gui/$prev_uid" "$prev_service" ;;
         background)
             as_prev_user sh -c 'umask 022; exec nohup "$1" up --state-dir "$2" --json >>"$2/latchet.log" 2>&1' sh "$prev_bin" "$prev_state" </dev/null >/dev/null 2>&1 & ;;
     esac
+    if [ "$stopped" = true ] && [ -n "$restore" ]; then
+        if restart_node; then
+            note 'Started the node again, because it was running before.'
+        else
+            note 'The node was running before and is stopped now. Fix the problem above, then run the installer again.'
+        fi
+    fi
     if [ "$bootstrap" = true ]; then state_run rm -f "$bootstrap_file"; fi
     if [ -n "$new_binary" ]; then run_install rm -f "$new_binary"; fi
     rm -rf "$work"
@@ -488,6 +513,26 @@ if [ "$signature_checked" = false ]; then
 fi
 tar -xzf "$work/$archive" -C "$work"
 
+# bootout returns before launchd lets go of the label, and a bootstrap in that
+# window fails: wait for the label to go, then retry a few times. The first
+# argument runs launchctl: as_root for the system domain, env for a user's.
+launchd_wait_gone() {
+    waited=0
+    while [ "$waited" -lt 30 ] && "$1" launchctl print "$2" >/dev/null 2>&1; do
+        sleep 1
+        waited=$((waited + 1))
+    done
+}
+launchd_bootstrap() {
+    tries=0
+    until bootstrap_error=$("$1" launchctl bootstrap "$2" "$3" 2>&1); do
+        "$1" launchctl print "$2" >/dev/null 2>&1 || return 1
+        tries=$((tries + 1))
+        [ "$tries" -lt 5 ] || return 1
+        sleep 2
+    done
+}
+
 stop_service_for_login() {
     # A service an earlier install left behind has no identity to run, so
     # nothing may keep restarting it while the person signs in, or after the
@@ -574,7 +619,10 @@ list_processes() {
 # The process ids of the node daemons that run in this state directory,
 # whoever started them: found by their command line, because an older release
 # may speak another version of the local protocol and cannot be asked to stop.
+# A process in another PID namespace is a container's node, not this machine's:
+# a host lists it too, and its root is the host's root.
 daemon_pids() {
+    own_ns=$(state_run readlink /proc/self/ns/pid 2>/dev/null </dev/null) || own_ns=
     list_processes | LATCHET_STATE_DIR="${1:-$state_dir}" awk '
         BEGIN { dir = ENVIRON["LATCHET_STATE_DIR"] }
         {
@@ -602,7 +650,12 @@ daemon_pids() {
                 found = 1
             }
             if (found && index(rest, " up ") > 0) print pid
-        }'
+        }' |
+        while read -r pid; do
+            ns=
+            if [ -n "$own_ns" ]; then ns=$(state_run readlink "/proc/$pid/ns/pid" 2>/dev/null </dev/null) || ns=; fi
+            if [ -z "$ns" ] || [ "$ns" = "$own_ns" ]; then printf '%s\n' "$pid"; fi
+        done
 }
 # Stops what runs in the state directory, so the binary can be replaced and a
 # daemon of this release started. A node of another release is asked to
@@ -622,12 +675,43 @@ stop_old_daemon() {
             '' 'To find it:' '' "    ps -ax | grep 'latchet up'"
 }
 
+# Starts what ran the node before this run stopped it.
+restart_node() {
+    if [ "$restore" = process ]; then
+        [ -z "$(daemon_pids)" ] || return 0
+        state_run sh -c 'umask 022; exec nohup "$1" up --state-dir "$2" --json >>"$2/latchet.log" 2>&1' \
+            sh "$bin_dir/latchet" "$state_dir" </dev/null >/dev/null 2>&1 &
+        return 0
+    fi
+    case "$mode" in
+        systemd) as_root systemctl start latchet.service ;;
+        usersystemd) systemctl --user start latchet.service ;;
+        launchd)
+            launchd_wait_gone as_root system/com.latchet.daemon
+            launchd_bootstrap as_root system "$system_plist" ;;
+        useragent)
+            launchd_wait_gone env "gui/$uid/$agent_label"
+            launchd_bootstrap env "gui/$uid" "$agent_plist" ;;
+    esac
+}
+
 # The version being replaced, and the one being installed, for the result.
 version_of() { "$1" --version 2>/dev/null | sed -n '1s/^[^ ]* \([^ ]*\).*/\1/p' || true; }
 old_version=
 if [ -x "$bin_dir/latchet" ]; then old_version=$(version_of "$bin_dir/latchet"); fi
 new_version=$(version_of "$work/latchet")
 
+# Everyone must be able to reach a shared folder this creates, which the
+# installer's private umask, kept by sudo, would prevent.
+if [ "$user_mode" = true ]; then
+    mkdir -p "$bin_dir"
+else
+    as_root sh -c 'umask 022; mkdir -p "$1"' sh "$bin_dir"
+fi
+# Staged before anything stops: a full or read-only disk then leaves the node
+# running.
+new_binary=$(run_install mktemp "$bin_dir/.latchet.XXXXXXXX")
+run_install install -m 0755 "$work/latchet" "$new_binary"
 # A node of another release cannot be stopped by this release's commands, so
 # stop it before its binary is replaced: first through its service manager,
 # then by signal for one started by hand or by an older installer in the
@@ -635,7 +719,17 @@ new_version=$(version_of "$work/latchet")
 # This session may run through that node and end with it; the node has to come
 # back all the same.
 trap '' HUP
+if [ "$registered" = true ]; then
+    case "$mode" in
+        systemd) if systemctl is-active --quiet latchet.service; then restore=service; fi ;;
+        launchd) if as_root launchctl print system/com.latchet.daemon >/dev/null 2>&1; then restore=service; fi ;;
+        usersystemd) if systemctl --user is-active --quiet latchet.service; then restore=service; fi ;;
+        useragent) if launchctl print "gui/$uid/$agent_label" >/dev/null 2>&1; then restore=service; fi ;;
+    esac
+    if [ -z "$restore" ] && [ -n "$(daemon_pids)" ]; then restore=process; fi
+fi
 if [ "$configured" = true ] && [ -n "$old_version" ] && [ "$old_version" != "$new_version" ]; then
+    stopped=true
     case "$mode" in
         systemd) as_root systemctl stop latchet.service >/dev/null 2>&1 || true ;;
         launchd) as_root launchctl bootout system/com.latchet.daemon >/dev/null 2>&1 || true ;;
@@ -645,9 +739,6 @@ if [ "$configured" = true ] && [ -n "$old_version" ] && [ "$old_version" != "$ne
     stop_old_daemon
 fi
 
-run_install mkdir -p "$bin_dir"
-new_binary=$(run_install mktemp "$bin_dir/.latchet.XXXXXXXX")
-run_install install -m 0755 "$work/latchet" "$new_binary"
 binary=$bin_dir/latchet
 run_install mv -f "$new_binary" "$binary"
 new_binary=
@@ -688,6 +779,7 @@ start_background() {
                     return 0
                 fi ;;
         esac
+        stopped=true
         state_run "$binary" --state-dir "$state_dir" down >/dev/null 2>&1 || true
         waited=0
         while [ "$waited" -lt 30 ] && state_run "$binary" --state-dir "$state_dir" status >/dev/null 2>&1; do
@@ -696,6 +788,7 @@ start_background() {
         done
     fi
     # A node this binary cannot talk to still holds the state directory.
+    stopped=true
     stop_old_daemon
     apply_settings
     set -- "$binary" up --state-dir "$state_dir" --json
@@ -1094,6 +1187,7 @@ case "$mode" in
             write_bootstrap
             as_root systemctl enable latchet.service >/dev/null 2>&1 ||
                 fail 'The Latchet service could not be enabled. To see why:' '' '    systemctl status latchet.service'
+            stopped=true
             as_root systemctl stop latchet.service >/dev/null 2>&1 || true
             apply_settings
             as_root systemctl start latchet.service
@@ -1109,9 +1203,12 @@ case "$mode" in
         as_root install -m 0644 "$work/launchd/com.latchet.daemon.plist" "$plist"
         if [ "$configured" = true ]; then
             write_bootstrap
+            stopped=true
             as_root launchctl bootout system/com.latchet.daemon 2>/dev/null || true
+            launchd_wait_gone as_root system/com.latchet.daemon
             apply_settings
-            as_root launchctl bootstrap system "$plist"
+            launchd_bootstrap as_root system "$plist" ||
+                fail "launchd did not start the node: $bootstrap_error" "Run the installer again."
         fi ;;
     usersystemd)
         mkdir -p "$user_unit_dir"
@@ -1127,7 +1224,7 @@ case "$mode" in
                     printf 'ExecStart="%s" up --state-dir "%s" --json\n' "$(unit_word "$binary")" "$(unit_word "$state_dir")" ;;
             esac
             printf 'EnvironmentFile=-%s\n' "$(printf '%s' "$bootstrap_file" | sed 's/%/%%/g')"
-            printf 'KillMode=mixed\nTimeoutStopSec=30\nRestart=on-failure\nRestartSec=2\nRestartPreventExitStatus=78\nNoNewPrivileges=true\nPrivateTmp=true\n\n'
+            printf 'KillMode=mixed\nTimeoutStopSec=30\nRestart=on-failure\nRestartSec=2\nRestartPreventExitStatus=78\nNoNewPrivileges=true\n\n'
             printf '[Install]\nWantedBy=default.target\n'
         } > "$user_unit_dir/latchet.service"
         systemctl --user daemon-reload
@@ -1135,6 +1232,7 @@ case "$mode" in
             write_bootstrap
             # A node an older installer left running in the background would
             # hold the state directory; stop it without logging out.
+            stopped=true
             if ! systemctl --user is-active --quiet latchet.service; then
                 "$binary" --state-dir "$state_dir" down >/dev/null 2>&1 || true
                 stop_old_daemon
@@ -1167,33 +1265,23 @@ case "$mode" in
         install -m 0644 "$work/latchet-agent.plist" "$agent_plist"
         if [ "$configured" = true ]; then
             write_bootstrap
+            stopped=true
             if ! launchctl print "gui/$uid/$agent_label" >/dev/null 2>&1; then
                 "$binary" --state-dir "$state_dir" down >/dev/null 2>&1 || true
                 stop_old_daemon
             fi
             launchctl bootout "gui/$uid/$agent_label" 2>/dev/null || true
-            # bootout returns before launchd lets go of the label, and a
-            # bootstrap in that window fails; wait for it, then retry a few times.
-            waited=0
-            while [ "$waited" -lt 30 ] && launchctl print "gui/$uid/$agent_label" >/dev/null 2>&1; do
-                sleep 1
-                waited=$((waited + 1))
-            done
+            launchd_wait_gone env "gui/$uid/$agent_label"
             apply_settings
-            tries=0
-            until bootstrap_error=$(launchctl bootstrap "gui/$uid" "$agent_plist" 2>&1); do
-                if ! launchctl print "gui/$uid" >/dev/null 2>&1; then
-                    # Nobody is logged in to attach to, for example over ssh.
-                    rm -f "$agent_plist"
-                    mode=background
-                    start_background
-                    break
-                fi
-                tries=$((tries + 1))
-                [ "$tries" -lt 5 ] || fail "launchd did not start the node: $bootstrap_error" \
-                    "Run the installer again. If this keeps happening, log out of macOS and back in."
-                sleep 2
-            done
+            if ! launchd_bootstrap env "gui/$uid" "$agent_plist"; then
+                launchctl print "gui/$uid" >/dev/null 2>&1 &&
+                    fail "launchd did not start the node: $bootstrap_error" \
+                        "Run the installer again. If this keeps happening, log out of macOS and back in."
+                # Nobody is logged in to attach to, for example over ssh.
+                rm -f "$agent_plist"
+                mode=background
+                start_background
+            fi
         fi ;;
     background)
         if [ "$configured" = true ]; then
@@ -1215,6 +1303,7 @@ if [ "$configured" = true ] && [ "$user_mode" = false ] && [ "$ephemeral" = fals
 fi
 if [ "$configured" = true ]; then para 'Starting Latchet...'; fi
 start_service
+stopped=false
 
 if [ "$configured" = false ]; then
     para "Installed $binary." 'Supply a join key to connect.'
@@ -1316,6 +1405,10 @@ stop_unjoined_node() {
     case "$mode" in
         systemd) as_root systemctl disable latchet.service >/dev/null 2>&1 || true ;;
         usersystemd) systemctl --user disable latchet.service >/dev/null 2>&1 || true ;;
+        # launchd loads every plist at the next boot or login; a run that joins
+        # writes it again.
+        launchd) as_root rm -f "$system_plist" ;;
+        useragent) rm -f "$agent_plist" ;;
     esac
     [ "$ephemeral" = false ] || return 0
     uninstall="$(latchet_word) uninstall"
@@ -1411,6 +1504,8 @@ if [ ! -s "$work/status" ] && [ "$registered" = true ] && [ "$had_initial_join_k
             "$state_dir/local-names.txt" \
             "$state_dir/cross-org-state.json" || true
         registered=false
+        # The network removed it, so there is no working node to start again.
+        restore=
         run_device_login "$binary" rejoin
         start_service
         run_wait_for_status

@@ -44,6 +44,11 @@ trap {
 }
 $releaseSigners = '@LATCHET_ALLOWED_SIGNERS@'
 
+# Started from a program that runs under PowerShell 7 ("latchet update"),
+# Windows PowerShell inherits a module path that finds the modules of 7 first
+# and cannot load them.
+if ($PSVersionTable.PSEdition -eq 'Desktop') { $env:PSModulePath = "$PSHOME\Modules;$env:PSModulePath" }
+
 if ([Environment]::OSVersion.Platform -ne [PlatformID]::Win32NT) {
     throw 'This installer needs Windows. On Linux or macOS use @LATCHET_DOWNLOAD_BASE@.'
 }
@@ -76,10 +81,22 @@ $installRoot = if ($User) { [Environment]::GetFolderPath('LocalApplicationData')
 $installDir = Join-Path $installRoot 'Latchet'
 if ($Ephemeral) { $installDir = Join-Path $installDir 'temporary' }
 
+# The registry key that holds a stored PATH.
+function Open-LatchetEnvironmentKey {
+    param([string]$Scope)
+    if ($Scope -eq 'Machine') {
+        return [Microsoft.Win32.Registry]::LocalMachine.OpenSubKey('SYSTEM\CurrentControlSet\Control\Session Manager\Environment', $true)
+    }
+    return [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey('Environment', $true)
+}
+
 function Update-LatchetPath {
     param([string]$Directory, [string[]]$Scopes, [switch]$Remove)
     foreach ($scope in $Scopes) {
-        $current = [Environment]::GetEnvironmentVariable('Path', $scope)
+        # A stored PATH is read and written as it is in the registry: .NET would
+        # replace every %VARIABLE% in it with today's value for good.
+        $key = if ($scope -ne 'Process') { Open-LatchetEnvironmentKey $scope }
+        $current = if ($key) { [string]$key.GetValue('Path', '', 'DoNotExpandEnvironmentNames') } else { $env:Path }
         $entries = $current -split ';'
         $others = @($entries | Where-Object { $_.TrimEnd('\') -ine $Directory })
         if ($Remove) {
@@ -89,7 +106,12 @@ function Update-LatchetPath {
             if ($others.Count -ne $entries.Count) { continue }
             $next = if ($current) { "$current;$Directory" } else { $Directory }
         }
-        [Environment]::SetEnvironmentVariable('Path', $next, $scope)
+        if (-not $key) { $env:Path = $next; continue }
+        $kind = if ($null -ne $key.GetValue('Path')) { $key.GetValueKind('Path') } else { 'ExpandString' }
+        $key.SetValue('Path', $next, $kind)
+        # Removing a variable that is not there changes nothing, but tells open
+        # programs that the environment changed.
+        [Environment]::SetEnvironmentVariable('LATCHET_PATH_CHANGED', $null, 'User')
     }
 }
 
@@ -309,6 +331,11 @@ if ($registered) {
             $rejoin = 'To leave every network and rejoin with a new key, run this first:'
         }
         $next = "$rejoin`n`n    $logout`n`nTo join another network and stay in this one, run:`n`n    $login"
+        # An uninstall that kept the settings also removed the program the
+        # commands above would run.
+        if (-not (Test-Path -LiteralPath $exe -PathType Leaf)) {
+            $next = "Its settings are left from an earlier install. To bring that node back, run the installer again without a key.`n`nTo delete them and join with the new key, run this, then the installer again:`n`n    Remove-Item -Recurse -Force `"$state`""
+        }
         # The state directory belongs to the service account; the name is a
         # courtesy, so a file this shell cannot read still gives the next step.
         $identity = $null
@@ -558,15 +585,19 @@ $stopFunctionSource = @'
 # version of the local protocol, so this release's `down` cannot ask it to stop.
 function Stop-LatchetDaemonsOf {
     param([string]$State)
+    $found = @(Get-LatchetDaemonsOf $State)
+    foreach ($daemon in $found) { Stop-Process -Id $daemon.ProcessId -Force -ErrorAction SilentlyContinue }
+    $found | ForEach-Object { Wait-Process -Id $_.ProcessId -Timeout 30 -ErrorAction SilentlyContinue }
+    $found.Count
+}
+function Get-LatchetDaemonsOf {
+    param([string]$State)
     # The directory must be the whole value of --state-dir: a sibling that only
     # starts with the same text (.latchet and .latchet2) is another node.
     $dir = [regex]::Escape($State.TrimEnd('\', '/'))
     $given = '--state-dir(\s+|=)"?' + $dir + '[\\/]?"?(\s|$)'
-    $found = @(Get-CimInstance -ClassName Win32_Process -Filter "Name = 'latchet.exe'" -ErrorAction SilentlyContinue |
-        Where-Object { $_.CommandLine -and $_.CommandLine -match $given -and $_.CommandLine -match '\sup(\s|$)' })
-    foreach ($daemon in $found) { Stop-Process -Id $daemon.ProcessId -Force -ErrorAction SilentlyContinue }
-    $found | ForEach-Object { Wait-Process -Id $_.ProcessId -Timeout 30 -ErrorAction SilentlyContinue }
-    $found.Count
+    Get-CimInstance -ClassName Win32_Process -Filter "Name = 'latchet.exe'" -ErrorAction SilentlyContinue |
+        Where-Object { $_.CommandLine -and $_.CommandLine -match $given -and $_.CommandLine -match '\sup(\s|$)' }
 }
 '@
 . ([scriptblock]::Create($stopFunctionSource))
@@ -580,7 +611,10 @@ function Wait-LatchetStatus {
         $result = & $Executable status --state-dir $State --json 2>$null
         if ($LASTEXITCODE -eq 0) {
             $status = $result | ConvertFrom-Json
-            if ($status.control.state -eq 'registered') { return $status }
+            # networks: only there when the device is in several, and one of them
+            # connecting is enough.
+            $states = @($status) + @($status.networks | Where-Object { $_ }) | ForEach-Object { $_.control.state }
+            if ($states -contains 'registered') { return $status }
             if ($status.control.state -eq 'failed' -and $status.control.code -in @('node_removed', 'node_expired')) {
                 throw ("failed:{0}" -f $status.control.code)
             }
@@ -1177,6 +1211,10 @@ $oldJoin = $env:LATCHET_JOIN
 # Windows PowerShell draws a progress bar per received block, which makes a
 # download many times slower; this scope only.
 $ProgressPreference = 'SilentlyContinue'
+# Set while a node that was running is stopped by this run: a failure must not
+# leave it that way.
+$restartTask = $false
+$restartUser = $false
 $oldProtocol = [Net.ServicePointManager]::SecurityProtocol
 Remove-Item Env:LATCHET_JOIN -ErrorAction SilentlyContinue
 try {
@@ -1289,6 +1327,7 @@ try {
         [void][IO.Directory]::CreateDirectory($installDir)
         $running = @(Get-Process -Name latchet -ErrorAction SilentlyContinue | Where-Object { $_.Path -eq $exe -and "$($_.Id)" -ne $env:LATCHET_UPDATE_PID })
         if ($running) {
+            $restartUser = [bool]$registered
             $downOutput = & $exe down --state-dir $state --json 2>&1 | Out-String
             if ($LASTEXITCODE -ne 0) {
                 # A node of an older release, whose binary was already replaced, cannot be asked to stop.
@@ -1316,6 +1355,7 @@ try {
             $env:LATCHET_JOIN = $Key
             try {
                 $daemon = Start-Process -FilePath $exe -ArgumentList $arguments -WindowStyle Hidden -PassThru -RedirectStandardOutput $daemonLog
+                $restartUser = $false
             } finally {
                 Remove-Item Env:LATCHET_JOIN -ErrorAction SilentlyContinue
             }
@@ -1324,9 +1364,15 @@ try {
                 break
             } catch {
                 $waitError = $_
-                if (-not $daemon.HasExited) { $daemon.Kill() }
                 $failedCode = if ($waitError.Exception.Message -match '\Afailed:(node_removed|node_expired)\z') { $Matches[1] } else { '' }
-                if ($attempt -eq 0 -and $registered -and -not $hadInitialJoinKey -and -not $Ephemeral -and (Test-LatchetRemovedOnServer -LogPath $daemonLog -StateDir $state -FailedCode $failedCode)) {
+                $rejoin = $attempt -eq 0 -and $registered -and -not $hadInitialJoinKey -and -not $Ephemeral -and (Test-LatchetRemovedOnServer -LogPath $daemonLog -StateDir $state -FailedCode $failedCode)
+                # A node that joined before keeps trying: a server that is slow or
+                # down for a while must not leave it off, as nothing starts it again.
+                if ($registered -and -not $rejoin -and -not $daemon.HasExited) {
+                    throw "Latchet is installed and running, but has not connected yet. It keeps trying. To check on it, run: $(Get-LatchetCommandText 'status')"
+                }
+                if (-not $daemon.HasExited) { $daemon.Kill() }
+                if ($rejoin) {
                     Write-LatchetParagraph 'This node was removed on the server. Signing in to rejoin...'
                     Clear-LatchetStaleIdentity -StateDir $state
                     # Once more: what was set before is for the network that removed the node.
@@ -1339,8 +1385,10 @@ try {
                     continue
                 }
                 $reported = Get-LatchetDaemonError $daemonLog
-                if ($reported) { throw $reported }
-                throw $waitError
+                if (-not $reported) { throw $waitError }
+                # Nothing starts this node again by itself.
+                if ($registered) { $reported += "`r`n`r`nLatchet is installed, but the node is not running. Run the installer again to start it." }
+                throw $reported
             }
         }
         Write-LatchetResult $status
@@ -1363,11 +1411,15 @@ try {
     $taskPrincipal = New-ScheduledTaskPrincipal -UserId 'S-1-5-18' -LogonType ServiceAccount -RunLevel Highest
     $previous = Get-ScheduledTask -TaskName $taskName -TaskPath '\' -ErrorAction SilentlyContinue
     if ($previous.State -eq 'Running') {
+        $restartTask = $true
         $result = Invoke-LatchetTaskCommand -TaskPrincipal $taskPrincipal -PowerShellExe $powerShellExe -Launcher $launcher -Operation Stop -ResultPath $resultPath
         if (-not $result.stopped) { throw 'Latchet could not stop. Check the Latchet task in Task Scheduler, then try the upgrade again.' }
         $timer = [Diagnostics.Stopwatch]::StartNew()
         while ((Get-ScheduledTask -TaskName $taskName -TaskPath '\').State -eq 'Running') {
             if ($timer.Elapsed.TotalSeconds -ge 30) { throw 'Latchet did not stop. Try the upgrade again after the task stops.' }
+            # A launcher waiting between two starts of a failing node has no
+            # daemon to ask; it ends only with its task.
+            if (-not @(Get-LatchetDaemonsOf $state).Count) { Stop-ScheduledTask -TaskName $taskName -TaskPath '\' -ErrorAction SilentlyContinue }
             Start-Sleep -Milliseconds 250
         }
     }
@@ -1428,6 +1480,7 @@ try {
         try {
             Write-LatchetParagraph 'Starting Latchet...'
             Start-ScheduledTask -TaskName $taskName -TaskPath '\'
+            $restartTask = $false
         } catch {
             Remove-Item -LiteralPath $firstStart -Force -ErrorAction SilentlyContinue
             throw
@@ -1479,6 +1532,10 @@ try {
             Write-LatchetParagraph 'The node starts at boot. To stop it:'
             Write-LatchetCommand (Get-LatchetCommandText 'down')
         } else {
+            # The launcher starts a node that joined before until it connects.
+            if ($registered -and (Get-ScheduledTask -TaskName $taskName -TaskPath '\' -ErrorAction SilentlyContinue).State -eq 'Running') {
+                throw "Latchet is installed and running, but has not connected yet. It keeps trying. To check on it, run: $(Get-LatchetCommandText 'status')"
+            }
             $reported = Get-LatchetDaemonError (Join-Path $installDir 'daemon.log')
             if ($reported) { throw $reported }
             throw 'Timed out after 60s waiting to connect. Check the join key and network, then retry.'
@@ -1493,6 +1550,18 @@ try {
         Remove-Item -LiteralPath $joinFile -ErrorAction SilentlyContinue
     }
 } finally {
+    if ($restartTask -or $restartUser) {
+        try {
+            if ($restartTask) {
+                Start-ScheduledTask -TaskName 'Latchet' -TaskPath '\'
+            } else {
+                Start-Process -FilePath $exe -ArgumentList @('--json', 'up', '--state-dir', ('"{0}"' -f $state)) -WindowStyle Hidden | Out-Null
+            }
+            Write-LatchetParagraph 'Started the node again, because it was running before.'
+        } catch {
+            Write-LatchetParagraph 'The node was running before and is stopped now. Fix the problem above, then run the installer again.'
+        }
+    }
     $env:LATCHET_JOIN = $oldJoin
     [Net.ServicePointManager]::SecurityProtocol = $oldProtocol
     Remove-Item -LiteralPath $download -Recurse -Force -ErrorAction SilentlyContinue

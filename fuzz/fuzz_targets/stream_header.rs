@@ -1,7 +1,8 @@
 #![no_main]
-//! Decodes the header at the start of a session stream.
+//! Decodes the header at the start of a session stream, and the answer to a
+//! name lookup.
 
-use latchet_proto::session::StreamHeader;
+use latchet_proto::session::{LookupReply, StreamHeader};
 use libfuzzer_sys::fuzz_target;
 
 fuzz_target!(|data: &[u8]| {
@@ -15,4 +16,8 @@ fuzz_target!(|data: &[u8]| {
         );
     }
     let _ = StreamHeader::decode_exact(data);
+    if let Ok(reply) = LookupReply::decode(data) {
+        let encoded = reply.encode().expect("re-encode");
+        assert_eq!(LookupReply::decode(&encoded).expect("re-decode"), reply);
+    }
 });

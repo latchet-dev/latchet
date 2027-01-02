@@ -169,6 +169,8 @@ struct GateInner {
 /// One accepted authorization with the rate state the gate enforces.
 struct Accepted {
     authorization: CrossOrgAuthorization,
+    /// The file it was last read from.
+    path: PathBuf,
     /// Live streams charged to this authorization.
     active_streams: u32,
     /// Token bucket state for the new-stream rate.
@@ -333,13 +335,27 @@ impl CrossOrgGate {
             }
         };
         let mut files: Vec<PathBuf> = Vec::new();
-        for entry in entries.flatten() {
+        // A grant whose file is missing from a partial listing is not gone.
+        let mut complete = true;
+        for entry in entries {
+            let Ok(entry) = entry else {
+                complete = false;
+                continue;
+            };
             let path = entry.path();
             // One level of subdirectories: the convention puts each
             // publisher's revocation lists under customer/ or vendor/.
             if path.is_dir() {
-                if let Ok(sub) = fs::read_dir(&path) {
-                    files.extend(sub.filter_map(|entry| entry.ok()).map(|entry| entry.path()));
+                match fs::read_dir(&path) {
+                    Ok(sub) => {
+                        for entry in sub {
+                            match entry {
+                                Ok(entry) => files.push(entry.path()),
+                                Err(_) => complete = false,
+                            }
+                        }
+                    }
+                    Err(_) => complete = false,
                 }
             } else {
                 files.push(path);
@@ -358,14 +374,14 @@ impl CrossOrgGate {
         let mut overflow = None;
         let authorization_suffix = format!(".{CROSS_ORG_AUTHORIZATION_FILE_SUFFIX}");
         let revocation_suffix = format!(".{CROSS_ORG_REVOCATION_FILE_SUFFIX}");
-        for path in files {
+        for path in &files {
             let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
                 continue;
             };
             if name.ends_with(&authorization_suffix) {
-                changed |= self.load_authorization(&mut inner, &path)?;
+                changed |= self.load_authorization(&mut inner, path)?;
             } else if name.ends_with(&revocation_suffix) {
-                match self.load_revocation(&mut inner, &path) {
+                match self.load_revocation(&mut inner, path) {
                     Ok(applied) => changed |= applied,
                     Err(error) => {
                         inner.revocation_overflow = true;
@@ -376,6 +392,14 @@ impl CrossOrgGate {
             }
         }
         inner.pending_save |= changed;
+        // Deleting a grant file ends the grant. The version watermark stays.
+        if complete && overflow.is_none() {
+            let before = inner.authorizations.len();
+            inner
+                .authorizations
+                .retain(|_, accepted| files.binary_search(&accepted.path).is_ok());
+            changed |= before != inner.authorizations.len();
+        }
         changed |= self.expire_and_prune(&mut inner);
         if changed {
             self.generation.fetch_add(1, Ordering::Release);
@@ -416,6 +440,18 @@ impl CrossOrgGate {
         {
             return Ok(false);
         }
+        // A file that now holds another grant no longer holds the earlier one.
+        for (id, accepted) in &mut inner.authorizations {
+            if *id != auth.id && accepted.path == path {
+                accepted.path.clear();
+            }
+        }
+        // A renewal delivered early waits for its window, so that the version
+        // in force stays until then.
+        let now = unix_now();
+        if auth.not_before > now {
+            return Ok(false);
+        }
         // The version watermark refuses a replayed older file.
         let watermark = inner
             .authorizations_watermark
@@ -428,11 +464,18 @@ impl CrossOrgGate {
         let id = hex_encode(&auth.id);
         let digest = crate::lock::sha256_hex(&body);
         let same_body = inner.authorization_digests.get(&id) == Some(&digest);
+        // An expired file left in the directory must not be taken up again on
+        // every poll.
         if auth.version < watermark
-            || (auth.version == watermark && !same_body)
-            || (auth.version == watermark && inner.authorizations.contains_key(&auth.id))
+            || (auth.version == watermark && (!same_body || now >= auth.not_after))
         {
             return Ok(false);
+        }
+        if auth.version == watermark {
+            if let Some(accepted) = inner.authorizations.get_mut(&auth.id) {
+                accepted.path = path.to_path_buf();
+                return Ok(false);
+            }
         }
         inner
             .authorizations_watermark
@@ -442,6 +485,7 @@ impl CrossOrgGate {
             auth.id,
             Accepted {
                 authorization: auth,
+                path: path.to_path_buf(),
                 active_streams: 0,
                 window_start: std::time::Instant::now(),
                 window_count: 0,
@@ -531,25 +575,45 @@ impl CrossOrgGate {
             changed = true;
         }
         let before = inner.live.len();
-        inner.live.retain(|tracked| {
+        inner
+            .live
+            .retain(|tracked| tracked.stream.strong_count() > 0);
+        inner.pending.retain(|(_, slot)| slot.strong_count() > 0);
+        recount(inner);
+        inner.live.retain_mut(|tracked| {
             let Some(stream) = tracked.stream.upgrade() else {
                 return false;
             };
-            let covered = !inner.revocation_overflow
+            let mut covered = !inner.revocation_overflow
                 && !inner.revocations.ids.contains(&tracked.authorization_id)
-                && !inner.revocations.subjects.contains(&tracked.subject)
-                && inner
+                && !inner.revocations.subjects.contains(&tracked.subject);
+            let covers_it = |accepted: &Accepted| {
+                lets_through(
+                    &accepted.authorization,
+                    &tracked.subject,
+                    &tracked.target,
+                    tracked.port,
+                    now,
+                )
+            };
+            if covered
+                && !inner
                     .authorizations
                     .get(&tracked.authorization_id)
-                    .is_some_and(|accepted| {
-                        lets_through(
-                            &accepted.authorization,
-                            &tracked.subject,
-                            &tracked.target,
-                            tracked.port,
-                            now,
-                        )
-                    });
+                    .is_some_and(covers_it)
+            {
+                // Another grant may cover the stream and have room for it.
+                let other = inner.authorizations.iter_mut().find(|(id, accepted)| {
+                    !inner.revocations.ids.contains(*id)
+                        && covers_it(accepted)
+                        && accepted.active_streams < accepted.authorization.max_streams
+                });
+                covered = other.is_some();
+                if let Some((id, accepted)) = other {
+                    accepted.active_streams += 1;
+                    tracked.authorization_id = *id;
+                }
+            }
             if !covered {
                 stream.revoke(crate::session::StreamFailure::PolicyDenied);
             }
@@ -558,20 +622,7 @@ impl CrossOrgGate {
         if before != inner.live.len() {
             changed = true;
         }
-        inner.pending.retain(|(_, slot)| slot.strong_count() > 0);
-        // Recount the streams per authorization.
-        let ids: Vec<[u8; 16]> = inner.authorizations.keys().copied().collect();
-        for id in ids {
-            let live = inner
-                .live
-                .iter()
-                .filter(|tracked| tracked.authorization_id == id)
-                .count()
-                + inner.pending.iter().filter(|(of, _)| *of == id).count();
-            if let Some(accepted) = inner.authorizations.get_mut(&id) {
-                accepted.active_streams = live as u32;
-            }
-        }
+        recount(inner);
         changed
     }
 
@@ -591,6 +642,7 @@ impl CrossOrgGate {
         }
         let inner = &mut *inner;
         let revoked_ids = &inner.revocations.ids;
+        let mut refused = DenyReason::Subject;
         for (id, accepted) in &mut inner.authorizations {
             if revoked_ids.contains(id) {
                 continue;
@@ -601,14 +653,20 @@ impl CrossOrgGate {
             }
             // Limits: concurrent streams and the per-second new-stream rate.
             if accepted.active_streams >= auth.max_streams {
-                return Decision::Deny(DenyReason::Limit);
+                // The sweep only counts once a second; streams ended since.
+                accepted.active_streams = streams_of(id, &inner.live, &inner.pending);
+            }
+            if accepted.active_streams >= auth.max_streams {
+                refused = DenyReason::Limit;
+                continue;
             }
             let elapsed = accepted.window_start.elapsed().as_secs();
             if elapsed >= 1 {
                 accepted.window_start = std::time::Instant::now();
                 accepted.window_count = 0;
             } else if accepted.window_count >= u32::from(auth.max_new_streams_per_sec) {
-                return Decision::Deny(DenyReason::Limit);
+                refused = DenyReason::Limit;
+                continue;
             }
             accepted.window_count += 1;
             accepted.active_streams += 1;
@@ -619,7 +677,7 @@ impl CrossOrgGate {
                 pending,
             };
         }
-        Decision::Deny(DenyReason::Subject)
+        Decision::Deny(refused)
     }
 
     /// Registers one accepted stream so a later revocation or expiry can
@@ -654,6 +712,25 @@ impl CrossOrgGate {
     /// The watched directory.
     pub fn dir(&self) -> &Path {
         &self.dir
+    }
+}
+
+/// Streams and admitted requests still open under one authorization.
+fn streams_of(id: &[u8; 16], live: &[TrackedStream], pending: &[([u8; 16], Weak<()>)]) -> u32 {
+    let live = live
+        .iter()
+        .filter(|tracked| tracked.authorization_id == *id && tracked.stream.strong_count() > 0)
+        .count();
+    let pending = pending
+        .iter()
+        .filter(|(of, slot)| of == id && slot.strong_count() > 0)
+        .count();
+    (live + pending) as u32
+}
+
+fn recount(inner: &mut GateInner) {
+    for (id, accepted) in &mut inner.authorizations {
+        accepted.active_streams = streams_of(id, &inner.live, &inner.pending);
     }
 }
 
@@ -757,12 +834,9 @@ impl GateInner {
         let bytes = serde_json::to_vec_pretty(&watermarks).map_err(|error| {
             load_error(format!("The state file could not be encoded: {error}."))
         })?;
-        let temporary = path.with_extension("json.tmp");
-        fs::write(&temporary, &bytes)
-            .and_then(|()| fs::rename(&temporary, path))
-            .map_err(|error| {
-                load_error(format!("The state file could not be written: {error}."))
-            })?;
+        crate::sys::write_atomic_private(path, &bytes).map_err(|error| {
+            load_error(format!("The state file could not be written: {error}."))
+        })?;
         self.pending_save = false;
         Ok(())
     }
@@ -1506,7 +1580,10 @@ mod tests {
             latchet_proto::policy::Proto::Tcp,
             5432,
             crate::session::Direction::Accepted,
-            latchet_proto::routes::ViaTarget::parse_text("127.0.0.1").expect("target"),
+            (
+                latchet_proto::routes::ViaTarget::parse_text("127.0.0.1").expect("target"),
+                None,
+            ),
             Arc::new(ConnectionState::new()),
         );
         gate.register_stream(
@@ -1603,7 +1680,10 @@ mod tests {
             latchet_proto::policy::Proto::Tcp,
             5432,
             crate::session::Direction::Accepted,
-            latchet_proto::routes::ViaTarget::parse_text("127.0.0.1").expect("target"),
+            (
+                latchet_proto::routes::ViaTarget::parse_text("127.0.0.1").expect("target"),
+                None,
+            ),
             connection,
         );
         gate.register_stream(
@@ -1630,6 +1710,117 @@ mod tests {
             stream.failure(),
             Some(crate::session::StreamFailure::PolicyDenied)
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Signs `auth` with both pinned keys into `file`.
+    fn write_authorization(dir: &Path, file: &str, auth: &CrossOrgAuthorization) {
+        let body = auth.sign_bytes().expect("body");
+        let bytes = auth
+            .encode_signed(
+                &signature_of(&customer(), &body),
+                &signature_of(&vendor(), &body),
+            )
+            .expect("encode");
+        std::fs::write(dir.join(file), bytes).expect("write authorization");
+    }
+
+    fn allowed(gate: &CrossOrgGate) -> Option<[u8; 16]> {
+        match gate.decide(&subject(0x11), &db_target(), 5432) {
+            Decision::Allow {
+                authorization_id, ..
+            } => Some(authorization_id),
+            Decision::Deny(_) => None,
+        }
+    }
+
+    fn current(id: u8, version: u64) -> CrossOrgAuthorization {
+        auth_of(
+            [id; 16],
+            version,
+            now() - 10,
+            now() + MAX_TTL_SECS - 20,
+            vec![subject(0x11)],
+        )
+    }
+
+    fn load_gate(dir: &Path) -> Arc<CrossOrgGate> {
+        CrossOrgGate::load(dir, self_key(), customer_network(), vendor_network()).expect("gate")
+    }
+
+    #[test]
+    fn a_renewal_delivered_early_leaves_the_version_in_force() {
+        let dir = temp("early");
+        setup(&dir, &customer(), &vendor(), || current(1, 1));
+        let gate = load_gate(&dir);
+        let mut renewal = current(1, 2);
+        renewal.not_before = now() + 3600;
+        renewal.not_after = now() + 7200;
+        write_authorization(&dir, "a-2.coa", &renewal);
+        gate.reload().expect("reload");
+        assert!(allowed(&gate).is_some());
+        assert!(allowed(&load_gate(&dir)).is_some());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn deleting_a_grant_file_ends_the_grant_but_renaming_it_does_not() {
+        let dir = temp("deleted");
+        setup(&dir, &customer(), &vendor(), || current(1, 1));
+        let gate = load_gate(&dir);
+        std::fs::rename(dir.join("a-1.coa"), dir.join("renamed.coa")).expect("rename");
+        gate.reload().expect("reload");
+        assert!(allowed(&gate).is_some());
+        std::fs::remove_file(dir.join("renamed.coa")).expect("remove");
+        gate.reload().expect("reload");
+        assert!(allowed(&gate).is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_finished_stream_frees_its_place_without_waiting_for_the_sweep() {
+        let dir = temp("finished");
+        setup(&dir, &customer(), &vendor(), || current(1, 1));
+        let gate = load_gate(&dir);
+        for _ in 0..5 {
+            drop(register_db_stream(&gate, subject(0x11)));
+        }
+        let _open = [
+            register_db_stream(&gate, subject(0x11)),
+            register_db_stream(&gate, subject(0x11)),
+        ];
+        assert!(allowed(&gate).is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_second_grant_adds_room_and_takes_over_the_streams_of_the_first() {
+        let dir = temp("second");
+        setup(&dir, &customer(), &vendor(), || current(1, 1));
+        write_authorization(&dir, "b.coa", &current(2, 1));
+        let gate = load_gate(&dir);
+        let first = register_db_stream(&gate, subject(0x11));
+        let _second = register_db_stream(&gate, subject(0x11));
+        // The first grant allows two streams.
+        assert_eq!(allowed(&gate), Some([2; 16]));
+        std::fs::remove_file(dir.join("a-1.coa")).expect("remove");
+        gate.reload().expect("reload");
+        assert_eq!(first.failure(), None);
+        // Both streams moved: the second grant is now full.
+        assert!(allowed(&gate).is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn an_expired_file_left_in_place_does_not_rewrite_the_state_file() {
+        let dir = temp("left");
+        setup(&dir, &customer(), &vendor(), || {
+            auth_of([1; 16], 1, now() - 60, now() - 1, vec![subject(0x11)])
+        });
+        let gate = load_gate(&dir);
+        std::fs::remove_file(dir.join(STATE_FILE)).expect("state file");
+        gate.reload().expect("reload");
+        assert!(!dir.join(STATE_FILE).exists());
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

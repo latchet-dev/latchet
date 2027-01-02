@@ -55,7 +55,7 @@ scope on the administration machine (see
 [Operate a Latchet server](../operator/server.md)):
 
 ```sh
-latchet-server --data /var/lib/latchet admin key create --tags orchestrator --reusable --ttl 1h \
+latchet-server --data /var/lib/latchet admin key create --tags orchestrator \
     --delegable-tags subagent --delegable-max-ttl 10m \
     --delegable-max-children 10 --yes-delegable
 ```

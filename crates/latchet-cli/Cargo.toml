@@ -24,12 +24,13 @@ path = "src/main.rs"
 test-panic = []
 
 [dependencies]
-latchet = { version = "0.2.8", path = "../latchet" }
-latchet-audit = { version = "0.2.8", path = "../latchet-audit" }
-latchet-core = { version = "0.2.8", path = "../latchet-core", features = ["cross-org", "daemon"] }
-latchet-policy = { version = "0.2.8", path = "../latchet-policy" }
-latchet-proto = { version = "0.2.8", path = "../latchet-proto", features = ["cross-org", "daemon"] }
-latchet-relay-core = { version = "0.2.8", path = "../latchet-relay-core" }
+latchet = { version = "0.2.9", path = "../latchet" }
+latchet-audit = { version = "0.2.9", path = "../latchet-audit" }
+latchet-core = { version = "0.2.9", path = "../latchet-core", features = ["cross-org", "daemon"] }
+latchet-policy = { version = "0.2.9", path = "../latchet-policy" }
+latchet-proto = { version = "0.2.9", path = "../latchet-proto", features = ["cross-org", "daemon"] }
+latchet-relay-core = { version = "0.2.9", path = "../latchet-relay-core" }
+latchet-sys = { version = "0.2.9", path = "../latchet-sys" }
 clap = { workspace = true, features = ["string"] }
 clap_complete = { workspace = true }
 serde = { workspace = true }
@@ -50,7 +51,7 @@ webpki-roots = { workspace = true }
 zeroize = { workspace = true }
 
 # The packet stack of TUN mode, on every platform that has a device layer.
-latchet-tun = { version = "0.2.8", path = "../latchet-tun" }
+latchet-tun = { version = "0.2.9", path = "../latchet-tun" }
 
 # The Unix TUN device. Windows uses Wintun through its own small binding.
 [target.'cfg(unix)'.dependencies]
@@ -75,6 +76,8 @@ windows-sys = { version = "0.61", features = [
 ] }
 
 [dev-dependencies]
+# A paused clock for the deadlines of the TUN bridge.
+tokio = { workspace = true, features = ["test-util"] }
 # The TUN bridge unit tests build IPv4 packets with the same wire types the
 # stack uses.
 smoltcp = { workspace = true }

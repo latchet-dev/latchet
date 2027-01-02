@@ -169,6 +169,31 @@ fn credentials_are_never_shown_in_debug_output() {
 }
 
 #[test]
+fn escaped_credentials_are_decoded() {
+    let auth = |user: &str| {
+        let url = format!("http://{user}@proxy.example:8080");
+        ProxyUrl::parse(&url).expect(&url).auth.expect(&url)
+    };
+    let escaped = auth("CORP%5Cuser:p%40ss");
+    assert_eq!(escaped.user, b"CORP\\user");
+    assert_eq!(escaped.password, b"p@ss");
+    // A '%' that starts no escape is part of the password.
+    assert_eq!(auth("u:100%%4z@").password, b"100%%4z@");
+    assert_eq!(auth("u%3Aa:%ff").user, b"u:a");
+    // The limit counts what is sent, not how it was written.
+    assert_eq!(auth(&"%41".repeat(255)).user.len(), 255);
+}
+
+#[test]
+fn a_bare_ipv6_exemption_has_no_port() {
+    let settings = settings("http://proxy.example:8080", Some("::1,fd00::10,fd00::0"));
+    for exempt in ["[::1]:443", "[fd00::10]:443", "[fd00::0]:443"] {
+        assert!(!settings.uses_proxy_for(&target(exempt)), "{exempt}");
+    }
+    assert!(settings.uses_proxy_for(&target("[fd00::11]:443")));
+}
+
+#[test]
 fn no_proxy_entries_match_hosts_ports_and_ranges() {
     let wildcard = settings(
         "http://proxy.example:8080",

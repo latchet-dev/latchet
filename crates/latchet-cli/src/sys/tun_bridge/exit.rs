@@ -82,6 +82,7 @@ use crate::sys::host_net::{
     parse_netstat_routes6, BsdRoute, Cards, HostCards, NetshRoute, NetshRoute6,
 };
 use crate::tun::{CommandOutput, CommandRunner, RouteTool, ROUTE_METRIC};
+use latchet_tun::exit_names::ExitNames;
 use latchet_tun::networks::{ExitUse, Networks, View};
 use latchet_tun::{LocalBlock, Resets};
 
@@ -189,6 +190,7 @@ pub struct ExitSwitch {
     mode: watch::Sender<ExitMode>,
     pinned: watch::Sender<Option<NodeId>>,
     outcome: watch::Sender<ExitOutcome>,
+    names: Arc<ExitNames>,
     persist_dir: Option<PathBuf>,
     node: Option<Node>,
 }
@@ -212,6 +214,7 @@ impl ExitSwitch {
             mode: watch::Sender::new(mode),
             pinned: watch::Sender::new(pinned),
             outcome: watch::Sender::default(),
+            names: ExitNames::new(false),
             persist_dir: None,
             node: None,
         }
@@ -232,6 +235,7 @@ impl ExitSwitch {
             mode: watch::Sender::new(mode),
             pinned: watch::Sender::new(pinned),
             outcome: watch::Sender::default(),
+            names: ExitNames::new(false),
             persist_dir,
             node,
         }
@@ -244,9 +248,16 @@ impl ExitSwitch {
             mode: watch::Sender::new(mode),
             pinned: watch::Sender::new(pinned),
             outcome: watch::Sender::default(),
+            names: ExitNames::new(false),
             persist_dir: Some(persist_dir),
             node: None,
         }
+    }
+
+    /// Who looks up public names. What an exit node offers is remembered for as
+    /// long as the daemon runs.
+    pub fn names(&self) -> &Arc<ExitNames> {
+        &self.names
     }
 
     /// Current exit mode.
@@ -522,10 +533,16 @@ impl ExitNode {
         if active {
             latchet_core::egress::set_exit_in_use(true);
         } else if self.rules.installed() {
+            self.switch.names.give_back();
             (self.end_connections)();
         }
         self.rules.set(active, runner);
         latchet_core::egress::set_exit_in_use(self.rules.installed());
+        if active && self.rules.installed() {
+            self.switch.names.routed();
+        } else {
+            self.switch.names.give_back();
+        }
         let away = if held && self.rules.installed() {
             Some(AWAY)
         } else if wanted && !active && view.exit_held(mode.is_pinned()).is_some() {
@@ -554,6 +571,7 @@ impl ExitNode {
 
     /// Restores the machine's own routing when the bridge stops.
     pub fn stop(&mut self, runner: &dyn CommandRunner) {
+        self.switch.names.give_back();
         self.rules.set(false, runner);
         latchet_core::egress::set_exit_in_use(self.rules.installed());
         self.report(self.switch.wanted(), None);
@@ -1244,6 +1262,29 @@ impl ExitRules {
                     Some(&self.split.bound_interface),
                     Some(&self.split.bound_interface),
                 );
+            }
+            // macOS removes a route by its destination alone, so a program
+            // that failed to add a half of its own takes ours with it. One
+            // that another program holds is left to it.
+            // A table that cannot be read is no reason to touch the routes.
+            let table = runner
+                .run("netstat", &strings(&["-rn", "-f", "inet"]))
+                .ok()
+                .filter(|table| table.success);
+            let routes = table.map(|table| parse_netstat_routes(&table.stdout).0);
+            for half in HALVES {
+                if routes
+                    .as_ref()
+                    .is_none_or(|routes| routes.iter().any(|route| route.cidr.to_string() == half))
+                {
+                    continue;
+                }
+                let add = self.half_command(Family::V4, half, true);
+                if let Err(error) = run(runner, "route", &add) {
+                    warn!(%half, %error, "a missing exit half route could not be restored");
+                } else {
+                    latchet_core::routes::own_routes_changed();
+                }
             }
             if self.ipv6_enabled
                 && (!self.ipv6_installed || self.has_halves6(runner) == Some(false))
@@ -4218,6 +4259,32 @@ mod tests {
         recorder.lookups = vec![("default", DEFAULT_ROUTE)];
         rules.set(false, &recorder);
         let _ = std::fs::remove_file(&record);
+    }
+
+    #[test]
+    fn macos_puts_back_an_ipv4_half_that_another_program_removed() {
+        let record = record_path("macos-v4-restore");
+        let recorder = Recorder {
+            lookups: vec![("default", DEFAULT_ROUTE)],
+            ..Recorder::default()
+        };
+        let calls = || std::mem::take(&mut *recorder.calls.lock().expect("lock"));
+        let mut rules = with_tool(RouteTool::Bsd, "utun5", 0, record, &recorder);
+        rules.set(true, &recorder);
+        assert!(rules.installed());
+        calls();
+
+        recorder.halves.lock().expect("lock").remove("0.0.0.0/1");
+        rules.follow_addresses(&recorder);
+        assert_eq!(
+            calls(),
+            ["route -n add -inet -net 0.0.0.0/1 -interface utun5"]
+        );
+
+        recorder.halves.lock().expect("lock").remove("0.0.0.0/1");
+        recorder.route_half("0.0.0.0/1", "utun7");
+        rules.follow_addresses(&recorder);
+        assert!(calls().is_empty());
     }
 
     #[test]

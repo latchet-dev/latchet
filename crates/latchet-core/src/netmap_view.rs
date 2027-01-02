@@ -348,7 +348,9 @@ impl MapView {
 
     /// Adds one part of a map that does not fit one frame.
     pub fn on_part(&mut self, part: &NetmapPart, now: Instant) -> ViewOutcome {
-        if self.resync_pending {
+        // The answer to a resync can itself come in parts. Only a sequence from
+        // its start is the answer, and on_delta still refuses a delta.
+        if self.resync_pending && self.parts.is_none() && part.index != 0 {
             return ViewOutcome::Resync(ResyncReason::ResyncPending);
         }
         // A part that does not fit its own numbering is a protocol error and may
@@ -358,7 +360,7 @@ impl MapView {
             self.resync_pending = true;
             return ViewOutcome::Resync(ResyncReason::PartRejected);
         }
-        if part.version <= self.applied_version() {
+        if !self.resync_pending && part.version <= self.applied_version() {
             return ViewOutcome::Ignore;
         }
         let bytes = match part.bytes() {
@@ -873,6 +875,19 @@ mod tests {
         );
         assert_eq!(view.buffered_bytes(), 0);
         assert!(view.resync_pending());
+    }
+
+    #[test]
+    fn a_resync_can_be_answered_in_parts() {
+        let now = Instant::now();
+        let mut view = view_with(20, vec![]);
+        view.on_verification_failed();
+        let parts = split(&event_payload(20, vec![peer(2, "db", 5432)]), 3);
+        // The tail of an earlier sequence is not the answer.
+        assert!(view.on_part(&parts[1], now).needs_resync().is_some());
+        let outcomes: Vec<_> = parts.iter().map(|part| view.on_part(part, now)).collect();
+        assert!(matches!(outcomes.last(), Some(ViewOutcome::Apply(_))));
+        assert!(!view.resync_pending());
     }
 
     #[test]

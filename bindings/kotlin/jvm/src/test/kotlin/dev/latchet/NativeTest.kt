@@ -48,6 +48,12 @@ class NativeTest {
     }
 
     @Test
+    fun theNativeNetworkChangedCallReportsAnUnknownNode() {
+        val error = assertFailsWith<LatchetException> { Native.networkChanged(0x7fff_fff0L) }
+        assertEquals("invalid_argument", error.code)
+    }
+
+    @Test
     fun aNegativeShutdownTimeoutIsRefused() {
         val error = assertFailsWith<LatchetException> {
             runBlocking { Latchet.up(joinKey = "x", ephemeral = true, shutdownTimeout = (-1).seconds) }

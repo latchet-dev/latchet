@@ -349,7 +349,8 @@ async fn run_operator(cli: Cli) -> Result<(), String> {
         // arrives while `reconcile_all` is running stays queued for the next turn.
         while wake_rx.try_recv().is_ok() {}
 
-        let next_wait = match reconciler.reconcile_all().await {
+        let heartbeat = || write_ready_heartbeat(&cli.ready_file);
+        let next_wait = match reconciler.reconcile_all_reporting(&heartbeat).await {
             Ok(summary) => {
                 write_ready_heartbeat(&cli.ready_file);
                 let wait = if summary.needs_fast_requeue {

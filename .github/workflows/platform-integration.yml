@@ -11,6 +11,7 @@
 # through the daemon's named pipe and the node key access list is checked; on
 # macOS the node key must be mode 0600. Unit tests of the join-side crates run
 # too; a failure there fails the job but does not hide the integration result.
+# Install, upgrade and uninstall on real machines are in installer-real.yml.
 #
 name: platform-integration
 

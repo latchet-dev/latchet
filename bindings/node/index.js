@@ -428,7 +428,15 @@ class Server extends EventEmitter {
           await stream.close()
           return
         }
-        this.emit('connection', new PeerStream(stream), stream.peer ?? null)
+        try {
+          this.emit('connection', new PeerStream(stream), stream.peer ?? null)
+        } catch (error) {
+          // A bug in the handler is not a failed accept loop: report it as Node
+          // does for its own servers, and keep the port published.
+          process.nextTick(() => {
+            throw error
+          })
+        }
       }
     } catch (error) {
       if (!this.#closed) {
@@ -451,6 +459,10 @@ class Server extends EventEmitter {
     this.emit('close')
   }
 }
+
+// A program may publish a port and keep no reference to the node or the handle.
+// Collecting the node would then silently stop everything it serves.
+const runningNodes = new Set()
 
 /**
  * A running node: the handle every SDK call goes through.
@@ -480,6 +492,7 @@ class Node {
     this.#udpSockets = new Set()
     this.#closed = false
     this.#shutdownPromise = null
+    runningNodes.add(this)
   }
 
   /** This node's NodeId, 64 lowercase hexadecimal characters. */
@@ -1004,7 +1017,7 @@ class Node {
       )
       this.#eventStreams.clear()
       await settle(this.#native.shutdown())
-    })()
+    })().finally(() => runningNodes.delete(this))
     return this.#shutdownPromise
   }
 }

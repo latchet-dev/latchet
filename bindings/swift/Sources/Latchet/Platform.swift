@@ -48,6 +48,25 @@ let ignoreSigpipeOnce: Void = {
     #endif
 }()
 
+/// Keeps the state directory out of device and cloud backups, so that a restore
+/// cannot put one node key on two devices.
+///
+/// A folder the system gave the app holds other data too, so it is left alone.
+func excludeFromBackup(_ directory: URL) {
+    #if canImport(Darwin)
+    let path = directory.standardizedFileURL.path
+    let shared = [FileManager.SearchPathDirectory.documentDirectory, .applicationSupportDirectory, .libraryDirectory]
+        .flatMap { FileManager.default.urls(for: $0, in: .userDomainMask) }
+        .map(\.standardizedFileURL.path) + [NSHomeDirectory()]
+    let appGroup = directory.standardizedFileURL.deletingLastPathComponent().lastPathComponent == "AppGroup"
+    if appGroup || shared.contains(path) { return }
+    var url = directory
+    var values = URLResourceValues()
+    values.isExcludedFromBackup = true
+    try? url.setResourceValues(values)
+    #endif
+}
+
 extension NSLock {
     /// Runs `body` with the lock held.
     func locked<T>(_ body: () throws -> T) rethrows -> T {

@@ -38,6 +38,10 @@ class LatchetSocket internal constructor(
     private val lock = Any()
     private var closed = false
 
+    // The descriptor number goes to the next open file once released, so no
+    // call may use it after that.
+    private var released = false
+
     /**
      * Reads what the peer sends; end of stream when it half-closes. A read
      * throws [LatchetException] when the connection broke off first.
@@ -50,7 +54,7 @@ class LatchetSocket internal constructor(
 
         override fun available(): Int = streams.input.available()
 
-        override fun close() = streams.input.close()
+        override fun close() = release()
     }
 
     /** The descriptor reads end of file also when the connection broke off. */
@@ -59,8 +63,28 @@ class LatchetSocket internal constructor(
         synchronized(lock) { if (!closed) Native.streamEnd(native.stream) }
     }
 
-    /** Writes to the peer. */
-    val outputStream: OutputStream get() = streams.output
+    /** Writes to the peer. Closing either stream closes the connection. */
+    val outputStream: OutputStream = object : OutputStream() {
+        override fun write(byte: Int) = streams.output.write(byte)
+
+        override fun write(buffer: ByteArray, offset: Int, length: Int) = streams.output.write(buffer, offset, length)
+
+        override fun flush() = streams.output.flush()
+
+        override fun close() = release()
+    }
+
+    /** Closes the descriptor once. The library handle stays until [close]. */
+    private fun release() {
+        synchronized(lock) {
+            if (released) return
+            released = true
+            // Wake blocked readers first: closing a descriptor does not stop a
+            // read that is already waiting on it.
+            Native.shutdownFd(native.fd, 2)
+            streams.close()
+        }
+    }
 
     val isClosed: Boolean get() = synchronized(lock) { closed }
 
@@ -77,7 +101,7 @@ class LatchetSocket internal constructor(
         // Under the lock so a concurrent close cannot hand the descriptor
         // number to someone else between the check and the call.
         synchronized(lock) {
-            if (closed) throw LatchetException.closed("connection")
+            if (closed || released) throw LatchetException.closed("connection")
             val errno = Native.shutdownFd(native.fd, how)
             if (errno != 0) {
                 throw LatchetException(STATUS_ERROR, "io", "The connection could not be half-closed (errno $errno).", "Close the connection instead.")
@@ -102,11 +126,8 @@ class LatchetSocket internal constructor(
         synchronized(lock) {
             if (closed) return
             closed = true
-            // Wake blocked readers first: closing a descriptor does not stop a
-            // read that is already waiting on it.
-            Native.shutdownFd(native.fd, 2)
             try {
-                streams.close()
+                release()
             } finally {
                 Native.streamFree(native.stream)
             }

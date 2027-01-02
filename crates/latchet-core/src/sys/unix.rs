@@ -33,6 +33,11 @@ pub(crate) fn undelivered(stream: &tokio::net::TcpStream) -> crate::cut::Undeliv
     crate::cut::Undelivered::Bytes(latchet_sys::unacknowledged(stream.as_raw_fd()))
 }
 
+/// See [crate::cut::LocalStream::delivered].
+pub(crate) fn delivered(stream: &tokio::net::TcpStream) -> bool {
+    undelivered(stream) == crate::cut::Undelivered::Bytes(0)
+}
+
 /// Makes the kernel fail an oversized send instead of fragmenting it.
 ///
 /// The path socket carries QUIC, whose path MTU probes only mean something when

@@ -594,6 +594,17 @@ impl CompiledPolicy {
     /// A shared node is left out: no peer relay is ever planned for it, and it
     /// must not narrow what the others may use one for.
     pub fn relay_scopes(&self, capable: impl Fn(NodeId) -> bool) -> BTreeMap<NodeId, Vec<NodeId>> {
+        self.relay_scopes_among(|_| true, capable)
+    }
+
+    /// [Self::relay_scopes] where a node that is not `present` needs no list:
+    /// one that is offline does not make the others send explicit ones.
+    pub fn relay_scopes_among(
+        &self,
+        present: impl Fn(NodeId) -> bool,
+        capable: impl Fn(NodeId) -> bool,
+    ) -> BTreeMap<NodeId, Vec<NodeId>> {
+        let legacy_node = |id: &NodeId| present(*id) && !capable(*id);
         let foreign = |id: &NodeId| {
             self.selector_inputs
                 .get(id)
@@ -606,7 +617,7 @@ impl CompiledPolicy {
                 (&group.sources, &group.destinations),
                 (&group.destinations, &group.sources),
             ] {
-                if let Some(&legacy) = right.iter().find(|p| !foreign(p) && !capable(**p)) {
+                if let Some(&legacy) = right.iter().find(|p| !foreign(p) && legacy_node(p)) {
                     for &id in left {
                         if !foreign(&id) && capable(id) {
                             mixed.insert(id, legacy);
@@ -617,7 +628,7 @@ impl CompiledPolicy {
         }
         for (&id, others) in &self.route_pairs {
             if capable(id) {
-                if let Some(&legacy) = others.iter().find(|p| !capable(**p)) {
+                if let Some(&legacy) = others.iter().find(|p| legacy_node(p)) {
                     mixed.insert(id, legacy);
                 }
             }
@@ -634,7 +645,7 @@ impl CompiledPolicy {
                 let sample: Vec<_> = right
                     .iter()
                     .copied()
-                    .filter(|p| !foreign(p) && capable(*p))
+                    .filter(|p| !foreign(p) && present(*p) && capable(*p))
                     .take(limit + 1)
                     .collect();
                 for &id in left {
@@ -657,7 +668,12 @@ impl CompiledPolicy {
             .map(|(id, witness)| {
                 let mut peers = scopes.remove(&id).unwrap_or_default();
                 if let Some(others) = self.route_pairs.get(&id) {
-                    peers.extend(others.iter().copied().filter(|p| capable(*p)));
+                    peers.extend(
+                        others
+                            .iter()
+                            .copied()
+                            .filter(|p| present(*p) && capable(*p)),
+                    );
                 }
                 let mut out: Vec<_> = peers.into_iter().take(limit).collect();
                 out.push(witness);
@@ -1182,6 +1198,9 @@ impl PolicyDiff {
         }
         if !self.routes_changed.is_empty() {
             parts.push(format!("{} routes changed", self.routes_changed.len()));
+        }
+        if parts.is_empty() {
+            parts.push("it also covers nodes that have not joined yet".to_owned());
         }
         Some(parts.join(", "))
     }

@@ -143,6 +143,38 @@ pub const MAX_ICMP_ECHO_PER_SOURCE_PER_SEC: u32 = 20;
 /// Maximum concurrent routed ICMP echo requests in flight per source on a router.
 pub const MAX_ICMP_ECHO_CONCURRENT_PER_SOURCE: usize = 20;
 
+/// Longest name of a name lookup sent to an exit node, in bytes: the DNS limit.
+pub const MAX_LOOKUP_NAME_LEN: usize = 253;
+
+/// Most addresses in the answer to a name lookup. They fit one classic DNS
+/// message together with the longest name.
+pub const MAX_LOOKUP_ADDRESSES: usize = 15;
+
+// A device that restores a browser session asks for several hundred names
+// within a second or two, and one exit node serves many devices. Lookups over
+// these numbers wait for a place instead of being refused, and there is no
+// limit per second: a connection already takes only so many new streams.
+
+/// Maximum name lookups of one source node that an exit node runs at once.
+pub const MAX_LOOKUPS_PER_SOURCE: usize = 64;
+
+/// Maximum name lookups running for all sources together on an exit node. Each
+/// holds a thread until the system resolver gives up, and the threads are shared
+/// with other work.
+pub const MAX_LOOKUPS: usize = 256;
+
+/// Maximum name lookups of one source node that an exit node holds, running or
+/// waiting for a place.
+pub const MAX_PENDING_LOOKUPS_PER_SOURCE: usize = 512;
+
+/// Maximum name lookups an exit node holds for all sources together. A held one
+/// costs a task, a stream and a name of at most [MAX_LOOKUP_NAME_LEN] bytes.
+pub const MAX_PENDING_LOOKUPS: usize = 2048;
+
+/// How long an exit node takes to answer one name at most, waiting for a place
+/// included, in seconds.
+pub const LOOKUP_TIMEOUT_SECS: u64 = 3;
+
 /// Largest reassembled network map event, in bytes.
 ///
 /// A map that does not fit one control frame is delivered as `netmap_part`
@@ -357,7 +389,7 @@ pub const DEFAULT_PAIR_BYTES_BURST: u64 = 16 * 1024 * 1024;
 ///
 /// This is the normative per-connection bound from the session specification;
 /// there is no separate per-peer flow limit.
-pub const MAX_UDP_FLOWS: usize = 256;
+pub const MAX_UDP_FLOWS: usize = 1024;
 
 /// Largest number of routes a policy document may declare.
 pub const MAX_ROUTES: usize = 256;
@@ -397,7 +429,7 @@ pub const MAX_VIA_RESOLVED_ADDRESSES: usize = 16;
 /// router.
 ///
 /// Behind an exit node this is everything a whole device has open. It equals
-/// the streams one peer connection may carry.
+/// the streams every peer connection carries at least.
 pub const MAX_VIA_CONNECTIONS_PER_SOURCE: usize = 1024;
 
 /// Largest number of host name resolutions a router may have in flight at once.
@@ -415,8 +447,9 @@ pub const MAX_VIA_RESOLUTIONS_PER_SOURCE: usize = 64;
 /// one router. A browser that restores its tabs opens hundreds at once.
 pub const MAX_VIA_CONNECTIONS_PER_SECOND: u32 = 512;
 
-/// Seconds a host name resolution may take on a router.
-pub const VIA_RESOLVE_TIMEOUT_SECS: u64 = 5;
+/// Seconds a host name resolution may take on a router. The router still has to
+/// connect and answer before [DIAL_STATUS_REUSED_TIMEOUT_SECS].
+pub const VIA_RESOLVE_TIMEOUT_SECS: u64 = 3;
 
 /// Largest number of nodes one delegated join key may admit.
 pub const MAX_MINT_USES: u32 = 1024;

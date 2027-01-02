@@ -23,7 +23,7 @@ const (
 	resolveTimeout     = 3 * time.Second
 	maxExposed         = 1024
 	sourceAttempts     = 8
-	forwardConnections = 256
+	forwardConnections = 1024
 	maxWhois           = 4096
 	maxEndpointText    = 128
 	copyBuffer         = 64 << 10

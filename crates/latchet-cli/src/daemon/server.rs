@@ -23,7 +23,7 @@ use crate::daemon::protocol::{
 use crate::sys::socket;
 
 /// Most control RPC connections served at the same time.
-const MAX_CONNECTIONS: usize = 16;
+const MAX_CONNECTIONS: usize = 64;
 
 /// Most upgraded raw streams (`latchet nc`) active at the same time.
 pub const MAX_STREAMS: usize = 256;
@@ -188,8 +188,22 @@ async fn handle_connection(
 }
 
 async fn write_response(stream: &mut socket::Stream, response: &Response) -> std::io::Result<()> {
+    write_frame(stream, &encode_response(response)).await
+}
+
+/// The frame of an answer. One over the limit becomes an error that says so:
+/// closing the connection would tell the caller nothing.
+fn encode_response(response: &Response) -> Vec<u8> {
     let payload = serde_json::to_vec(response).unwrap_or_else(|_| b"{}".to_vec());
-    write_frame(stream, &payload).await
+    if payload.len() <= MAX_FRAME {
+        return payload;
+    }
+    let error = ErrorObject::new(
+        ErrorCode::ResourceLimit,
+        "The answer is too large to return: this network has too many entries for one reply.",
+    )
+    .with_hint("Traffic is not affected. Name one node instead, for example latchet ping NODE.");
+    serde_json::to_vec(&error_response(response.id, error)).unwrap_or_else(|_| b"{}".to_vec())
 }
 
 fn error_response(id: u64, error: ErrorObject) -> Response {
@@ -402,6 +416,19 @@ mod tests {
         write_frame(&mut client, body).await.expect("write frame");
         let reply = read_frame(&mut client).await.expect("read frame");
         serde_json::from_slice(&reply).expect("decode response")
+    }
+
+    #[test]
+    fn an_answer_over_the_frame_limit_says_so() {
+        let response = Response {
+            v: LOCAL_PROTOCOL_VERSION,
+            id: 7,
+            result: Some(Value::String("x".repeat(MAX_FRAME))),
+            error: None,
+        };
+        let sent: Response = serde_json::from_slice(&encode_response(&response)).expect("frame");
+        assert_eq!(sent.id, 7);
+        assert_eq!(sent.error.expect("error").code, ErrorCode::ResourceLimit);
     }
 
     /// A handler that counts how often a method ran.

@@ -166,22 +166,51 @@ A proxy app in TUN mode also captures the UDP that Latchet uses to reach other
 nodes. Add the rule that sends the Latchet process around the app, as described
 in [Browser access](browser-access.md).
 
+## Names (DNS)
+
+While the exit node is on, it looks up the names that programs on this machine
+ask for, with its own DNS servers. The local network does not see which sites
+you open, and the addresses fit the way the traffic leaves. It works with any
+exit route, also one that allows only `tcp:443`. The owner of the exit node and
+its internet provider can see the names.
+
+This needs an exit node on Latchet 0.2.9 or later, and on this machine Linux
+with systemd-resolved as its DNS service, with Latchet connected to it: TUN mode
+saved with `latchet set tun on` or by the installer does that, and `latchet up
+--tun` needs `--dns` as well. The apps for Android and iOS do it
+too. `latchet status` says on the `names` line who looks names up, and with
+`--json` in `exit_node.dns`:
+
+- `exit`: the exit node.
+- `partial`: the exit node, but another network interface or the settings of
+  systemd-resolved get some names too.
+- `local`: this machine's own DNS servers, for example because the exit node is
+  older. Run `latchet update` on it. Update every exit node you use: when this
+  machine moves on to an older one, names go to its own DNS servers again.
+- `failing`: no name can be looked up. The line says what to do.
+
+The exit node only finds IPv4 addresses. While it looks names up:
+
+- Queries for other records, such as MX, TXT and SRV, fail. Programs that
+  deliver mail themselves and `mongodb+srv` addresses do not work.
+- A public name that points at a private or local address is not found, unless
+  an approved subnet route leads to that address through the same exit node.
+- There is no DNSSEC validation and no ECH.
+- A program that has its own DNS settings, or asks a server directly, is not
+  affected. Containers often are such programs.
+
+Names of your local network that your router announces keep going to it.
+
+When this machine's own DNS servers do the lookups, what happens depends on
+where they are. A server on your local network keeps being asked directly. A
+public one is reached through the exit node, so allow `udp:53` in the route. A
+resolver on this machine, such as systemd-resolved, passes queries on; what
+counts is the server it uses, which `resolvectl status` shows. If a proxy on your
+router answers with fake-ip addresses (`198.18.0.0/15`), only that proxy can
+reach them: set this machine's DNS server to a public one, such as `1.1.1.1`.
+If its only DNS server has a public IPv6 address, configure an IPv4 one.
+
 ## What you must handle yourself
-
-**DNS.** Queries to a resolver on your LAN keep going there, since its route is
-more specific than the default route. Queries to a public resolver go through
-the exit node, so allow `udp:53` in the route. A resolver on this machine, such
-as systemd-resolved, passes queries on; what counts is the server it uses, which
-`resolvectl status` shows.
-
-If a proxy on your router answers DNS with fake-ip addresses (`198.18.0.0/15`),
-only that proxy can reach them. Sites opened by name then do not load through
-the exit node, and `latchet status` says so. Set this machine's DNS server to a
-public one, such as `1.1.1.1`.
-
-If this machine's only DNS server has a public IPv6 address, queries are
-rejected on `latchet0` while the exit node is on; configure an IPv4 DNS server
-(with `udp:53` allowed) or a local-network resolver.
 
 **IPv6.** Exit routes cover IPv4 only; on Linux, default IPv6 egress is blocked
 automatically as above. Do not set `net.ipv6.conf.*.disable_ipv6=1`, as that

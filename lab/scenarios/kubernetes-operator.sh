@@ -855,9 +855,17 @@ for _ in {1..3}; do probe_replica; before+=("$(selected_replica)"); done
 victim=$(kc -n latchet-system get pod -l "$web_proxy_selector" -o jsonpath='{.items[0].metadata.name}')
 kc -n latchet-system delete pod "$victim" --wait=false >/dev/null
 kc -n latchet-system wait --for=delete "pod/$victim" --timeout=60s >/dev/null
+# No request fails meanwhile, and the replacement, which has the node name of the
+# lost proxy, serves the shared name again.
 after=()
 for _ in {1..6}; do probe_replica; after+=("$(selected_replica)"); done
-[[ $(printf '%s\n' "${after[@]}" | sort -u | wc -l) -eq 2 ]]
+[[ $(printf '%s\n' "${after[@]}" | sort -u | wc -l) -ge 2 ]]
+three_replicas_serve() {
+    local used=()
+    for _ in {1..3}; do probe_replica && used+=("$(selected_replica)") || return 1; done
+    [[ $(printf '%s\n' "${used[@]}" | sort -u | wc -l) -eq 3 ]]
+}
+wait_for 60 'the replaced proxy to serve again' three_replicas_serve
 
 # Clean deletion: remove annotation from hello-web and delete hello-lb & private-db.
 step='narrow-watch-namespace'

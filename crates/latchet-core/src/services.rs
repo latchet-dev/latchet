@@ -18,7 +18,7 @@ use std::net::{Ipv4Addr, SocketAddr};
 #[cfg(feature = "daemon")]
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, RwLock, RwLockReadGuard, RwLockWriteGuard};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use base64::engine::general_purpose::STANDARD as BASE64;
 use base64::Engine as _;
@@ -32,7 +32,7 @@ use latchet_proto::routes::{
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::sync::{watch, Semaphore};
 use tokio::task::JoinHandle;
-use tracing::debug;
+use tracing::{debug, warn};
 
 #[cfg(feature = "daemon")]
 use crate::cut::Carried;
@@ -53,9 +53,9 @@ const PROXY_CLOSE_DRAIN_TIMEOUT: Duration = Duration::from_secs(1);
 /// Longest endpoint text accepted for a listen or local address.
 const MAX_ENDPOINT_TEXT: usize = 128;
 /// Most connections one forward listener carries at the same time.
-pub(crate) const FORWARD_CONNECTIONS: usize = 256;
+pub(crate) const FORWARD_CONNECTIONS: usize = 1024;
 /// Most tunnel connections one proxy carries at the same time.
-const PROXY_TUNNELS: usize = 64;
+const PROXY_TUNNELS: usize = 1024;
 /// Random bytes behind the proxy token.
 const TOKEN_BYTES: usize = 16;
 /// SOCKS5 protocol version.
@@ -1049,13 +1049,18 @@ async fn probe_loop(
         }
         tokio::select! {
             _ = shutdown.changed() => return,
-            _ = async {
-                if let Some(watch) = pause_watch.as_mut() {
-                    let _ = watch.changed().await;
-                } else {
-                    std::future::pending::<()>().await;
+            changed = async {
+                match pause_watch.as_mut() {
+                    Some(watch) => watch.changed().await,
+                    None => std::future::pending().await,
                 }
-            }, if pause_watch.is_some() => {}
+            } => {
+                // The node is gone. A closed watch would end every later wait
+                // at once.
+                if changed.is_err() {
+                    return;
+                }
+            }
             _ = tokio::time::sleep(interval) => {}
         }
     }
@@ -1204,11 +1209,14 @@ enum ForwardTarget {
 
 impl ForwardTarget {
     fn log_limit_reached(&self) {
+        let limit = FORWARD_CONNECTIONS;
         match self {
-            Self::Direct(target) => debug!(%target, "forward connection limit reached"),
+            Self::Direct(target) => {
+                warn!(%target, limit, "forward is full: new connections are closed");
+            }
             #[cfg(feature = "daemon")]
             Self::Via { router, .. } => {
-                debug!(router = %router.short(), "forward via connection limit reached");
+                warn!(router = %router.short(), limit, "forward is full: new connections are closed");
             }
         }
     }
@@ -1243,6 +1251,16 @@ impl ForwardTarget {
     }
 }
 
+/// True when a full listener is due to be logged again: every connection it
+/// turns away would flood the log.
+pub(crate) fn limit_warning_due(warned: &mut Option<Instant>) -> bool {
+    let due = warned.is_none_or(|at| at.elapsed() >= Duration::from_secs(60));
+    if due {
+        *warned = Some(Instant::now());
+    }
+    due
+}
+
 async fn forward_loop(
     host: Arc<dyn ServiceHost>,
     listener: tokio::net::TcpListener,
@@ -1252,6 +1270,7 @@ async fn forward_loop(
     mut shutdown: watch::Receiver<bool>,
 ) {
     let permits = Arc::new(Semaphore::new(FORWARD_CONNECTIONS));
+    let mut warned = None;
     loop {
         tokio::select! {
             _ = shutdown.changed() => return,
@@ -1272,7 +1291,9 @@ async fn forward_loop(
                     None => None,
                 };
                 let Ok(permit) = permits.clone().try_acquire_owned() else {
-                    target.log_limit_reached();
+                    if limit_warning_due(&mut warned) {
+                        target.log_limit_reached();
+                    }
                     continue;
                 };
                 let host = host.clone();
@@ -1348,6 +1369,7 @@ pub(crate) async fn proxy_loop(
     mut shutdown: watch::Receiver<bool>,
 ) {
     let permits = Arc::new(Semaphore::new(tunnels));
+    let mut warned = None;
     loop {
         tokio::select! {
             _ = shutdown.changed() => return,
@@ -1357,7 +1379,10 @@ pub(crate) async fn proxy_loop(
                     Err(error) => { accept_failed(error).await; continue }
                 };
                 let Ok(permit) = permits.clone().try_acquire_owned() else {
-                    debug!("proxy connection limit reached");
+                    // An answer would need the client's handshake first.
+                    if limit_warning_due(&mut warned) {
+                        warn!(limit = tunnels, "proxy is full: new connections are closed");
+                    }
                     continue;
                 };
                 let services = services.clone();

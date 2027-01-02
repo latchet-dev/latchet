@@ -159,7 +159,7 @@ when the deployment includes a router the human set up.
 - A route is a widening change: show the human the route and the reachability
   changes, and wait.
 - Enable `--router` (or `latchet set router on`) only when the human asked
-  for a router deployment, and never add an exit route (`0.0.0.0/0` or `::/0`)
+  for a router deployment, and never add an exit route (`0.0.0.0/0`)
   without an explicit request (see [Guardrails](guardrails.md)).
 
 ### Sub-agent identities, only when the task needs them

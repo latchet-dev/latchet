@@ -90,6 +90,8 @@ pub struct BackupReport {
 /// What a restore wrote.
 #[derive(Debug, Clone)]
 pub struct RestoreReport {
+    /// UNIX seconds when the backup was taken.
+    pub created_at: u64,
     /// Data directory the files were written into.
     pub data_dir: PathBuf,
     /// Data directory files the restore wrote.
@@ -318,6 +320,13 @@ pub fn restore(from: &Path, data: &Path, force: bool) -> Result<RestoreReport, E
             ),
         )
     })?;
+    // A rotation announced after the backup exists only here, and the nodes that
+    // followed it accept no other key. Keep it while the key it replaces is the
+    // one the backup has.
+    let same_server_key = files.iter().any(|(name, content)| {
+        name == keys::SERVER_KEY_FILE
+            && fs::read(data.join(name)).is_ok_and(|current| current == *content)
+    });
     for (name, content) in &files {
         write_atomic_private(&data.join(name), content).map_err(|error| {
             ErrorObject::new(
@@ -331,12 +340,16 @@ pub fn restore(from: &Path, data: &Path, force: bool) -> Result<RestoreReport, E
     // --force drops the files this bundle does not carry.
     if force {
         for name in OPTIONAL_FILES {
+            if name == keys::SERVER_KEY_NEXT_FILE && same_server_key {
+                continue;
+            }
             if !files.iter().any(|(present, _)| present == name) {
                 let _ = fs::remove_file(data.join(name));
             }
         }
     }
     Ok(RestoreReport {
+        created_at: bundle.created_at,
         data_dir: data.to_path_buf(),
         files: files.iter().map(|(name, _)| name.clone()).collect(),
         network_id,
@@ -845,5 +858,35 @@ mod tests {
         assert!(!lock_state.signed_policy.is_empty());
         let _ = fs::remove_dir_all(&directory);
         let _ = fs::remove_dir_all(&restored);
+    }
+
+    #[test]
+    fn a_restore_moves_the_map_version_past_what_the_server_sent() {
+        let (directory, server) = initialized("version-floor");
+        let out = backup_to(&server, "version-floor-out");
+        // Whatever the server goes on to send stays below the clock.
+        let sent = state::unix_millis();
+        let target = test_directory("version-floor-into");
+        restore(&out, &target, false).expect("restore");
+        let restored = state::Server::open(&target).expect("open");
+        assert!(restored.snapshot().netmap_version >= sent);
+        let _ = fs::remove_dir_all(&target);
+        let _ = fs::remove_dir_all(&directory);
+    }
+
+    #[test]
+    fn a_forced_restore_keeps_an_announced_server_key() {
+        let (directory, server) = initialized("keep-next");
+        let out = backup_to(&server, "keep-next-out");
+        let next = directory.join(keys::SERVER_KEY_NEXT_FILE);
+        fs::write(&next, b"announced after the backup").expect("next key");
+        drop(server);
+        restore(&out, &directory, true).expect("restore");
+        assert!(next.exists(), "the only copy of the next key was removed");
+        // With another base key it belongs to another network and goes.
+        fs::write(directory.join(keys::SERVER_KEY_FILE), b"another").expect("key");
+        restore(&out, &directory, true).expect("restore");
+        assert!(!next.exists());
+        let _ = fs::remove_dir_all(&directory);
     }
 }

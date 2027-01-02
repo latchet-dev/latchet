@@ -28,7 +28,9 @@ object Latchet {
      * (and with it the node's identity) across runs, or set [ephemeral] to keep
      * it in memory. Neither, or both, fails with `invalid_argument` before
      * anything touches the network. On Android use a directory inside the app's
-     * own storage, for example `File(context.filesDir, "latchet")`.
+     * own storage that is left out of backups, for example
+     * `File(context.noBackupFilesDir, "latchet")`: a restored copy of the key
+     * would make two devices one node.
      *
      * [joinKey] is a credential: keep it out of source code and logs. When it is
      * null the library reads the `LATCHET_JOIN` environment variable.
@@ -404,6 +406,18 @@ class Node internal constructor(
             PowerMode.SILENT -> 3
         }
         Native.setPowerMode(handle, nativeMode)
+    }
+
+    /**
+     * Tells the node that the device's network changed. Call it from
+     * `ConnectivityManager.NetworkCallback.onAvailable`: Android does not let an
+     * app watch for the change in native code, so the node would only notice it
+     * some seconds later. The node connects to its relays again and probes
+     * members at once. The call returns immediately.
+     */
+    fun networkChanged() {
+        open()
+        Native.networkChanged(handle)
     }
 
     /**

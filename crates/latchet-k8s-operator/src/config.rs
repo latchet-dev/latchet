@@ -242,6 +242,8 @@ pub struct K8sServicePort {
     pub port: u16,
     /// Explicit numeric `targetPort`, if set as an integer.
     pub target_port: Option<u16>,
+    /// `targetPort` is the name of a container port.
+    pub target_port_named: bool,
 }
 
 /// Result of classifying a Kubernetes `Service`.
@@ -369,7 +371,10 @@ impl K8sService {
                             .and_then(Value::as_u64)
                             .and_then(|v| u16::try_from(v).ok())
                             .filter(|&p| p > 0);
+                        let target_port_named =
+                            item.get("targetPort").is_some_and(Value::is_string);
                         Some(K8sServicePort {
+                            target_port_named,
                             name,
                             protocol,
                             port,
@@ -566,6 +571,10 @@ impl K8sService {
 
         let registration_hostname =
             registration_hostname(cluster_name, &self.namespace, &self.name);
+        let headless = self
+            .cluster_ip
+            .as_deref()
+            .is_some_and(|ip| ip.eq_ignore_ascii_case("none"));
 
         match mode {
             ProxyMode::Expose | ProxyMode::LoadBalancer => {
@@ -591,12 +600,26 @@ impl K8sService {
                             ),
                         };
                     }
+                    // The name of a headless Service resolves to its Pods, so
+                    // nothing maps the Service port to the one they listen on.
+                    if headless && sp.target_port_named {
+                        return ServiceDisposition::Invalid {
+                            reason: format!(
+                                "Service {}/{} is headless and port {} has a named targetPort. Use the port number.",
+                                self.namespace, self.name, sp.port
+                            ),
+                        };
+                    }
+                    let target_port = match sp.target_port {
+                        Some(target) if headless => target,
+                        _ => sp.port,
+                    };
                     ports.push(ServicePortPlan {
                         name: sp.name.clone(),
                         proto,
                         service_port: sp.port,
                         proxy_listen_port: sp.port,
-                        target_port: sp.port,
+                        target_port,
                     });
                 }
                 ServiceDisposition::Manage(Box::new(ServicePlan {

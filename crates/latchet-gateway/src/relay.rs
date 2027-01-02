@@ -7,11 +7,14 @@
 use std::io;
 use std::ops::{Deref, DerefMut};
 use std::pin::Pin;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::Arc;
 use std::task::{Context, Poll};
 
-use latchet_core::cut::{Carried, Undelivered};
+use latchet_core::cut::{Carried, Undelivered, DRAIN_TIME};
 use latchet_core::session;
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
+use tokio::time::Instant;
 
 use crate::limits::SOCKET_CHECK_INTERVAL;
 
@@ -31,14 +34,24 @@ impl Reset for session::TcpStream {
 /// cut-off stream on as a finished one.
 pub(crate) struct PeerStream<P: Reset> {
     stream: P,
-    complete: bool,
+    shared: Arc<Progress>,
+}
+
+/// What [relay] watches while the copy holds the stream.
+#[derive(Default)]
+struct Progress {
+    written: AtomicU64,
+    /// The bytes toward the peer were complete and the stream was shut down.
+    complete: AtomicBool,
+    /// The device was cut off, so an end read from it is not a real one.
+    cut: AtomicBool,
 }
 
 impl<P: Reset> PeerStream<P> {
     pub fn new(stream: P) -> Self {
         Self {
             stream,
-            complete: false,
+            shared: Arc::default(),
         }
     }
 }
@@ -59,7 +72,7 @@ impl<P: Reset> DerefMut for PeerStream<P> {
 
 impl<P: Reset> Drop for PeerStream<P> {
     fn drop(&mut self) {
-        if !self.complete {
+        if !self.shared.complete.load(Ordering::Relaxed) {
             self.stream.reset();
         }
     }
@@ -81,7 +94,13 @@ impl<P: Reset + AsyncWrite + Unpin> AsyncWrite for PeerStream<P> {
         context: &mut Context<'_>,
         buffer: &[u8],
     ) -> Poll<io::Result<usize>> {
-        Pin::new(&mut self.stream).poll_write(context, buffer)
+        let result = Pin::new(&mut self.stream).poll_write(context, buffer);
+        if let Poll::Ready(Ok(count)) = result {
+            self.shared
+                .written
+                .fetch_add(count as u64, Ordering::Relaxed);
+        }
+        result
     }
 
     fn poll_flush(mut self: Pin<&mut Self>, context: &mut Context<'_>) -> Poll<io::Result<()>> {
@@ -91,9 +110,12 @@ impl<P: Reset + AsyncWrite + Unpin> AsyncWrite for PeerStream<P> {
     /// The only place a stream counts as complete: the copy shuts it down
     /// after the device ended its sending side and every byte was written.
     fn poll_shutdown(mut self: Pin<&mut Self>, context: &mut Context<'_>) -> Poll<io::Result<()>> {
+        if self.shared.cut.load(Ordering::Relaxed) {
+            return Poll::Ready(Err(io::ErrorKind::ConnectionReset.into()));
+        }
         let result = Pin::new(&mut self.stream).poll_shutdown(context);
         if matches!(result, Poll::Ready(Ok(()))) {
-            self.complete = true;
+            self.shared.complete.store(true, Ordering::Relaxed);
         }
         result
     }
@@ -107,8 +129,9 @@ impl<P: Reset + Carried> Carried for PeerStream<P> {
 
 /// Carries bytes both ways until both directions end or one fails. A socket
 /// whose sending side the device closed is no longer read, so its failure, a
-/// keepalive probe included, is asked for. Returns whether both directions ended
-/// in order.
+/// keepalive probe included, is asked for. What the device sent before it
+/// failed is still handed over, for as long as that moves. Returns whether both
+/// directions ended in order.
 pub(crate) async fn relay<D, P>(
     mut device: D,
     mut peer: PeerStream<P>,
@@ -118,15 +141,32 @@ where
     D: Carried,
     P: Reset + Carried,
 {
+    let shared = peer.shared.clone();
     let copy = latchet_core::cut::carry(&mut device, &mut peer);
     tokio::pin!(copy);
+    // When the socket failed, and what had been written by the last check.
+    let mut failed: Option<(Instant, u64)> = None;
     loop {
         tokio::select! {
-            result = &mut copy => return result.is_ok(),
+            result = &mut copy => return result.is_ok() && failed.is_none(),
             () = tokio::time::sleep(SOCKET_CHECK_INTERVAL) => {
-                if !matches!(socket.take_error(), Ok(None)) {
+                let error = socket.take_error().unwrap_or_else(Some);
+                if failed.is_none() && error.is_none() {
+                    continue;
+                }
+                // A broken pipe means the device had ended its sending before.
+                if error.is_some_and(|e| e.kind() != io::ErrorKind::BrokenPipe) {
+                    shared.cut.store(true, Ordering::Relaxed);
+                }
+                let written = shared.written.load(Ordering::Relaxed);
+                let (since, before) = *failed.get_or_insert((Instant::now(), u64::MAX));
+                if shared.complete.load(Ordering::Relaxed)
+                    || written == before
+                    || since.elapsed() >= DRAIN_TIME
+                {
                     return false;
                 }
+                failed = Some((since, written));
             }
         }
     }
@@ -134,8 +174,7 @@ where
 
 #[cfg(test)]
 mod tests {
-    use std::sync::atomic::{AtomicBool, Ordering};
-    use std::sync::Arc;
+    use std::time::Duration;
 
     use tokio::io::{AsyncReadExt, AsyncWriteExt, DuplexStream};
 
@@ -278,5 +317,38 @@ mod tests {
         task.abort();
         let _ = task.await;
         assert!(reset.load(Ordering::SeqCst));
+    }
+
+    #[tokio::test]
+    async fn what_a_device_sent_before_its_socket_failed_still_arrives() {
+        for reset_by_device in [false, true] {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let address = listener.local_addr().unwrap();
+            let mut client = tokio::net::TcpStream::connect(address).await.unwrap();
+            let (device, _) = listener.accept().await.unwrap();
+            let socket = socket2::SockRef::from(&device).try_clone().unwrap();
+            let (stream, mut far, reset) = peer();
+            let task = tokio::spawn(async move { relay(device, stream, &socket).await });
+
+            client.write_all(&[7; 100_000]).await.unwrap();
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            if reset_by_device {
+                socket2::SockRef::from(&client)
+                    .set_linger(Some(Duration::ZERO))
+                    .unwrap();
+                drop(client);
+            } else {
+                // Closed in order; bytes that arrive afterwards are refused.
+                drop(client);
+                far.write_all(b"late").await.unwrap();
+            }
+            // The peer reads only after the failure has been noticed.
+            tokio::time::sleep(SOCKET_CHECK_INTERVAL + Duration::from_secs(1)).await;
+            let mut got = vec![0; 100_000];
+            far.read_exact(&mut got).await.unwrap();
+            assert!(!task.await.unwrap() || !reset_by_device);
+            // Only a device that ended its sending is passed on as finished.
+            assert_eq!(reset.load(Ordering::SeqCst), reset_by_device);
+        }
     }
 }

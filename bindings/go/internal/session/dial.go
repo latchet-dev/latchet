@@ -193,7 +193,9 @@ type opened struct {
 
 // request opens a stream and reads the status the peer answers with. A
 // connection that does not answer is most likely a leftover of a peer that
-// restarted, so one more try gets a new one. The caller settles the connection.
+// restarted, so one more try gets a new one. When it still serves others, only
+// this request is slow and they go on. The caller settles the
+// connection.
 func (s *Session) request(ctx context.Context, peer wire.NodeID, header wire.StreamHeader, retry bool) (opened, wire.Status, *wire.Error) {
 	encoded := header.Encode()
 	for {
@@ -201,16 +203,18 @@ func (s *Session) request(ctx context.Context, peer wire.NodeID, header wire.Str
 		if err != nil {
 			return opened{}, 0, err
 		}
-		limit := statusTimeout
-		if reused {
-			limit = reusedTimeout
-		}
-		qs, status, err := c.request(ctx, encoded, limit)
+		received := c.tracker.received.Load()
+		qs, status, err := c.request(ctx, encoded, reused, received)
 		if err == nil {
+			c.answered(true)
 			return opened{c, qs}, status, nil
 		}
+		slow := err.Code == wire.CodeTimeout && c.servesOthers(received)
+		if slow {
+			c.answered(false)
+		}
 		c.settle()
-		if err.Code == wire.CodePolicyDenied || err.Code == wire.CodeCancelled || !retry || ctx.Err() != nil || c.duplicate() {
+		if err.Code == wire.CodePolicyDenied || err.Code == wire.CodeCancelled || !retry || ctx.Err() != nil || c.duplicate() || slow {
 			return opened{conn: c}, 0, err
 		}
 		retry = false
@@ -218,9 +222,16 @@ func (s *Session) request(ctx context.Context, peer wire.NodeID, header wire.Str
 	}
 }
 
-func (c *conn) request(ctx context.Context, header []byte, limit time.Duration) (*quic.Stream, wire.Status, *wire.Error) {
-	limited, cancel := context.WithTimeout(ctx, limit)
+func (c *conn) request(ctx context.Context, header []byte, reused bool, received uint64) (*quic.Stream, wire.Status, *wire.Error) {
+	limited, cancel := context.WithTimeout(ctx, statusTimeout)
 	defer cancel()
+	if reused {
+		defer time.AfterFunc(reusedTimeout, func() {
+			if !c.servesOthers(received) {
+				cancel()
+			}
+		}).Stop()
+	}
 	qs, err := c.qc.OpenStreamSync(limited)
 	if err != nil {
 		return nil, 0, c.interrupted(ctx, limited, err)
@@ -240,6 +251,22 @@ func (c *conn) request(ctx context.Context, header []byte, limit time.Duration) 
 		return nil, 0, c.interrupted(ctx, limited, err)
 	}
 	return qs, wire.KnownStatus(status[0]), nil
+}
+
+func (c *conn) answered(yes bool) {
+	c.session.mu.Lock()
+	defer c.session.mu.Unlock()
+	c.unanswered = !yes
+}
+
+// servesOthers reports whether the peer sent anything since it had sent
+// `received` packets, on a connection that not only this request needs. After
+// one request without an answer, others that only wait for one as well do not
+// count.
+func (c *conn) servesOthers(received uint64) bool {
+	c.session.mu.Lock()
+	defer c.session.mu.Unlock()
+	return c.tracker.received.Load() != received && (c.flows > 0 || c.dials > 1 && !c.unanswered)
 }
 
 // duplicate reports whether the connection ended because another one to the same

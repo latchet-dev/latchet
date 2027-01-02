@@ -25,11 +25,32 @@ use latchet_proto::limits::{
 use latchet_proto::policy::Proto;
 use latchet_proto::routes::{self, HostMatch, HostPattern, RouteIn, RouteRefusal, ViaTarget};
 
-/// How long one connection attempt to a routed target may take.
-pub const VIA_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
+/// How long a router takes at most to answer one request, the name lookup
+/// included.
+///
+/// Nodes give up on a session that has not answered a request after
+/// `DIAL_STATUS_REUSED_TIMEOUT_SECS`, and some close it then, with every other
+/// connection through this router.
+pub const VIA_ANSWER_TIMEOUT: Duration = Duration::from_secs(4);
 
-/// How long all attempts for one request may take together.
-pub const VIA_TOTAL_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+/// How often one node is reported for running into one limit of a router.
+const LIMIT_WARNING_EVERY: Duration = Duration::from_secs(60);
+
+/// True when the refusal of `source` for `limit` is due to be logged: whoever
+/// runs the router has no other way to see why a device cannot connect, and
+/// one refusal after another would flood the log.
+pub(crate) fn limit_warning_due(source: NodeId, limit: &'static str) -> bool {
+    static SAID: LazyLock<Mutex<HashMap<(NodeId, &'static str), Instant>>> =
+        LazyLock::new(Default::default);
+    let mut said = SAID.lock().unwrap_or_else(|error| error.into_inner());
+    said.retain(|_, at| at.elapsed() < LIMIT_WARNING_EVERY);
+    let mut due = false;
+    said.entry((source, limit)).or_insert_with(|| {
+        due = true;
+        Instant::now()
+    });
+    due
+}
 
 /// The range this host's own TUN device answers for, if it has one.
 ///
@@ -51,7 +72,7 @@ pub(crate) fn has_own_block() -> bool {
     own_block().is_some()
 }
 
-fn own_block() -> Option<Ipv4Cidr> {
+pub(crate) fn own_block() -> Option<Ipv4Cidr> {
     *OWN_BLOCK.read().unwrap_or_else(|error| error.into_inner())
 }
 
@@ -421,18 +442,16 @@ pub fn address_is_plausible(ip: Ipv4Addr) -> bool {
     !ip.is_broadcast() && !ip.is_multicast() && !ip.is_unspecified()
 }
 
-/// Attempts the addresses in order within one overall deadline.
+/// Attempts the addresses in order until the deadline.
 ///
 /// The first successful connection wins; a refused or timed out address is
 /// skipped, which is what the protocol asks for when a name has several
 /// addresses. Returns None when none of them connected.
-pub async fn connect_any(addresses: &[SocketAddr]) -> Option<TcpStream> {
-    let limit = if addresses.len() <= 1 {
-        VIA_CONNECT_TIMEOUT
-    } else {
-        VIA_TOTAL_CONNECT_TIMEOUT
-    };
-    tokio::time::timeout(limit, crate::egress::connect_routed(addresses))
+pub async fn connect_any(
+    addresses: &[SocketAddr],
+    deadline: tokio::time::Instant,
+) -> Option<TcpStream> {
+    tokio::time::timeout_at(deadline, crate::egress::connect_routed(addresses, deadline))
         .await
         .ok()
         .and_then(Result::ok)
@@ -445,6 +464,12 @@ pub async fn connect_any(addresses: &[SocketAddr]) -> Option<TcpStream> {
 /// number of new ones per second. The table is bounded: stale entries are
 /// dropped before a new source is inserted, so a network with many peers cannot
 /// grow it without limit.
+///
+/// A UDP association has no end that the router could see, so it keeps its
+/// place long after the last datagram: a device that looks up many names would
+/// fill the table with them and get no TCP connection any more. They therefore
+/// have three quarters of the places, and a full table ends the one idle
+/// longest, as a NAT does.
 #[derive(Debug)]
 pub struct SourceLimiter {
     max_connections: usize,
@@ -452,9 +477,40 @@ pub struct SourceLimiter {
     sources: Mutex<HashMap<NodeId, SourceState>>,
 }
 
+/// One UDP association of a source.
+#[derive(Debug)]
+pub struct UdpPlace {
+    last_used: Mutex<Instant>,
+    evicted: tokio::sync::Notify,
+}
+
+impl UdpPlace {
+    /// A datagram passed.
+    pub fn touch(&self) {
+        *self
+            .last_used
+            .lock()
+            .unwrap_or_else(|error| error.into_inner()) = Instant::now();
+    }
+
+    fn last_used(&self) -> Instant {
+        *self
+            .last_used
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+    }
+
+    /// Waits until another connection has taken the place.
+    pub async fn evicted(&self) {
+        self.evicted.notified().await;
+    }
+}
+
 #[derive(Debug)]
 struct SourceState {
     active: usize,
+    /// The UDP associations among them.
+    udp: Vec<Arc<UdpPlace>>,
     window_start: Instant,
     opened_in_window: u32,
 }
@@ -483,6 +539,15 @@ impl SourceLimiter {
     /// The returned permit decrements the active count when it is dropped, so a
     /// connection that ends gives its slot back.
     pub fn try_acquire(self: &Arc<Self>, source: NodeId) -> Option<SourcePermit> {
+        self.admit(source, false)
+    }
+
+    /// Admits one UDP association; see [`SourcePermit::udp`].
+    pub fn try_acquire_udp(self: &Arc<Self>, source: NodeId) -> Option<SourcePermit> {
+        self.admit(source, true)
+    }
+
+    fn admit(self: &Arc<Self>, source: NodeId, udp: bool) -> Option<SourcePermit> {
         let mut sources = self
             .sources
             .lock()
@@ -498,6 +563,7 @@ impl SourceLimiter {
         }
         let state = sources.entry(source).or_insert(SourceState {
             active: 0,
+            udp: Vec::new(),
             window_start: now,
             opened_in_window: 0,
         });
@@ -505,14 +571,28 @@ impl SourceLimiter {
             state.window_start = now;
             state.opened_in_window = 0;
         }
-        if state.active >= self.max_connections || state.opened_in_window >= self.per_second {
+        if state.opened_in_window >= self.per_second {
             return None;
+        }
+        let udp_places = self.max_connections - self.max_connections / 4;
+        if state.active >= self.max_connections || (udp && state.udp.len() >= udp_places) {
+            let idlest = (0..state.udp.len()).min_by_key(|&index| state.udp[index].last_used())?;
+            state.udp.swap_remove(idlest).evicted.notify_one();
+            state.active -= 1;
         }
         state.active += 1;
         state.opened_in_window += 1;
+        let udp = udp.then(|| {
+            Arc::new(UdpPlace {
+                last_used: Mutex::new(now),
+                evicted: tokio::sync::Notify::new(),
+            })
+        });
+        state.udp.extend(udp.clone());
         Some(SourcePermit {
             limiter: self.clone(),
             source,
+            udp,
         })
     }
 }
@@ -522,6 +602,14 @@ impl SourceLimiter {
 pub struct SourcePermit {
     limiter: Arc<SourceLimiter>,
     source: NodeId,
+    udp: Option<Arc<UdpPlace>>,
+}
+
+impl SourcePermit {
+    /// The place of a UDP association, which another connection may take.
+    pub fn udp(&self) -> Option<Arc<UdpPlace>> {
+        self.udp.clone()
+    }
 }
 
 impl Drop for SourcePermit {
@@ -531,9 +619,17 @@ impl Drop for SourcePermit {
             .sources
             .lock()
             .unwrap_or_else(|error| error.into_inner());
-        if let Some(state) = sources.get_mut(&self.source) {
-            state.active = state.active.saturating_sub(1);
+        let Some(state) = sources.get_mut(&self.source) else {
+            return;
+        };
+        if let Some(udp) = &self.udp {
+            let Some(index) = state.udp.iter().position(|place| Arc::ptr_eq(place, udp)) else {
+                // Another connection has the place.
+                return;
+            };
+            state.udp.swap_remove(index);
         }
+        state.active = state.active.saturating_sub(1);
     }
 }
 
@@ -672,6 +768,35 @@ mod tests {
             allowed,
             vec![SocketAddr::from((Ipv4Addr::new(10, 20, 0, 5), 5432))]
         );
+    }
+
+    #[tokio::test]
+    async fn a_new_connection_takes_the_place_of_the_idlest_udp_association() {
+        let limiter = Arc::new(SourceLimiter::new(4, 100));
+        let source = key(1);
+        let lookups: Vec<_> = (0..3)
+            .map(|_| limiter.try_acquire_udp(source).unwrap())
+            .collect();
+        for lookup in [1, 2, 0] {
+            tokio::time::sleep(Duration::from_millis(2)).await;
+            lookups[lookup].udp().unwrap().touch();
+        }
+        // UDP leaves a quarter of the places.
+        let fourth = limiter.try_acquire_udp(source).unwrap();
+        lookups[1].udp().unwrap().evicted().await;
+        // It no longer has a place to give back.
+        drop(lookups.into_iter().nth(1));
+        assert_eq!(limiter.sources.lock().unwrap()[&source].active, 1);
+
+        let tcp: Vec<_> = (0..3)
+            .map(|_| limiter.try_acquire(source).unwrap())
+            .collect();
+        let last = limiter.try_acquire(source).unwrap();
+        fourth.udp().unwrap().evicted().await;
+        assert!(limiter.try_acquire(source).is_none());
+        assert!(limiter.try_acquire_udp(source).is_none());
+        drop((fourth, last, tcp));
+        assert_eq!(limiter.sources.lock().unwrap()[&source].active, 0);
     }
 
     #[test]
@@ -933,5 +1058,17 @@ mod tests {
             icmp_limiter.try_acquire(key(2)).is_some(),
             "other sources keep their own 20/s budget"
         );
+    }
+
+    #[test]
+    fn one_node_at_one_limit_is_reported_once() {
+        let node = NodeId::from_bytes([0xa7; 32]);
+        assert!(limit_warning_due(node, "connections"));
+        assert!(!limit_warning_due(node, "connections"));
+        assert!(limit_warning_due(node, "names"));
+        assert!(limit_warning_due(
+            NodeId::from_bytes([0xa8; 32]),
+            "connections"
+        ));
     }
 }

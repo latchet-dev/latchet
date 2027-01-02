@@ -26,7 +26,7 @@ use latchet_proto::limits::{
     MAX_STORED_ACCESS_REQUESTS_PER_NETWORK,
 };
 use latchet_proto::names::NameSource;
-use latchet_proto::policy::{PortSpec, Proto, Rule, Selector};
+use latchet_proto::policy::{PolicyDocument, PortSpec, Proto, Rule, Selector};
 use serde::{Deserialize, Serialize};
 use tokio::sync::mpsc;
 
@@ -406,6 +406,30 @@ fn port_spec_for(proto: Proto, port: u16) -> PortSpec {
         Proto::Tcp => PortSpec::Tcp { lo: port, hi: port },
         Proto::Udp => PortSpec::Udp { lo: port, hi: port },
     }
+}
+
+/// The policy `base` with one more rule, as the bytes of a proposal.
+///
+/// An ingress that already expired is inactive, and a new proposal may not name
+/// one, so it is left behind.
+pub(super) fn with_rule(
+    base: &PolicyDocument,
+    rule: Rule,
+    now: u64,
+) -> Result<Vec<u8>, ErrorObject> {
+    let mut document = base.clone();
+    document
+        .endpoints
+        .retain(|endpoint| endpoint.expires_at.is_none_or(|until| now < until.unix()));
+    if !document.rules.contains(&rule) {
+        document.rules.push(rule);
+    }
+    serde_json::to_vec_pretty(&document).map_err(|_| {
+        ErrorObject::new(
+            ErrorCode::Internal,
+            "The generated policy proposal could not be encoded.",
+        )
+    })
 }
 
 impl Server {
@@ -909,21 +933,12 @@ impl Server {
                     ));
                 }
 
-                let mut candidate_doc = state.policy_document.clone();
                 let new_rule = Rule {
                     src: vec![src_selector],
                     dst: dst_selectors,
                     ports: vec![port_spec_for(req.proto, req.port)],
                 };
-                if !candidate_doc.rules.contains(&new_rule) {
-                    candidate_doc.rules.push(new_rule);
-                }
-                let policy_bytes = serde_json::to_vec_pretty(&candidate_doc).map_err(|_| {
-                    ErrorObject::new(
-                        ErrorCode::Internal,
-                        "The generated policy proposal could not be encoded.",
-                    )
-                })?;
+                let policy_bytes = with_rule(&state.policy_document, new_rule.clone(), now)?;
                 let prepared = self.prepare_policy(state, &policy_bytes, now)?;
 
                 let proposal_id = state.next_proposal_id;
@@ -944,6 +959,8 @@ impl Server {
                     document: prepared.document,
                     policy_json: prepared.policy_json,
                     policy_sha256: prepared.policy_sha256,
+                    base_policy_sha256: state.policy_sha256.clone(),
+                    requested_rule: Some(new_rule),
                     diff: prepared.diff,
                     widening: proposal_summary.widening,
                     warnings: prepared.warnings,
@@ -1470,5 +1487,66 @@ mod tests {
         }
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn two_approved_requests_can_both_be_applied() {
+        let (dir, server, secret) = test_server("two-approvals");
+        register_node(&server, [0x11; 32], "app", &secret);
+        register_node(&server, [0x22; 32], "db", &secret);
+        let approve = |port: u16| {
+            let request = server
+                .request_access_at(
+                    [0x11; 32],
+                    RequestAccessParams {
+                        target: "db".into(),
+                        proto: Proto::Tcp,
+                        port,
+                        reason: "work".into(),
+                    },
+                    unix_now(),
+                )
+                .expect("request");
+            server
+                .admin_approve_access_request(&request.id, None, 0)
+                .expect("approve")
+                .proposal
+        };
+        let first = approve(1111);
+        let second = approve(2222);
+        server
+            .apply_proposal(first.id, &first.policy_sha256, unix_now(), 0)
+            .expect("apply the first");
+        server
+            .apply_proposal(second.id, &second.policy_sha256, unix_now(), 0)
+            .expect_err("reviewed against the policy before the first");
+        let review = server.proposal_diff(second.id).expect("made again");
+        server
+            .apply_proposal(second.id, &review.policy_sha256, unix_now(), 0)
+            .expect("apply the second");
+        let rules = server.snapshot().policy_document.rules;
+        for port in [1111, 2222] {
+            assert!(rules
+                .iter()
+                .any(|rule| rule.ports == vec![port_spec_for(Proto::Tcp, port)]));
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn an_expired_ingress_is_left_out_of_a_generated_proposal() {
+        let document = PolicyDocument::parse_json_with_ingress_port_range(
+            br#"{"rules":[],"tests":[],"endpoints":[{"name":"demo","gateway":"node:gw","listen":"tcp:8443","target":"node:web","port":"tcp:80","allow_cidrs":["0.0.0.0/0"],"expires_at":"2020-01-01T00:00:00Z"}]}"#,
+            1,
+            65535,
+        );
+        let document = document.expect("document");
+        let rule = Rule {
+            src: vec![Selector::Any],
+            dst: vec![Selector::Any],
+            ports: vec![port_spec_for(Proto::Tcp, 1)],
+        };
+        let bytes = with_rule(&document, rule, unix_now()).expect("bytes");
+        assert!(!String::from_utf8(bytes).unwrap().contains("demo"));
     }
 }

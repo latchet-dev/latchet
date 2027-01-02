@@ -54,6 +54,9 @@ pub enum RelayError {
         #[source]
         source: io::Error,
     },
+    /// The handlers for the stop signals could not be installed.
+    #[error("the relay could not watch for stop signals: {0}")]
+    Signal(#[source] io::Error),
     /// A background task could not be joined.
     #[error("a relay task failed: {0}")]
     Task(#[from] tokio::task::JoinError),

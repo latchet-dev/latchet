@@ -298,7 +298,12 @@ class LoopbackProxy internal constructor(
     /** The address to hand to an HTTP client. */
     val address: java.net.InetSocketAddress get() = java.net.InetSocketAddress(host, port)
 
-    /** The same proxy as a [java.net.Proxy] of type HTTP, for `OkHttpClient.Builder().proxy(...)`. */
+    /**
+     * The same proxy as a [java.net.Proxy] of type HTTP, for
+     * `OkHttpClient.Builder().proxy(...)`. For `https://` URLs only: the proxy
+     * accepts CONNECT tunnels, and a client sends none for plain HTTP. Use
+     * `Node.forward` for `http://` services.
+     */
     val javaProxy: java.net.Proxy get() = java.net.Proxy(java.net.Proxy.Type.HTTP, address)
 
     /** The `Proxy-Authorization` header value for HTTP clients that ask for it. */

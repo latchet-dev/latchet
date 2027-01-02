@@ -392,6 +392,8 @@ struct Behaviour {
     register_endpoints: Option<Vec<String>>,
     received: Mutex<Vec<Method>>,
     register_ephemeral: Mutex<Option<bool>>,
+    /// Whether each registration carried a lock proof.
+    register_locked: Mutex<Vec<bool>>,
 }
 
 async fn spawn_server(behaviour: Arc<Behaviour>) -> SocketAddr {
@@ -465,6 +467,11 @@ async fn serve_test_connection(
                 let params: RegisterParams =
                     serde_json::from_value(request.params).map_err(io::Error::other)?;
                 *behaviour.register_ephemeral.lock().expect("register mutex") = params.ephemeral;
+                behaviour
+                    .register_locked
+                    .lock()
+                    .expect("register mutex")
+                    .push(params.lock.is_some());
                 if let Some(code) = behaviour.register_error {
                     respond(
                         &mut write_half,
@@ -1410,6 +1417,122 @@ async fn a_wrong_answer_to_the_lookup_does_not_end_the_connection() {
         connect(None, vec![vec![gone], vec![wrong]], Lookup::Own).await,
         Err(ConnectionError::Io(_))
     ));
+}
+
+/// A Wi-Fi that inspects connections answers with another key for a while.
+#[tokio::test]
+async fn another_key_does_not_end_a_joined_node() {
+    let address = spawn_server_seeded(Arc::new(Behaviour::default()), &[9u8; 32]).await;
+    let mut config = test_config(address);
+    config.join_secret = None;
+    let (events, mut received) = mpsc::channel(8);
+    let (handle, task) = ControlClient::new(config).start(events);
+    let task = tokio::spawn(task);
+    loop {
+        match next_event(&mut received).await {
+            ControlEvent::State(ControlState::Reconnecting { code, .. }) => {
+                assert_eq!(code, Some(ErrorCode::ServerKeyChanged));
+                break;
+            }
+            ControlEvent::State(ControlState::Failed(error)) => panic!("it ended: {error}"),
+            _ => {}
+        }
+    }
+    handle.shutdown();
+    let _ = tokio::time::timeout(Duration::from_secs(5), task).await;
+}
+
+#[tokio::test]
+async fn the_backoff_grows_while_a_registered_node_cannot_connect() {
+    let closed = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let mut config = test_config(closed.local_addr().unwrap());
+    drop(closed);
+    config.join_secret = None;
+    let mut client = ControlClient::new(config);
+    client.registered_once = true;
+    let (events, mut received) = mpsc::channel(8);
+    let (handle, task) = client.start(events);
+    let task = tokio::spawn(task);
+    let mut attempts = Vec::new();
+    while attempts.len() < 2 {
+        if let ControlEvent::State(ControlState::Reconnecting { attempt, .. }) =
+            next_event(&mut received).await
+        {
+            attempts.push(attempt);
+        }
+    }
+    assert_eq!(attempts, [1, 2]);
+    handle.shutdown();
+    let _ = tokio::time::timeout(Duration::from_secs(5), task).await;
+}
+
+#[tokio::test]
+async fn a_rate_limited_join_sends_the_lock_proof_again() {
+    let behaviour = Arc::new(Behaviour {
+        register_error: Some(ErrorCode::RateLimited),
+        ..Behaviour::default()
+    });
+    let address = spawn_server(Arc::clone(&behaviour)).await;
+    let config = test_config(address).with_lock_proof(Some(RegisterLock::new(b"g", b"m")));
+    let (events, mut received) = mpsc::channel(8);
+    let (handle, task) = ControlClient::new(config).start(events);
+    let task = tokio::spawn(task);
+    let mut retries = 0;
+    while retries < 2 {
+        if let ControlEvent::State(ControlState::Reconnecting { .. }) =
+            next_event(&mut received).await
+        {
+            retries += 1;
+        }
+    }
+    handle.shutdown();
+    let _ = tokio::time::timeout(Duration::from_secs(5), task).await;
+    assert_eq!(
+        behaviour.register_locked.lock().expect("mutex")[..2],
+        [true, true]
+    );
+}
+
+#[tokio::test]
+async fn logout_of_a_stopped_node_follows_the_announced_next_key() {
+    let address = spawn_server_seeded(Arc::new(Behaviour::default()), &[9u8; 32]).await;
+    let directory = std::env::temp_dir().join(format!("latchet-logout-{}", address.port()));
+    let location = crate::state::StateLocation::directory(&directory);
+    let state = crate::state::NodeState {
+        version: crate::state::STATE_VERSION,
+        node_id: NodeId::from_bytes([1; 32]),
+        name: NodeName::parse("api").expect("name"),
+        control: address.to_string(),
+        control_fallbacks: Vec::new(),
+        control_primary: None,
+        control_reached: None,
+        control_address: None,
+        server_key: server_key(),
+        former_server_keys: Vec::new(),
+        network: Network {
+            id: NetworkId::parse(NETWORK_ID).expect("network id"),
+            suffix: "latchet.internal".to_owned(),
+        },
+        lock_required: false,
+    };
+    crate::state::save(&location, &state).expect("save");
+    let next = Identity::from_seed(&[9u8; 32])
+        .expect("identity")
+        .node_key();
+    crate::state::save_server_key_next(
+        &location,
+        &crate::state::ServerKeyNextRecord {
+            key: NodeId::from_bytes(next),
+            at: crate::server_key::unix_now() - 10,
+        },
+    )
+    .expect("save");
+    let outcome = logout_saved_through(&location, None).await;
+    let _ = std::fs::remove_dir_all(&directory);
+    assert_eq!(
+        outcome.map_err(|error| error.code),
+        Ok(SavedLogout::LoggedOut)
+    );
 }
 
 #[tokio::test]

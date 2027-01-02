@@ -29,7 +29,9 @@ pub fn is_packaged() -> bool {
 }
 
 /// The proxy settings of this session, as `NAME=value`. sudo drops them, and
-/// the download would then fail on a network that needs the proxy.
+/// the download would then fail on a network that needs the proxy. One with a
+/// user name is given by name alone, so that sudo passes it on from the
+/// environment: a command line is logged and other users can read it.
 #[cfg(unix)]
 fn proxy_settings(get: impl Fn(&str) -> Option<std::ffi::OsString>) -> Vec<std::ffi::OsString> {
     // curl reads http_proxy only in lower case.
@@ -45,6 +47,9 @@ fn proxy_settings(get: impl Fn(&str) -> Option<std::ffi::OsString>) -> Vec<std::
     .into_iter()
     .filter_map(|name| {
         let value = get(name).filter(|value| !value.is_empty())?;
+        if value.as_encoded_bytes().contains(&b'@') {
+            return Some(name.into());
+        }
         let mut setting = std::ffi::OsString::from(format!("{name}="));
         setting.push(value);
         Some(setting)
@@ -246,5 +251,9 @@ mod tests {
                 "NO_PROXY=localhost,.example"
             ]
         );
+        let secret = proxy_settings(|name| {
+            (name == "https_proxy").then(|| concat!("http://u:p", "@proxy.example:3128").into())
+        });
+        assert_eq!(secret, ["https_proxy"]);
     }
 }

@@ -41,9 +41,9 @@ then start the server:
 
 ```sh
 docker run --rm -v latchet-server-data:/data \
-    ghcr.io/latchet-dev/latchet-server:0.2.8 --data /data init --advertise net.example.com
+    ghcr.io/latchet-dev/latchet-server:0.2.9 --data /data init --advertise net.example.com
 docker run -d --name latchet-server --restart unless-stopped --network host \
-    -v latchet-server-data:/data ghcr.io/latchet-dev/latchet-server:0.2.8
+    -v latchet-server-data:/data ghcr.io/latchet-dev/latchet-server:0.2.9
 ```
 
 The image runs as uid `10001`. To bind-mount a host directory instead of a named
@@ -83,6 +83,9 @@ Make a join key for each node or group of nodes and install the nodes with it
 ```sh
 latchet-server --data /var/lib/latchet admin key create --tags web --reusable
 ```
+
+`--ttl` limits how long the key can be used. A node admitted by the key also
+leaves the network this long after it joins.
 
 `admin node remove <node-name>` takes a node out of the network. A machine that
 still has a join key that can admit nodes joins again as a new node, so revoke
@@ -265,11 +268,11 @@ Then [make a backup](#backup-and-restore) and start the new release on the same
 data directory. With the container image:
 
 ```sh
-docker pull ghcr.io/latchet-dev/latchet-server:0.2.8
+docker pull ghcr.io/latchet-dev/latchet-server:0.2.9
 docker stop latchet-server
 docker rm latchet-server
 docker run -d --name latchet-server --restart unless-stopped --network host \
-    -v latchet-server-data:/data ghcr.io/latchet-dev/latchet-server:0.2.8
+    -v latchet-server-data:/data ghcr.io/latchet-dev/latchet-server:0.2.9
 ```
 
 Nodes reconnect on their own. Upgrade standalone relays at the same time; they
@@ -305,16 +308,15 @@ The server owns a data directory (mode `0700`) with these files:
 | `server.key` | 64 lowercase hex characters of the server Ed25519 seed and one `\n` | `0600` |
 | `server.key.next` | Announced next server key and switch time, present while a rotation is scheduled | `0600` |
 | `relay.key` | Key of the built-in relay: 64 lowercase hex characters and one `\n`. Created on first start | `0600` |
-| `server.json` | Server state JSON | `0600` |
-| `policy.json` | Active policy document JSON | `0600` |
+| `server.json` | Server state JSON, including the active policy | `0600` |
 | `audit.key` | PKCS#8 Ed25519 key that signs approval log checkpoints | `0600` |
 | `audit-leaves.bin` | Approval log entries, appended in order | `0600` |
 | `audit-checkpoint.txt` | Latest signed checkpoint of the approval log | `0600` |
 | `server.lock` | Exclusive lock held by the running server | `0600` |
 | `admin.sock` | Local administration Unix socket | `0600` |
 
-The server refuses to start if `policy.json` does not match its recorded digest
-in `server.json`. Change policy only through the proposal and approval commands
+The server refuses to start if the policy in `server.json` does not match its
+recorded digest. Change policy only through the proposal and approval commands
 (see [Policy guide](../reference/policy-guide.md)).
 
 ## When the approval log is full
@@ -376,6 +378,12 @@ Restore a data directory with the server stopped:
 ```sh
 latchet-server restore --from backup.json --data /var/lib/latchet
 ```
+
+A restore returns the network to the moment the backup was made. Before you
+start the server, read
+[What a restore brings back](../reference/cold-standby.md#what-a-restore-brings-back).
+Take a new backup after `admin server-key rotate`, because an older one does not
+hold the next key.
 
 Pass `--force` to overwrite a non-empty directory. For cold-standby failover,
 see [Running a standby control plane](../reference/cold-standby.md).
@@ -443,7 +451,10 @@ latchet-server --data /var/lib/latchet admin requests deny <request-id> [--note 
 
 `approve` creates a pending policy proposal without applying it; review and
 apply the proposal with `admin policy diff <proposal-id>` and
-`admin policy apply <proposal-id> --yes-i-reviewed <proposal-id>`. `deny`
+`admin policy apply <proposal-id> --yes-i-reviewed <proposal-id>`. A proposal
+can be applied only while the policy it was made from is still in force: `admin
+policy diff` makes the proposal of an approved request again from the current
+policy, and any other change has to be proposed again. `deny`
 notifies the requesting node with any optional `--note`. Every created request,
 approval, and denial is appended to `access-requests-audit.jsonl` in the data
 directory.

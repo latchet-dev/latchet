@@ -51,6 +51,9 @@ Group=root
 StateDirectory=latchet
 StateDirectoryMode=0700
 WorkingDirectory=/var/lib/latchet
+# /tmp is private to this service, so `latchet forward add --unix` needs a
+# directory the rest of the host can see: /run/latchet.
+RuntimeDirectory=latchet
 
 # Run in the foreground. --state-dir keeps the socket, the key and the map
 # cache in one place; --json makes every printed line a JSON log object.

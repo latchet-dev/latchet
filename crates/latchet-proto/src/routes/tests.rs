@@ -492,3 +492,49 @@ fn decide_outside_route_handles_auto_precedence_ambiguity_and_pinning() {
         None
     );
 }
+
+#[cfg(feature = "daemon")]
+#[test]
+fn only_public_addresses_cross_an_exit_node() {
+    let address = |text: &str| text.parse::<Ipv4Addr>().unwrap();
+    let own = Ipv4Cidr::new(address("198.19.0.0"), 16);
+    for dropped in [
+        "0.0.0.0",
+        "127.0.0.1",
+        "169.254.169.254",
+        "224.0.0.1",
+        "255.255.255.255",
+        "10.1.2.3",
+        "172.31.0.1",
+        concat!("192", ".168.1.1"),
+        "100.100.1.1",
+        "198.19.0.5",
+    ] {
+        assert!(
+            public_addresses(&[address(dropped)], Some(own), |_| false).is_empty(),
+            "{dropped}"
+        );
+    }
+    let mixed = ["192.0.2.7", "10.0.0.1", "198.18.0.5", "192.0.2.7"].map(address);
+    assert_eq!(
+        public_addresses(&mixed, Some(own), |_| false),
+        ["192.0.2.7", "198.18.0.5"].map(address)
+    );
+    // A subnet route leads to one of them, and the exit route to none.
+    let targets = ["0.0.0.0/0", "10.0.0.0/24"].map(|target| RouteTarget::parse(target).unwrap());
+    let routed = |ip| is_private_target(&targets, ip);
+    let found = ["10.0.0.1", "10.0.1.1", "127.0.0.1"].map(address);
+    assert_eq!(
+        public_addresses(&found, Some(own), routed),
+        [address("10.0.0.1")]
+    );
+    for exit in [&["0.0.0.0/0"][..], &["128.0.0.0/1"], &["0.0.0.0/1"]] {
+        let targets: Vec<_> = exit
+            .iter()
+            .map(|t| RouteTarget::parse(t).unwrap())
+            .collect();
+        for private in [[10, 0, 0, 1], [192, 168, 0, 1]] {
+            assert!(!is_private_target(&targets, private.into()), "{exit:?}");
+        }
+    }
+}

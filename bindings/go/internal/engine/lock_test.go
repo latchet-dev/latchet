@@ -227,6 +227,26 @@ func TestNewNodeLockConsistencyAndApply(t *testing.T) {
 		t.Fatalf("expected state_corrupt for unlocked token on locked dir, got %v", werr)
 	}
 
+	// A member restarts with its join key after the grant's admission window.
+	expired := grant
+	until := uint64(1)
+	expired.AdmitUntil = &until
+	var expiredSig [ed25519.SignatureSize]byte
+	copy(expiredSig[:], ed25519.Sign(netPriv, expired.SignBytes()))
+	again := func() *wire.JoinToken {
+		return &wire.JoinToken{Endpoints: []wire.Endpoint{ep}, ServerKey: wire.NodeID{0xaa}, Secret: "1234567890abcdef", Locked: true,
+			Lock: &wire.JoinLock{NetworkKey: netPub, Grant: expired, GrantSignature: expiredSig, AdmissionKey: admitDER}}
+	}
+	// Only the grant it enrolled with counts.
+	if _, werr := newNode(Config{StateDir: dirPath}, dir, again(), nil); werr == nil {
+		t.Fatal("another grant's expired key was accepted")
+	}
+	enrolled := again()
+	enrolled.Lock.Grant, enrolled.Lock.GrantSignature = grant, grantSig
+	if m, werr := newNode(Config{StateDir: dirPath}, dir, enrolled, nil); werr != nil || m.config.Name != "api" {
+		t.Fatalf("a member did not restart under another host name: %v", werr)
+	}
+
 	// Restart without token reloads lock from lock.json and pins network ID from state.json.
 	n2, werr := newNode(Config{StateDir: dirPath}, dir, nil, nil)
 	if werr != nil || n2.lock == nil {

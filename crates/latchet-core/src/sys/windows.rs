@@ -545,6 +545,27 @@ pub(crate) fn set_reuse_port(_socket: &socket2::Socket) -> io::Result<()> {
 /// See [crate::cut::Carried::undelivered]. Windows only counts what it has
 /// sent. A reset there also takes what the other end has received and not read.
 pub(crate) fn undelivered(stream: &tokio::net::TcpStream) -> crate::cut::Undelivered {
+    crate::cut::Undelivered::Moving(tcp_info(stream).BytesOut)
+}
+
+/// See [crate::cut::LocalStream::delivered]. Windows does not count what is
+/// queued, but it reaches these states only when the end of the stream, which
+/// comes last, was acknowledged.
+pub(crate) fn delivered(stream: &tokio::net::TcpStream) -> bool {
+    use windows_sys::Win32::Networking::WinSock::{
+        TCPSTATE_CLOSED, TCPSTATE_FIN_WAIT_2, TCPSTATE_TIME_WAIT,
+    };
+    matches!(
+        tcp_info(stream).State,
+        TCPSTATE_CLOSED | TCPSTATE_FIN_WAIT_2 | TCPSTATE_TIME_WAIT
+    )
+}
+
+/// What Windows knows about a connection; all zero, which reads as closed, when
+/// it does not answer.
+fn tcp_info(
+    stream: &tokio::net::TcpStream,
+) -> windows_sys::Win32::Networking::WinSock::TCP_INFO_v0 {
     use std::os::windows::io::AsRawSocket;
     use windows_sys::Win32::Networking::WinSock::{TCP_INFO_v0, WSAIoctl, SIO_TCP_INFO, SOCKET};
 
@@ -568,7 +589,7 @@ pub(crate) fn undelivered(stream: &tokio::net::TcpStream) -> crate::cut::Undeliv
             None,
         );
     }
-    crate::cut::Undelivered::Moving(info.BytesOut)
+    info
 }
 
 /// Makes Windows fail an oversized send instead of fragmenting it.

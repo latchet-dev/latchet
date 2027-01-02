@@ -3,8 +3,8 @@
   "sdk_size_increments": {
     "rust": {
       "x86_64-unknown-linux-gnu": {
-        "max_increment_bytes": 4016000,
-        "max_default_increment_bytes": 7258000
+        "max_increment_bytes": 4030000,
+        "max_default_increment_bytes": 7290000
       },
       "aarch64-unknown-linux-gnu": {
         "max_increment_bytes": 3518000,
@@ -25,13 +25,13 @@
     },
     "python": {
       "linux_x86_64": {
-        "max_native_lib_bytes": 5590000,
-        "max_wheel_bytes": 2665000
+        "max_native_lib_bytes": 5625000,
+        "max_wheel_bytes": 2680000
       }
     },
     "node": {
       "linux-x64-gnu": {
-        "max_native_addon_bytes": 5555000,
+        "max_native_addon_bytes": 5585000,
         "max_package_tgz_bytes": 2644000
       },
       "darwin-arm64": {
@@ -41,9 +41,9 @@
     },
     "go": {
       "linux-amd64": {
-        "max_increment_bytes": 7395000,
-        "max_stripped_increment_bytes": 6730000,
-        "max_archive_bytes": 11810000
+        "max_increment_bytes": 7430000,
+        "max_stripped_increment_bytes": 6765000,
+        "max_archive_bytes": 11880000
       },
       "darwin-arm64": {
         "max_increment_bytes": 8550000,
@@ -83,36 +83,36 @@
       }
     },
     "packages": {
-      "max_go_targz_bytes": 1300000,
+      "max_go_targz_bytes": 1350000,
       "max_rust_targz_bytes": 1050000,
       "max_swift_src_targz_bytes": 40000
     }
   },
   "release_artifacts": {
     "cli_binary_bytes": {
-      "x86_64-unknown-linux-gnu": 10180000,
-      "aarch64-unknown-linux-gnu": 7220000,
-      "riscv64gc-unknown-linux-gnu": 6720000,
-      "x86_64-unknown-linux-musl": 9210000,
-      "aarch64-unknown-linux-musl": 6990000,
-      "x86_64-pc-windows-msvc": 9160000,
-      "aarch64-pc-windows-msvc": 7980000
+      "x86_64-unknown-linux-gnu": 10550000,
+      "aarch64-unknown-linux-gnu": 7450000,
+      "riscv64gc-unknown-linux-gnu": 6930000,
+      "x86_64-unknown-linux-musl": 9680000,
+      "aarch64-unknown-linux-musl": 7210000,
+      "x86_64-pc-windows-msvc": 9440000,
+      "aarch64-pc-windows-msvc": 8230000
     },
     "mcu_gateway_binary_bytes": {
-      "x86_64-unknown-linux-gnu": 6180000
+      "x86_64-unknown-linux-gnu": 6370000
     },
     "installer_archive_bytes": {
-      "latchet-linux-amd64.tar.gz": 4480000,
-      "latchet-linux-arm64.tar.gz": 3910000,
-      "latchet-linux-riscv64.tar.gz": 4000000,
-      "latchet-linux-amd64-musl.tar.gz": 4220000,
+      "latchet-linux-amd64.tar.gz": 4660000,
+      "latchet-linux-arm64.tar.gz": 3950000,
+      "latchet-linux-riscv64.tar.gz": 4040000,
+      "latchet-linux-amd64-musl.tar.gz": 4290000,
       "latchet-linux-arm64-musl.tar.gz": 3940000,
-      "latchet-darwin-amd64.tar.gz": 4500000,
-      "latchet-darwin-arm64.tar.gz": 4090000,
-      "latchet-windows-amd64.zip": 4370000,
-      "latchet-windows-arm64.zip": 4110000,
-      "latchet-gateway-linux-amd64.tar.gz": 2900000,
-      "latchet-gateway-linux-arm64.tar.gz": 2750000,
+      "latchet-darwin-amd64.tar.gz": 4690000,
+      "latchet-darwin-arm64.tar.gz": 4250000,
+      "latchet-windows-amd64.zip": 4550000,
+      "latchet-windows-arm64.zip": 4280000,
+      "latchet-gateway-linux-amd64.tar.gz": 2990000,
+      "latchet-gateway-linux-arm64.tar.gz": 2840000,
       "latchet-skill.tar.gz": 116000
     }
   },

@@ -3,6 +3,7 @@ package path
 import (
 	"container/heap"
 	"crypto/rand"
+	"maps"
 	"net/netip"
 	"slices"
 	"time"
@@ -55,6 +56,7 @@ const (
 	replayPerPeer       = 512
 	maxRateSources      = 256
 	maxLearnedReflexive = 8
+	learnedReflexiveAge = 60 * time.Second
 	fullQUIC            = 1200
 )
 
@@ -197,6 +199,7 @@ type direct struct {
 	base       []wire.Candidate
 	hints      addrHints
 	learned    []netip.AddrPort
+	learnedAt  map[netip.AddrPort]time.Time
 	candidates []wire.Candidate
 	observed   map[netip.Addr]bool
 	epoch      time.Time
@@ -207,14 +210,15 @@ type direct struct {
 func newDirect(local wire.NodeID, sign func([]byte) []byte) *direct {
 	now := time.Now()
 	return &direct{
-		local:   local,
-		sign:    sign,
-		peers:   map[wire.NodeID]*peerState{},
-		byAddr:  map[netip.AddrPort]wire.NodeID{},
-		sources: sourceLimiter{buckets: map[rateSource]*bucket{}},
-		replay:  replayWindow{seen: map[wire.NodeID]map[wire.TxID]bool{}},
-		pings:   newBucket(40, 20, now),
-		answers: newBucket(40, 20, now),
+		learnedAt: map[netip.AddrPort]time.Time{},
+		local:     local,
+		sign:      sign,
+		peers:     map[wire.NodeID]*peerState{},
+		byAddr:    map[netip.AddrPort]wire.NodeID{},
+		sources:   sourceLimiter{buckets: map[rateSource]*bucket{}},
+		replay:    replayWindow{seen: map[wire.NodeID]map[wire.TxID]bool{}},
+		pings:     newBucket(40, 20, now),
+		answers:   newBucket(40, 20, now),
 	}
 }
 
@@ -371,6 +375,7 @@ func (d *direct) setObserved(now time.Time, observed map[netip.Addr]bool) {
 	}
 	d.observed = observed
 	d.learned = slices.DeleteFunc(d.learned, func(a netip.AddrPort) bool { return !observed[a.Addr()] })
+	maps.DeleteFunc(d.learnedAt, func(a netip.AddrPort, _ time.Time) bool { return !observed[a.Addr()] })
 	if d.rebuild() {
 		d.localChanged(now)
 	}
@@ -389,13 +394,26 @@ func (d *direct) rebuild() bool {
 	return true
 }
 
-func (d *direct) learnReflexive(addr netip.AddrPort) bool {
+func (d *direct) learnReflexive(addr netip.AddrPort, now time.Time) bool {
+	if slices.Contains(d.learned, addr) {
+		d.learnedAt[addr] = now
+		return false
+	}
 	if !usable(addr) || slices.ContainsFunc(d.candidates, func(c wire.Candidate) bool { return c.Addr == addr }) {
 		return false
 	}
-	d.learned = slices.DeleteFunc(d.learned, func(a netip.AddrPort) bool { return a == addr })
+	if len(d.learned) >= maxLearnedReflexive {
+		// A NAT with a port for each destination has more than fit; they must
+		// not take turns.
+		oldest := slices.MinFunc(d.learned, func(a, b netip.AddrPort) int { return d.learnedAt[a].Compare(d.learnedAt[b]) })
+		if now.Sub(d.learnedAt[oldest]) < learnedReflexiveAge {
+			return false
+		}
+		delete(d.learnedAt, oldest)
+		d.learned = slices.DeleteFunc(d.learned, func(a netip.AddrPort) bool { return a == oldest })
+	}
 	d.learned = slices.Insert(d.learned, 0, addr)
-	d.learned = d.learned[:min(len(d.learned), maxLearnedReflexive)]
+	d.learnedAt[addr] = now
 	return d.rebuild()
 }
 
@@ -403,7 +421,8 @@ func (d *direct) learnReflexive(addr netip.AddrPort) bool {
 // previous ones cannot be answered any more, unless they left after the last
 // network change and so already used the current address.
 func (d *direct) localChanged(now time.Time) {
-	current := func(at time.Time) bool { return !d.epoch.IsZero() && !at.IsZero() && !at.Before(d.epoch) }
+	// Without a network change so far, everything used the current address.
+	current := func(at time.Time) bool { return !at.IsZero() && !at.Before(d.epoch) }
 	for _, p := range d.peers {
 		p.pending = slices.DeleteFunc(p.pending, func(q probe) bool { return !current(q.sent) })
 		selected := p.find(p.selected)
@@ -1021,7 +1040,7 @@ func (d *direct) receivePong(now time.Time, source netip.AddrPort, data []byte) 
 	if _, taken := d.byAddr[source]; !taken {
 		d.byAddr[source] = p.key
 	}
-	if d.observed[pong.Observed.Addr()] && d.learnReflexive(pong.Observed) {
+	if d.observed[pong.Observed.Addr()] && d.learnReflexive(pong.Observed, now) {
 		d.localChanged(now)
 		c = p.find(source)
 	}

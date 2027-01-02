@@ -75,7 +75,8 @@ def check(name, verdict, message, detail=None):
 def project_files(root):
     """Yields (path, relative path) of files that may contain a secret."""
     if os.path.isdir(os.path.join(root, ".git")):
-        code, out, _err = run(["git", "-C", root, "ls-files", "-z"])
+        code, out, _err = run(["git", "-C", root, "ls-files", "-z",
+                              "--cached", "--others", "--exclude-standard"])
         if code == 0 and out:
             for rel in out.split("\0"):
                 if not rel:

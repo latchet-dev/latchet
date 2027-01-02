@@ -320,6 +320,9 @@ int32_t latchet_packet_set_exit(latchet_packet handle, const char * router, char
  * among the exit routers of that network. A change closes the existing
  * default-route connections. Read the configuration again afterwards.
  *
+ * While one is on and able to, it also looks up the names that the resolver of
+ * the interface would otherwise refuse.
+ *
  * Safety:
  *
  * state_dir and router must each be null or point to a readable,

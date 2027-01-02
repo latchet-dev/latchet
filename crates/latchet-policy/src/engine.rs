@@ -12,11 +12,12 @@ use latchet_proto::limits::{MAX_ALLOW_ENTRIES, MAX_INGRESS_PER_GATEWAY};
 use latchet_proto::policy::{
     AllowList, Expect, PolicyDocument, PolicyTest, PortSpec, Proto, RouteSpec, Rule, Selector,
 };
-use latchet_proto::routes::{targets_cover, RouteTarget};
+use latchet_proto::routes::{opens_more_addresses, targets_cover, RouteTarget};
 
 use crate::model::{
     CompiledIngress, CompiledPolicy, CompiledRoute, IngressChange, IngressSummary, NodeIndex,
     NodeInfo, PolicyDiff, PortsOf, ReachEntry, ReachSet, RouteChange, RouteSummary, RuleGroup,
+    GATEWAY_TAG,
 };
 use crate::ranges::PortRanges;
 use crate::validate::{is_single_port, resolve_ingress_endpoint, MissingNode};
@@ -476,7 +477,17 @@ pub fn compile_ingress(
             continue;
         }
         // A gateway or target removed or expired after the policy was applied
-        // leaves the ingress inactive; it never moves to another node.
+        // leaves the ingress inactive; it never moves to another node. So does
+        // a gateway that lost its tag since: one node's tags must not stop the
+        // whole network's maps from compiling.
+        if let Selector::Node(name) = &endpoint.gateway {
+            if index
+                .by_name(name)
+                .is_some_and(|node| !node.has_tag(GATEWAY_TAG))
+            {
+                continue;
+            }
+        }
         let Some(resolved) = resolve_ingress_endpoint(endpoint, index, MissingNode::Skip)? else {
             continue;
         };
@@ -689,36 +700,14 @@ pub fn diff(
     let mut routes_added = Vec::new();
     let mut routes_removed = Vec::new();
     let mut routes_changed = Vec::new();
-    let mut routes_widened = false;
-    let before_compiled: BTreeMap<&str, &CompiledRoute> = old_routes
-        .iter()
-        .map(|route| (route.name.as_str(), route))
-        .collect();
-    let after_compiled: BTreeMap<&str, &CompiledRoute> = new_routes
-        .iter()
-        .map(|route| (route.name.as_str(), route))
-        .collect();
     for (name, entry) in &after_routes {
         match before_routes.get(name) {
-            None => {
-                routes_added.push(entry.clone());
-                routes_widened = true;
-            }
-            Some(old) if old != entry => {
-                routes_changed.push(RouteChange {
-                    name: name.clone(),
-                    before: old.clone(),
-                    after: entry.clone(),
-                });
-                if let (Some(old), Some(new)) = (
-                    before_compiled.get(name.as_str()),
-                    after_compiled.get(name.as_str()),
-                ) {
-                    if route_widens(old, new) {
-                        routes_widened = true;
-                    }
-                }
-            }
+            None => routes_added.push(entry.clone()),
+            Some(old) if old != entry => routes_changed.push(RouteChange {
+                name: name.clone(),
+                before: old.clone(),
+                after: entry.clone(),
+            }),
             Some(_) => {}
         }
     }
@@ -731,7 +720,8 @@ pub fn diff(
         || !endpoints_added.is_empty()
         || !endpoints_removed.is_empty()
         || !endpoints_changed.is_empty()
-        || routes_widened;
+        || !routes_added.is_empty()
+        || authored_widens(old_document, new_document, &index, now_unix);
     Ok(PolicyDiff {
         added,
         removed,
@@ -757,33 +747,128 @@ fn merged_sources(before: &CompiledPolicy, after: &CompiledPolicy) -> Vec<NodeId
     sources.into_iter().collect()
 }
 
+/// True when the new document, as written, lets something through that the old
+/// one did not.
+///
+/// The compiled comparison only sees registered nodes. A selector can also be
+/// new for a node that joins, or reclaims its name, after the review.
+fn authored_widens(
+    before: &PolicyDocument,
+    after: &PolicyDocument,
+    index: &NodeIndex<'_>,
+    now_unix: u64,
+) -> bool {
+    let ingress_widens = after.endpoints.iter().any(|endpoint| {
+        endpoint
+            .expires_at
+            .is_none_or(|expires| expires.unix() > now_unix)
+            && !before.endpoints.contains(endpoint)
+    });
+    ingress_widens
+        || rules_widen(&before.rules, &after.rules, index)
+        || after.routes.iter().any(|new| {
+            before
+                .routes
+                .iter()
+                .find(|old| old.name == new.name)
+                .is_none_or(|old| route_widens(old, new, index))
+        })
+}
+
+/// The selectors an old document may have used to cover `selector`.
+fn covering(selector: &Selector, index: &NodeIndex<'_>) -> Vec<Selector> {
+    let mut covering = vec![selector.clone()];
+    match selector {
+        Selector::Node(name) => {
+            covering.push(Selector::Any);
+            if let Some(node) = index.by_name(name) {
+                covering.extend(node.tags.iter().cloned().map(Selector::Tag));
+            }
+        }
+        Selector::Tag(_) => covering.push(Selector::Any),
+        // `*` never matches a node shared from another network.
+        Selector::Any | Selector::Shared(_) => {}
+    }
+    covering
+}
+
+/// True when a rule allows a source, destination and port that no combination
+/// of the old rules allowed, comparing selectors rather than registered nodes.
+fn rules_widen(before: &[Rule], after: &[Rule], index: &NodeIndex<'_>) -> bool {
+    let words = before.len().div_ceil(64);
+    let mut sources: BTreeMap<&Selector, Vec<usize>> = BTreeMap::new();
+    let mut destinations: BTreeMap<&Selector, Vec<usize>> = BTreeMap::new();
+    for (position, rule) in before.iter().enumerate() {
+        for selector in &rule.src {
+            sources.entry(selector).or_default().push(position);
+        }
+        for selector in &rule.dst {
+            destinations.entry(selector).or_default().push(position);
+        }
+    }
+    // The old rules that cover a selector, as a bit per rule.
+    let rules_of = |side: &BTreeMap<&Selector, Vec<usize>>, selector: &Selector| {
+        let mut bits = vec![0u64; words];
+        for candidate in covering(selector, index) {
+            for position in side.get(&candidate).into_iter().flatten() {
+                bits[position / 64] |= 1 << (position % 64);
+            }
+        }
+        bits
+    };
+    after
+        .iter()
+        .filter(|rule| !before.contains(rule))
+        .any(|rule| {
+            let ports = AllowList::canonicalise(rule.ports.clone());
+            let by_destination: Vec<_> = rule
+                .dst
+                .iter()
+                .map(|selector| rules_of(&destinations, selector))
+                .collect();
+            rule.src.iter().any(|source| {
+                let by_source = rules_of(&sources, source);
+                by_destination.iter().any(|by_destination| {
+                    let mut allowed = Vec::new();
+                    for (word, (left, right)) in by_source.iter().zip(by_destination).enumerate() {
+                        let mut bits = left & right;
+                        while bits != 0 {
+                            let position = word * 64 + bits.trailing_zeros() as usize;
+                            allowed.extend_from_slice(&before[position].ports);
+                            bits &= bits - 1;
+                        }
+                    }
+                    !ports.is_subset_of(&AllowList::canonicalise(allowed))
+                })
+            })
+        })
+}
+
 /// True when the new route reaches more than the old one did.
 ///
 /// A route that only narrows its targets, ports or sources is a change a reviewer
 /// still sees, but it is not a widening: it does not make anything newly
 /// reachable.
-fn route_widens(old: &CompiledRoute, new: &CompiledRoute) -> bool {
+fn route_widens(old: &RouteSpec, new: &RouteSpec, index: &NodeIndex<'_>) -> bool {
     // A new router, preferred or standby, is a different node that sees the
     // customer's traffic and a different member of the network serving it. The
     // route reaches the same targets through a node a reviewer did not approve,
     // so it is a widening even when every target, port and source is
     // unchanged. Reordering the same routers is a change but not a widening:
     // every one of them was already approved to carry the traffic.
-    if new
-        .routers()
-        .any(|router| !old.routers().any(|known| known == router))
-    {
-        return true;
-    }
-    if !targets_cover(&old.targets, &new.targets) {
-        return true;
-    }
-    if !new.ports.is_subset_of(&old.ports) {
-        return true;
-    }
-    !new.sources
+    new.via
+        .as_slice()
         .iter()
-        .all(|source| old.sources.contains(source))
+        .any(|router| !old.via.as_slice().contains(router))
+        || !targets_cover(&old.targets, &new.targets)
+        || opens_more_addresses(&old.targets, &new.targets)
+        || !AllowList::canonicalise(new.ports.clone())
+            .is_subset_of(&AllowList::canonicalise(old.ports.clone()))
+        || !new.src.iter().all(|source| {
+            covering(source, index)
+                .iter()
+                .any(|known| old.src.contains(known))
+        })
 }
 
 /// Compiled routes in authored terms, by name.

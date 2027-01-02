@@ -10,7 +10,7 @@ and one dependency, `kotlinx-coroutines-core`.
 ```kotlin
 val node = Latchet.up(
     joinKey = joinKey,                                  // a credential: keep it out of source control
-    stateDir = File(context.filesDir, "latchet").path,  // keeps the key and the identity across runs
+    stateDir = File(context.noBackupFilesDir, "latchet").path,  // keeps the key and the identity across runs
 )
 
 // Reach a service another member published.
@@ -29,13 +29,26 @@ val port = node.forward(0, "db", 5432)
 val proxy = node.proxy()
 ```
 
+Use `noBackupFilesDir`: a key that is backed up and restored to another device
+makes two devices one node. A new device joins again.
+
 The call signatures are in the [Kotlin reference](../../docs/reference/api-kotlin.md).
 
 ## Use it with OkHttp
 
-`node.proxy()` starts a proxy on `127.0.0.1` that only your app can use. Point
-OkHttp at it, and every request to a member name goes through the private
-network:
+For a plain `http://` service, forward a local port to it:
+
+```kotlin
+val port = node.forward(0, "api", 8000)
+val body = client.newCall(Request.Builder().url("http://127.0.0.1:$port/health").build())
+    .execute().use { it.body?.string() }
+```
+
+Android must permit cleartext traffic to `127.0.0.1` for this.
+
+For `https://` services, `node.proxy()` starts a proxy on `127.0.0.1` that only
+your app can use. Point OkHttp at it, and every `https://` request to a member
+name goes through the private network (it does not work for `http://` URLs):
 
 ```kotlin
 val proxy = node.proxy()
@@ -46,12 +59,9 @@ val client = OkHttpClient.Builder()
     }
     .build()
 
-val body = client.newCall(Request.Builder().url("http://api.latchet.internal:8000/health").build())
+val body = client.newCall(Request.Builder().url("https://api.latchet.internal:8443/health").build())
     .execute().use { it.body?.string() }
 ```
-
-A client that cannot use a proxy can connect to `127.0.0.1:` plus the port that
-`node.forward(0, "api", 8000)` returns.
 
 ## What a phone does to your app
 
@@ -67,6 +77,9 @@ lives by the same rules.
   When the system freezes the process without `SILENT`, the node neither sends
   nor receives, then reconnects on its own; `node.events()` reports `Resumed`
   followed by `Reconnecting` and `Reconnected`.
+- **Changing networks.** Call `node.networkChanged()` from
+  `ConnectivityManager.NetworkCallback.onAvailable`, so that a switch between
+  Wi-Fi and mobile data is noticed at once.
 - **Inbound.** A port published with `listen`, `expose` or `bindUdp` is
   reachable only while the app is running. Nothing can connect to a suspended
   app. If you need something always reachable, run a node on a server and have

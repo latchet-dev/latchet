@@ -220,7 +220,7 @@ var defaults = map[string]struct{ message, hint string }{
 	},
 	CodeServerKeyChanged: {
 		"The server key does not match this node's pinned key.",
-		"Get a join key with the current server key and rejoin.",
+		"Try another network, as this one may inspect connections. If the server was set up again, use a new join key.",
 	},
 	CodeDiscoveryUnreachable: {
 		"Could not download the discovery document for the short join key.",

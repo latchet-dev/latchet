@@ -12,14 +12,14 @@ use latchet_ffi::{
     latchet_dial_udp, latchet_dial_udp_via, latchet_dial_via, latchet_events_close,
     latchet_events_free, latchet_events_next, latchet_events_subscribe, latchet_expose,
     latchet_forward, latchet_listen, latchet_listener_free, latchet_mint_child_key,
-    latchet_mint_join_token, latchet_node_free, latchet_ping, latchet_revoke_child_key,
-    latchet_routes_json, latchet_service_free, latchet_set_power_mode, latchet_shutdown,
-    latchet_status_json, latchet_stream_end, latchet_stream_free, latchet_stream_wait_closed,
-    latchet_string_free, latchet_udp_listener_free, latchet_udp_recv, latchet_udp_recv_from,
-    latchet_udp_send, latchet_udp_send_to, latchet_udp_socket_free, latchet_up, latchet_version,
-    latchet_whois, LatchetEventStream, LatchetListener, LatchetNode, LatchetOptions,
-    LatchetService, LatchetStream, LatchetUdpListener, LatchetUdpSocket, LATCHET_ABI_VERSION,
-    LATCHET_POWER_BACKGROUND, LATCHET_POWER_FOREGROUND, LATCHET_POWER_SILENT,
+    latchet_mint_join_token, latchet_network_changed, latchet_node_free, latchet_ping,
+    latchet_revoke_child_key, latchet_routes_json, latchet_service_free, latchet_set_power_mode,
+    latchet_shutdown, latchet_status_json, latchet_stream_end, latchet_stream_free,
+    latchet_stream_wait_closed, latchet_string_free, latchet_udp_listener_free, latchet_udp_recv,
+    latchet_udp_recv_from, latchet_udp_send, latchet_udp_send_to, latchet_udp_socket_free,
+    latchet_up, latchet_version, latchet_whois, LatchetEventStream, LatchetListener, LatchetNode,
+    LatchetOptions, LatchetService, LatchetStream, LatchetUdpListener, LatchetUdpSocket,
+    LATCHET_ABI_VERSION, LATCHET_POWER_BACKGROUND, LATCHET_POWER_FOREGROUND, LATCHET_POWER_SILENT,
     LATCHET_UDP_MAX_PAYLOAD,
 };
 
@@ -261,6 +261,11 @@ fn every_node_function_rejects_an_unknown_handle() {
         assert_eq!(error_of(&mut error)["code"], "invalid_argument");
         assert_eq!(
             latchet_set_power_mode(unknown_node(), LATCHET_POWER_BACKGROUND, &mut error),
+            INVALID_ARGUMENT
+        );
+        assert_eq!(error_of(&mut error)["code"], "invalid_argument");
+        assert_eq!(
+            latchet_network_changed(unknown_node(), &mut error),
             INVALID_ARGUMENT
         );
         assert_eq!(error_of(&mut error)["code"], "invalid_argument");

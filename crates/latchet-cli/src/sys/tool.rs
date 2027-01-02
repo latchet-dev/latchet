@@ -27,11 +27,17 @@ pub fn run_command_timeout(
     args: &[&str],
     timeout: Duration,
 ) -> Result<CommandResult, String> {
-    let mut child = command(program)
+    let mut command = command(program);
+    command
         .args(args)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
+        .stderr(Stdio::piped());
+    // A hangup goes to the terminal's process group. The tool must finish
+    // its step when the session that started this program ends.
+    #[cfg(unix)]
+    std::os::unix::process::CommandExt::process_group(&mut command, 0);
+    let mut child = command
         .spawn()
         .map_err(|error| format!("{program}: {error}"))?;
 
@@ -216,9 +222,23 @@ fn sudo_command(
     args: impl IntoIterator<Item = impl AsRef<std::ffi::OsStr>>,
 ) -> Command {
     let mut command = Command::new(sudo);
+    // A setting without a value is kept from this environment by sudo itself.
+    let (set, kept): (Vec<&OsString>, Vec<&OsString>) = env
+        .iter()
+        .partition(|setting| setting.as_encoded_bytes().contains(&b'='));
+    if !kept.is_empty() {
+        let mut option = OsString::from("--preserve-env=");
+        option.push(
+            kept.into_iter()
+                .cloned()
+                .collect::<Vec<_>>()
+                .join(std::ffi::OsStr::new(",")),
+        );
+        command.arg(option);
+    }
     command.arg("--");
-    if !env.is_empty() {
-        command.arg("env").args(env);
+    if !set.is_empty() {
+        command.arg("env").args(set);
     }
     command.arg(program).args(args);
     command

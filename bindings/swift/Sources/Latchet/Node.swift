@@ -68,6 +68,7 @@ public enum Latchet {
             try FileManager.default.createDirectory(
                 at: directory, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700]
             )
+            excludeFromBackup(directory)
             statePath = directory.path
         }
         let flags: UInt32 = (ephemeral ? UInt32(LATCHET_FLAG_EPHEMERAL) : 0) | (gateway ? UInt32(LATCHET_FLAG_GATEWAY) : 0)

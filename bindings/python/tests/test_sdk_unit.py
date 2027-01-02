@@ -10,6 +10,7 @@ import ast
 import asyncio
 import inspect
 import pathlib
+import ssl
 import typing
 
 import pytest
@@ -317,6 +318,25 @@ def test_httpx_client_accepts_the_blocking_node():
         client = await latchet.httpx_client(_BlockingProxyNode())
         try:
             assert sorted(_mount_patterns(client)) == ["http://", "https://"]
+        finally:
+            await client.aclose()
+
+    asyncio.run(run())
+
+
+def test_httpx_client_applies_tls_and_pool_settings_to_the_proxies():
+    httpx = pytest.importorskip("httpx")
+    context = ssl.create_default_context()
+
+    async def run():
+        limits = httpx.Limits(max_connections=3)
+        client = await latchet.httpx_client(
+            _AsyncProxyNode(), verify=context, limits=limits
+        )
+        try:
+            for transport in client._mounts.values():
+                assert transport._pool._ssl_context is context
+                assert transport._pool._max_connections == 3
         finally:
             await client.aclose()
 

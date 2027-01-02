@@ -1180,6 +1180,30 @@ async fn forget_names_the_node_as_its_own_state_does() {
 }
 
 #[tokio::test]
+async fn a_device_renamed_on_the_server_is_listed_under_its_new_name() {
+    let control = FakeControl::start().await;
+    let dir = temporary("renamed");
+    sys::create_private_dir(&dir).unwrap();
+    control.member(&dir.join("parent"), "gateway");
+    let device = identity();
+    approve_on_disk(&dir, &device.spki, "cam", &[80]);
+    let store = Store::open(&dir).unwrap();
+    let child = control.member(&store.node_dir(&device_id(&device.spki)), "cam");
+    let (running, fixture) = serve(dir, vec![device]).await;
+    running.start_parent(None).await.unwrap();
+    running.start_children();
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while control.live(child) == 0 {
+        assert!(Instant::now() < deadline);
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    control.rename(child, "front");
+    control.drop_connections();
+    wait_for(&fixture, "new name", |d| d.name == "front").await;
+    running.shutdown().await;
+}
+
+#[tokio::test]
 async fn disallowed_sources_are_dropped_before_handshake_slots() {
     let dir = temporary("sources");
     sys::create_private_dir(&dir).unwrap();

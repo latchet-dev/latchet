@@ -17,6 +17,7 @@ use std::net::{Ipv4Addr, Ipv6Addr};
 use serde::{Deserialize, Serialize};
 
 use latchet_proto::ip::Ipv4Cidr;
+use latchet_tun::block::MIN_CONFLICTING_PREFIX;
 use latchet_tun::{Blocked, HostAddress, HostRoute, LocalBlock};
 
 use crate::tun_names::Note;
@@ -320,7 +321,11 @@ pub fn partition_targets(
         let name = format!("route target {}", cidr_text(target));
         let mut found = Vec::new();
         for (with, cidr) in occupants(facts, own_device) {
-            if overlaps(target, cidr) {
+            // Pieces this short are another tool's default route in disguise,
+            // and a longer route of ours wins over them.
+            let disguised =
+                cidr.prefix() < MIN_CONFLICTING_PREFIX && cidr.prefix() < target.prefix();
+            if overlaps(target, cidr) && !disguised {
                 found.push(with);
             }
         }
@@ -853,6 +858,20 @@ mod tests {
         let conflicts = check_takeover(&takeover(), &facts, "latchet0", None);
         assert_eq!(conflicts.len(), 1, "{conflicts:?}");
         assert!(conflicts[0].range.contains("100.127.128.0/18"));
+    }
+
+    #[test]
+    fn a_default_route_split_into_pieces_does_not_take_the_subnet_routes() {
+        let mut facts = lan();
+        for piece in ["0.0.0.0/1", "128.0.0.0/1", "8.0.0.0/5"] {
+            facts.routes.push(LocalRoute {
+                cidr: cidr(piece),
+                device: String::from("utun"),
+            });
+        }
+        let targets = [(ip("10.20.0.0"), 16), (ip("172.20.0.0"), 16)];
+        let (allowed, skipped) = partition_targets(&targets, &[], &facts, "latchet0", None);
+        assert_eq!(allowed, targets, "{skipped:?}");
     }
 
     #[test]

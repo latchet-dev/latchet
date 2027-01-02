@@ -5,7 +5,7 @@ name: latchet-private-database
 services:
   # The control server. The first start creates a network and writes its join key.
   server:
-    image: ghcr.io/latchet-dev/latchet-server:0.2.8
+    image: ghcr.io/latchet-dev/latchet-server:0.2.9
     entrypoint: ["sh", "-ec"]
     command:
       - |
@@ -28,7 +28,7 @@ services:
 
   # The node next to the database publishes port 5432 inside the Latchet network.
   db-node:
-    image: ghcr.io/latchet-dev/latchet:0.2.8
+    image: ghcr.io/latchet-dev/latchet:0.2.9
     command: ["up", "--ephemeral"]
     cap_drop: [ALL]
     environment:

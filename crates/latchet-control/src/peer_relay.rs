@@ -328,9 +328,9 @@ impl RelayIndex {
             ..Default::default()
         };
         if let Some(policy) = &self.policy {
-            let scopes = policy.relay_scopes(|id| {
-                runtime.get(&id).is_some_and(|r| r.capable)
-                    && self.nodes.get(&id).is_some_and(|n| n.online)
+            let online = |id| self.nodes.get(&id).is_some_and(|n| n.online);
+            let scopes = policy.relay_scopes_among(online, |id| {
+                runtime.get(&id).is_some_and(|r| r.capable) && online(id)
             });
             for (id, peers) in scopes {
                 if let Some(node) = self.nodes.get_mut(&id) {
@@ -588,10 +588,9 @@ impl RelayIndex {
                     selected.insert(r);
                 }
             }
-            let mixed = node
-                .visible_peers
-                .iter()
-                .any(|p| *p != client && !capable(p));
+            let mixed = node.visible_peers.iter().any(|p| {
+                *p != client && !capable(p) && self.nodes.get(p).is_some_and(|n| n.online)
+            });
             let mut candidates = Vec::new();
             for key in selected {
                 let host = &self.nodes[&key];

@@ -85,6 +85,10 @@ exact host name plus a single TCP port, and the two stream limits.
 Place the finished `auth.final.coa` file in the connector's watched directory
 (`/etc/latchet/cross-org/`).
 
+A renewal may be placed early: the version in force stays until the new
+`not_before`. Keep the old file in the directory until then, or write the new one
+over it. Deleting a grant file ends that grant within five seconds.
+
 ## 4. Run the connector
 
 ```sh

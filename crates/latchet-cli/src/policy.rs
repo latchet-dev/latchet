@@ -367,7 +367,7 @@ enum RouteExplainOutcome {
 /// agrees with what a connection attempt would do.
 fn route_for(map: &Netmap, src: &str, dst: &str, port: ExplainPort) -> Option<RouteExplainOutcome> {
     let target = latchet_proto::routes::ViaTarget::parse_text(dst).ok()?;
-    if !matches!(source_name(map, src), SourceSide::SelfNode) {
+    if !matches!(resolve(map, src), Some(Endpoint::SelfNode)) {
         return None;
     }
     let routes = map.self_node.routes_out.as_deref().unwrap_or_default();
@@ -455,22 +455,6 @@ fn route_for(map: &Netmap, src: &str, dst: &str, port: ExplainPort) -> Option<Ro
         many => Some(RouteExplainOutcome::NoMatchingRoute {
             names: many.iter().map(|route| route.name.clone()).collect(),
         }),
-    }
-}
-
-/// Which side of the query names this node.
-enum SourceSide {
-    SelfNode,
-    Other,
-}
-
-fn source_name(map: &Netmap, src: &str) -> SourceSide {
-    let name = map.self_node.name.as_str();
-    let suffix = map.network.suffix.as_str();
-    if src == name || src == "self" || src == format!("{name}.{suffix}") {
-        SourceSide::SelfNode
-    } else {
-        SourceSide::Other
     }
 }
 
@@ -1077,6 +1061,7 @@ fn route_widens_for_self(
         });
         if !all_routers_known
             || !latchet_proto::routes::targets_cover(&existing.targets, &route.targets)
+            || latchet_proto::routes::opens_more_addresses(&existing.targets, &route.targets)
             || !allow_list_covers(&existing.ports, &route.ports)
         {
             return true;
@@ -1109,6 +1094,7 @@ fn route_widens_for_self(
         });
         if !all_visible_sources_known
             || !latchet_proto::routes::targets_cover(&existing.targets, &route.targets)
+            || latchet_proto::routes::opens_more_addresses(&existing.targets, &route.targets)
             || !allow_list_covers(&existing.ports, &route.ports)
         {
             return true;
@@ -1646,6 +1632,11 @@ mod tests {
         let outcome =
             route_for(&with_icmp, "client", "203.0.113.9", ExplainPort::Icmp).expect("route");
         assert!(matches!(outcome, RouteExplainOutcome::Allowed(_, _)));
+
+        // Every spelling of this node the command accepts finds the route.
+        for source in [self_key.to_hex().as_str(), "this", "SELF"] {
+            assert!(route_for(&with_icmp, source, "203.0.113.9", ExplainPort::Icmp).is_some());
+        }
     }
 
     #[test]

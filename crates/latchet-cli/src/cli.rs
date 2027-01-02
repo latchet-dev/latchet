@@ -1320,6 +1320,8 @@ pub fn main() -> ExitCode {
     let given_state_dir = cli.state_dir.clone();
     let state_dir_on_cmdline =
         matches.value_source("state_dir") == Some(clap::parser::ValueSource::CommandLine);
+    // While no thread is running yet: the environment is about to change.
+    forget_own_proxy_environment(given_state_dir.as_deref());
     let runtime = match tokio::runtime::Builder::new_multi_thread()
         .worker_threads(latchet_core::runtime::worker_threads_from_env(
             DEFAULT_WORKER_THREADS,
@@ -1338,7 +1340,8 @@ pub fn main() -> ExitCode {
         }
     };
     let result = runtime.block_on(run(cli));
-    drop(runtime);
+    // A name lookup of the system can hold its thread for half a minute.
+    runtime.shutdown_timeout(std::time::Duration::from_secs(5));
     match result {
         Ok(code) => code,
         Err(error) => {
@@ -2352,12 +2355,20 @@ async fn run(cli: Cli) -> Result<ExitCode, ErrorObject> {
                 }
                 ForwardPlan::Unix { path, node, port } => {
                     let path = absolute_forward_path(&path)?;
-                    protocol::call_typed_once(
+                    let view = protocol::call_typed_once(
                         &state_dir,
                         Method::Forward,
                         with_listener(json!({ "unix": path, "node": node, "port": port })),
                     )
-                    .await?
+                    .await?;
+                    if socket_is_hidden(Path::new(&path)) {
+                        let params = for_network(json!({ "unix": path }), network);
+                        let _: Value =
+                            protocol::call_typed_once(&state_dir, Method::Unforward, params)
+                                .await?;
+                        return Err(hidden_socket_error(&path));
+                    }
+                    view
                 }
             };
             print_forward(json, &view);
@@ -3312,6 +3323,42 @@ fn parse_role(text: &str) -> Result<latchet_proto::cross_org::Role, ErrorObject>
         )
         .with_hint("Pass --role customer or --role vendor.")
     })
+}
+
+/// A shell that loaded `latchet local-proxy --env` names this node's own proxy
+/// as the way out, which leads nowhere until the node runs. `LATCHET_PROXY` is
+/// asked for by name and stays.
+fn forget_own_proxy_environment(state_dir: Option<&Path>) {
+    let saved = resolve_state_dir(state_dir)
+        .ok()
+        .and_then(|dir| state::load_preferences(&StateLocation::directory(dir)).ok())
+        .and_then(|saved| saved.local_proxy);
+    for name in ["HTTPS_PROXY", "https_proxy", "ALL_PROXY", "all_proxy"] {
+        let own = std::env::var(name)
+            .is_ok_and(|value| is_own_proxy(&value, saved.map(|address| address.port())));
+        if own {
+            tracing::info!("{name} names this node's own local proxy and is not used");
+            std::env::remove_var(name);
+        }
+    }
+}
+
+/// True for the address of a local proxy of this node: loopback, on the usual
+/// port or the saved one.
+fn is_own_proxy(value: &str, saved_port: Option<u16>) -> bool {
+    let Ok(url) = latchet_core::proxy::ProxyUrl::parse(value) else {
+        return false;
+    };
+    let url = url.to_string();
+    let Some((host, port)) = url
+        .rsplit_once("://")
+        .and_then(|(_, address)| address.rsplit_once(':'))
+    else {
+        return false;
+    };
+    let port = port.parse::<u16>().ok();
+    (host == "127.0.0.1" || host == "localhost")
+        && (port == Some(7378) || (port.is_some() && port == saved_port))
 }
 
 fn resolve_state_dir(given: Option<&Path>) -> Result<PathBuf, ErrorObject> {
@@ -4396,7 +4443,9 @@ async fn collect_doctor(
             .await
             .map(|view| view.events)
             .unwrap_or_default();
-            let token = if snapshot.status.control.is_registered() {
+            let token = if snapshot.status.control.is_registered()
+                || sys::state_dir::has_registration(state_dir)
+            {
                 TokenState::NotNeeded
             } else if join.is_some()
                 || matches!(
@@ -4404,11 +4453,7 @@ async fn collect_doctor(
                     "connecting" | "reconnecting"
                 )
             {
-                if sys::state_dir::has_registration(state_dir) {
-                    TokenState::NotNeeded
-                } else {
-                    TokenState::Unverified
-                }
+                TokenState::Unverified
             } else {
                 TokenState::Missing
             };
@@ -4499,7 +4544,10 @@ async fn standalone_doctor(
             let token = if join.is_some() {
                 TokenState::Unverified
             } else {
-                TokenState::Missing
+                TokenState::Rejected {
+                    code: error.code.as_str().to_owned(),
+                    message: error.message.clone(),
+                }
             };
             return Ok(standalone_failure_outcome(state_dir, &error, token, targets, false).await);
         }
@@ -4850,6 +4898,7 @@ fn failure_snapshot(state_dir: &Path, error: &ErrorObject) -> DoctorSnapshot {
             update_available: None,
             ready: false,
             map_version: 0,
+            netmap_rejected: None,
             router: false,
             routes_waiting: Vec::new(),
             peers: 0,
@@ -5277,7 +5326,7 @@ fn absolute_forward_path(path: &Path) -> Result<String, ErrorObject> {
             ErrorCode::InvalidArgument,
             format!("The Unix socket path could not be resolved: {error}."),
         )
-        .with_hint("Pass an absolute path, for example --unix /run/user/1000/latchet-db.sock.")
+        .with_hint("Pass an absolute path, for example --unix /run/latchet/db.sock.")
     })?;
     absolute.to_str().map(str::to_owned).ok_or_else(|| {
         ErrorObject::new(
@@ -5286,6 +5335,22 @@ fn absolute_forward_path(path: &Path) -> Result<String, ErrorObject> {
         )
         .with_hint("Use a path that is plain UTF-8 text.")
     })
+}
+
+/// True when the daemon said it created a socket in a temporary directory and
+/// there is none: a service with a private /tmp made it where nobody sees it.
+fn socket_is_hidden(path: &Path) -> bool {
+    (path.starts_with("/tmp") || path.starts_with("/var/tmp"))
+        && std::fs::symlink_metadata(path)
+            .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound)
+}
+
+fn hidden_socket_error(path: &str) -> ErrorObject {
+    ErrorObject::new(
+        ErrorCode::InvalidArgument,
+        format!("The Latchet service has a private /tmp, so no other program would see {path}. No forward was added."),
+    )
+    .with_hint("Use a directory outside /tmp: /run/latchet/ with the system service.")
 }
 
 fn unsupported_unix_forward() -> ErrorObject {
@@ -5472,8 +5537,15 @@ async fn set_command(
         if settings.exit_node && matches!(name, "exit-node" | "tun") {
             let status: StatusView =
                 protocol::call_typed_once(state_dir, Method::Status, json!({})).await?;
-            if let Some(line) = status.exit_node.and_then(|exit| exit.status_line()) {
+            if let Some(line) = status
+                .exit_node
+                .as_ref()
+                .and_then(|exit| exit.status_line())
+            {
                 println!("exit     {line}");
+            }
+            if let Some(line) = status.exit_node.and_then(|exit| exit.names_line()) {
+                println!("names    {line}");
             }
         }
         if let Some(note) = proxy_note {
@@ -6015,8 +6087,12 @@ async fn saved_services(state_dir: &Path, network: Option<&str>) -> Option<Servi
         .await
         .ok()?;
     let mut saved = status.saved;
+    let why = || Some(String::from("the network is not connected"));
+    for expose in &mut saved.expose {
+        expose.not_running = why();
+    }
     for forward in &mut saved.forward {
-        forward.not_running = Some(String::from("the network is not connected"));
+        forward.not_running = why();
     }
     (!saved.is_empty()).then(|| ServicesView {
         expose: saved.expose,
@@ -6132,6 +6208,14 @@ fn print_expose_list(services: &ServicesView) {
             .map(|expose| expose.local.clone())
             .unwrap_or_else(|| String::from("-"));
         println!("{} -> {}", published.text(), target);
+    }
+    for expose in &services.expose {
+        if let Some(why) = &expose.not_running {
+            println!(
+                "{}:{} -> {}  (not running: {why})",
+                expose.proto, expose.overlay_port, expose.local
+            );
+        }
     }
 }
 
@@ -6255,6 +6339,10 @@ fn status_lines_with_style(
         lines.push(format!("{}{}", label("update"), style.info(&update_text)));
     }
     lines.push(format!("{}version {}", label("map"), status.map_version));
+    if let Some(error) = &status.netmap_rejected {
+        let text = format!("a newer one was refused: {}", error.message);
+        lines.push(format!("{}{}", label("map"), style.error(&text)));
+    }
     match status.shared_peers {
         0 if status.peers == 0 && status.control.state == "registered" => lines.push(format!(
             "{}0 {}",
@@ -6291,31 +6379,38 @@ fn status_lines_with_style(
             peer_relay_status_line(pr, declared)
         ));
     }
+    let down = |why: &Option<String>| match why {
+        Some(why) => format!("  {}", style.warn(&format!("(not running: {why})"))),
+        None => String::new(),
+    };
     for view in &status.saved.expose {
         lines.push(format!(
-            "{}publishes {}:{} -> {}",
+            "{}publishes {}:{} -> {}{}",
             label("saved"),
             view.proto,
             view.overlay_port,
-            view.local
+            view.local,
+            down(&view.not_running)
         ));
     }
     for view in &status.saved.forward {
         match &view.target {
             Some(target) => lines.push(format!(
-                "{}forwards {} -> {} -> {}:{}",
+                "{}forwards {} -> {} -> {}:{}{}",
                 label("saved"),
                 view.local,
                 view.node,
                 target,
-                view.port
+                view.port,
+                down(&view.not_running)
             )),
             None => lines.push(format!(
-                "{}forwards {} -> {}:{}",
+                "{}forwards {} -> {}:{}{}",
                 label("saved"),
                 view.local,
                 view.node,
-                view.port
+                view.port,
+                down(&view.not_running)
             )),
         }
     }
@@ -6355,6 +6450,9 @@ fn status_lines_with_style(
         .and_then(|exit| exit.status_line())
     {
         lines.push(format!("{}{line}", label("exit")));
+    }
+    if let Some(line) = status.exit_node.as_ref().and_then(|exit| exit.names_line()) {
+        lines.push(format!("{}{line}", label("names")));
     }
     if let Some(tun) = &status.tun {
         if let Some(ip6_prefix) = &tun.ip6_prefix {
@@ -7095,11 +7193,13 @@ fn format_exit_nodes_text(list: &ExitNodeListView) -> String {
     out.push_str(&format!("selection {selection}\n"));
     if list.exit_nodes.is_empty() {
         if list.mode == "pinned" {
-            let traffic = match &list.ipv6_leak {
-                _ if !list.routing_installed => String::from("public traffic goes out directly"),
-                None => String::from("public traffic stays blocked"),
-                Some(interface) => format!(
-                    "public IPv4 traffic stays blocked, but public IPv6 traffic still leaves through {interface}"
+            // A daemon of an earlier release does not say; nothing is claimed.
+            let traffic = match (list.routing_installed, &list.ipv6_leak) {
+                (None, _) => String::new(),
+                (Some(false), _) => String::from("; public traffic goes out directly"),
+                (Some(true), None) => String::from("; public traffic stays blocked"),
+                (Some(true), Some(interface)) => format!(
+                    "; public IPv4 traffic stays blocked, but public IPv6 traffic still leaves through {interface}"
                 ),
             };
             let network = list
@@ -7107,7 +7207,7 @@ fn format_exit_nodes_text(list: &ExitNodeListView) -> String {
                 .as_ref()
                 .map_or(String::new(), |name| format!(" --network {name}"));
             out.push_str(&format!(
-                "no approved exit nodes available to this node; {traffic}.\n\
+                "no approved exit nodes available to this node{traffic}.\n\
                  Run latchet set exit-node off or latchet set exit-node auto{network} to clear the pin."
             ));
         } else {
@@ -12199,7 +12299,7 @@ mod tests {
         let empty_pinned = ExitNodeListView {
             mode: String::from("pinned"),
             pinned: Some(String::from("eu-gw")),
-            routing_installed: true,
+            routing_installed: Some(true),
             ..Default::default()
         };
         let rendered_pinned = format_exit_nodes_text(&empty_pinned);
@@ -12234,8 +12334,14 @@ mod tests {
             "{leaking}"
         );
 
+        let unsaid = format_exit_nodes_text(&ExitNodeListView {
+            routing_installed: None,
+            ..empty_pinned.clone()
+        });
+        assert!(!unsaid.contains("public traffic"), "{unsaid}");
+
         let not_routed = format_exit_nodes_text(&ExitNodeListView {
-            routing_installed: false,
+            routing_installed: Some(false),
             hint_network: Some(String::from("beta-owl")),
             ..empty_pinned
         });
@@ -12739,5 +12845,14 @@ mod tests {
             ),
             "expected concise summary in -h:\n{short_help}"
         );
+    }
+
+    #[test]
+    fn a_proxy_variable_naming_this_nodes_local_proxy_is_recognised() {
+        assert!(is_own_proxy("http://127.0.0.1:7378", None));
+        assert!(is_own_proxy("socks5://127.0.0.1:7378", None));
+        assert!(is_own_proxy("http://localhost:9000", Some(9000)));
+        assert!(!is_own_proxy("http://127.0.0.1:7890", None));
+        assert!(!is_own_proxy("http://proxy.corp:7378", None));
     }
 }

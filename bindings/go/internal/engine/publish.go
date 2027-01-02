@@ -10,9 +10,12 @@ import (
 )
 
 const (
-	eventQueue      = 1024
-	eventBatch      = 500
-	eventInterval   = 5 * time.Second
+	eventQueue = 1024
+	eventBatch = 500
+
+	// A little above the server's limit of one batch in five seconds, which
+	// network jitter would otherwise trip.
+	eventInterval   = 5500 * time.Millisecond
 	endpointRefresh = 2 * time.Second
 	burstDelay      = 20 * time.Millisecond
 	limitedDelay    = time.Second
@@ -170,6 +173,7 @@ func (n *Node) publish() {
 	var events []eventEntry
 	var sent endpointsParams
 	var sentTo uint64
+	var retry time.Duration
 	for {
 		select {
 		case <-n.ctx.Done():
@@ -203,7 +207,15 @@ func (n *Node) publish() {
 		n.dirty = false
 		n.mu.Unlock()
 		if dirty {
-			_ = n.sendServices(n.ctx)
+			// Nothing else would send a refused list again while the
+			// connection stays up.
+			err := n.sendServices(n.ctx)
+			if err != nil && (err.Code == wire.CodeInternal || err.Code == wire.CodeRateLimited) {
+				retry = min(max(2*retry, time.Second), time.Minute)
+				time.AfterFunc(retry, n.markDirty)
+			} else {
+				retry = 0
+			}
 		}
 		current := n.endpointSnapshot()
 		if len(current.Candidates) == 0 && current.HomeRelay == nil && sentTo == 0 ||

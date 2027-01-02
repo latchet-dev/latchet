@@ -40,6 +40,7 @@ from conftest import (
     PORT_EVENTS,
     PORT_EXPOSE,
     PORT_HTTPX,
+    PORT_KEPT,
     PORT_LISTEN,
     PORT_RUST,
     PORT_SYNC,
@@ -471,6 +472,50 @@ def test_expose_and_forward_outlive_an_unused_handle(lab):
             finally:
                 server.close()
                 await server.wait_closed()
+
+    asyncio.run(scenario())
+
+
+@requires_lab
+def test_a_cancelled_read_keeps_its_bytes_and_large_writes_are_sent():
+    async def scenario():
+        async with joined(unique("pyheld")) as server_node:
+            listener = await server_node.listen(PORT_KEPT)
+            async with joined(unique("pyhalf")) as client_node:
+                await wait_for_peer(client_node, server_node.name)
+                conn = await client_node.dial(server_node.name, PORT_KEPT)
+                await conn.write(b"abc")
+                accepted, _ = await asyncio.wait_for(listener.accept(), TIMEOUT)
+
+                for read in (lambda: accepted.readexactly(8), lambda: accepted.read(-1)):
+                    with pytest.raises(asyncio.TimeoutError):
+                        await asyncio.wait_for(read(), 2)
+                assert await accepted.read(2) == b"ab"
+
+                # Larger than the write buffer, with something already queued.
+                payload = pattern(b"large", 3 * 1024 * 1024)
+                conn.write_nowait(b"defgh")
+                writing = asyncio.ensure_future(conn.write(payload))
+                got = await asyncio.wait_for(accepted.readexactly(6 + len(payload)), TIMEOUT)
+                assert got == b"cdefgh" + payload
+                assert await writing == len(payload)
+            await listener.close()
+
+    asyncio.run(scenario())
+
+
+@requires_lab
+def test_closing_a_listener_ends_every_pending_accept():
+    async def scenario():
+        async with joined(unique("pyclose")) as node:
+            listener = await node.listen(PORT_KEPT)
+            pending = [asyncio.ensure_future(listener.accept()) for _ in range(4)]
+            await asyncio.sleep(1)
+            await asyncio.wait_for(listener.close(), 10)
+            results = await asyncio.wait_for(
+                asyncio.gather(*pending, return_exceptions=True), 10
+            )
+            assert [getattr(r, "code", r) for r in results] == ["cancelled"] * 4
 
     asyncio.run(scenario())
 

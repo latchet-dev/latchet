@@ -27,6 +27,7 @@ fn sample_state() -> NodeState {
         control_reached: None,
         control_address: None,
         server_key: key(2),
+        former_server_keys: vec![key(4)],
         network: Network {
             id: latchet_proto::identity::NetworkId::from_bytes([3; 16]),
             suffix: "latchet.internal".to_owned(),
@@ -56,7 +57,7 @@ fn member_names(prefix: &str, value: &serde_json::Value, names: &mut Vec<String>
 /// a change that cannot be read that way raises [`STATE_VERSION`].
 const STATE_LAYOUTS: &[(u32, &str)] = &[(
     1,
-    "control control_fallbacks control_primary lock_required name network network.id network.suffix node_id server_key version",
+    "control control_fallbacks control_primary former_server_keys lock_required name network network.id network.suffix node_id server_key version",
 )];
 
 #[test]
@@ -263,6 +264,7 @@ fn the_node_preferences_default_off_round_trip_and_reject_damage() {
         relay: Some(false),
         exit_node: true,
         exit_node_peer: None,
+        cross_org: true,
     };
     save_preferences(&location, &every).expect("save every setting");
     assert_eq!(load_preferences(&location).expect("load every"), every);
@@ -780,5 +782,19 @@ fn sdk_process_lock_tracks_live_owner_and_ignores_stale_files() {
     fs::write(path.join(SDK_LOCK_FILE), "").expect("write stale lock");
     fs::write(path.join(SDK_PID_FILE), "{\"pid\":999999}\n").expect("write stale pid");
     assert_eq!(active_sdk_process(&path), None);
+    let _ = fs::remove_dir_all(&path);
+}
+
+#[test]
+fn an_empty_node_key_from_a_cut_short_first_write_is_replaced() {
+    let path = directory("empty-key");
+    let location = StateLocation::directory(&path);
+    crate::sys::create_private_dir(&path).expect("directory");
+    fs::write(path.join(NODE_KEY_FILE), b"").expect("write");
+    load_or_create_identity(&location).expect("a new key");
+    // With a registration the key is not replaced behind its back.
+    save(&location, &sample_state()).expect("save");
+    fs::write(path.join(NODE_KEY_FILE), b"").expect("write");
+    assert!(load_or_create_identity(&location).is_err());
     let _ = fs::remove_dir_all(&path);
 }

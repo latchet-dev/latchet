@@ -437,6 +437,17 @@ impl NetworkLock {
         }))
     }
 
+    /// The saved state of a member that enrolled with the grant in `token`,
+    /// which restarting needs no new admission for.
+    pub(crate) fn enrolled(dir: &Path, node_key: NodeId, token: &JoinToken) -> Option<Self> {
+        let material = token.lock()?;
+        let saved = Self::from_state_dir(dir, node_key).ok()??;
+        let grant = material.grant.encode_signed(&material.grant_signature);
+        (saved.network_key == material.network_key
+            && saved.proof.grant == RegisterLock::new(&grant, &[]).grant)
+            .then_some(saved)
+    }
+
     /// The pinned network key.
     pub fn network_key(&self) -> NodeId {
         self.network_key

@@ -31,7 +31,7 @@ pub const MIN_CONFLICTING_PREFIX: u8 = 8;
 const CGNAT: Ipv4Cidr = Ipv4Cidr::new(Ipv4Addr::new(100, 64, 0, 0), 10);
 
 /// The range proxy tools hand out fake-ip addresses from.
-const FAKE_IP_RANGE: Ipv4Cidr = Ipv4Cidr::new(Ipv4Addr::new(198, 18, 0, 0), 15);
+pub(crate) const FAKE_IP_RANGE: Ipv4Cidr = Ipv4Cidr::new(Ipv4Addr::new(198, 18, 0, 0), 15);
 
 /// One /16 block of local-only addresses.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -87,6 +87,11 @@ impl LocalBlock {
     /// True when `address` is inside the block.
     pub fn contains(&self, address: Ipv4Addr) -> bool {
         self.cidr().contains(address)
+    }
+
+    /// Whether proxy tools use the addresses of this block too.
+    pub fn is_in_proxy_range(&self) -> bool {
+        FAKE_IP_RANGE.contains(self.network())
     }
 
     /// Addresses that stand for relays in traceroute replies.

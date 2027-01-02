@@ -40,7 +40,11 @@ and off-network routed targets, see
 ## Use the loopback proxy (works for clients that take a proxy URL)
 
 Use `node.socks5_proxy()` for plain `http://` targets and `node.proxy()` (HTTP
-CONNECT) for `https://` targets:
+CONNECT) for `https://` targets. A SOCKS5 proxy in `httpx` needs an extra package:
+
+```sh
+pip install "httpx[socks]"
+```
 
 ```python
 import asyncio

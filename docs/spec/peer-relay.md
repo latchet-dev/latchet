@@ -295,7 +295,8 @@ the pre-authentication defense in `latchet-relay`):
     **5 seconds**.
   * If `R` temporarily lost its control connection, existing hosted sessions
     still end at the earlier of 60 seconds idle or `ticket.exp`, and no new
-    tickets are issued for `R`.
+    tickets are issued for `R`. The control plane SHOULD keep `R` in peers'
+    lists for about 10 seconds, so that a reconnect does not interrupt them.
 
 ## 5. Control-channel methods and events
 
@@ -365,7 +366,7 @@ Parameters (strict):
 | `relay` | string | required | 64 lowercase hex NodeId of a peer relay currently assigned to the caller |
 | `peer` | string | required | 64 lowercase hex NodeId of a peer in the caller's current `peers[]` |
 | `nonce` | string | required | 32 lowercase hex chars (16-byte `HELLO` nonce for `R`'s stateless `CHALLENGE`) |
-| `in_use` | bool | optional, default `false` | The caller sends to `peer` over `relay`, and does not only measure it. Sent only when `true`, so a server that does not know it only refuses these requests |
+| `in_use` | bool | optional, default `false` | The caller sends to `peer` over `relay`, and does not only measure it. Sent only when `true`. A server that does not know it answers `invalid_params`; the client then stays on a direct path that loses less than 20 %, and sends the request without it |
 
 Behaviour:
 
@@ -786,7 +787,8 @@ following occur on active peer relay `R`:
 
 A peer relay that triggers failover enters exponential cooldown: **30 s**,
 doubling per consecutive failure up to **600 s** (10 minutes), capped at 64
-tracked cooldown entries per node. Cooldown resets on a host network change or
+tracked cooldown entries per node. Failures while a cooldown runs do not count
+again, and one more than 600 s after the last cooldown ended starts at 30 s. Cooldown resets on a host network change or
 when the server issues a new `peer_relays` revision with updated `R` endpoints.
 
 ## 8. Local opt-out and administrator exclusion

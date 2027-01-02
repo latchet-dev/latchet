@@ -343,7 +343,7 @@ Output of `latchet status --json`, trimmed to the fields explained below:
 
 ```json
 {
-  "version": "0.2.8",
+  "version": "0.2.9",
   "node": "<node-id>",
   "name": "api",
   "ip6": "fd66:7ced:345f:fe6f:c4bb:5270:641a:4b75",
@@ -432,7 +432,10 @@ names this node; `not_working` otherwise. `reason` says why for the last three.
 `exit_node.mode` is `"off"`, `"auto"`, or `"pinned"`, and when pinned,
 `exit_node.pinned_key` carries the pinned router's node ID while `exit_node.router`
 names it. With `off`, `router` names the exit node this machine could use, if
-there is one.
+there is one. While the exit node's routing is in place, `exit_node.dns` says
+who looks up names: `state` is `exit`, `partial`, `local` or `failing`, and
+`reason` explains all but `exit`. See
+[names](reference/recipe-full-tunnel-linux.md#names-dns).
 
 `ready` is `true` once the node is registered and has the network's list of
 peers, which is when it can reach them. Check it instead of the state word.
@@ -493,14 +496,16 @@ On a client node:
 
 ```sh
 latchet forward add 18000 api:8000 --json
-latchet forward add --unix /tmp/latchet-api.sock api:8000 --json
+latchet forward add --unix /run/latchet/api.sock api:8000 --json
 latchet forward add 15432 --via connector1 10.20.0.5:5432
 latchet routes --json
 latchet proxy --json
 ```
 
 `--unix <path>` creates a mode-`0600` Unix stream socket (single target, no
-`--via`, not supported on Windows). Treat the URLs from `latchet proxy` as
+`--via`, not supported on Windows). The installed Linux system service has a
+private `/tmp`, so put the socket in `/run/latchet/`; a node you run yourself
+takes any directory it can write. Treat the URLs from `latchet proxy` as
 credentials; see [The proxy address](reference/cli.md#the-proxy-address).
 
 When `api` names several replicas, each TCP connection picks an online,
@@ -584,7 +589,7 @@ it:
 
 ```sh
 latchet expose del 8000            # also: latchet expose del 9000 --udp, 47998-48000
-latchet forward del 18000          # also: --udp, a list or range, --unix /tmp/latchet-api.sock
+latchet forward del 18000          # also: --udp, a list or range, --unix /run/latchet/api.sock
 latchet expose                     # list the ports this node publishes
 latchet forward                    # list the forwards of this node
 ```
@@ -609,9 +614,10 @@ an error that names it and does not pick one. Remove the entry from the
 declaration, or start without it and run `expose del` or `forward del`.
 
 `latchet status` prints one `saved` line for each saved entry, and `status --json`
-has the same entries under `saved`. A saved forward whose peer is not visible
-yet is retried until it starts; a saved port or forward that cannot
-start for another reason is logged and kept.
+has the same entries under `saved`. A saved port or forward that cannot start,
+for example because its peer is not visible yet, is tried again until it does.
+Meanwhile `status` says `not running` with the reason, and `status --json` has it
+in `not_running`.
 
 ### Every TCP port at once
 
@@ -623,8 +629,8 @@ latchet expose del all
 `expose add all` publishes every TCP port of the machine, each forwarded to the
 same port of `127.0.0.1`. That includes services started later and services that
 listen only on `127.0.0.1` because they trust local users, such as a database
-without a password. The network policy still decides who may connect, and a new
-network's policy allows every node, so check the policy first.
+without a password. The network policy still decides who may connect, and it may
+allow every node, so check it first.
 
 - Nothing is published until you run it. It is saved like any other port and
   comes back at the next start; `expose del all` ends it.
@@ -988,7 +994,7 @@ Both commands are strictly read-only and advisory: they evaluate only what this 
 
 ```sh
 latchet update                                      # to the latest release
-latchet update --version 0.2.8                      # to a given release
+latchet update --version 0.2.9                      # to a given release
 latchet update --dry-run [--json]                   # preview without updating
 ```
 
@@ -1014,7 +1020,7 @@ can self-update; others (such as containers) return `unsupported`.
 Output of `latchet update --json`:
 
 ```json
-{"from": "0.2.7", "to": "0.2.8", "updated": true}
+{"from": "0.2.8", "to": "0.2.9", "updated": true}
 ```
 
 `updated` is `false` when the latest release already runs, or when the installer
@@ -1124,7 +1130,7 @@ for wire encoding and numeric mappings, see [Error codes](spec/errors.md).
 | `node_removed` | This node was removed from the network. | Ask an administrator to re-admit the node, then join with a fresh join key. |
 | `node_limit` | This network has reached its node limit. | Ask the administrator to remove unused nodes or raise the limit. |
 | `invalid_join_token` | The join key is not valid. | Supply the full join key with its `latchet1.` or `latchet1_` prefix intact. |
-| `server_key_changed` | The server presented a key this node does not trust after key rotation. | Obtain a new join key carrying the current server key and rejoin. |
+| `server_key_changed` | The server that answered has a key this node does not know. | Try another network, as this one may inspect connections. If the server was set up again, use a new join key. |
 | `discovery_unreachable` | The discovery document for the short join key could not be downloaded. | Check that the domain serves `/.well-known/latchet-join` over HTTPS, or use a full join key. |
 | `discovery_too_large` | The discovery document or its headers exceed the size limit. | Serve only the signed discovery document at `/.well-known/latchet-join`. |
 | `discovery_invalid` | The discovery document is not valid HTTP or JSON. | Serve the signed discovery document unmodified without chunked transfer encoding. |
@@ -1196,12 +1202,13 @@ says which of these interfaces are stable.
 | Feature | Rust | Python | Node.js | Go and C ABI | Kotlin | Swift | CLI |
 | --- | --- | --- | --- | --- | --- | --- | --- |
 | Publish or reach a member over TCP | Yes | Yes | Yes | Yes | Yes | Yes | Yes, through local port helpers |
-| UDP to a member | Yes | Yes | Yes | Yes | Yes | Yes | Publish a UDP port |
+| UDP to a member | Yes | Yes | Yes | Yes | Yes | Yes | Yes, through local port helpers |
 | TCP through a router | Yes | Yes | Yes | Yes | Yes | Yes | Yes |
 | UDP through a router | Yes | Yes | Yes | Yes | Yes | Yes | Through the SOCKS5 proxy |
 | Serve as a router | Yes | Yes | Yes | No | No | No | Yes |
 | Switch the router role while running | Yes, `set_router` | Yes, `set_router` | Yes, `setRouter` | No | No | No | Yes, `latchet set router` |
 | Foreground, background and silent power modes | Yes | No | No | Yes | Yes | Yes | No |
+| Report a host network change | Yes | No | No | C ABI only | Yes | No | No |
 | Mint and revoke a child join key within a delegated scope | Yes | Yes | Yes | Yes | Yes | Yes | No |
 | Stream connection events | Yes | Yes | Yes | Yes | Yes | Yes | Yes |
 | Several ports in one command | No | No | No | No | No | No | Yes |
@@ -1240,6 +1247,7 @@ its own style, so `dial_via` is `dialVia` in Node.js, Kotlin and Swift and `Dial
 | Mint a child join key (token only) | `mint_join_token` | `mint_join_token` | `mintJoinToken` | `MintJoinToken` | `mintJoinToken` | `mintJoinToken` | `latchet_mint_join_token` |
 | Revoke an unused child join key | `revoke_child_key` | `revoke_child_key` | `revokeChildKey` | `RevokeChildKey` | `revokeChildKey` | `revokeChildKey` | `latchet_revoke_child_key` |
 | Set power mode | `set_power_mode` | not available | not available | `SetPowerMode` | `setPowerMode` | `setPowerMode` | `latchet_set_power_mode` |
+| Report a network change | `network_changed` | not available | not available | not available | `networkChanged` | not available | `latchet_network_changed` |
 | Check that a member answers | `ping` | `ping` | `ping` | `Ping` | `ping` | `ping` | `latchet_ping` |
 | Ports a member published | `PeerStatus::services` | `PeerStatus.services` | `PeerStatus.services` | `PeerStatus.Services` | `PeerStatus.services` | `PeerStatus.services` | in `latchet_status_json` |
 | Event stream | `events` | `events` | `events` | `Events` | `events`, `nativeEvents` | `events`, `nativeEvents` | `latchet_events_subscribe`, `latchet_events_next`, `latchet_events_close` |
@@ -1591,6 +1599,7 @@ Every build exports these symbols for a given `LATCHET_ABI_VERSION`:
 - `latchet_events_close`
 - `latchet_events_free`
 - `latchet_set_power_mode`
+- `latchet_network_changed`
 - `latchet_ping`
 - `latchet_mint_child_key`
 - `latchet_revoke_child_key`

@@ -848,6 +848,13 @@ impl View {
             .is_some_and(|entry| entry.map.is_some())
     }
 
+    /// The node of the exit network once it has a network map.
+    pub fn exit_node(&self) -> Option<Node> {
+        let entry = self.entries.get(self.exit)?;
+        entry.map.as_ref()?;
+        entry.member.node.clone()
+    }
+
     /// True when a route of the exit network offers to carry everything.
     pub fn exit_offered(&self) -> bool {
         self.maps()

@@ -46,6 +46,9 @@ Environment=MALLOC_ARENA_MAX=2
 #   LATCHET_RELAY_ADVERTISE=relay.example.net:7302
 EnvironmentFile=-/etc/latchet/relay.env
 
+# Every TCP fallback connection is a descriptor.
+LimitNOFILE=65536
+
 KillMode=mixed
 TimeoutStopSec=30
 Restart=on-failure
