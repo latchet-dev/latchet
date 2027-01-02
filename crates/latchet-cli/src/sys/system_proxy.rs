@@ -151,6 +151,9 @@ pub struct SavedSystemProxy {
     pub previous_pac_url: Option<String>,
     /// Platform-specific previous state.
     pub backend: SavedBackend,
+    /// Set before a restore, so that the next one can finish a half-done one.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub restoring: bool,
 }
 
 impl SavedSystemProxy {
@@ -383,6 +386,9 @@ pub struct MacServiceBackup {
     pub auto_proxy_url: Option<String>,
 }
 
+/// The reason given where no desktop was found, which the daemon tries again.
+pub const NO_DESKTOP: &str = "no supported desktop environment detected";
+
 /// True when `url` is a Latchet local-proxy PAC URL on loopback.
 ///
 /// Requires exact `http://<loopback-host>:<valid-port>/latchet/proxy.pac` with
@@ -553,6 +559,37 @@ trait ProxyBackend {
     fn restore(&self, saved: &SavedSystemProxy) -> Result<(), String>;
 }
 
+/// True when something serves a Latchet PAC at this loopback URL now.
+fn pac_is_served(url: &str) -> bool {
+    use std::io::{Read, Write};
+    use std::net::ToSocketAddrs;
+    let Some(authority) = url
+        .strip_prefix("http://")
+        .and_then(|rest| rest.strip_suffix("/latchet/proxy.pac"))
+    else {
+        return false;
+    };
+    let wait = std::time::Duration::from_millis(500);
+    let answer = || -> std::io::Result<String> {
+        let address = authority
+            .to_socket_addrs()?
+            .next()
+            .ok_or(std::io::ErrorKind::NotFound)?;
+        let mut stream = std::net::TcpStream::connect_timeout(&address, wait)?;
+        stream.set_read_timeout(Some(wait))?;
+        stream.set_write_timeout(Some(wait))?;
+        write!(
+            stream,
+            "GET /latchet/proxy.pac HTTP/1.1\r\nHost: {authority}\r\nConnection: close\r\n\r\n"
+        )?;
+        let mut head = Vec::new();
+        // The script is small; a reset after it is as good as its end.
+        let _ = stream.take(64 * 1024).read_to_end(&mut head);
+        Ok(String::from_utf8_lossy(&head).into_owned())
+    };
+    answer().is_ok_and(|text| text.contains("FindProxyForURL"))
+}
+
 fn apply_with_backend(
     backend: &dyn ProxyBackend,
     backup_path: &Path,
@@ -586,7 +623,10 @@ fn apply_with_backend(
         }
     }
     match backend.read() {
-        CurrentProxy::Unsupported { reason } => (SystemProxyOutcome::Unsupported { reason }, None),
+        // A backup from an earlier run is still to be restored.
+        CurrentProxy::Unsupported { reason } => {
+            (SystemProxyOutcome::Unsupported { reason }, existing_backup)
+        }
         CurrentProxy::Other { summary } => (
             SystemProxyOutcome::Conflict {
                 backend: backend.name().to_owned(),
@@ -598,6 +638,18 @@ fn apply_with_backend(
             pac_url: current,
             previous,
         } => {
+            let ours = existing_backup
+                .as_ref()
+                .is_some_and(|saved| saved.matches_pac_url(&current));
+            if current != pac_url && !ours && pac_is_served(&current) {
+                return (
+                    SystemProxyOutcome::Conflict {
+                        backend: backend.name().to_owned(),
+                        existing: format!("pac {current} of another running Latchet node"),
+                    },
+                    existing_backup,
+                );
+            }
             if current == pac_url {
                 let saved = match existing_backup {
                     Some(b) => b,
@@ -607,6 +659,7 @@ fn apply_with_backend(
                             previous_pac_urls: Vec::new(),
                             previous_pac_url: None,
                             backend: previous,
+                            restoring: false,
                         };
                         if let Err(error) = write_backup(backup_path, &recovered) {
                             return (
@@ -645,6 +698,7 @@ fn apply_with_backend(
                 ),
                 previous_pac_url: None,
                 backend: original.clone(),
+                restoring: false,
             };
             if let Err(error) = write_backup(backup_path, &saved) {
                 return (
@@ -687,6 +741,7 @@ fn apply_with_backend(
                 ),
                 previous_pac_url: None,
                 backend: original.clone(),
+                restoring: false,
             };
             let wrote_new_backup = existing_backup.is_none();
             if let Err(error) = write_backup(backup_path, &saved) {
@@ -769,6 +824,13 @@ fn restore_with_backend(backend: &dyn ProxyBackend, backup_path: &Path) -> Resto
         CurrentProxy::None { .. } | CurrentProxy::Other { .. } => false,
     };
     if should_restore {
+        let marked = SavedSystemProxy {
+            restoring: true,
+            ..saved.clone()
+        };
+        if let Err(error) = write_backup(backup_path, &marked) {
+            tracing::debug!(%error, "could not mark the proxy backup before restoring it");
+        }
         if let Err(reason) = backend.restore(&saved) {
             // Preserve the backup file so the user can retry or run manual_command.
             return RestoreOutcome::Failed {
@@ -867,9 +929,7 @@ fn platform_backend() -> Box<dyn ProxyBackend> {
     if is_gnome_session() && GnomeBackend::new(RealGnomeOps).available() {
         return Box::new(GnomeBackend::new(RealGnomeOps));
     }
-    Box::new(UnsupportedBackend(
-        "no supported desktop environment detected",
-    ))
+    Box::new(UnsupportedBackend(NO_DESKTOP))
 }
 
 #[cfg(not(any(target_os = "macos", target_os = "windows")))]
@@ -984,6 +1044,21 @@ struct MacOsBackend<O: MacOsOps> {
 impl<O: MacOsOps> MacOsBackend<O> {
     fn new(ops: O) -> Self {
         Self { ops }
+    }
+
+    /// True for a saved service that still exists, disabled ones included. A
+    /// removed or renamed one cannot be changed and must not stop the others.
+    /// When the list cannot be read, every service counts as present.
+    fn presence(&self) -> impl Fn(&MacServiceBackup) -> bool {
+        let list = self.ops.list_services();
+        move |entry| {
+            list.as_deref().is_none_or(|list| {
+                list.lines().any(|line| {
+                    let line = line.trim();
+                    line.strip_prefix('*').unwrap_or(line) == entry.service
+                })
+            })
+        }
     }
 
     fn restore_service(&self, entry: &MacServiceBackup) -> Result<(), String> {
@@ -1143,7 +1218,13 @@ impl<O: MacOsOps> ProxyBackend for MacOsBackend<O> {
             ));
         }
         let mut applied: Vec<&MacServiceBackup> = Vec::new();
-        for entry in services {
+        let present = self.presence();
+        if !services.iter().any(&present) {
+            return Err(ApplyError::unchanged(
+                "none of the saved macOS network services exists now",
+            ));
+        }
+        for entry in services.iter().filter(|entry| present(entry)) {
             if let Err(err) = self.ops.set_auto_proxy_url(&entry.service, pac_url) {
                 let mut rollback_ok = true;
                 for done in applied {
@@ -1169,7 +1250,8 @@ impl<O: MacOsOps> ProxyBackend for MacOsBackend<O> {
             ));
         };
         let mut first_err: Option<String> = None;
-        for entry in services {
+        let present = self.presence();
+        for entry in services.iter().filter(|entry| present(entry)) {
             let Some(current_out) = self.ops.get_auto_proxy_url(&entry.service) else {
                 if first_err.is_none() {
                     first_err = Some(format!(
@@ -1185,7 +1267,10 @@ impl<O: MacOsOps> ProxyBackend for MacOsBackend<O> {
             // Recover from a half-failed previous restore where we wrote back
             // a disabled old URL (which implicitly set Enabled: Yes) before
             // `-setautoproxystate off` failed.
-            let half_restored_disabled_old = !entry.auto_proxy_enabled
+            // Only after a restore of ours: the user may have turned that
+            // address back on.
+            let half_restored_disabled_old = saved.restoring
+                && !entry.auto_proxy_enabled
                 && enabled
                 && entry.auto_proxy_url.is_some()
                 && url == entry.auto_proxy_url;
@@ -1619,17 +1704,35 @@ fn is_gnome_desktop_env(xdg_current_desktop: Option<&str>) -> bool {
 
 #[cfg(not(any(target_os = "macos", target_os = "windows")))]
 fn is_gnome_session() -> bool {
-    is_gnome_desktop_env(std::env::var("XDG_CURRENT_DESKTOP").ok().as_deref())
+    is_gnome_desktop_env(desktop_env("XDG_CURRENT_DESKTOP").as_deref())
+}
+
+/// A variable of the desktop session. A user service that started before the
+/// desktop does not have it; the user's service manager gets it later.
+#[cfg(not(any(target_os = "macos", target_os = "windows")))]
+fn desktop_env(name: &str) -> Option<String> {
+    std::env::var(name)
+        .ok()
+        .filter(|value| !value.trim().is_empty())
+        .or_else(|| {
+            let shown = run_stdout("systemctl", &["--user", "show-environment"])?;
+            shown_variable(&shown, name)
+        })
+}
+
+#[cfg(any(not(any(target_os = "macos", target_os = "windows")), test))]
+fn shown_variable(shown: &str, name: &str) -> Option<String> {
+    shown.lines().find_map(|line| {
+        let value = line.strip_prefix(name)?.strip_prefix('=')?;
+        (!value.is_empty()).then(|| value.to_owned())
+    })
 }
 
 #[cfg(not(any(target_os = "macos", target_os = "windows")))]
 fn is_kde_session() -> bool {
-    if std::env::var("KDE_FULL_SESSION").is_ok_and(|v| !v.trim().is_empty()) {
-        return true;
-    }
-    std::env::var("XDG_CURRENT_DESKTOP")
-        .map(|v| v.to_ascii_lowercase().contains("kde"))
-        .unwrap_or(false)
+    desktop_env("KDE_FULL_SESSION").is_some()
+        || desktop_env("XDG_CURRENT_DESKTOP")
+            .is_some_and(|v| v.to_ascii_lowercase().contains("kde"))
 }
 
 #[cfg(not(any(target_os = "macos", target_os = "windows")))]
@@ -1680,6 +1783,16 @@ struct GnomeBackend<O: GnomeOps> {
 impl<O: GnomeOps> GnomeBackend<O> {
     fn new(ops: O) -> Self {
         Self { ops }
+    }
+
+    /// `gsettings set` exits 0 even when dconf could not save, as without a
+    /// session bus, so the values are read back.
+    fn check_saved(&self, mode: &str, url: &str) -> Result<(), String> {
+        let read = |key| self.ops.get(key).map(|raw| unquote_gsettings(&raw));
+        if read("mode").as_deref() == Some(mode) && read("autoconfig-url").as_deref() == Some(url) {
+            return Ok(());
+        }
+        Err(String::from("GNOME did not save the change"))
     }
 
     #[cfg(not(any(target_os = "macos", target_os = "windows")))]
@@ -1768,7 +1881,8 @@ impl<O: GnomeOps> ProxyBackend for GnomeBackend<O> {
             };
             return Err(ApplyError::partial(err, url_ok && mode_ok));
         }
-        Ok(())
+        self.check_saved("auto", pac_url)
+            .map_err(ApplyError::unchanged)
     }
 
     fn restore(&self, saved: &SavedSystemProxy) -> Result<(), String> {
@@ -1803,11 +1917,12 @@ impl<O: GnomeOps> ProxyBackend for GnomeBackend<O> {
         // never leaves GNOME in mode='auto' with an empty URL (WPAD).
         if mode != "auto" {
             self.ops.set("mode", mode)?;
-            self.ops.set("autoconfig-url", autoconfig_url)
+            self.ops.set("autoconfig-url", autoconfig_url)?;
         } else {
             self.ops.set("autoconfig-url", autoconfig_url)?;
-            self.ops.set("mode", mode)
+            self.ops.set("mode", mode)?;
         }
+        self.check_saved(mode, autoconfig_url)
     }
 }
 
@@ -1829,13 +1944,22 @@ impl ProxyBackend for KdeBackend {
     }
 
     fn read(&self) -> CurrentProxy {
-        match read_optional_text(&self.path) {
-            Ok(Some(text)) => parse_kde_state(&self.path, true, &text),
-            Ok(None) => parse_kde_state(&self.path, false, ""),
-            Err(error) => CurrentProxy::Unsupported {
-                reason: format!("could not read KDE proxy config: {error}"),
-            },
+        let (had_file, text) = match read_optional_text(&self.path) {
+            Ok(Some(text)) => (true, text),
+            Ok(None) => (false, String::new()),
+            Err(error) => {
+                return CurrentProxy::Unsupported {
+                    reason: format!("could not read KDE proxy config: {error}"),
+                }
+            }
+        };
+        if !has_kde_proxy_type(&text) {
+            let dirs = std::env::var("XDG_CONFIG_DIRS").unwrap_or_default();
+            if let Some(found) = system_kde_proxy(&dirs) {
+                return found;
+            }
         }
+        parse_kde_state(&self.path, had_file, &text)
     }
 
     fn apply(&self, pac_url: &str, _previous: &SavedBackend) -> Result<(), ApplyError> {
@@ -1906,6 +2030,43 @@ fn is_empty_kioslaverc(text: &str) -> bool {
     text.lines()
         .map(str::trim)
         .all(|line| line.is_empty() || line == "[Proxy Settings]")
+}
+
+#[cfg(any(not(any(target_os = "macos", target_os = "windows")), test))]
+fn has_kde_proxy_type(text: &str) -> bool {
+    let mut in_proxy = false;
+    text.lines().map(str::trim).any(|line| {
+        if let Some((is_proxy, _)) = parse_kde_section(line) {
+            in_proxy = is_proxy;
+        }
+        in_proxy
+            && line
+                .split_once('=')
+                .is_some_and(|(key, _)| parse_kde_key(key).0 == "ProxyType")
+    })
+}
+
+/// A proxy set for every user of a managed desktop, which the user's own file
+/// does not mention: the first of `XDG_CONFIG_DIRS` that sets one decides.
+#[cfg(any(not(any(target_os = "macos", target_os = "windows")), test))]
+fn system_kde_proxy(dirs: &str) -> Option<CurrentProxy> {
+    let dirs = if dirs.is_empty() { "/etc/xdg" } else { dirs };
+    let (path, text) = dirs
+        .split(':')
+        .filter(|dir| !dir.is_empty())
+        .find_map(|dir| {
+            let path = Path::new(dir).join("kioslaverc");
+            let text = std::fs::read_to_string(&path).ok()?;
+            has_kde_proxy_type(&text).then_some((path, text))
+        })?;
+    match parse_kde_state(&path, true, &text) {
+        CurrentProxy::None { .. } => None,
+        // A Latchet address there is not ours to change either.
+        CurrentProxy::Latchet { .. } => Some(CurrentProxy::Other {
+            summary: String::from("kde system-wide pac"),
+        }),
+        other => Some(other),
+    }
 }
 
 /// Parses a KDE KConfig section header like `[Proxy Settings]` or
@@ -2545,6 +2706,7 @@ mod tests {
         fail_get_mode: Cell<bool>,
         fail_get_url: Cell<bool>,
         fail_set_mode: Cell<bool>,
+        drop_writes: Cell<bool>,
         fail_rollback_url: Cell<bool>,
         last_mode_failed: Cell<bool>,
     }
@@ -2557,6 +2719,7 @@ mod tests {
                 fail_get_mode: Cell::new(false),
                 fail_get_url: Cell::new(false),
                 fail_set_mode: Cell::new(false),
+                drop_writes: Cell::new(false),
                 fail_rollback_url: Cell::new(false),
                 last_mode_failed: Cell::new(false),
             }
@@ -2585,6 +2748,9 @@ mod tests {
         }
 
         fn set(&self, key: &str, value: &str) -> Result<(), String> {
+            if self.drop_writes.get() {
+                return Ok(());
+            }
             match key {
                 "mode" => {
                     if self.fail_set_mode.get() {
@@ -3182,6 +3348,106 @@ mod tests {
     }
 
     #[test]
+    fn macos_restore_leaves_a_pac_the_user_turned_back_on() {
+        let dir = temp_dir("mac-turned-on");
+        let backup = dir.join(BACKUP_FILE);
+        let old_url = "http://old.example/proxy.pac";
+        let backend = MacOsBackend::new(FakeMacOs::new(&[("Wi-Fi", false, Some(old_url))]));
+        apply_with_backend(&backend, &backup, "http://127.0.0.1:7378/latchet/proxy.pac");
+        backend.ops.set_auto_proxy_url("Wi-Fi", old_url).unwrap();
+
+        restore_with_backend(&backend, &backup);
+        assert!(backend.ops.services.borrow()["Wi-Fi"].enabled);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn macos_a_removed_service_does_not_block_the_others() {
+        let dir = temp_dir("mac-removed");
+        let backup = dir.join(BACKUP_FILE);
+        let backend = MacOsBackend::new(FakeMacOs::new(&[
+            ("USB LAN", false, None),
+            ("Wi-Fi", false, None),
+        ]));
+        let pac = "http://127.0.0.1:7378/latchet/proxy.pac";
+        apply_with_backend(&backend, &backup, pac);
+        backend
+            .ops
+            .order
+            .borrow_mut()
+            .retain(|name| name != "USB LAN");
+        backend.ops.services.borrow_mut().remove("USB LAN");
+
+        assert_eq!(
+            restore_with_backend(&backend, &backup),
+            RestoreOutcome::Restored
+        );
+        assert!(!backend.ops.services.borrow()["Wi-Fi"].enabled);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn gnome_a_write_that_is_not_saved_keeps_the_backup() {
+        let dir = temp_dir("gnome-unsaved");
+        let backup = dir.join(BACKUP_FILE);
+        let backend = GnomeBackend::new(FakeGnome::new("none", ""));
+        apply_with_backend(&backend, &backup, "http://127.0.0.1:7378/latchet/proxy.pac");
+        backend.ops.drop_writes.set(true);
+        let outcome = restore_with_backend(&backend, &backup);
+        assert!(matches!(outcome, RestoreOutcome::Failed { .. }));
+        assert!(backup.exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_desktop_variable_is_read_from_the_user_manager() {
+        let shown = "HOME=/home/u\nXDG_CURRENT_DESKTOP=ubuntu:GNOME\n";
+        assert_eq!(
+            shown_variable(shown, "XDG_CURRENT_DESKTOP").as_deref(),
+            Some("ubuntu:GNOME")
+        );
+        assert_eq!(shown_variable(shown, "KDE_FULL_SESSION"), None);
+    }
+
+    #[test]
+    fn kde_a_proxy_of_the_whole_desktop_counts() {
+        let dir = temp_dir("kde-system");
+        let file = dir.join("kioslaverc");
+        std::fs::write(&file, "[Proxy Settings]\nProxyType=1\n").unwrap();
+        let dirs = format!("/nonexistent:{}", dir.display());
+        assert!(matches!(
+            system_kde_proxy(&dirs),
+            Some(CurrentProxy::Other { .. })
+        ));
+        std::fs::write(&file, "[Proxy Settings]\nProxyType=0\n").unwrap();
+        assert!(system_kde_proxy(&dirs).is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_pac_another_node_serves_is_not_taken_over() {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let other = format!(
+            "http://{}/latchet/proxy.pac",
+            listener.local_addr().unwrap()
+        );
+        std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let _ = stream.read(&mut [0; 512]);
+            let _ = stream.write_all(b"HTTP/1.1 200 OK\r\n\r\nfunction FindProxyForURL(u, h) {}");
+        });
+        let dir = temp_dir("other-node");
+        let backup = dir.join(BACKUP_FILE);
+        let backend = GnomeBackend::new(FakeGnome::new("auto", &other));
+        let (outcome, _) =
+            apply_with_backend(&backend, &backup, "http://127.0.0.1:1/latchet/proxy.pac");
+        assert!(matches!(outcome, SystemProxyOutcome::Conflict { .. }));
+        assert_eq!(*backend.ops.url.borrow(), other);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn macos_half_failed_restore_of_disabled_old_pac_retries_and_turns_off() {
         let dir = temp_dir("mac-half-restore");
         let backup = dir.join(BACKUP_FILE);
@@ -3276,6 +3542,7 @@ mod tests {
                     auto_proxy_url: None,
                 }],
             },
+            restoring: false,
         };
         write_backup(&backup, &legacy).unwrap();
         assert_eq!(
@@ -3570,6 +3837,7 @@ mod tests {
                 had_auto_config_url: false,
                 auto_config_url: None,
             },
+            restoring: false,
         };
         write_backup(&backup, &saved).unwrap();
         struct NamedWindowsMock(MockBackend);

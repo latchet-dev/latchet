@@ -201,6 +201,20 @@ pub fn without_credentials(text: &str) -> String {
     }
 }
 
+/// [`without_credentials`] for the address of a proxy, which has no query to
+/// keep: its password may hold `/`, `?` or `#`.
+fn proxy_without_credentials(text: &str) -> String {
+    let (scheme, rest) = match text.split_once("://") {
+        Some((scheme, rest)) => (Some(scheme), rest),
+        None => (None, text),
+    };
+    let host = rest.rsplit_once('@').map_or(rest, |(_, host)| host);
+    match scheme {
+        Some(scheme) => format!("{scheme}://{host}"),
+        None => host.to_owned(),
+    }
+}
+
 // The readers below are parsers of text, kept apart from the commands that
 // produce it so the tests can feed them a captured output on any platform.
 
@@ -250,7 +264,10 @@ pub fn environment_proxy(get: &dyn Fn(&str) -> Option<String>) -> SystemProxy {
             .or_else(|| get(&name.to_ascii_uppercase()))
             .filter(|value| !value.trim().is_empty());
         if let Some(value) = value {
-            settings.push(format!("{name} {}", without_credentials(value.trim())));
+            settings.push(format!(
+                "{name} {}",
+                proxy_without_credentials(value.trim())
+            ));
         }
     }
     SystemProxy {
@@ -677,6 +694,8 @@ mod tests {
         );
         assert_eq!(without_credentials("a:b@h:1"), "h:1");
         assert_eq!(without_credentials("h:1"), "h:1");
+        let env = environment_proxy(&|_| Some("http://u:pa#s/s@h:1".to_owned()));
+        assert_eq!(env.settings[0], "http_proxy http://h:1");
     }
 
     #[test]

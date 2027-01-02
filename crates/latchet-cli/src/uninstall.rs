@@ -725,6 +725,12 @@ async fn execute_uninstall(plan: UninstallPlan) -> Result<UninstallReport, Error
         sys_uninstall::verify_state_file(&state_dir, "system-proxy.json", expected_uid)
             == VerifyStatus::Ours;
 
+    // Read now: a purge logs out first, which forgets it.
+    let answerer = sys_uninstall::saved_answerer(&state_dir);
+
+    // The session may run through this node and end when it stops.
+    crate::sys::signal::ignore_hangup();
+
     // 1. Ask a running daemon to shut down cleanly (and log out when --purge).
     if plan.daemon_running {
         let params = if plan.purge {
@@ -914,8 +920,13 @@ async fn execute_uninstall(plan: UninstallPlan) -> Result<UninstallReport, Error
     let (tun_cleaned, tun_skipped, tun_warnings) = tokio::task::spawn_blocking(move || {
         let mut s = Vec::new();
         let mut w = Vec::new();
-        let cleaned =
-            sys_uninstall::cleanup_tun_leftovers(&dir_for_tun, expected_uid, &mut s, &mut w);
+        let cleaned = sys_uninstall::cleanup_tun_leftovers(
+            &dir_for_tun,
+            expected_uid,
+            answerer,
+            &mut s,
+            &mut w,
+        );
         (cleaned, s, w)
     })
     .await
@@ -933,10 +944,33 @@ async fn execute_uninstall(plan: UninstallPlan) -> Result<UninstallReport, Error
     }
     warnings.extend(tun_warnings);
 
-    // 7. Remove the verified Latchet binary.
+    // 7. Remove the verified Latchet binary, unless it is still needed: the
+    // warnings above ask to run uninstall again.
+    let unfinished = socket::probe(&state_dir) == DaemonProbe::Running
+        || sys_uninstall::daemon_remains(&state_dir, expected_uid)
+        || [
+            crate::tun::RULE_RECORD_FILE,
+            "resolver-settings",
+            crate::sys::resolver::OPENRESOLV_RECORD,
+        ]
+        .iter()
+        .any(|name| {
+            sys_uninstall::verify_state_file(&state_dir, name, expected_uid) == VerifyStatus::Ours
+        });
     let mut bin_skipped = Vec::new();
-    let (binary_removed, binary_deferred) =
-        sys_uninstall::remove_binary(&plan.layout, &mut removed, &mut bin_skipped, &mut warnings);
+    let (binary_removed, binary_deferred) = if unfinished
+        && sys_uninstall::check_binary(&plan.layout) == VerifyStatus::Ours
+    {
+        bin_skipped.push(SkippedItem {
+            path: plan.layout.binary.display().to_string(),
+            reason: String::from(
+                "kept to finish the cleanup. Fix the problem above, then run latchet uninstall again.",
+            ),
+        });
+        (false, false)
+    } else {
+        sys_uninstall::remove_binary(&plan.layout, &mut removed, &mut bin_skipped, &mut warnings)
+    };
     for item in bin_skipped {
         push_skipped_unique(&mut skipped, item);
     }
@@ -998,13 +1032,16 @@ async fn execute_uninstall(plan: UninstallPlan) -> Result<UninstallReport, Error
 }
 
 fn emit_report(report: &UninstallReport, json_mode: bool) {
-    if json_mode {
-        if let Ok(text) = serde_json::to_string_pretty(report) {
-            println!("{text}");
+    let text = if json_mode {
+        match serde_json::to_string_pretty(report) {
+            Ok(text) => text + "\n",
+            Err(_) => return,
         }
-        return;
-    }
-    print!("{}", render_report_text(report));
+    } else {
+        render_report_text(report)
+    };
+    // The terminal may be gone by now, which must not end in a panic.
+    let _ = std::io::stdout().write_all(text.as_bytes());
 }
 
 fn render_report_text(report: &UninstallReport) -> String {
@@ -1320,6 +1357,38 @@ mod tests {
         assert_eq!(result.unwrap_err().code, ErrorCode::AlreadyRunning);
         drop(lock);
         std::fs::remove_dir_all(root).unwrap();
+    }
+
+    /// The record stays because the system cannot be asked about the rule, so
+    /// the program that removes it stays too.
+    #[tokio::test]
+    async fn the_binary_is_kept_while_cleanup_is_unfinished() {
+        if crate::sys::tun::ROUTE_TOOL != crate::tun::RouteTool::Ip {
+            return;
+        }
+        let root = temp_dir("unfinished");
+        let layout = fake_layout(InstallScope::User, &root);
+        std::fs::create_dir_all(root.join("bin")).expect("bin");
+        std::fs::copy(std::env::current_exe().expect("exe"), &layout.binary).expect("copy");
+        let state_dir = root.join("state");
+        std::fs::create_dir_all(&state_dir).expect("state");
+        std::fs::write(
+            state_dir.join(crate::tun::RULE_RECORD_FILE),
+            "not-a-network\n",
+        )
+        .expect("record");
+
+        let binary = layout.binary.clone();
+        let report = execute_uninstall(build_plan(layout, state_dir, false))
+            .await
+            .expect("execute");
+        assert!(!report.binary_removed);
+        assert!(
+            binary.exists(),
+            "the program was removed: {:?}",
+            report.warnings
+        );
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[tokio::test]

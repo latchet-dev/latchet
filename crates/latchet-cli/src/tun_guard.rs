@@ -367,6 +367,11 @@ impl TunGuard {
         self.lost.subscribe()
     }
 
+    /// Has the owner of the bridge move to another block.
+    pub fn give_up_block(&self, reason: String) {
+        self.lost.send_replace(Some(reason));
+    }
+
     /// Becomes `Some(reason)` when the IPv6 overlay of the device leaks and
     /// IPv6 has to come off the bridge.
     pub fn lost6(&self) -> watch::Receiver<Option<String>> {
@@ -550,8 +555,8 @@ impl TunGuard {
         let proxies: Vec<Ipv4Addr> = latchet_core::egress::control_proxies()
             .into_iter()
             .filter_map(|address| match address {
-                IpAddr::V4(address) if view.is_shared() => Some(address),
-                _ => None,
+                IpAddr::V4(address) => Some(address),
+                IpAddr::V6(_) => None,
             })
             .collect();
         let servers = (0..count).map(|index| Servers {
@@ -814,13 +819,12 @@ impl TunGuard {
     }
 }
 
-/// The hosts whose addresses the routes of several networks must not take: the
-/// control servers and the proxies that lead to them.
+/// The hosts whose addresses have to be looked up: the control servers, which
+/// the routes of several networks must not take, and the proxies that lead to
+/// them, which no route may take.
 fn hosts_to_find(view: &View) -> Vec<String> {
     let mut hosts = view.control_hosts();
-    if view.is_shared() {
-        hosts.extend(latchet_core::egress::proxy_hosts());
-    }
+    hosts.extend(latchet_core::egress::proxy_hosts());
     hosts
 }
 
@@ -1680,5 +1684,9 @@ mod tests {
         let (_, servers) = guard.target_inputs(&both);
         assert!(servers[1].others.contains(&at));
         assert!(hosts_to_find(&both).contains(&proxy.to_owned()));
+        // With one network a route over the proxy cuts the node off as well.
+        let one = View::of_parts(&[(second.network.id, "b.example", Some(&second), None)]);
+        assert!(guard.target_inputs(&one).1[0].others.contains(&at));
+        assert!(hosts_to_find(&one).contains(&proxy.to_owned()));
     }
 }

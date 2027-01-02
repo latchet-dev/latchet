@@ -114,6 +114,30 @@ impl Attachment {
     }
 }
 
+/// Follows who looks up public names while the bridge runs, and gives up the
+/// block when the exit node answers with addresses from the range it is in.
+fn follow_names(
+    exit: &exit::ExitSwitch,
+    networks: &Arc<Networks>,
+    guard: &Arc<TunGuard>,
+) -> tokio::task::JoinHandle<()> {
+    let names = Arc::clone(exit.names());
+    let mut clash = names.proxy_range();
+    let follow = names.follow(Arc::clone(networks), exit.pinned_watch());
+    let guard = Arc::clone(guard);
+    tokio::spawn(async move {
+        tokio::pin!(follow);
+        loop {
+            tokio::select! {
+                () = &mut follow => return,
+                Ok(()) = clash.changed() => guard.give_up_block(String::from(
+                    "the DNS server of the exit node answers public names with fake-ip addresses in 198.18.0.0/15",
+                )),
+            }
+        }
+    })
+}
+
 /// The socket mark the daemon uses with an exit node when no --bypass-mark is
 /// given; it also numbers the routing table of the exit node.
 pub const EXIT_MARK: u32 = 0x4c54;
@@ -545,28 +569,17 @@ async fn serve_dns_on(
             latchet_proto::policy::Proto::Udp,
             listen.into(),
         );
-        match tokio::net::UdpSocket::bind(std::net::SocketAddr::V4(listen)).await {
-            Ok(socket) => {
-                tracing::info!(%listen, "the DNS answerer is also served on this address");
-                // Only the containers' address forwards public names; the
-                // local proxy's own address has no use for it.
-                let forwarder = (settings.listen == Some(listen)).then(|| {
-                    let reserved = latchet_tun::lock_responder(responder).address();
-                    forward::Forwarder::new(
-                        crate::tun::RESOLV_PATH,
-                        forward::own_addresses(listen, reserved),
-                    )
-                });
-                let serving = serve_dns(
-                    socket,
-                    Arc::clone(responder),
-                    !listen.ip().is_loopback(),
-                    forwarder,
-                );
-                listeners.push(tokio::spawn(async move {
-                    let _own = own;
-                    serving.await;
-                }));
+        let address = std::net::SocketAddr::V4(listen);
+        let bound = match tokio::net::UdpSocket::bind(address).await {
+            Ok(socket) => Some(socket),
+            // The containers' network can come up after this daemon does,
+            // and the device must not be given up for that.
+            Err(error)
+                if error.kind() == std::io::ErrorKind::AddrNotAvailable
+                    && settings.listen == Some(listen) =>
+            {
+                tracing::warn!(%listen, "the address is not there yet; the DNS answerer is served on it once it is");
+                None
             }
             Err(error) => {
                 for listener in listeners {
@@ -581,7 +594,31 @@ async fn serve_dns_on(
                     "Use an address of this host, and check that nothing else listens on the port.",
                 ));
             }
-        }
+        };
+        // Only the containers' address forwards public names; the local
+        // proxy's own address has no use for it.
+        let forwarder = (settings.listen == Some(listen)).then(|| {
+            let reserved = latchet_tun::lock_responder(responder).address();
+            forward::Forwarder::new(
+                crate::tun::RESOLV_PATH,
+                forward::own_addresses(listen, reserved),
+            )
+        });
+        let responder = Arc::clone(responder);
+        listeners.push(tokio::spawn(async move {
+            let _own = own;
+            let socket = match bound {
+                Some(socket) => socket,
+                None => loop {
+                    tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+                    if let Ok(socket) = tokio::net::UdpSocket::bind(address).await {
+                        break socket;
+                    }
+                },
+            };
+            tracing::info!(%listen, "the DNS answerer is also served on this address");
+            serve_dns(socket, responder, !listen.ip().is_loopback(), forwarder).await;
+        }));
     }
     Ok(listeners)
 }
@@ -636,6 +673,24 @@ mod tests {
         for listener in listeners {
             listener.abort();
         }
+    }
+
+    /// An address of a network that is not up yet, as a container bridge after
+    /// a boot, must not fail the start.
+    #[tokio::test]
+    async fn an_extra_address_that_is_not_there_yet_is_waited_for() {
+        let block = LocalBlock::candidates()[0];
+        let responder = Arc::new(Mutex::new(Responder::for_block(block, 16, 60_000)));
+        let settings = DnsSettings {
+            enabled: true,
+            resolv_conf: false,
+            listen: Some("192.0.2.1:5300".parse().expect("address")),
+            local_proxy: None,
+        };
+        let listeners = serve_dns_on(&settings, &responder).await.expect("started");
+        assert_eq!(listeners.len(), 1);
+        assert!(!listeners[0].is_finished());
+        listeners[0].abort();
     }
 
     /// A query for a name nobody in the network owns; any answerer replies.

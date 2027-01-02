@@ -572,17 +572,19 @@ fn strip_url_userinfo(input: &str) -> String {
         let after_scheme = scheme + 3;
         out.push_str(&rest[..after_scheme]);
         let tail = &rest[after_scheme..];
-        let auth_end = tail
-            .find(|c: char| c.is_whitespace() || matches!(c, '/' | '?' | '#' | '"' | '\'' | ')'))
+        // A password may hold `/`, `?` or `#`, so the last `@` before the end
+        // of the word closes it, as the proxy setting is read.
+        let word_end = tail
+            .find(|c: char| c.is_whitespace() || matches!(c, '"' | '\''))
             .unwrap_or(tail.len());
-        let authority = &tail[..auth_end];
-        if let Some(at) = authority.rfind('@') {
+        let word = &tail[..word_end];
+        if let Some(at) = word.rfind('@') {
             out.push_str("[REDACTED]@");
-            out.push_str(&authority[at + 1..]);
+            out.push_str(&word[at + 1..]);
         } else {
-            out.push_str(authority);
+            out.push_str(word);
         }
-        rest = &tail[auth_end..];
+        rest = &tail[word_end..];
     }
     out.push_str(rest);
     out
@@ -636,8 +638,8 @@ fn strip_auth_headers(input: &str) -> String {
         let matched = ["Bearer ", "Basic "]
             .iter()
             .find(|prefix| {
-                tail.len() >= prefix.len()
-                    && tail[..prefix.len()].eq_ignore_ascii_case(prefix)
+                tail.get(..prefix.len())
+                    .is_some_and(|start| start.eq_ignore_ascii_case(prefix))
                     && (i == 0 || !bytes[i - 1].is_ascii_alphanumeric())
             })
             .copied();
@@ -680,7 +682,10 @@ fn strip_labeled_secrets(input: &str) -> String {
         let mut matched = None;
         if i == 0 || !bytes[i - 1].is_ascii_alphanumeric() && bytes[i - 1] != b'_' {
             for label in LABELS {
-                if tail.len() > label.len() && tail[..label.len()].eq_ignore_ascii_case(label) {
+                let labelled = tail
+                    .get(..label.len())
+                    .is_some_and(|start| start.eq_ignore_ascii_case(label));
+                if tail.len() > label.len() && labelled {
                     let sep = tail.as_bytes()[label.len()];
                     if sep == b'=' || sep == b':' {
                         matched = Some(label.len() + 1);
@@ -787,22 +792,25 @@ fn strip_home_paths(input: &str) -> String {
             i += prefix_len;
             continue;
         }
-        if tail.len() >= 10
-            && bytes[i].is_ascii_alphabetic()
-            && tail[1..10].eq_ignore_ascii_case(":\\Users\\")
+        if bytes[i].is_ascii_alphabetic()
+            && tail
+                .get(1..9)
+                .is_some_and(|next| next.eq_ignore_ascii_case(":\\Users\\"))
         {
-            out.push_str(&tail[..10]);
-            let mut end = i + 10;
-            while end < bytes.len()
-                && !bytes[end].is_ascii_whitespace()
-                && !matches!(
-                    bytes[end],
-                    b'\\' | b'/' | b'"' | b'\'' | b',' | b';' | b')' | b']'
-                )
-            {
-                end += 1;
-            }
-            if end > i + 10 {
+            out.push_str(&tail[..9]);
+            // A Windows user name can have spaces, so take the whole path
+            // segment when a separator ends it.
+            let stops: &[char] = &['\\', '/', '"', '\'', '\n'];
+            let end = match tail[9..].find(stops) {
+                Some(at) if tail[9 + at..].starts_with(['\\', '/']) => i + 9 + at,
+                _ => {
+                    let rest = tail[9..].find(|c: char| {
+                        c.is_ascii_whitespace() || matches!(c, '"' | '\'' | ',' | ';' | ')' | ']')
+                    });
+                    rest.map_or(bytes.len(), |at| i + 9 + at)
+                }
+            };
+            if end > i + 9 {
                 out.push_str("[REDACTED]");
                 i = end;
                 continue;
@@ -882,35 +890,44 @@ pub struct Inputs {
     pub targets: Vec<ConnectTarget>,
 }
 
+/// The outbound proxy to probe through. A running daemon's is the one that
+/// counts, whatever the shell that runs doctor has set; without a daemon it is
+/// the shell's. Sets `auth_unseen` when the daemon has a password that doctor
+/// does not.
+fn chosen_proxy(
+    inputs: &Inputs,
+    shell: Result<Option<ProxySettings>, ProxyError>,
+    auth_unseen: &mut bool,
+) -> Result<Option<ProxySettings>, ProxyError> {
+    if inputs.mode != "daemon" {
+        return shell;
+    }
+    let Some(url) = inputs.snapshot.outbound_proxy.as_deref() else {
+        return Ok(None);
+    };
+    let daemon = ProxySettings::parse(url, inputs.snapshot.outbound_no_proxy.as_deref())?;
+    // The daemon does not report its password; the shell's serves when it names
+    // the same proxy.
+    if let Ok(Some(own)) = shell {
+        if own.proxy().has_auth() && own.proxy().to_string() == daemon.proxy().to_string() {
+            return Ok(Some(own));
+        }
+    }
+    *auth_unseen = inputs.snapshot.outbound_proxy_has_auth;
+    Ok(Some(daemon))
+}
+
 /// Runs every check.
 pub async fn report(inputs: Inputs, prober: &dyn Prober) -> Report {
     let mut checks = Vec::new();
-    // Resolve outbound proxy from the doctor's environment first; if unset,
-    // fall back to the sanitized proxy reported by the running daemon so a
-    // doctor run in a clean shell still diagnoses the daemon's proxy path.
     let mut proxy_from_daemon_with_auth = false;
-    let proxy = match ProxySettings::from_environment(None, None) {
-        Ok(Some(settings)) => Some(settings),
-        Ok(None) => match inputs.snapshot.outbound_proxy.as_deref() {
-            Some(url) => {
-                proxy_from_daemon_with_auth = inputs.snapshot.outbound_proxy_has_auth;
-                match ProxySettings::parse(url, inputs.snapshot.outbound_no_proxy.as_deref()) {
-                    Ok(settings) => Some(settings),
-                    Err(error) => {
-                        checks.push(Check::fail_with(
-                            "proxy",
-                            ErrorCode::InvalidArgument,
-                            format!("The daemon's outbound proxy setting is not usable: {error}."),
-                            String::from(
-                                "Write the proxy as http://host:port or socks5://host:port, or unset LATCHET_PROXY, HTTPS_PROXY and ALL_PROXY.",
-                            ),
-                        ));
-                        None
-                    }
-                }
-            }
-            None => None,
-        },
+    let chosen = chosen_proxy(
+        &inputs,
+        ProxySettings::from_environment(None, None),
+        &mut proxy_from_daemon_with_auth,
+    );
+    let proxy = match chosen {
+        Ok(settings) => settings,
         Err(error) => {
             checks.push(Check::fail_with(
                 "proxy",
@@ -1057,6 +1074,19 @@ fn token_check(inputs: &Inputs) -> Check {
 fn control_check(snapshot: &DoctorSnapshot) -> Check {
     let control = &snapshot.status.control;
     match control.state.as_str() {
+        "registered" if snapshot.status.netmap_rejected.is_some() => {
+            let error = snapshot.status.netmap_rejected.as_ref().expect("checked");
+            Check::fail_with(
+                "control",
+                error.code,
+                format!("The newest network map was refused: {}", error.message),
+                if error.hint.is_empty() {
+                    error.code.hint().to_owned()
+                } else {
+                    error.hint.clone()
+                },
+            )
+        }
         "registered" => {
             let who = match &snapshot.status.name {
                 Some(name) => name.clone(),
@@ -1459,6 +1489,9 @@ async fn probe_relay_tcp(
     }
 }
 
+/// The wait for a relay's answer before the Hello is sent again.
+const HELLO_RESEND: Duration = Duration::from_millis(350);
+
 async fn probe_relay(
     address: &str,
     node: NodeId,
@@ -1487,17 +1520,23 @@ async fn probe_relay(
     let hello = RelayMessage::Hello(Hello { nonce, node })
         .encode()
         .map_err(|error| error.to_string())?;
-    let started = Instant::now();
-    socket
-        .send(&hello)
-        .await
-        .map_err(|error| error.to_string())?;
     let mut buffer = [0u8; 1500];
     tokio::time::timeout_at(deadline, async {
+        // One lost packet is not a blocked port, so the Hello is sent again.
+        let mut resend = tokio::time::interval(HELLO_RESEND);
+        let mut started = Instant::now();
         loop {
-            let len = socket.recv(&mut buffer).await.map_err(|error| error.to_string())?;
-            if matches!(RelayMessage::decode(&buffer[..len]), Ok(RelayMessage::Challenge(challenge)) if challenge.nonce == nonce) {
-                return Ok(started.elapsed());
+            tokio::select! {
+                _ = resend.tick() => {
+                    started = Instant::now();
+                    socket.send(&hello).await.map_err(|error| error.to_string())?;
+                }
+                received = socket.recv(&mut buffer) => {
+                    let len = received.map_err(|error| error.to_string())?;
+                    if matches!(RelayMessage::decode(&buffer[..len]), Ok(RelayMessage::Challenge(challenge)) if challenge.nonce == nonce) {
+                        return Ok(started.elapsed());
+                    }
+                }
             }
         }
     }).await.map_err(|_| String::from("no answer in time"))?
@@ -1766,7 +1805,8 @@ async fn join_batch<F: Future>(futs: impl IntoIterator<Item = F>) -> Vec<F::Outp
 }
 
 async fn services_check(snapshot: &DoctorSnapshot, registered: bool, prober: &dyn Prober) -> Check {
-    let published = snapshot.expose.len();
+    let running = snapshot.expose.iter().filter(|e| e.not_running.is_none());
+    let published = running.count();
     if !registered {
         return Check::warn(
             "services",
@@ -1819,6 +1859,7 @@ async fn services_check(snapshot: &DoctorSnapshot, registered: bool, prober: &dy
             match probe.result.as_str() {
                 "ok" => {}
                 "policy_denied" => denied += 1,
+                "lock_expired" => return lock_expired_check("services", &peer.name, service.port),
                 "port_not_published" => {
                     let message = format!(
                         "{} does not publish the port {} that its network map entry advertises.",
@@ -1886,6 +1927,26 @@ async fn services_check(snapshot: &DoctorSnapshot, registered: bool, prober: &dy
         ));
     }
     message.push('.');
+    let exposes = snapshot.expose.iter().filter_map(|e| {
+        let why = e.not_running.as_ref()?;
+        Some(format!(
+            "the published port {}:{} ({why})",
+            e.proto, e.overlay_port
+        ))
+    });
+    let forwards = snapshot.forward.iter().filter_map(|f| {
+        let why = f.not_running.as_ref()?;
+        Some(format!("the forward from {} ({why})", f.local))
+    });
+    if let Some(down) = exposes.chain(forwards).next() {
+        return Check::warn(
+            "services",
+            format!("{message} Not running: {down}."),
+            String::from(
+                "Latchet keeps trying. latchet status lists every entry that is not running.",
+            ),
+        );
+    }
     Check::ok("services", message)
 }
 
@@ -1951,6 +2012,16 @@ fn resolve_connect_proto(snapshot: &DoctorSnapshot, target: &ConnectTarget) -> S
     String::from("tcp")
 }
 
+/// A signed policy or membership ran out: nothing an access request changes.
+fn lock_expired_check(name: &str, node: &str, port: u16) -> Check {
+    Check::fail_with(
+        name,
+        ErrorCode::PolicyDenied,
+        format!("{node}:{port} is refused because the signed network policy, or a signed membership, has expired."),
+        String::from("Ask the network administrator to publish a newly signed policy or to renew the membership."),
+    )
+}
+
 async fn connect_check(
     snapshot: &DoctorSnapshot,
     mode: &str,
@@ -1963,13 +2034,19 @@ async fn connect_check(
         Some(proto) => format!("connect:{proto}:{node}:{port}"),
         None => format!("connect:{node}:{port}"),
     };
-    if !snapshot.status.control.is_registered() {
-        return Check::fail_with(
+    // A running daemon dials anyway: sessions outlive a control outage, and
+    // another of its networks may have the name.
+    let registered = snapshot.status.control.is_registered();
+    let not_connected = || {
+        Check::fail_with(
             &name,
             ErrorCode::ControlUnavailable,
             format!("Cannot probe {node}:{port} before this node connects to the control plane."),
             String::from("Check the control and proxy checks first, then retry."),
-        );
+        )
+    };
+    if !registered && mode == "standalone" {
+        return not_connected();
     }
     if is_self_target(snapshot, node) {
         return Check::fail_with(
@@ -1986,6 +2063,9 @@ async fn connect_check(
     let proto = resolve_connect_proto(snapshot, target);
     let probe = match prober.dial(node, port, &proto).await {
         Ok(probe) => probe,
+        Err(error) if !registered && error.code == ErrorCode::NotFound => {
+            return not_connected();
+        }
         Err(error) => {
             return Check::fail_with(
                 &name,
@@ -2025,6 +2105,7 @@ async fn connect_check(
                 format!("Run `latchet request {node}:{port}{flag} --reason \"...\"` to ask an administrator for access.")
             },
         ),
+        "lock_expired" => lock_expired_check(&name, node, port),
         "port_not_published" => Check::fail(
             &name,
             ErrorCode::PortNotPublished,
@@ -2849,6 +2930,7 @@ mod tests {
             ready: control.is_registered(),
             control,
             map_version: 3,
+            netmap_rejected: None,
             peers,
             shared_peers: 0,
             published: 0,
@@ -3531,6 +3613,7 @@ mod tests {
             reason: Some(String::from(
                 "public IPv6 traffic still leaves through eth0 outside the exit node",
             )),
+            dns: None,
         });
         let warn = exit_node_check(&snap).expect("exit-node check");
         assert_eq!(warn.verdict, Verdict::Warn);
@@ -4194,6 +4277,16 @@ mod tests {
 
     #[tokio::test]
     async fn observed_server_certificate_receives_ecdsa_mitm_certificate() {
+        observes_the_leaf(false).await;
+    }
+
+    /// An intercepting proxy usually sends its CA along with the leaf.
+    #[tokio::test]
+    async fn observed_server_certificate_receives_the_leaf_of_a_chain() {
+        observes_the_leaf(true).await;
+    }
+
+    async fn observes_the_leaf(with_ca: bool) {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
         let cert = rcgen::generate_simple_self_signed(vec![String::from("node")])
@@ -4207,7 +4300,10 @@ mod tests {
             .with_protocol_versions(&[&rustls::version::TLS13])
             .expect("tls13")
             .with_no_client_auth()
-            .with_single_cert(vec![cert.cert.der().clone()], key_der)
+            .with_single_cert(
+                std::iter::repeat_n(cert.cert.der().clone(), 1 + usize::from(with_ca)).collect(),
+                key_der,
+            )
             .expect("server config");
         let acceptor = tokio_rustls::TlsAcceptor::from(std::sync::Arc::new(server_cfg));
 
@@ -4771,6 +4867,90 @@ mod tests {
         );
         assert_eq!(result.relays.len(), 1);
         assert!(!result.relays[0].reachable && result.relays[0].rtt_ms.is_none());
+    }
+
+    #[test]
+    fn a_refused_network_map_fails_the_control_check() {
+        let mut snap = snapshot(registered(), Vec::new(), Vec::new());
+        assert_eq!(control_check(&snap).verdict, Verdict::Ok);
+        snap.status.netmap_rejected = Some(ErrorObject::from_code(ErrorCode::NetmapInvalid));
+        let check = control_check(&snap);
+        assert_eq!(check.verdict, Verdict::Fail);
+        assert_eq!(check.code.as_deref(), Some("netmap_invalid"));
+    }
+
+    #[test]
+    fn a_running_daemon_is_not_judged_by_the_shells_proxy() {
+        let mut inputs = Inputs {
+            mode: String::from("daemon"),
+            snapshot: snapshot(registered(), Vec::new(), Vec::new()),
+            token: TokenState::NotNeeded,
+            targets: Vec::new(),
+        };
+        let shell = || ProxySettings::parse("http://u:p@10.0.0.1:1", None).map(Some);
+        let mut unseen = false;
+        assert!(chosen_proxy(&inputs, shell(), &mut unseen)
+            .unwrap()
+            .is_none());
+        inputs.mode = String::from("standalone");
+        assert!(chosen_proxy(&inputs, shell(), &mut unseen)
+            .unwrap()
+            .is_some());
+    }
+
+    #[tokio::test]
+    async fn an_expired_signature_fails_the_connect_check() {
+        let snap = snapshot(registered(), Vec::new(), Vec::new());
+        let expired = FixedProber {
+            result: "lock_expired",
+            code: Some("policy_denied"),
+        };
+        let target = ConnectTarget::auto("srv", 22);
+        let check = connect_check(&snap, "daemon", &target, &expired).await;
+        assert_eq!(check.verdict, Verdict::Fail);
+        assert!(check.message.contains("expired"), "{}", check.message);
+    }
+
+    #[tokio::test]
+    async fn a_relay_probe_survives_a_lost_hello() {
+        let relay = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let address = relay.local_addr().unwrap().to_string();
+        let server = tokio::spawn(async move {
+            let mut buffer = [0u8; 1500];
+            relay.recv_from(&mut buffer).await.unwrap();
+            let (len, from) = relay.recv_from(&mut buffer).await.unwrap();
+            let Ok(RelayMessage::Hello(hello)) = RelayMessage::decode(&buffer[..len]) else {
+                panic!("not a Hello");
+            };
+            let challenge = RelayMessage::Challenge(latchet_proto::relay::Challenge {
+                nonce: hello.nonce,
+                cookie: [0; 16],
+                observed_addr: latchet_proto::ip::EndpointAddr::from_ip(from.ip(), from.port())
+                    .expect("a sender has a port"),
+            });
+            let _ = relay
+                .send_to(&challenge.encode().unwrap(), from)
+                .await
+                .unwrap();
+        });
+        let deadline = tokio::time::Instant::now() + Duration::from_millis(1500);
+        let node = NodeId::from_bytes([1; 32]);
+        probe_relay(&address, node, deadline)
+            .await
+            .expect("answered");
+        server.await.unwrap();
+    }
+
+    #[test]
+    fn redaction_reads_text_in_any_language() {
+        let text = "ab\u{8fde}\u{63a5}\u{88ab}\u{62d2}\u{7edd}\u{ff0c}\u{4ee3}\u{7406}\u{65e0}\u{6cd5}\u{8bbf}\u{95ee} é é é éééééé é passwordé";
+        assert_eq!(redact_sensitive_text(text), text);
+        assert_eq!(
+            redact_sensitive_text(
+                "http://u:pa#ss@h:8080 C:\\Users\\John Smith\\x C:\\Users\\ann is gone"
+            ),
+            "http://[REDACTED]@h:8080 C:\\Users\\[REDACTED]\\x C:\\Users\\[REDACTED] is gone"
+        );
     }
 
     #[test]

@@ -11,6 +11,7 @@
 //! stops the TUN bridge and logs the node out.
 
 mod access;
+pub mod exit_dns;
 mod host;
 pub mod local_proxy;
 mod machine;
@@ -23,7 +24,7 @@ pub mod settings;
 mod test_panic;
 pub mod view;
 
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::future::Future;
 use std::net::{IpAddr, SocketAddr};
 use std::path::{Path, PathBuf};
@@ -278,10 +279,25 @@ pub async fn up(options: &UpOptions) -> Result<(), ErrorObject> {
     let mut fallback = None;
     let mut failed_change = None;
     let mut require_tun = false;
+    // One listener for the whole process: a signal that arrives while a
+    // session starts or restarts must not be lost.
+    let (stop_tx, stop_rx) = watch::channel(false);
+    tokio::spawn(async move {
+        crate::sys::signal::shutdown().await;
+        let _ = stop_tx.send(true);
+    });
     loop {
         let required = std::mem::take(&mut require_tun);
-        match run_session(options, failed_change.take(), required, &mut secret_sync).await {
+        let session = run_session(
+            options,
+            failed_change.take(),
+            required,
+            &mut secret_sync,
+            &stop_rx,
+        );
+        match session.await {
             Ok(SessionEnd::Stopped) => return Ok(()),
+            Ok(SessionEnd::Restart(_)) if *stop_rx.borrow() => return Ok(()),
             Ok(SessionEnd::Restart(restart)) => {
                 require_tun = restart.require_tun;
                 fallback = restart.previous;
@@ -372,6 +388,7 @@ async fn run_session(
     failed_change: Option<ErrorObject>,
     require_tun: bool,
     secret_sync: &mut Option<SecretSync>,
+    stop_rx: &watch::Receiver<bool>,
 ) -> Result<SessionEnd, ErrorObject> {
     if options.state_secret.is_some() && options.ephemeral {
         return Err(ErrorObject::new(
@@ -563,6 +580,15 @@ async fn run_session(
     let socket_address = listener.address();
     let started_unix = unix_now();
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
+    let (signalled, forward) = (stop_rx.clone(), shutdown_tx.clone());
+    tokio::spawn(async move {
+        tokio::select! {
+            _ = wait_shutdown(signalled) => {
+                let _ = forward.send(true);
+            }
+            _ = forward.closed() => {}
+        }
+    });
     let waiting = WaitingStatus::new(
         state_dir.clone(),
         socket_address.clone(),
@@ -687,7 +713,14 @@ async fn run_session(
                 return Err(error);
             }
         }
-        match Node::start(config).await {
+        let started = tokio::select! {
+            started = Node::start(config) => started,
+            _ = wait_shutdown(shutdown_rx.clone()) => {
+                stop_before_ready(&phase_tx, &shutdown_tx, serve).await;
+                return Ok(SessionEnd::Stopped);
+            }
+        };
+        match started {
             Ok(node) => {
                 // The settings were read before the network was known.
                 let former = if options.ephemeral {
@@ -907,10 +940,12 @@ async fn run_session(
                 Arc::clone(&machine),
                 networks,
             );
-            if let Err(error) = state
-                .bring_up(&initial_desired, !options.ephemeral, secret_sync)
-                .await
-            {
+            let brought_up = tokio::select! {
+                result = state.bring_up(&initial_desired, !options.ephemeral, secret_sync) => result,
+                // Stopping: the session below ends at once and cleans up.
+                _ = wait_shutdown(shutdown_rx.clone()) => Ok(()),
+            };
+            if let Err(error) = brought_up {
                 stop_before_ready(&phase_tx, &shutdown_tx, serve).await;
                 access_task.stop().await;
                 let _ = node.shutdown().await;
@@ -948,7 +983,6 @@ async fn run_session(
             std::future::pending().await
         };
         tokio::select! {
-            _ = crate::sys::signal::shutdown() => {}
             _ = waiting => {}
             error = over => {
                 removed_reason = Some(error);
@@ -1204,7 +1238,6 @@ async fn wait_for_join_file(
             last_logged = Some(Instant::now());
         }
         tokio::select! {
-            _ = crate::sys::signal::shutdown() => return JoinResolution::Shutdown,
             changed = shutdown_rx.changed() => {
                 if changed.is_err() || *shutdown_rx.borrow() {
                     return JoinResolution::Shutdown;
@@ -1244,7 +1277,6 @@ async fn wait_for_control_plane(
         // The probe is inside the select too: a stop request that arrives
         // during a probe must not be lost between two waits.
         let error = tokio::select! {
-            _ = crate::sys::signal::shutdown() => return false,
             changed = shutdown_rx.changed() => {
                 if changed.is_err() || *shutdown_rx.borrow() {
                     return false;
@@ -1267,7 +1299,6 @@ async fn wait_for_control_plane(
         let delay = control_wait_delay(attempt);
         attempt = attempt.saturating_add(1);
         tokio::select! {
-            _ = crate::sys::signal::shutdown() => return false,
             changed = shutdown_rx.changed() => {
                 if changed.is_err() || *shutdown_rx.borrow() {
                     return false;
@@ -1362,6 +1393,7 @@ fn spawn_saved_forwards(
         interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         // Whether any forward names an address; without one nothing is read.
         let mut lan = false;
+        let mut retries: HashMap<(String, u16), Backoff> = HashMap::new();
         loop {
             tokio::select! {
                 changed = shutdown_rx.changed() => {
@@ -1403,10 +1435,52 @@ fn spawn_saved_forwards(
                     for view in &waiting {
                         let _ = state.restore_forward(view).await;
                     }
+                    if !state.inner.node.status().state.is_registered() {
+                        continue;
+                    }
+                    let unpublished: Vec<ExposeView> = {
+                        let publications = state.inner.publications.lock().expect("publications");
+                        let saved = publications.saved().expose.iter();
+                        saved
+                            .filter(|view| {
+                                let proto = proto_of(&view.proto);
+                                publications
+                                    .existing_expose(proto, view.overlay_port)
+                                    .is_none()
+                            })
+                            .cloned()
+                            .collect()
+                    };
+                    for view in &unpublished {
+                        let key = (view.proto.clone(), view.overlay_port);
+                        if retries.entry(key).or_default().due() {
+                            let _ = state.restore_expose(view).await;
+                        }
+                    }
                 }
             }
         }
     })
+}
+
+/// Doubles the wait between tries, up to a minute.
+#[derive(Default)]
+struct Backoff {
+    next: Option<Instant>,
+    wait: Duration,
+}
+
+impl Backoff {
+    /// True when it is time for another try, which it then counts.
+    fn due(&mut self) -> bool {
+        let now = Instant::now();
+        if self.next.is_some_and(|next| now < next) {
+            return false;
+        }
+        self.wait = (self.wait * 2).clamp(Duration::from_secs(1), Duration::from_secs(60));
+        self.next = Some(now + self.wait);
+        true
+    }
 }
 
 /// The addresses of the machine as read once, and this node's tunnel.
@@ -1455,6 +1529,7 @@ fn spawn_config_reconciler(
         let mut interval = tokio::time::interval(CONFIG_POLL_INTERVAL);
         interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         interval.tick().await;
+        let mut expose_retry = Backoff::default();
         loop {
             tokio::select! {
                 changed = shutdown_rx.changed() => {
@@ -1492,14 +1567,20 @@ fn spawn_config_reconciler(
                             }
                         }
                     }
-                    let has_pending_forwards = {
+                    let (has_pending_forwards, has_pending_exposes) = {
                         let pubs = state.inner.publications.lock().expect("publications");
-                        current_desired
-                            .forwards
-                            .iter()
-                            .any(|spec| !pubs.has_declarative_forward(spec))
+                        let mut forwards = current_desired.forwards.iter();
+                        let mut exposes = current_desired.exposes.iter();
+                        (
+                            forwards.any(|spec| !pubs.has_declarative_forward(spec)),
+                            exposes.any(|spec| !pubs.has_declarative_expose(spec)),
+                        )
                     };
-                    if config_changed || has_pending_forwards {
+                    // A port the server refuses is not asked for every second.
+                    let exposes_due = has_pending_exposes
+                        && state.inner.node.status().state.is_registered()
+                        && expose_retry.due();
+                    if config_changed || has_pending_forwards || exposes_due {
                         if let Err(error) = state.reconcile_declarative(&current_desired, false).await {
                             tracing::warn!(error = %error.message, "declarative config reconciliation reported an error");
                         } else if config_changed {
@@ -1659,6 +1740,7 @@ impl WaitingStatus {
             update_available: None,
             ready: false,
             map_version: 0,
+            netmap_rejected: None,
             peers: 0,
             shared_peers: 0,
             published: 0,
@@ -1781,22 +1863,20 @@ impl<H: Handler + Clone> Handler for SwitchableHandler<H> {
                             })
                         }
                         Method::LocalProxy => return value(LocalProxyView::default()),
-                        Method::DialCheck => {
-                            return Err(ErrorObject::new(
-                                ErrorCode::ControlUnavailable,
-                                "The daemon is still connecting to the control plane.",
-                            )
-                            .with_hint(
-                                "Wait for the control check to pass, inspect the daemon log, and retry.",
-                            ));
-                        }
+                        Method::DialCheck => return Err(still_connecting()),
                         Method::Down => return waiting.stop(),
                         Method::Networks => return Ok(json!([])),
                         _ => {
                             // Keep operational calls waiting while Node::start initializes
                             // DaemonState so callers polling daemon.sock never race registration.
-                            if rx.changed().await.is_err() {
-                                return Err(ErrorObject::from_code(ErrorCode::NotRunning));
+                            // Not for ever: each waiting call holds one of the
+                            // socket's slots, which status and down need too.
+                            match tokio::time::timeout(START_WAIT, rx.changed()).await {
+                                Ok(Ok(())) => {}
+                                Ok(Err(_)) => {
+                                    return Err(ErrorObject::from_code(ErrorCode::NotRunning))
+                                }
+                                Err(_) => return Err(still_connecting()),
                             }
                         }
                     },
@@ -1817,16 +1897,22 @@ impl<H: Handler + Clone> Handler for SwitchableHandler<H> {
                     "The daemon is waiting for a join key before starting the node.",
                 )
                 .with_hint("Provide the join key or wait for the Secret to be mounted.")),
-                HandlerPhase::Starting(_) => Err(ErrorObject::new(
-                    ErrorCode::ControlUnavailable,
-                    "The daemon is still connecting to the control plane.",
-                )
-                .with_hint(
-                    "Wait for the control check to pass, inspect the daemon log, and retry.",
-                )),
+                HandlerPhase::Starting(_) => Err(still_connecting()),
             }
         })
     }
+}
+
+/// How long a call waits for a daemon that is starting. Below the time the
+/// command line waits for an answer.
+const START_WAIT: Duration = Duration::from_secs(30);
+
+fn still_connecting() -> ErrorObject {
+    ErrorObject::new(
+        ErrorCode::ControlUnavailable,
+        "The daemon is still connecting to the control plane.",
+    )
+    .with_hint("Wait for the control check to pass, inspect the daemon log, and retry.")
 }
 
 /// A UDP service is addressed by IP: a datagram flow keeps one socket to one
@@ -2011,6 +2097,8 @@ fn peer_name(node: &Node, peer: latchet_proto::identity::NodeId) -> Option<Strin
 #[derive(Default)]
 pub struct EventBus {
     buffer: Mutex<EventBuffer>,
+    /// Why each network's newest map was refused.
+    rejected: Mutex<HashMap<NetworkId, ErrorObject>>,
 }
 
 #[derive(Default)]
@@ -2020,6 +2108,22 @@ struct EventBuffer {
 }
 
 impl EventBus {
+    fn set_rejected(&self, network: NetworkId, error: Option<ErrorObject>) {
+        let mut rejected = self.rejected.lock().expect("rejected maps");
+        match error {
+            Some(error) => rejected.insert(network, error),
+            None => rejected.remove(&network),
+        };
+    }
+
+    fn rejected(&self, network: NetworkId) -> Option<ErrorObject> {
+        self.rejected
+            .lock()
+            .expect("rejected maps")
+            .get(&network)
+            .cloned()
+    }
+
     fn push(&self, mut event: EventView) {
         let mut buffer = self.buffer.lock().expect("event buffer");
         buffer.next_seq += 1;
@@ -2140,6 +2244,8 @@ fn spawn_event_pump(
                     message: None,
                     network: Some(id.clone()),
                 }),
+                NodeEvent::NetmapRejected(error) => bus.set_rejected(network, Some(error)),
+                NodeEvent::NetmapApplied { .. } => bus.set_rejected(network, None),
                 NodeEvent::Ingress(ingress) => bus.push(EventView {
                     seq: 0,
                     ts: ingress.ts,
@@ -2205,6 +2311,8 @@ struct StateInner {
     /// Held while saved and declared ports come up beside the running
     /// network, so that what follows them does not start one twice.
     restoring: Arc<tokio::sync::Mutex<()>>,
+    /// Held while the proxy is started.
+    proxying: tokio::sync::Mutex<()>,
     egress_proxy: bool,
     machine: Arc<Machine>,
 }
@@ -2270,6 +2378,7 @@ impl DaemonState {
                     publications
                 }),
                 restoring: Arc::default(),
+                proxying: Default::default(),
                 egress_proxy,
                 machine,
             }),
@@ -2342,6 +2451,7 @@ impl DaemonState {
             )
         };
         view.replicas = self.inner.node.chosen_replicas();
+        view.netmap_rejected = self.inner.machine.bus.rejected(self.inner.network);
         view.access = self.inner.machine.access.view();
         view.peer_relay =
             view::peer_relay_view(&self.inner.node, self.inner.node.peer_relay_offer_host());
@@ -2423,12 +2533,27 @@ impl DaemonState {
                 if strict_expose {
                     return Err(error);
                 }
-                tracing::warn!(
-                    proto = spec.proto.as_str(),
-                    port = spec.overlay_port,
-                    error = %error.message,
-                    "could not apply declarative expose"
-                );
+                let view = ExposeView {
+                    proto: spec.proto.as_str().to_owned(),
+                    overlay_port: spec.overlay_port,
+                    local: spec.target.clone(),
+                    proxy_protocol: spec.proxy_protocol,
+                    not_running: None,
+                };
+                let news = self
+                    .inner
+                    .publications
+                    .lock()
+                    .expect("publications")
+                    .note_expose_down(view, Some(spec.clone()), &error.message);
+                if news {
+                    tracing::warn!(
+                        proto = spec.proto.as_str(),
+                        port = spec.overlay_port,
+                        error = %error.message,
+                        "could not apply declarative expose"
+                    );
+                }
             }
         }
 
@@ -3056,7 +3181,8 @@ impl DaemonState {
 
     /// Reads the ports and forwards that commands saved at an earlier run.
     fn load_saved(&self) -> Result<(), ErrorObject> {
-        let saved = saved::SavedPublications::load(&self.inner.state_dir)?;
+        let mut saved = saved::SavedPublications::load(&self.inner.state_dir)?;
+        saved.follow_bind(self.inner.machine.forward_bind);
         *self
             .inner
             .publications
@@ -3111,8 +3237,8 @@ impl DaemonState {
 
     /// Starts what [load_saved](Self::load_saved) found and `declared` does
     /// not name. An entry that cannot come up now (a busy local port, a service
-    /// name that does not resolve) is logged and kept; forwards are tried
-    /// again until they work.
+    /// name that does not resolve) is logged and kept, and tried again until
+    /// it works.
     async fn restore_saved(&self, declared: &DeclarativeConfig) -> Result<(), ErrorObject> {
         let saved = {
             let mut publications = self.inner.publications.lock().expect("publications");
@@ -3138,29 +3264,13 @@ impl DaemonState {
             {
                 continue;
             }
-            let params = ExposeParams {
-                port: view.overlay_port,
-                as_port: None,
-                target: Some(view.local.clone()),
-                proto: Some(view.proto.clone()),
-                proxy_protocol: view.proxy_protocol,
-            };
-            if let Err(error) = self.expose(params).await {
+            if let Err(error) = self.restore_expose(view).await {
                 tracing::warn!(
                     proto = view.proto,
                     port = view.overlay_port,
                     error = %error.message,
-                    "could not restore a saved published port"
+                    "a saved published port is not up yet; trying again"
                 );
-            } else {
-                // Taken back while the server was asked: it does not stay open.
-                let mut publications = self.inner.publications.lock().expect("publications");
-                if !publications
-                    .saved()
-                    .has_expose(&view.proto, view.overlay_port)
-                {
-                    let _ = publications.remove_expose(proto_of(&view.proto), view.overlay_port);
-                }
             }
         }
         for view in &saved.forward {
@@ -3175,6 +3285,36 @@ impl DaemonState {
                     error = %error.message,
                     "a saved forward is not up yet; trying again"
                 );
+            }
+        }
+        Ok(())
+    }
+
+    /// Publishes one saved port, and records why when it cannot.
+    async fn restore_expose(&self, view: &ExposeView) -> Result<(), ErrorObject> {
+        let params = ExposeParams {
+            port: view.overlay_port,
+            as_port: None,
+            target: Some(view.local.clone()),
+            proto: Some(view.proto.clone()),
+            proxy_protocol: view.proxy_protocol,
+        };
+        let started = self.expose(params).await;
+        // Taken back while the server was asked: it does not stay open.
+        let mut publications = self.inner.publications.lock().expect("publications");
+        let kept = publications
+            .saved()
+            .has_expose(&view.proto, view.overlay_port);
+        match started {
+            Ok(_) if !kept => {
+                let _ = publications.remove_expose(proto_of(&view.proto), view.overlay_port);
+            }
+            Ok(_) => {}
+            Err(error) => {
+                if kept {
+                    publications.note_expose_down(view.clone(), None, &error.message);
+                }
+                return Err(error);
             }
         }
         Ok(())
@@ -3226,14 +3366,12 @@ impl DaemonState {
             self.forward(params).await.map(drop)
         };
         if let Err(error) = &started {
-            if view.address.is_some() {
-                let mut publications = self.inner.publications.lock().expect("publications");
-                if publications
-                    .saved()
-                    .has_forward(&view.local, view.udp, view.unix)
-                {
-                    publications.note_down(view.clone(), None, &error.message);
-                }
+            let mut publications = self.inner.publications.lock().expect("publications");
+            if publications
+                .saved()
+                .has_forward(&view.local, view.udp, view.unix)
+            {
+                publications.note_down(view.clone(), None, &error.message);
             }
         }
         started?;
@@ -3361,6 +3499,7 @@ impl DaemonState {
                     overlay_port,
                     local: local.to_string(),
                     proxy_protocol: false,
+                    not_running: None,
                 }
             }
             "tcp" => {
@@ -3386,6 +3525,7 @@ impl DaemonState {
                     overlay_port,
                     local: local.to_string(),
                     proxy_protocol: params.proxy_protocol,
+                    not_running: None,
                 }
             }
             other => {
@@ -3589,6 +3729,8 @@ impl DaemonState {
     /// working at once.
     async fn proxy(&self, params: ProxyParams) -> Result<Value, ErrorObject> {
         let rotating = params.new;
+        // Two first calls at once would each start a proxy.
+        let _one_at_a_time = self.inner.proxying.lock().await;
         let port = {
             let mut publications = self.inner.publications.lock().expect("publications");
             if !rotating {
@@ -3599,22 +3741,20 @@ impl DaemonState {
             // Dropping the running proxy closes its tunnels and its port.
             publications.take_proxy().map(|proxy| proxy.port())
         };
-        let port = match port {
-            Some(port) => port,
-            None if self.inner.machine.persist => saved::SavedProxy::load(&self.inner.state_dir)?
-                .map(|saved| saved.port)
-                .unwrap_or(0),
-            None => 0,
+        let saved = match self.inner.machine.persist {
+            true => saved::SavedProxy::load(&self.inner.state_dir)?,
+            false => None,
         };
-        let token = latchet_core::services::new_proxy_token()?;
+        let port = port.or(saved.as_ref().map(|saved| saved.port)).unwrap_or(0);
+        // Only `--new` changes the token that programs already have.
+        let token = match saved {
+            Some(saved) if !rotating => Some(saved.token),
+            _ if rotating => Some(latchet_core::services::new_proxy_token()?),
+            _ => None,
+        };
         let mut attempts = 0;
         let proxy = loop {
-            match self
-                .inner
-                .node
-                .proxy_with(port, rotating.then(|| token.clone()))
-                .await
-            {
+            match self.inner.node.proxy_with(port, token.clone()).await {
                 Ok(proxy) => break proxy,
                 // The port of the proxy that was just dropped may take a moment to free.
                 Err(_) if rotating && attempts < 20 => {
@@ -3874,7 +4014,7 @@ impl DaemonState {
                 return Err(error)
             }
             Ok(Err(error)) => (
-                dial_result(error.code).to_owned(),
+                dial_result(&error).to_owned(),
                 Some(error.code.as_str().to_owned()),
             ),
             Err(_) => ("unreachable".to_owned(), Some("timeout".to_owned())),
@@ -3923,8 +4063,16 @@ impl DaemonState {
     }
 }
 
-fn dial_result(code: ErrorCode) -> &'static str {
-    match code {
+fn dial_result(error: &ErrorObject) -> &'static str {
+    // An expired signature has the code of a default denial and another remedy.
+    let text = error.message.to_ascii_lowercase();
+    if error.code == ErrorCode::PolicyDenied
+        && (text.contains("signed network policy expired")
+            || text.contains("network-lock membership"))
+    {
+        return "lock_expired";
+    }
+    match error.code {
         ErrorCode::PolicyDenied => "policy_denied",
         ErrorCode::PortNotPublished => "port_not_published",
         ErrorCode::ServiceUnavailable => "service_unavailable",
@@ -4061,6 +4209,7 @@ fn exposed_view(udp: bool, port: u16, target: &str, proxy_protocol: bool) -> Opt
         overlay_port: port,
         local,
         proxy_protocol,
+        not_running: None,
     })
 }
 
@@ -4692,6 +4841,7 @@ mod tests {
             update_available: None,
             ready: false,
             map_version: 0,
+            netmap_rejected: None,
             peers: 0,
             shared_peers: 0,
             published: 0,

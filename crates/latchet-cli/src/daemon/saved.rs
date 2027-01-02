@@ -7,6 +7,7 @@
 
 use std::fs;
 use std::io;
+use std::net::{IpAddr, SocketAddr};
 use std::path::Path;
 
 use latchet_core::sys;
@@ -70,9 +71,30 @@ impl SavedPublications {
         Ok(saved)
     }
 
+    /// Moves the forwards that name no address to `bind`, where they run now,
+    /// so that removing one also removes it from this set.
+    pub fn follow_bind(&mut self, bind: IpAddr) {
+        for view in &mut self.forward {
+            if view.unix || view.address.is_some() {
+                continue;
+            }
+            if let Ok(local) = view.local.parse::<SocketAddr>() {
+                view.local = SocketAddr::new(bind, local.port()).to_string();
+            }
+        }
+    }
+
     /// Writes the file, or removes it when nothing is saved.
     pub fn store(&self, state_dir: &Path) -> Result<(), ErrorObject> {
         let path = state_dir.join(PUBLISHED_FILE);
+        // A file over the limits would stop the next start.
+        if self.expose.len() > MAX_EXPOSE || self.forward.len() > MAX_FORWARD {
+            return Err(ErrorObject::new(
+                ErrorCode::ResourceLimit,
+                format!("At most {MAX_EXPOSE} ports and {MAX_FORWARD} forwards can be saved, counting those that are not running."),
+            )
+            .with_hint("Remove some with latchet expose del or latchet forward del, then try again."));
+        }
         // What a file that cannot be read has would be lost.
         Self::load(state_dir)?;
         if self.is_empty() {
@@ -244,6 +266,7 @@ mod tests {
             overlay_port: port,
             local: format!("127.0.0.1:{port}"),
             proxy_protocol: false,
+            not_running: None,
         }
     }
 
@@ -307,5 +330,35 @@ mod tests {
         saved.store(&dir).expect("store");
         assert_eq!(SavedPublications::load(&dir).expect("load"), saved);
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// A set the next start would refuse is not written, and a forward saved
+    /// without an address follows the bind address of the daemon.
+    #[test]
+    fn saved_forwards_stay_within_the_limit_and_follow_the_bind_address() {
+        let dir = std::env::temp_dir().join(format!("latchet-saved-limit-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let forward = |port: u16| ForwardView {
+            local: format!("127.0.0.1:{port}"),
+            node: "db".to_owned(),
+            port,
+            via: None,
+            target: None,
+            unix: false,
+            udp: false,
+            address: None,
+            from: Vec::new(),
+            sources: Vec::new(),
+            not_running: None,
+        };
+        let mut saved = SavedPublications {
+            forward: (1..=MAX_FORWARD as u16 + 1).map(forward).collect(),
+            ..SavedPublications::default()
+        };
+        let error = saved.store(&dir).expect_err("over the limit");
+        assert_eq!(error.code, ErrorCode::ResourceLimit);
+        assert!(!dir.join(PUBLISHED_FILE).exists());
+        saved.follow_bind("127.0.0.2".parse().expect("address"));
+        assert_eq!(saved.forward[0].local, "127.0.0.2:1");
     }
 }

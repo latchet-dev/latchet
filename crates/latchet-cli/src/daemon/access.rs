@@ -21,7 +21,7 @@ use tracing::{info, warn};
 
 use latchet_core::local_proxy::LocalProxy;
 use latchet_proto::errors::{ErrorCode, ErrorObject};
-use latchet_tun::Blocked;
+use latchet_tun::{Blocked, LocalBlock};
 
 use super::view::{AccessView, EventView, LocalDnsView, LocalProxyView, TunView};
 use super::EventBus;
@@ -162,6 +162,33 @@ impl AccessTask {
     }
 }
 
+/// How often, and how many times, setting the system proxy is tried again while
+/// no desktop is there: two minutes after a login.
+const DESKTOP_RETRY: std::time::Duration = std::time::Duration::from_secs(5);
+const DESKTOP_RETRIES: u32 = 24;
+
+/// Sets the system proxy. The flag says that there is something to restore.
+async fn apply_system_proxy(
+    state_dir: Option<std::path::PathBuf>,
+    pac_url: &str,
+) -> Option<(crate::sys::system_proxy::SystemProxyOutcome, bool)> {
+    let pac = pac_url.to_owned();
+    let (outcome, backup) = tokio::task::spawn_blocking(move || {
+        crate::sys::system_proxy::apply(state_dir.as_deref(), &pac)
+    })
+    .await
+    .ok()?;
+    if matches!(
+        outcome,
+        crate::sys::system_proxy::SystemProxyOutcome::Conflict { .. }
+            | crate::sys::system_proxy::SystemProxyOutcome::Failed { .. }
+    ) {
+        warn!("{}", outcome.summary_line(pac_url));
+    }
+    let active = backup.is_some() || outcome.is_active();
+    Some((outcome, active))
+}
+
 /// Owns the bridge and the proxy.
 struct Runner {
     networks: Arc<Networks>,
@@ -177,6 +204,8 @@ struct Runner {
     /// with the bridge.
     proxy_dns_on_bridge: Option<SocketAddrV4>,
     state_dir: Option<std::path::PathBuf>,
+    /// Tries left at setting the system proxy while the desktop is not up yet.
+    proxy_retries: u32,
 }
 
 /// Starts TUN mode when it is asked for and the local proxy when it is
@@ -214,6 +243,7 @@ pub async fn start(
         proxy: None,
         proxy_dns: None,
         proxy_dns_on_bridge: None,
+        proxy_retries: 0,
         state_dir,
     };
     let mut failed = None;
@@ -261,6 +291,9 @@ impl Runner {
             tokio::select! {
                 reason = block_lost(lost) => self.move_block(reason).await,
                 () = bridge_ended(ended) => self.device_lost().await,
+                () = tokio::time::sleep(DESKTOP_RETRY), if self.proxy_retries > 0 => {
+                    self.retry_system_proxy().await;
+                }
                 changed = stop.changed() => {
                     if changed.is_err() || *stop.borrow() {
                         break;
@@ -383,13 +416,24 @@ impl Runner {
         let Some(from) = self.detach().await else {
             return;
         };
+        let Some(settings) = self.tun.clone() else {
+            return;
+        };
+        // The exit node has names there, so the other block of that range is
+        // none to move to. The one that was in use comes last, see [move_made].
+        let clash = settings.exit.names().proxy_range().borrow().is_some();
+        for block in LocalBlock::candidates() {
+            if clash && block != from && block.is_in_proxy_range() {
+                self.given_up.push(Blocked {
+                    block,
+                    reason: reason.clone(),
+                });
+            }
+        }
         self.given_up.push(Blocked {
             block: from,
             reason,
         });
-        let Some(settings) = self.tun.clone() else {
-            return;
-        };
         match tun_bridge::start(Arc::clone(&self.networks), &settings, &self.given_up).await {
             Ok(bridge) => {
                 // Built here, not read from the new bridge: what it knows of
@@ -510,22 +554,14 @@ impl Runner {
             .get("pac")
             .cloned()
             .unwrap_or_else(|| format!("http://{}/latchet/proxy.pac", proxy.addr()));
-        let dir = self.state_dir.clone();
-        let pac_for_apply = pac_url.clone();
         let mut applied_or_pending = false;
-        if let Ok((outcome, backup)) = tokio::task::spawn_blocking(move || {
-            crate::sys::system_proxy::apply(dir.as_deref(), &pac_for_apply)
-        })
-        .await
+        self.proxy_retries = 0;
+        if let Some((outcome, active)) = apply_system_proxy(self.state_dir.clone(), &pac_url).await
         {
-            applied_or_pending = backup.is_some() || outcome.is_active();
-            if matches!(
-                outcome,
-                crate::sys::system_proxy::SystemProxyOutcome::Conflict { .. }
-                    | crate::sys::system_proxy::SystemProxyOutcome::Failed { .. }
-            ) {
-                let line = outcome.summary_line(&pac_url);
-                warn!("{line}");
+            applied_or_pending = active;
+            if matches!(&outcome, crate::sys::system_proxy::SystemProxyOutcome::Unsupported { reason } if reason == crate::sys::system_proxy::NO_DESKTOP)
+            {
+                self.proxy_retries = DESKTOP_RETRIES;
             }
             view.system_proxy = Some(outcome);
         }
@@ -538,6 +574,28 @@ impl Runner {
             now.local_proxy = view;
         }
         Ok(())
+    }
+
+    /// A service of the user can start before the desktop it runs in.
+    async fn retry_system_proxy(&mut self) {
+        self.proxy_retries -= 1;
+        let Some(pac_url) = self.shared.now().local_proxy.endpoints.get("pac").cloned() else {
+            return;
+        };
+        let Some((outcome, active)) = apply_system_proxy(self.state_dir.clone(), &pac_url).await
+        else {
+            return;
+        };
+        if matches!(
+            outcome,
+            crate::sys::system_proxy::SystemProxyOutcome::Unsupported { .. }
+        ) {
+            return;
+        }
+        self.proxy_retries = 0;
+        let mut now = self.shared.now();
+        now.system_proxy_active = active;
+        now.local_proxy.system_proxy = Some(outcome);
     }
 
     fn refresh_mode(&self) {
@@ -604,6 +662,15 @@ fn own_tag(state_dir: Option<&std::path::Path>) -> Option<String> {
 /// them. A TUN run with DNS writes its own settings afterwards.
 pub async fn remove_leftovers(state_dir: &std::path::Path) {
     remove_stale_files(&EditedFiles::system(), Some(state_dir));
+    // Now, not when the local proxy starts: a node that fails to start would
+    // leave browsers pointed at a port nobody owns.
+    {
+        let dir = state_dir.to_path_buf();
+        let _ = tokio::task::spawn_blocking(move || {
+            crate::sys::system_proxy::restore_stale(Some(&dir));
+        })
+        .await;
+    }
     {
         let state_dir = state_dir.to_path_buf();
         let _ = tokio::task::spawn_blocking(move || {
@@ -616,7 +683,9 @@ pub async fn remove_leftovers(state_dir: &std::path::Path) {
     };
     let state_dir = state_dir.to_path_buf();
     match tokio::task::spawn_blocking(move || {
-        crate::sys::resolver::remove_stale_own_at_start(&tag, &state_dir)
+        let openresolv = crate::sys::resolver::remove_stale_openresolv(&state_dir)?;
+        let own = crate::sys::resolver::remove_stale_own_at_start(&tag, &state_dir)?;
+        Ok::<_, std::io::Error>(openresolv || own)
     })
     .await
     {

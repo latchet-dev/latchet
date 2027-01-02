@@ -1573,6 +1573,7 @@ impl Host {
                     latchet_core::state::ExitNodePreference::Off,
                     false,
                     Vec::new(),
+                    None,
                 )
                 .await?;
             for unit in self.units() {
@@ -1663,8 +1664,10 @@ impl Host {
         let exit_before = self.inner.networks.current().exit_network();
         let controls = self.open_controls();
         self.inner.networks.set_exit(id);
+        let unit = id.map_or_else(|| self.first_unit(), |id| self.unit_of(id));
+        let node = unit.map(|unit| unit.inner.node.clone());
         let on = machine
-            .set_exit_node(target, mode, pref, through.is_some(), controls)
+            .set_exit_node(target, mode, pref, through.is_some(), controls, node)
             .await;
         if on.is_err() {
             self.inner.networks.set_exit(exit_before.or(Some(NO_EXIT)));

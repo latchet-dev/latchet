@@ -22,6 +22,7 @@ use tracing::{debug, warn};
 use latchet_core::pace::Pace;
 use latchet_proto::netmap::Netmap;
 use latchet_tun::dns::{Domains, Records};
+use latchet_tun::exit_names::SystemNames;
 pub use latchet_tun::names::{peer_names, LocalNames};
 use latchet_tun::networks::View;
 use latchet_tun::{LocalBlock, PinnedNames};
@@ -320,6 +321,10 @@ pub struct NameFiles {
     dns_unused: Option<String>,
     /// See [TunChecks::libc_skips_resolver].
     libc_skips_resolver: bool,
+    /// The domains of the last write.
+    domains: Domains,
+    /// The exit node looks up names, so the system sends every one here.
+    every_name: bool,
 }
 
 impl NameFiles {
@@ -340,6 +345,8 @@ impl NameFiles {
             notes: Vec::new(),
             dns_unused: None,
             libc_skips_resolver: false,
+            domains: Domains::default(),
+            every_name: false,
         }
     }
 
@@ -385,8 +392,9 @@ impl NameFiles {
         let mut changed = self.write_hosts(&set.hosts);
         let mut result = Ok(());
         let mut unused = None;
+        self.domains = set.domains.clone();
         if let Some(resolver) = &self.resolver {
-            match resolver.write(self.dns, &set.domains) {
+            match resolver.write(self.dns, &self.routed_domains()) {
                 Ok(did) => {
                     changed |= did;
                     self.resolver_failure = None;
@@ -411,6 +419,15 @@ impl NameFiles {
             crate::sys::resolver::flush_dns_cache();
         }
         result
+    }
+
+    /// The domains that come here now: also the root while every name does.
+    fn routed_domains(&self) -> Domains {
+        let mut domains = self.domains.clone();
+        if self.every_name {
+            domains.route.insert(0, String::from("."));
+        }
+        domains
     }
 
     /// Tells status and doctor whether this machine's C library lookups skip
@@ -500,6 +517,37 @@ impl NameFiles {
         // the names would still resolve after the daemon is gone.
         crate::sys::resolver::flush_dns_cache();
         result
+    }
+}
+
+/// The system resolver as the exit node needs it: only systemd-resolved can
+/// send every name here and forgets about it by itself when the daemon dies.
+pub struct SystemResolver(pub Arc<Mutex<NameFiles>>);
+
+impl SystemNames for SystemResolver {
+    fn can_send_all(&self) -> bool {
+        let files = lock_files(&self.0);
+        let Some(Resolver::Resolved(_)) = files.resolver.as_deref() else {
+            return false;
+        };
+        crate::sys::resolver::libc_reaches_resolved_now()
+    }
+
+    fn send_all(&self, every: bool) -> io::Result<()> {
+        let mut files = lock_files(&self.0);
+        if files.closed {
+            return Ok(());
+        }
+        let before = std::mem::replace(&mut files.every_name, every);
+        if let Some(resolver) = files.resolver.clone() {
+            if let Err(error) = resolver.write(files.dns, &files.routed_domains()) {
+                files.every_name = before;
+                return Err(error);
+            }
+            // What the other side answered must not be used any longer.
+            resolver.flush();
+        }
+        Ok(())
     }
 }
 

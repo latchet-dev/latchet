@@ -102,7 +102,8 @@ const RESOLV_BEGIN_TEXT: &str = "managed resolver block below, do not edit";
 const RESOLV_END_TEXT: &str = "end of managed resolver block";
 
 /// Capacity of the channel that hands new flows from the stack to the bridge.
-const EVENT_QUEUE: usize = 32;
+// Room to announce every handshake that may be pending.
+const EVENT_QUEUE: usize = 1024;
 /// Capacity of the pipes between one UDP flow and one network association.
 pub const UDP_QUEUE: usize = 16;
 /// Capacity of the channel that carries DNS record updates into the packet loop.
@@ -130,8 +131,26 @@ fn stack_failure(error: latchet_tun::ConfigError) -> ErrorObject {
 /// Peer streams prepared by the connect handshake, keyed by endpoints.
 #[allow(clippy::type_complexity)]
 type ReadyStreams = Arc<
-    std::sync::Mutex<HashMap<(std::net::SocketAddr, std::net::SocketAddr), Box<dyn PeerStream>>>,
+    std::sync::Mutex<
+        HashMap<
+            (std::net::SocketAddr, std::net::SocketAddr),
+            (tokio::time::Instant, Box<dyn PeerStream>),
+        >,
+    >,
 >;
+
+/// How long a dialled stream waits for its application's handshake, which is
+/// local. One that gave up during the dial never completes it.
+const UNCLAIMED: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// A watch on the exit selection that reports the changes from now on. A copy
+/// of a receiver keeps the mark of what that one last saw.
+fn exit_changes(network: &Arc<dyn PeerNetwork>) -> Option<watch::Receiver<Option<NodeId>>> {
+    network.exit_watch().map(|mut rx| {
+        rx.borrow_and_update();
+        rx
+    })
+}
 
 /// One TCP or UDP flow, as the peer network sees it.
 pub type PeerFuture<T> = Pin<Box<dyn Future<Output = io::Result<T>> + Send + 'static>>;
@@ -1340,9 +1359,11 @@ impl HostsBlock {
             })
     }
 
+    /// The file with one character for each byte. It is the machine's own and
+    /// may be in any encoding; what is not ours has to come back unchanged.
     fn read(&self) -> io::Result<String> {
-        match std::fs::read_to_string(&self.path) {
-            Ok(content) => Ok(content),
+        match std::fs::read(&self.path) {
+            Ok(bytes) => Ok(bytes.into_iter().map(char::from).collect()),
             Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(String::new()),
             Err(error) => Err(error),
         }
@@ -1352,60 +1373,9 @@ impl HostsBlock {
         if current == next {
             return Ok(false);
         }
-        let metadata = std::fs::symlink_metadata(&self.path).ok();
-        if metadata
-            .as_ref()
-            .is_some_and(|metadata| metadata.file_type().is_symlink())
-        {
-            // A symlinked hosts file must keep being a symlink. A link to
-            // nothing is not followed: writing would create a file wherever
-            // it points.
-            if std::fs::metadata(&self.path).is_err() {
-                return Err(io::Error::new(
-                    io::ErrorKind::NotFound,
-                    format!(
-                        "{} is a link to a file that does not exist",
-                        self.path.display()
-                    ),
-                ));
-            }
-            std::fs::write(&self.path, next)?;
-            return Ok(true);
-        }
-        let parent = self
-            .path
-            .parent()
-            .filter(|parent| !parent.as_os_str().is_empty())
-            .unwrap_or_else(|| Path::new("."));
-        let name = self
-            .path
-            .file_name()
-            .and_then(|name| name.to_str())
-            .unwrap_or("hosts");
-        let temporary = parent.join(temporary_name(name, &self.instance));
-        let _ = std::fs::remove_file(&temporary);
-        let prepared = crate::sys::tun::create_world_readable(&temporary).and_then(|mut file| {
-            use std::io::Write as _;
-            file.write_all(next.as_bytes())?;
-            if let Some(metadata) = metadata.as_ref() {
-                // The replacement keeps whatever permissions this machine
-                // gave its hosts file; a new one stays world readable.
-                file.set_permissions(metadata.permissions())?;
-            }
-            Ok(())
-        });
-        let renamed = prepared.and_then(|()| std::fs::rename(&temporary, &self.path));
-        let Err(error) = renamed else {
-            return Ok(true);
-        };
-        let _ = std::fs::remove_file(&temporary);
-        if metadata.is_none() {
-            return Err(error);
-        }
-        // A hosts file that is a mount point (a container, for example) cannot
-        // be replaced by a rename, so the block is rewritten in place as a
-        // fallback.
-        std::fs::write(&self.path, next)?;
+        // The same bytes [Self::read] took apart.
+        let next: Vec<u8> = next.chars().map(|byte| byte as u8).collect();
+        write_file(&self.path, &next, &self.instance)?;
         Ok(true)
     }
 }
@@ -1803,7 +1773,9 @@ impl Resolver {
             // openresolv owns the resolver file where it is installed, and an
             // edit of the file would be overwritten by it.
             if let Some(link) = crate::sys::resolver::OpenresolvLink::detect(device, runner) {
-                return Some(Resolver::Openresolv(link));
+                return Some(Resolver::Openresolv(
+                    link.recorded_in(options.state_dir.as_deref()),
+                ));
             }
             return Some(Resolver::Managed(
                 ResolvBlock::new(options.resolv_path.clone()).with_instance(&options.instance),
@@ -1835,6 +1807,13 @@ impl Resolver {
             Resolver::Dnsmasq(link) => link.write(resolver, domains),
             Resolver::Directory(files) => files.write(resolver, domains),
             Resolver::Nrpt(rules) => rules.write(resolver, domains),
+        }
+    }
+
+    /// Empties the cache of a resolver that keeps one.
+    pub fn flush(&self) {
+        if let Resolver::Resolved(link) = self {
+            link.flush();
         }
     }
 
@@ -2016,17 +1995,37 @@ fn write_file(path: &Path, bytes: &[u8], instance: &str) -> io::Result<()> {
         use std::io::Write as _;
         file.write_all(bytes)?;
         if let Some(metadata) = metadata.as_ref() {
+            // The replacement keeps whatever permissions this machine gave
+            // its file.
             file.set_permissions(metadata.permissions())?;
         }
-        Ok(())
+        // Or a power cut can leave the new name with an empty file.
+        file.sync_all()
     });
-    let renamed = prepared.and_then(|()| std::fs::rename(&temporary, path));
-    let Err(error) = renamed else {
+    // Writing in place empties the file first, so it is only for a directory
+    // that takes no new file, and for a mount point a rename cannot replace.
+    // On a full disk it would lose what is there.
+    let in_place = match prepared {
+        Ok(()) => std::fs::rename(&temporary, path).err(),
+        Err(error)
+            if matches!(
+                error.kind(),
+                io::ErrorKind::PermissionDenied | io::ErrorKind::ReadOnlyFilesystem
+            ) =>
+        {
+            Some(error)
+        }
+        Err(error) => {
+            let _ = std::fs::remove_file(&temporary);
+            return Err(error);
+        }
+    };
+    let Some(error) = in_place else {
         return Ok(());
     };
     let _ = std::fs::remove_file(&temporary);
-    // Only a file that exists can be a mount point a rename cannot replace;
-    // writing in place there keeps its permissions.
+    // Only a file that exists can be either; writing in place there keeps its
+    // permissions.
     if metadata.is_none() {
         return Err(error);
     }
@@ -2127,6 +2126,8 @@ pub struct TunOptions {
     /// The node's state directory, where the routing rules it writes are
     /// noted so that a killed run's rules can be removed at the next start.
     pub state_dir: Option<PathBuf>,
+    /// Who looks up public names while an exit node is in use.
+    pub exit_names: Option<Arc<latchet_tun::exit_names::ExitNames>>,
 }
 
 /// The interface name the bridge asks for.
@@ -2152,6 +2153,7 @@ impl TunOptions {
             dns: false,
             dns_resolv_conf: false,
             state_dir: None,
+            exit_names: None,
         }
     }
 }
@@ -2597,6 +2599,8 @@ async fn start_with_io_and_resolver<IO: IpPacketIo + 'static>(
     // no resolver, and a container may query it on the extra address.
     let mut stack_config = StackConfig::for_block(block);
     stack_config.mtu = options.mtu;
+    // A computer has more programs than a phone, and the memory for them.
+    stack_config.max_connections = 4096;
     stack_config.overlay_v6 = options
         .ipv6
         .then_some((LOCAL_DEVICE_IPV6, DEVICE_V6_PREFIX));
@@ -2643,6 +2647,9 @@ async fn start_with_io_and_resolver<IO: IpPacketIo + 'static>(
     stack.set_defer_icmp(true);
     stack.set_defer_tcp(true);
     stack.set_sources(host_sources(block));
+    if let Some(names) = options.exit_names {
+        stack.set_exit_names(names);
+    }
     let packet_loop = tokio::spawn(async move {
         let result = latchet_tun::run_controlled(stack, io, events, dns_queue).await;
         if let Err(error) = result {
@@ -2908,7 +2915,7 @@ async fn supervise_flows(
                         let mapped = mapped_host(&mapping, peer);
                         let is_exit = mapped.is_none()
                             && network.is_exit_destination(peer, remote.port(), Proto::Tcp);
-                        let mut exit_watch = is_exit.then(|| network.exit_watch()).flatten();
+                        let mut exit_watch = is_exit.then(|| exit_changes(&network)).flatten();
                         // A host name behind a route is dialled through its
                         // router, exactly as an undeferred flow would be.
                         let dial = async {
@@ -2930,11 +2937,19 @@ async fn supervise_flows(
                         };
                         match dialed {
                             Ok(Ok(stream)) => {
+                                let dialed_at = tokio::time::Instant::now();
                                 ready
                                     .lock()
                                     .expect("ready streams")
-                                    .insert((app, remote), stream);
+                                    .insert((app, remote), (dialed_at, stream));
                                 let _ = updates.send(StackUpdate::TcpReady { app, remote }).await;
+                                tokio::time::sleep(UNCLAIMED).await;
+                                let mut ready = ready.lock().expect("ready streams");
+                                // Not a later connection between the same two.
+                                if ready.get(&(app, remote)).is_some_and(|(at, _)| *at == dialed_at)
+                                {
+                                    ready.remove(&(app, remote));
+                                }
                             }
                             Ok(Err(error)) => {
                                 // Same rule as the system-stack mode: refusals
@@ -3226,21 +3241,14 @@ async fn run_tcp_flow(
     let port = remote.port();
     let mapped = mapped_host(&mapping, peer);
     let is_exit = mapped.is_none() && network.is_exit_destination(peer, port, Proto::Tcp);
-    let mut exit_watch = if is_exit {
-        network.exit_watch().map(|mut rx| {
-            let _ = rx.borrow_and_update();
-            rx
-        })
-    } else {
-        None
-    };
+    let mut exit_watch = is_exit.then(|| exit_changes(&network)).flatten();
     // The connect handshake already dialled this peer; bridge the stream that
     // established reachability instead of opening a second one.
     let prepared = ready
         .lock()
         .expect("ready streams")
         .remove(&(local, remote));
-    let stream = match prepared {
+    let stream = match prepared.map(|(_, stream)| stream) {
         Some(stream) => Ok(stream),
         None => {
             let dial = async {
@@ -3299,14 +3307,7 @@ async fn run_udp_flow(
     let port = remote.port();
     let mapped = mapped_host(&mapping, peer);
     let is_exit = mapped.is_none() && network.is_exit_destination(peer, port, Proto::Udp);
-    let mut exit_watch = if is_exit {
-        network.exit_watch().map(|mut rx| {
-            let _ = rx.borrow_and_update();
-            rx
-        })
-    } else {
-        None
-    };
+    let mut exit_watch = is_exit.then(|| exit_changes(&network)).flatten();
     let open = async {
         match mapped {
             Some(host) => open_mapped_udp(&network, &mapping, &host, remote).await,
@@ -3396,6 +3397,34 @@ mod tests {
         ));
         std::fs::create_dir_all(&dir).expect("temporary directory");
         dir
+    }
+
+    #[test]
+    fn a_hosts_file_in_any_encoding_keeps_its_bytes() {
+        let path = temp_dir().join("hosts");
+        // A comment in a legacy encoding, not valid UTF-8.
+        let own = b"127.0.0.1 localhost\n# \xb1\xbe\xbb\xfa \x85\xa0\n";
+        std::fs::write(&path, own).expect("write");
+        let hosts = HostsBlock::new(&path);
+        let entries = [(IpAddr::V4(REMOTE_IP), "build.latchet".to_owned())];
+        assert!(hosts.write(&entries).expect("written"));
+        assert!(std::fs::read(&path).expect("read").starts_with(own));
+        assert!(hosts.remove().expect("removed"));
+        assert_eq!(std::fs::read(&path).expect("read"), own);
+    }
+
+    #[test]
+    fn a_hosts_file_is_not_emptied_when_its_replacement_cannot_be_made() {
+        let path = temp_dir().join("hosts");
+        std::fs::write(&path, "127.0.0.1 localhost\n").expect("write");
+        // Stands in the way of the temporary file, as a full disk would.
+        std::fs::create_dir_all(path.with_file_name(temporary_name("hosts", ""))).expect("dir");
+        let entries = [(IpAddr::V4(REMOTE_IP), "build.latchet".to_owned())];
+        assert!(HostsBlock::new(&path).write(&entries).is_err());
+        assert_eq!(
+            std::fs::read_to_string(&path).expect("read"),
+            "127.0.0.1 localhost\n"
+        );
     }
 
     fn entry(address: impl Into<IpAddr>, name: &str) -> (IpAddr, String) {
@@ -4936,6 +4965,70 @@ mod tests {
         let remote = SocketAddr::from((address, 80));
         let dialed = dial_mapped_tcp(&network, &Some(mapping), name, remote).await;
         assert!(dialed.is_err());
+    }
+
+    /// Dials everything, and has had its exit chosen since the bridge started.
+    struct ExitChosenLater {
+        network: Arc<FakeNetwork>,
+        pinned: watch::Receiver<Option<NodeId>>,
+    }
+
+    impl PeerNetwork for ExitChosenLater {
+        fn dial_tcp(&self, peer: IpAddr, port: u16) -> PeerFuture<Box<dyn PeerStream>> {
+            let dial = self.network.dial_tcp(peer, port);
+            Box::pin(async {
+                // Not answered at once, as over a network.
+                tokio::time::sleep(Duration::from_millis(50)).await;
+                dial.await
+            })
+        }
+        fn open_udp(&self, peer: IpAddr, port: u16) -> PeerFuture<UdpPipes> {
+            self.network.open_udp(peer, port)
+        }
+        fn exit_watch(&self) -> Option<watch::Receiver<Option<NodeId>>> {
+            Some(self.pinned.clone())
+        }
+        fn is_exit_destination(&self, _: IpAddr, _: u16, _: Proto) -> bool {
+            true
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_connect_works_after_the_exit_changed_and_an_unclaimed_stream_is_closed() {
+        let (network, mut dials, _targets, _udp) = fake_network();
+        let (selection, pinned) = watch::channel(None);
+        selection.send_replace(Some(NodeId::from_bytes([7; 32])));
+        let (events, event_queue) = mpsc::channel(1);
+        let (_stop, shutdown) = watch::channel(false);
+        let (closed, _ended) = watch::channel(false);
+        let (updates, mut applied) = mpsc::channel(4);
+        tokio::spawn(supervise_flows(
+            event_queue,
+            Arc::new(ExitChosenLater { network, pinned }),
+            shutdown,
+            closed,
+            None,
+            updates,
+            test_block(),
+        ));
+        let app = SocketAddr::from((LOCAL_APP, 41_000));
+        let remote = SocketAddr::from((ROUTED_TARGET, 443));
+        events
+            .send(Event::TcpConnect {
+                app,
+                remote,
+                packet: Vec::new(),
+            })
+            .await
+            .expect("supervised");
+        let update = applied.recv().await.expect("an update");
+        assert!(matches!(update, StackUpdate::TcpReady { .. }), "{update:?}");
+
+        // The application never completes its handshake.
+        let mut peer = dials.recv().await.expect("a dial");
+        let mut byte = [0u8; 1];
+        let end = tokio::time::timeout(2 * UNCLAIMED, peer.read(&mut byte)).await;
+        assert_eq!(end.expect("the stream is closed").expect("read"), 0);
     }
 
     fn v4(address: SocketAddr) -> Ipv4Addr {

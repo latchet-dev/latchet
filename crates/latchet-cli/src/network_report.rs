@@ -57,7 +57,7 @@ async fn call_network<T: DeserializeOwned>(
 }
 
 /// Most per-network IPC requests run at once by one multi-network command.
-/// Kept below `daemon::server::MAX_CONNECTIONS` (16) so a single reporting
+/// Kept below `daemon::server::MAX_CONNECTIONS` so a single reporting
 /// command never starves other CLI calls.
 const MAX_CONCURRENT_REQUESTS: usize = 8;
 

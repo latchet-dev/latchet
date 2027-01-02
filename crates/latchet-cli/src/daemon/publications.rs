@@ -6,8 +6,10 @@
 //! network policy and the published-port check still apply to it.
 
 use std::collections::HashMap;
+use std::future::Future;
+use std::hash::Hash;
 use std::net::{IpAddr, SocketAddr};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use latchet_core::lan::{IpNet, Sources};
@@ -22,8 +24,9 @@ use latchet_proto::errors::{ErrorCode, ErrorObject};
 use latchet_proto::identity::NodeId;
 use latchet_proto::policy::Proto;
 use tokio::net::UdpSocket;
-use tokio::sync::mpsc;
-use tokio::task::{JoinHandle, JoinSet};
+use tokio::sync::{mpsc, OwnedSemaphorePermit, Semaphore};
+use tokio::task::{AbortHandle, JoinHandle, JoinSet};
+use tokio::time::Instant;
 use tracing::debug;
 
 use crate::config::{DeclarativeExpose, DeclarativeForward};
@@ -35,13 +38,102 @@ pub const MAX_EXPOSE: usize = 64;
 /// Most forward helpers one daemon accepts.
 pub const MAX_FORWARD: usize = 64;
 /// Most local application endpoints one UDP port forwards to at once.
-pub const MAX_UDP_ASSOCIATIONS: usize = 128;
+pub const MAX_UDP_ASSOCIATIONS: usize = 1024;
 /// Most of them one address of the local network holds.
 const UDP_PER_SOURCE: usize = MAX_UDP_ASSOCIATIONS / 4;
 /// How long one UDP forwarding association is kept without traffic.
 pub const UDP_IDLE: Duration = Duration::from_secs(60);
 /// Datagrams queued for one association before new ones are dropped.
-const UDP_QUEUE: usize = 16;
+const UDP_QUEUE: usize = 64;
+/// Bytes queued for all associations of one port together, so that the queues
+/// cannot add up to gigabytes.
+const UDP_QUEUED_BYTES: usize = 8 * 1024 * 1024;
+
+type QueuedDatagram = (Vec<u8>, OwnedSemaphorePermit);
+/// When a datagram last passed, in either direction.
+type LastUsed = Arc<Mutex<Instant>>;
+
+struct Association {
+    queue: mpsc::Sender<QueuedDatagram>,
+    used: LastUsed,
+    task: AbortHandle,
+}
+
+/// The associations of one UDP port. A DNS client takes a new source port for
+/// every query, so a full port lets the longest idle one go instead of turning
+/// the new one away.
+struct Associations<K> {
+    open: HashMap<K, Association>,
+    /// Each task ends with the key it was started for.
+    tasks: JoinSet<K>,
+    budget: Arc<Semaphore>,
+}
+
+impl<K: Copy + Eq + Hash + Send + 'static> Associations<K> {
+    fn new() -> Self {
+        Self {
+            open: HashMap::new(),
+            tasks: JoinSet::new(),
+            budget: Arc::new(Semaphore::new(UDP_QUEUED_BYTES)),
+        }
+    }
+
+    fn ended(&mut self, key: K) {
+        // One that was evicted must not take its successor along.
+        if self.open.get(&key).is_some_and(|it| it.queue.is_closed()) {
+            self.open.remove(&key);
+        }
+    }
+
+    /// Ends the longest idle association among those `among` picks.
+    fn evict_idle(&mut self, among: impl Fn(&K) -> bool) {
+        let idlest = self
+            .open
+            .iter()
+            .filter(|(key, _)| among(key))
+            .min_by_key(|(_, it)| *lock(&it.used))
+            .map(|(key, _)| *key);
+        if let Some(gone) = idlest.and_then(|key| self.open.remove(&key)) {
+            // It may still be dialing, where it does not look at its queue.
+            gone.task.abort();
+        }
+    }
+
+    fn start<F>(&mut self, key: K, run: impl FnOnce(mpsc::Receiver<QueuedDatagram>, LastUsed) -> F)
+    where
+        F: Future<Output = ()> + Send + 'static,
+    {
+        let (queue, receiver) = mpsc::channel(UDP_QUEUE);
+        let used = Arc::new(Mutex::new(Instant::now()));
+        let carry = run(receiver, used.clone());
+        let task = self.tasks.spawn(async move {
+            carry.await;
+            key
+        });
+        self.open.insert(key, Association { queue, used, task });
+    }
+
+    /// Queues one datagram; false when it had to be dropped.
+    fn send(&self, key: &K, payload: Vec<u8>) -> bool {
+        let Some(it) = self.open.get(key) else {
+            return false;
+        };
+        touch(&it.used);
+        let size = payload.len().max(1) as u32;
+        let Ok(budget) = self.budget.clone().try_acquire_many_owned(size) else {
+            return false;
+        };
+        it.queue.try_send((payload, budget)).is_ok()
+    }
+}
+
+fn touch(used: &LastUsed) {
+    *lock(used) = Instant::now();
+}
+
+fn lock(used: &LastUsed) -> std::sync::MutexGuard<'_, Instant> {
+    used.lock().unwrap_or_else(PoisonError::into_inner)
+}
 
 /// One running expose helper.
 pub struct Exposed {
@@ -193,12 +285,14 @@ impl StagedExpose {
                 overlay_port: exposed.overlay_port,
                 local: exposed.local.to_string(),
                 proxy_protocol: exposed.proxy_protocol,
+                not_running: None,
             },
             StagedExpose::Udp(exposed) => ExposeView {
                 proto: Proto::Udp.as_str().to_owned(),
                 overlay_port: exposed.overlay_port,
                 local: exposed.local.to_string(),
                 proxy_protocol: false,
+                not_running: None,
             },
         }
     }
@@ -334,6 +428,12 @@ impl Forwarded {
     }
 }
 
+/// A saved or declared port that is not published, and why.
+struct ExposeDown {
+    view: ExposeView,
+    declarative: Option<DeclarativeExpose>,
+}
+
 /// The service helpers of one daemon.
 #[derive(Default)]
 pub struct Publications {
@@ -342,6 +442,7 @@ pub struct Publications {
     all_tcp: Option<ExposeAllHandle>,
     forwarded: Vec<Forwarded>,
     down: Vec<Down>,
+    expose_down: Vec<ExposeDown>,
     /// An egress pod must listen on every configured port before it gets traffic.
     pub(super) required_forwards: usize,
     proxy: Option<ProxyUrl>,
@@ -355,8 +456,70 @@ impl Publications {
     pub(super) fn saved_listed(&self) -> SavedPublications {
         match self.unsaved {
             true => SavedPublications::default(),
-            false => self.saved.clone(),
+            false => {
+                let mut saved = self.saved.clone();
+                for view in &mut saved.expose {
+                    let down = self.expose_down.iter().find(|down| {
+                        down.view.proto == view.proto && down.view.overlay_port == view.overlay_port
+                    });
+                    if self
+                        .existing_expose(proto_of_view(view), view.overlay_port)
+                        .is_none()
+                    {
+                        view.not_running = down.and_then(|down| down.view.not_running.clone());
+                    }
+                }
+                for view in &mut saved.forward {
+                    let down = self
+                        .down
+                        .iter()
+                        .find(|down| down.view.local == view.local && down.view.udp == view.udp);
+                    view.not_running = down.and_then(|down| down.view.not_running.clone());
+                }
+                saved
+            }
         }
+    }
+
+    /// Records why a saved or declared port is not published. True when that
+    /// is news, so that retries log it once.
+    pub fn note_expose_down(
+        &mut self,
+        mut view: ExposeView,
+        declarative: Option<DeclarativeExpose>,
+        why: &str,
+    ) -> bool {
+        view.not_running = Some(why.to_owned());
+        if self.expose_down.iter().any(|down| down.view == view) {
+            return false;
+        }
+        self.expose_down.retain(|down| {
+            down.view.proto != view.proto || down.view.overlay_port != view.overlay_port
+        });
+        if self.expose_down.len() < 2 * MAX_EXPOSE {
+            self.expose_down.push(ExposeDown { view, declarative });
+        }
+        true
+    }
+
+    /// The published ports, then the saved and declared ones that are not.
+    pub fn expose_views_with_down(&self) -> Vec<ExposeView> {
+        let mut views = self.expose_views();
+        views.extend(
+            self.expose_down
+                .iter()
+                .filter(|down| {
+                    let view = &down.view;
+                    let wanted = down.declarative.is_some()
+                        || self.saved.has_expose(&view.proto, view.overlay_port);
+                    wanted
+                        && self
+                            .existing_expose(proto_of_view(view), view.overlay_port)
+                            .is_none()
+                })
+                .map(|down| down.view.clone()),
+        );
+        views
     }
 
     pub(super) fn forwards_ready(&self) -> bool {
@@ -751,6 +914,10 @@ impl Publications {
             None => true,
             Some(spec) => desired.contains(spec),
         });
+        self.expose_down.retain(|down| {
+            let declared = down.declarative.as_ref();
+            declared.is_none_or(|spec| desired.contains(spec))
+        });
         before - (self.exposed.len() + self.udp.len())
     }
 
@@ -862,6 +1029,7 @@ impl Publications {
                 overlay_port: exposed.overlay_port,
                 local: exposed.local.to_string(),
                 proxy_protocol: exposed.proxy_protocol,
+                not_running: None,
             })
             .collect();
         views.extend(self.udp.iter().map(|exposed| ExposeView {
@@ -869,6 +1037,7 @@ impl Publications {
             overlay_port: exposed.overlay_port,
             local: exposed.local.to_string(),
             proxy_protocol: false,
+            not_running: None,
         }));
         views
     }
@@ -938,13 +1107,14 @@ async fn run_udp_forward(
     let UdpForwardSocket { socket, _own } = listener;
     let socket = Arc::new(socket);
     let mut buffer = vec![0; latchet_core::udp::MAX_PAYLOAD + 1];
-    let mut associations: HashMap<SocketAddr, mpsc::Sender<Vec<u8>>> = HashMap::new();
-    let mut tasks = JoinSet::new();
+    let mut associations: Associations<SocketAddr> = Associations::new();
     loop {
         tokio::select! {
             biased;
-            Some(Ok(source)) = tasks.join_next() => {
-                associations.remove(&source);
+            Some(ended) = associations.tasks.join_next() => {
+                if let Ok(source) = ended {
+                    associations.ended(source);
+                }
             }
             received = crate::sys::local_dns::receive(&socket, &mut buffer) => {
                 let Some((len, source)) = received else {
@@ -959,24 +1129,22 @@ async fn run_udp_forward(
                     node.record_udp_drop(UdpDropReason::SendDropped, Some(peer), Some(port));
                     continue;
                 }
-                let sender = if let Some(sender) = associations.get(&source) {
-                    sender
-                } else {
+                if !associations.open.contains_key(&source) {
                     let over_share = sources.is_some()
-                        && associations.keys().filter(|held| held.ip() == source.ip()).count()
+                        && associations.open.keys().filter(|held| held.ip() == source.ip()).count()
                             >= UDP_PER_SOURCE;
-                    if over_share || associations.len() >= MAX_UDP_ASSOCIATIONS {
-                        node.record_udp_drop(UdpDropReason::SendDropped, Some(peer), Some(port));
-                        continue;
+                    if over_share {
+                        associations.evict_idle(|held| held.ip() == source.ip());
+                    } else if associations.open.len() >= MAX_UDP_ASSOCIATIONS {
+                        associations.evict_idle(|_| true);
                     }
-                    let (sender, receiver) = mpsc::channel(UDP_QUEUE);
                     let socket = socket.clone();
                     let node = node.clone();
                     let target = target.clone();
                     let sources = sources.clone();
-                    tasks.spawn(async move {
+                    associations.start(source, |receiver, used| async move {
                         let carry = run_udp_forward_association(
-                            socket, node, target, port, source, receiver,
+                            socket, node, target, port, source, receiver, used,
                         );
                         let ended = match &sources {
                             // No datagram passes either way once the source
@@ -991,11 +1159,9 @@ async fn run_udp_forward(
                         if let Err(error) = ended {
                             debug!(%error, "a UDP forward association closed");
                         }
-                        source
                     });
-                    associations.entry(source).or_insert(sender)
-                };
-                if sender.try_send(buffer[..len].to_vec()).is_err() {
+                }
+                if !associations.send(&source, buffer[..len].to_vec()) {
                     node.record_udp_drop(UdpDropReason::SendDropped, Some(peer), Some(port));
                 }
             }
@@ -1009,7 +1175,8 @@ async fn run_udp_forward_association(
     target: latchet_core::node::Target,
     port: u16,
     source: SocketAddr,
-    mut outgoing: mpsc::Receiver<Vec<u8>>,
+    mut outgoing: mpsc::Receiver<QueuedDatagram>,
+    used: LastUsed,
 ) -> Result<(), ErrorObject> {
     let association = tokio::time::timeout(UDP_IDLE, node.dial_udp_target(&target, port))
         .await
@@ -1017,11 +1184,12 @@ async fn run_udp_forward_association(
     loop {
         tokio::select! {
             payload = outgoing.recv() => match payload {
-                Some(payload) => association.send(&payload)?,
+                Some((payload, _budget)) => association.send(&payload)?,
                 None => return Ok(()),
             },
             payload = association.recv() => match payload {
                 Some(payload) => {
+                    touch(&used);
                     if let Err(error) = socket.send_to(&payload, source).await {
                         node.record_udp_drop(latchet_core::node::UdpDropReason::ReceiveDropped, Some(association.peer()), Some(port));
                         debug!(%error, "a UDP forward reply could not be sent");
@@ -1039,13 +1207,14 @@ pub fn spawn_udp_forwarder(listener: UdpListener, local: SocketAddr) -> JoinHand
     use latchet_core::node::UdpDropReason;
 
     tokio::spawn(async move {
-        let mut associations: HashMap<u64, mpsc::Sender<Vec<u8>>> = HashMap::new();
-        let mut tasks = JoinSet::new();
+        let mut associations: Associations<u64> = Associations::new();
         loop {
             tokio::select! {
                 biased;
-                Some(Ok(id)) = tasks.join_next() => {
-                    associations.remove(&id);
+                Some(ended) = associations.tasks.join_next() => {
+                    if let Ok(id) = ended {
+                        associations.ended(id);
+                    }
                 }
                 datagram = listener.recv_with_reply() => {
                     let (UdpDatagram { data, .. }, reply) = match datagram {
@@ -1056,22 +1225,16 @@ pub fn spawn_udp_forwarder(listener: UdpListener, local: SocketAddr) -> JoinHand
                         }
                     };
                     let id = reply.id();
-                    let sender = if let Some(sender) = associations.get(&id) {
-                        sender
-                    } else {
-                        if associations.len() >= MAX_UDP_ASSOCIATIONS {
-                            reply.record_drop(UdpDropReason::ReceiveDropped);
-                            continue;
+                    if !associations.open.contains_key(&id) {
+                        if associations.open.len() >= MAX_UDP_ASSOCIATIONS {
+                            associations.evict_idle(|_| true);
                         }
-                        let (sender, receiver) = mpsc::channel(UDP_QUEUE);
                         let reply = reply.clone();
-                        tasks.spawn(async move {
-                            run_udp_expose_association(local, receiver, reply).await;
-                            id
+                        associations.start(id, |receiver, used| {
+                            run_udp_expose_association(local, receiver, used, reply)
                         });
-                        associations.entry(id).or_insert(sender)
-                    };
-                    if sender.try_send(data).is_err() {
+                    }
+                    if !associations.send(&id, data) {
                         reply.record_drop(UdpDropReason::ReceiveDropped);
                     }
                 }
@@ -1082,7 +1245,8 @@ pub fn spawn_udp_forwarder(listener: UdpListener, local: SocketAddr) -> JoinHand
 
 async fn run_udp_expose_association(
     local: SocketAddr,
-    mut inbound: mpsc::Receiver<Vec<u8>>,
+    mut inbound: mpsc::Receiver<QueuedDatagram>,
+    used: LastUsed,
     reply: latchet_core::udp::UdpReply,
 ) {
     use latchet_core::node::UdpDropReason;
@@ -1112,7 +1276,7 @@ async fn run_udp_expose_association(
         tokio::select! {
             _ = reply.closed() => return,
             payload = inbound.recv() => match payload {
-                Some(payload) => {
+                Some((payload, _budget)) => {
                     // Looked at again when a route appears while it is open.
                     let routes = latchet_core::routes::own_routes_version();
                     let inside = checked != Some(routes)
@@ -1126,7 +1290,10 @@ async fn run_udp_expose_association(
                 None => return,
             },
             received = socket.recv(&mut buffer) => match received {
-                Ok(length) => reply.send(&buffer[..length]),
+                Ok(length) => {
+                    touch(&used);
+                    reply.send(&buffer[..length]);
+                }
                 Err(_) => {
                     reply.record_drop(UdpDropReason::SendDropped);
                     return;
@@ -1172,6 +1339,26 @@ mod lan_tests {
             udp: None,
         };
         (forward, sources)
+    }
+
+    #[test]
+    fn a_saved_port_that_is_not_up_says_why() {
+        let mut table = Publications::default();
+        let view = ExposeView {
+            proto: "tcp".to_owned(),
+            overlay_port: 22,
+            local: "127.0.0.1:22".to_owned(),
+            proxy_protocol: false,
+            not_running: None,
+        };
+        table.saved_mut().expose.push(view.clone());
+        assert!(table.note_expose_down(view.clone(), None, "lost"));
+        assert!(!table.note_expose_down(view, None, "lost"));
+        let listed = table.saved_listed().expose;
+        assert_eq!(listed[0].not_running.as_deref(), Some("lost"));
+        assert_eq!(table.expose_views_with_down(), listed);
+        table.saved_mut().expose.clear();
+        assert!(table.expose_views_with_down().is_empty());
     }
 
     #[test]
@@ -1232,5 +1419,49 @@ mod lan_tests {
         let views = table.forward_views_with_down();
         assert_eq!(views.len(), 2);
         assert_eq!(views[0].not_running, None);
+    }
+
+    #[tokio::test]
+    async fn a_full_udp_port_lets_the_longest_idle_association_go() {
+        fn open(all: &mut Associations<u8>, key: u8) {
+            all.start(key, |mut receiver, _used| async move {
+                while receiver.recv().await.is_some() {}
+            });
+        }
+        let mut all = Associations::<u8>::new();
+        for key in [1, 2, 3] {
+            open(&mut all, key);
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        // Traffic makes the oldest association the freshest one.
+        assert!(all.send(&1, vec![0]));
+        all.evict_idle(|_| true);
+        assert!(!all.open.contains_key(&2));
+        // Only those picked are candidates: 3 is the longest idle of them all.
+        all.evict_idle(|key| *key == 1);
+        assert!(all.open.contains_key(&3) && !all.open.contains_key(&1));
+        // The end of an evicted association leaves its successor in place.
+        open(&mut all, 2);
+        all.ended(2);
+        assert!(all.open.contains_key(&2));
+        for _ in 0..2 {
+            assert!(all.tasks.join_next().await.expect("task").is_err());
+        }
+    }
+
+    #[tokio::test]
+    async fn the_queues_of_one_udp_port_are_bounded_together() {
+        let mut all = Associations::<usize>::new();
+        let mut taken = 0;
+        for key in 0..4 {
+            all.start(key, |receiver, _used| async move {
+                let _unread = receiver;
+                std::future::pending().await
+            });
+            while all.send(&key, vec![0; 65_507]) {
+                taken += 1;
+            }
+        }
+        assert_eq!(taken, UDP_QUEUED_BYTES / 65_507);
     }
 }

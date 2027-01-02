@@ -549,7 +549,7 @@ function endsWith(host, tail) {{
   return host.length > tail.length && host.substring(host.length - tail.length) === tail;
 }}
 function FindProxyForURL(url, host) {{
-  host = host.toLowerCase();
+  host = host.toLowerCase().replace(/\.+$/, "");
   var i;
   for (i = 0; i < network.length; i++) {{
     if (endsWith(host, "." + network[i])) return proxy;

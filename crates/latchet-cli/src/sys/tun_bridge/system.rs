@@ -27,6 +27,7 @@ use latchet_proto::errors::{ErrorCode, ErrorObject};
 use latchet_proto::names::network_prefix;
 use latchet_proto::policy::Proto;
 use latchet_tun::dns::Responder;
+use latchet_tun::exit_names::{ExitNames, Reply};
 use latchet_tun::mapping::{
     DEFAULT_MAPPING_CAPACITY, DEFAULT_MAPPING_TTL_MS, FLOW_IDENTITY_IPV6_NET,
     FLOW_IDENTITY_IPV6_PREFIX, HOST_MAPPING_IPV6_NET, HOST_MAPPING_IPV6_PREFIX,
@@ -111,6 +112,7 @@ struct Resources {
     device: String,
     guard: Arc<TunGuard>,
     monitor: JoinHandle<()>,
+    exit_names: JoinHandle<()>,
     /// The listeners that serve the answerer to the containers of this host and
     /// to the local proxy.
     listeners: Vec<JoinHandle<()>>,
@@ -119,6 +121,7 @@ struct Resources {
 impl Resources {
     fn stop_tasks(&mut self) {
         self.monitor.abort();
+        self.exit_names.abort();
         self.name_sync.stop();
         for listener in &self.listeners {
             listener.abort();
@@ -501,6 +504,7 @@ pub async fn start_system(
         responder: Arc::clone(&responder),
         names: Arc::clone(&names),
         pinned: pinned_watch.clone(),
+        exit_names: Arc::clone(exit.names()),
     });
     let mut engine = match RewriteTerminator::new(config, host, tokio::runtime::Handle::current()) {
         Ok(engine) => engine,
@@ -542,6 +546,9 @@ pub async fn start_system(
     let checks = guard.checks();
     lock_files(&files).set_checks(Arc::clone(&checks));
     let monitor = guard.spawn_monitor(Arc::clone(&networks));
+    exit.names()
+        .connect(Arc::new(tun_names::SystemResolver(Arc::clone(&files))));
+    let exit_names = super::follow_names(&exit, &networks, &guard);
     let (resets, reset_requests) = latchet_tun::resets::channel();
     let exit = ExitNode::new(
         exit,
@@ -580,6 +587,7 @@ pub async fn start_system(
         device: device_name,
         guard,
         monitor,
+        exit_names,
         listeners,
     };
     if let Err(error) =
@@ -691,6 +699,7 @@ async fn run(
             _ = tokio::time::sleep(Duration::from_millis(tick)) => {
                 pump(&mut engine, &mut writer).await;
             }
+            () = engine.ready() => pump(&mut engine, &mut writer).await,
             Some(request) = reset_requests.recv() => {
                 engine.reset(|address| request.covers(address));
                 pump(&mut engine, &mut writer).await;
@@ -843,6 +852,7 @@ struct NodeRewriteHost {
     responder: Arc<Mutex<Responder>>,
     names: Arc<LocalNames>,
     pinned: watch::Receiver<Option<latchet_proto::identity::NodeId>>,
+    exit_names: Arc<ExitNames>,
 }
 
 impl NodeRewriteHost {
@@ -1148,6 +1158,18 @@ impl RewriteHost for NodeRewriteHost {
             ttl,
             payload,
         )
+    }
+
+    fn serve_names(&self, destination: SocketAddr, payload: &[u8]) -> Option<Reply> {
+        if !self.exit_names.is_taken() {
+            return None;
+        }
+        let responder = lock_responder(&self.responder);
+        if !is_dns_destination(responder.address(), destination) {
+            return None;
+        }
+        self.exit_names
+            .reply(&responder, payload, latchet_tun::now_ms())
     }
 
     fn serve_udp(&self, destination: SocketAddr, payload: &[u8]) -> Option<Vec<u8>> {

@@ -1124,7 +1124,6 @@ async fn register_for_installed_service(
         Ok(())
     };
     let _ = node.shutdown().await;
-    resolve_exit_result?;
 
     if !sys::state_dir::has_registration(&state_dir) {
         return Err(ErrorObject::new(
@@ -1144,14 +1143,23 @@ async fn register_for_installed_service(
     .await
     .unwrap_or(false);
 
+    // The node is registered: an exit node that could not be found must not
+    // leave it offline.
+    let exit_error = resolve_exit_result.err();
     if json_output {
-        println!(
-            "{}",
-            service_saved_json(&grant, &assigned_name, &state_dir, scope, service_started)
-        );
+        let mut saved =
+            service_saved_json(&grant, &assigned_name, &state_dir, scope, service_started);
+        if let Some(error) = &exit_error {
+            saved["exit_node_error"] = json!(error);
+        }
+        println!("{saved}");
     } else {
         for line in service_login_lines(&assigned_name, &state_dir, scope, service_started) {
             println!("{line}");
+        }
+        if let Some(error) = &exit_error {
+            println!("The exit node is not set: {}", error.message);
+            println!("Once the service runs, set it with: latchet set exit-node <peer>");
         }
     }
     Ok(ExitCode::SUCCESS)
