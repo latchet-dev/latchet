@@ -1,4 +1,4 @@
-<!-- source-sha256: bfc0d32a50e4cadf3cc7bf47571c8c8ebddae66750d233e157ccd8f6c4f920d3 -->
+<!-- source-sha256: ff08faf6c64f7840899c41b343e45cf42bec6035af9e20a195b51d93954e71d9 -->
 # 更新记录
 
 每个版本对使用者有什么变化，新版本在前。升级可能改变哪些接口，见[哪些接口是稳定的](stability.md)。
