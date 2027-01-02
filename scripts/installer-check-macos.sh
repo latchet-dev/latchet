@@ -148,6 +148,38 @@ case_b() {
     [ "$(version_of "$COPY")" = "$(cat "$W/old-version")" ] || fail 'the program changed although it is immutable'
 }
 
+# Runs a command in a terminal of its own and answers its question, as the
+# person who copied it would.
+answer_yes() { # COMMAND
+    python3 -c '
+import os, pty, select, sys, time
+pid, fd = pty.fork()
+if pid == 0:
+    os.execvp("sh", ["sh", "-c", sys.argv[1]])
+seen, sent, deadline = b"", False, time.time() + 60
+while time.time() < deadline:
+    if not select.select([fd], [], [], 1)[0]:
+        continue
+    try:
+        data = os.read(fd, 1024)
+    except OSError:
+        data = b""
+    if not data:
+        sys.exit(os.waitstatus_to_exitcode(os.waitpid(pid, 0)[1]))
+    sys.stdout.buffer.write(data)
+    sys.stdout.flush()
+    seen += data
+    if not sent and b"Proceed? [y/N]" in seen:
+        time.sleep(1)
+        os.write(fd, b"y\n")
+        sent = True
+print("\nthe command did not end", flush=True)
+os.system("ps ax -o pid,ppid,pgid,tpgid,tty,stat,command | grep -E \"[s]udo|[l]atchet\"; stty -a < /dev/$(ps -o tty= -p %d)" % pid)
+os.system("sudo pkill -9 -f \"latchet uninstall\"")
+sys.exit(5)
+' "$1"
+}
+
 case_c() {
     local key='latchet1_aebagbafaydqqcikbmga2dqpca.lropxugvofkmpwcqqufmu5pmde.join.invalid' status=0 command
     LATCHET_JOIN="$key" install_latchet --tun || status=$?
@@ -159,14 +191,7 @@ case_c() {
     command="$(sed -n 's/^    \(sudo .*uninstall.*\)$/\1/p' "$W/out" | head -1)"
     [ -n "$command" ] || fail 'the installer printed no command to remove it'
     echo "running the printed command: $command"
-    CMD="$command" expect -c '
-        set timeout 60
-        fconfigure stdout -buffering none
-        spawn sh -c $env(CMD)
-        expect { -ex {Proceed? [y/N]} { send "y\n" } timeout { puts "no prompt"; exit 3 } eof { exit 4 } }
-        expect { eof {} timeout { puts "the command did not end after y"; exit 5 } }
-        exit [lindex [wait] 3]
-    ' || fail "the printed command failed with $?"
+    answer_yes "$command" || fail "the printed command failed with $?"
     assert_removed
 }
 
