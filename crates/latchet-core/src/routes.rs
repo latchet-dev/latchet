@@ -464,6 +464,12 @@ pub async fn connect_any(
 /// number of new ones per second. The table is bounded: stale entries are
 /// dropped before a new source is inserted, so a network with many peers cannot
 /// grow it without limit.
+///
+/// A UDP association has no end that the router could see, so it keeps its
+/// place long after the last datagram: a device that looks up many names would
+/// fill the table with them and get no TCP connection any more. They therefore
+/// have three quarters of the places, and a full table ends the one idle
+/// longest, as a NAT does.
 #[derive(Debug)]
 pub struct SourceLimiter {
     max_connections: usize,
@@ -471,9 +477,40 @@ pub struct SourceLimiter {
     sources: Mutex<HashMap<NodeId, SourceState>>,
 }
 
+/// One UDP association of a source.
+#[derive(Debug)]
+pub struct UdpPlace {
+    last_used: Mutex<Instant>,
+    evicted: tokio::sync::Notify,
+}
+
+impl UdpPlace {
+    /// A datagram passed.
+    pub fn touch(&self) {
+        *self
+            .last_used
+            .lock()
+            .unwrap_or_else(|error| error.into_inner()) = Instant::now();
+    }
+
+    fn last_used(&self) -> Instant {
+        *self
+            .last_used
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+    }
+
+    /// Waits until another connection has taken the place.
+    pub async fn evicted(&self) {
+        self.evicted.notified().await;
+    }
+}
+
 #[derive(Debug)]
 struct SourceState {
     active: usize,
+    /// The UDP associations among them.
+    udp: Vec<Arc<UdpPlace>>,
     window_start: Instant,
     opened_in_window: u32,
 }
@@ -502,6 +539,15 @@ impl SourceLimiter {
     /// The returned permit decrements the active count when it is dropped, so a
     /// connection that ends gives its slot back.
     pub fn try_acquire(self: &Arc<Self>, source: NodeId) -> Option<SourcePermit> {
+        self.admit(source, false)
+    }
+
+    /// Admits one UDP association; see [`SourcePermit::udp`].
+    pub fn try_acquire_udp(self: &Arc<Self>, source: NodeId) -> Option<SourcePermit> {
+        self.admit(source, true)
+    }
+
+    fn admit(self: &Arc<Self>, source: NodeId, udp: bool) -> Option<SourcePermit> {
         let mut sources = self
             .sources
             .lock()
@@ -517,6 +563,7 @@ impl SourceLimiter {
         }
         let state = sources.entry(source).or_insert(SourceState {
             active: 0,
+            udp: Vec::new(),
             window_start: now,
             opened_in_window: 0,
         });
@@ -524,14 +571,28 @@ impl SourceLimiter {
             state.window_start = now;
             state.opened_in_window = 0;
         }
-        if state.active >= self.max_connections || state.opened_in_window >= self.per_second {
+        if state.opened_in_window >= self.per_second {
             return None;
+        }
+        let udp_places = self.max_connections - self.max_connections / 4;
+        if state.active >= self.max_connections || (udp && state.udp.len() >= udp_places) {
+            let idlest = (0..state.udp.len()).min_by_key(|&index| state.udp[index].last_used())?;
+            state.udp.swap_remove(idlest).evicted.notify_one();
+            state.active -= 1;
         }
         state.active += 1;
         state.opened_in_window += 1;
+        let udp = udp.then(|| {
+            Arc::new(UdpPlace {
+                last_used: Mutex::new(now),
+                evicted: tokio::sync::Notify::new(),
+            })
+        });
+        state.udp.extend(udp.clone());
         Some(SourcePermit {
             limiter: self.clone(),
             source,
+            udp,
         })
     }
 }
@@ -541,6 +602,14 @@ impl SourceLimiter {
 pub struct SourcePermit {
     limiter: Arc<SourceLimiter>,
     source: NodeId,
+    udp: Option<Arc<UdpPlace>>,
+}
+
+impl SourcePermit {
+    /// The place of a UDP association, which another connection may take.
+    pub fn udp(&self) -> Option<Arc<UdpPlace>> {
+        self.udp.clone()
+    }
 }
 
 impl Drop for SourcePermit {
@@ -550,9 +619,17 @@ impl Drop for SourcePermit {
             .sources
             .lock()
             .unwrap_or_else(|error| error.into_inner());
-        if let Some(state) = sources.get_mut(&self.source) {
-            state.active = state.active.saturating_sub(1);
+        let Some(state) = sources.get_mut(&self.source) else {
+            return;
+        };
+        if let Some(udp) = &self.udp {
+            let Some(index) = state.udp.iter().position(|place| Arc::ptr_eq(place, udp)) else {
+                // Another connection has the place.
+                return;
+            };
+            state.udp.swap_remove(index);
         }
+        state.active = state.active.saturating_sub(1);
     }
 }
 
@@ -691,6 +768,35 @@ mod tests {
             allowed,
             vec![SocketAddr::from((Ipv4Addr::new(10, 20, 0, 5), 5432))]
         );
+    }
+
+    #[tokio::test]
+    async fn a_new_connection_takes_the_place_of_the_idlest_udp_association() {
+        let limiter = Arc::new(SourceLimiter::new(4, 100));
+        let source = key(1);
+        let lookups: Vec<_> = (0..3)
+            .map(|_| limiter.try_acquire_udp(source).unwrap())
+            .collect();
+        for lookup in [1, 2, 0] {
+            tokio::time::sleep(Duration::from_millis(2)).await;
+            lookups[lookup].udp().unwrap().touch();
+        }
+        // UDP leaves a quarter of the places.
+        let fourth = limiter.try_acquire_udp(source).unwrap();
+        lookups[1].udp().unwrap().evicted().await;
+        // It no longer has a place to give back.
+        drop(lookups.into_iter().nth(1));
+        assert_eq!(limiter.sources.lock().unwrap()[&source].active, 1);
+
+        let tcp: Vec<_> = (0..3)
+            .map(|_| limiter.try_acquire(source).unwrap())
+            .collect();
+        let last = limiter.try_acquire(source).unwrap();
+        fourth.udp().unwrap().evicted().await;
+        assert!(limiter.try_acquire(source).is_none());
+        assert!(limiter.try_acquire_udp(source).is_none());
+        drop((fourth, last, tcp));
+        assert_eq!(limiter.sources.lock().unwrap()[&source].active, 0);
     }
 
     #[test]

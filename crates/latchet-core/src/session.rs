@@ -4945,7 +4945,11 @@ impl Inner {
         let limiter = self
             .router_limiter
             .get_or_init(|| Arc::new(SourceLimiter::default()));
-        let permit = match limiter.try_acquire(peer_id) {
+        let admitted = match proto {
+            Proto::Udp => limiter.try_acquire_udp(peer_id),
+            _ => limiter.try_acquire(peer_id),
+        };
+        let permit = match admitted {
             None => {
                 Err("it may have 1024 connections open through this node and open 512 a second")
             }
@@ -6260,6 +6264,14 @@ fn spawn_udp_via(
         let tx = UdpTx::default();
         let mut buffer = vec![0u8; MAX_UDP_PAYLOAD + 1];
         let mut discard = [0u8; 64];
+        let place = permit.0.udp();
+        let evicted = async {
+            match &place {
+                Some(place) => place.evicted().await,
+                None => std::future::pending().await,
+            }
+        };
+        tokio::pin!(evicted);
         loop {
             tokio::select! {
                 biased;
@@ -6268,9 +6280,14 @@ fn spawn_udp_via(
                     let _ = recv.stop(VarInt::from_u32(STREAM_ERROR_NOT_ALLOWED));
                     break;
                 }
+                // The source's next datagram opens an association again.
+                _ = &mut evicted => break,
                 // A datagram from the source node goes to the target.
                 payload = incoming.recv() => match payload {
                     Some(payload) => {
+                        if let Some(place) = &place {
+                            place.touch();
+                        }
                         if !still_outside(&socket, &mut routes_version) {
                             break;
                         }
@@ -6281,6 +6298,9 @@ fn spawn_udp_via(
                 // A datagram from the target goes to the source node.
                 read = socket.recv(&mut buffer) => match read {
                     Ok(read) => {
+                        if let Some(place) = &place {
+                            place.touch();
+                        }
                         if tx.send(&conn, flow_id, true, &buffer[..read], &shared).is_err() {
                             break;
                         }
