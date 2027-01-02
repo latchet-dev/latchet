@@ -107,20 +107,31 @@ case_a() {
     join_and_install --name mac-a || fail 'the first install failed'
     wait_registered
     local id pid
-    id="$(field node_id)"
+    id="$(field node)"
     pid="$(daemon_pid)"
     echo "node $id, daemon $pid"
     install_latchet || fail 'running the installer again failed'
     wait_registered
-    [ "$(field node_id)" = "$id" ] || fail 'the node ID changed after running the installer again'
+    [ "$(field node)" = "$id" ] || fail 'the node ID changed after running the installer again'
     [ -n "$(daemon_pid)" ] || fail 'no daemon after running the installer again'
     pid="$(daemon_pid)"
     LATCHET_VERSION=new install_latchet || fail 'the upgrade failed'
     wait_registered
-    [ "$(field node_id)" = "$id" ] || fail 'the node ID changed in the upgrade'
+    [ "$(field node)" = "$id" ] || fail 'the node ID changed in the upgrade'
     [ "$(version_of "$COPY")" = "$(cat "$W/new-version")" ] || fail 'the service does not have the new program'
     [ "$(daemon_pid)" != "$pid" ] || fail 'the daemon was not restarted'
     echo "same node ID after a second run and an upgrade to $(version_of "$COPY")"
+
+    # A stopped service: the command the CLI names brings it back.
+    sudo launchctl bootout system/com.latchet.daemon
+    for _ in $(seq 1 30); do loaded || break; sleep 1; done
+    sudo "$BIN" status > "$W/out" 2>&1 && fail 'status succeeded with the service stopped'
+    cat "$W/out"
+    grep -q 'sudo latchet up' "$W/out" || fail 'the message does not say how to start the service'
+    sudo "$BIN" up </dev/null || fail 'sudo latchet up failed'
+    wait_registered
+    loaded || fail 'the node does not run as the service'
+    [ "$(field node)" = "$id" ] || fail 'the node ID changed'
 }
 
 case_b() {
@@ -150,11 +161,19 @@ case_c() {
     echo "running the printed command: $command"
     CMD="$command" expect -c '
         set timeout 60
+        fconfigure stdout -buffering none
         spawn sh -c $env(CMD)
-        expect { "Proceed?" { send "y\r" } timeout { exit 3 } eof { exit 4 } }
-        expect eof
+        expect { -ex {Proceed? [y/N]} { send "y\r" } timeout { puts "no prompt"; exit 3 } eof { exit 4 } }
+        expect {
+            eof {}
+            timeout {
+                puts "the command did not end after y"
+                system {ps axo pid,ppid,stat,command | grep -i "[l]atchet"; for p in $(pgrep -f "latchet uninstall$"); do sudo sample $p 2; done}
+                exit 5
+            }
+        }
         exit [lindex [wait] 3]
-    ' || fail 'the printed command failed'
+    ' || fail "the printed command failed with $?"
     assert_removed
 }
 

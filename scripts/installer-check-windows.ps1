@@ -2,7 +2,7 @@
 # installer pointed at a release served from this machine and the control
 # server running under WSL.
 # Usage: pwsh scripts/installer-check-windows.ps1 setup OLD_EXE NEW_EXE SERVER
-#        pwsh scripts/installer-check-windows.ps1 a|b|c|d|e|f
+#        pwsh scripts/installer-check-windows.ps1 a|b|c|d|e|f|g
 # OLD_EXE and NEW_EXE are two builds of latchet.exe with different version
 # numbers and SERVER is the Linux latchet-server. It installs and removes
 # Latchet as administrator, so it runs only on a throwaway GitHub-hosted runner.
@@ -43,6 +43,13 @@ function Publish([string]$Directory, [string]$Program) {
     if ($LASTEXITCODE -ne 0) { throw 'ssh-keygen could not sign SHA256SUMS' }
 }
 
+function Test-Download { try { Invoke-WebRequest -Uri "$base/new/SHA256SUMS" -UseBasicParsing | Out-Null; $true } catch { $false } }
+# What a step starts ends with it, so each case runs its own two servers.
+function Start-Web {
+    Start-Process -FilePath python -ArgumentList '-m', 'http.server', '18090', '--bind', '127.0.0.1', '--directory', $release -WindowStyle Hidden `
+        -RedirectStandardOutput (Join-Path $work 'web.log') -RedirectStandardError (Join-Path $work 'web.err') | Out-Null
+    Wait-Until 'the release server' { Test-Download } 30
+}
 function Start-Server {
     Start-Process -FilePath wsl.exe -ArgumentList '--', '/usr/local/bin/latchet-server', '--data', '/root/latchet-server', 'run' -WindowStyle Hidden `
         -RedirectStandardOutput (Join-Path $work 'server.log') -RedirectStandardError (Join-Path $work 'server.err') | Out-Null
@@ -61,15 +68,11 @@ if ($Case -eq 'setup') {
     $pub = (Get-Content -LiteralPath (Join-Path $work 'key.pub') -Raw).Trim() -split ' '
     $template = [IO.File]::ReadAllText((Join-Path $root 'scripts\get.ps1'))
     [IO.File]::WriteAllText((Join-Path $work 'get.ps1'), $template.Replace('@LATCHET_ALLOWED_SIGNERS@', "smoke namespaces=`"latchet-release`" $($pub[0]) $($pub[1])"), (New-Object Text.UTF8Encoding($false)))
-    Start-Process -FilePath python -ArgumentList '-m', 'http.server', '18090', '--bind', '127.0.0.1', '--directory', $release -WindowStyle Hidden `
-        -RedirectStandardOutput (Join-Path $work 'web.log') -RedirectStandardError (Join-Path $work 'web.err') | Out-Null
     $source = '/mnt/' + ((Resolve-Path $Server).Path -replace '^([A-Za-z]):', { $_.Groups[1].Value.ToLowerInvariant() } -replace '\\', '/')
     wsl.exe -- install -m 0755 $source /usr/local/bin/latchet-server
     if ($LASTEXITCODE -ne 0) { throw 'could not copy the server into WSL' }
     $network = wsl.exe -- /usr/local/bin/latchet-server --json --data /root/latchet-server init --listen 127.0.0.1:17300 --relay 127.0.0.1:17301 --advertise 127.0.0.1 | Out-String | ConvertFrom-Json
     [IO.File]::WriteAllText((Join-Path $work 'join-key'), $network.join_key)
-    Start-Server
-    Wait-Until 'the release server' { try { Invoke-WebRequest -Uri "$base/new/SHA256SUMS" -UseBasicParsing | Out-Null; $true } catch { $false } } 30
     exit 0
 }
 
@@ -80,18 +83,22 @@ $env:LATCHET_DOWNLOAD_BASE = $base
 
 # Runs the installer in Windows PowerShell, as a person's machine does. The
 # node it starts inherits its handles, so the output goes to a file and only
-# the installer itself is waited for.
-function Install([string[]]$Options = @(), [string]$Version, [string]$JoinKey) {
+# the installer itself is waited for. It gets the module path of a freshly
+# opened window unless -FromPwsh keeps the one this PowerShell 7 hands down.
+function Install([string[]]$Options = @(), [string]$Version, [string]$JoinKey, [switch]$FromPwsh) {
     $out = Join-Path $work 'out.log'
     $err = Join-Path $work 'out.err'
     $env:LATCHET_JOIN = $JoinKey
     $env:LATCHET_VERSION = $Version
+    $modules = $env:PSModulePath
+    if (-not $FromPwsh) { $env:PSModulePath = [Environment]::GetEnvironmentVariable('PSModulePath', 'Machine') }
     try {
         $arguments = @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', (Join-Path $work 'get.ps1')) + $Options
         $process = Start-Process -FilePath powershell.exe -ArgumentList $arguments -NoNewWindow -PassThru -RedirectStandardOutput $out -RedirectStandardError $err
         $null = $process.Handle
         if (-not $process.WaitForExit(300000)) { $process.Kill(); throw 'The installer did not finish in five minutes.' }
     } finally {
+        $env:PSModulePath = $modules
         Remove-Item Env:LATCHET_JOIN, Env:LATCHET_VERSION -ErrorAction SilentlyContinue
     }
     $text = "$(Get-Content -LiteralPath $out -Raw)$(Get-Content -LiteralPath $err -Raw)"
@@ -141,6 +148,8 @@ function Assert-Path([string]$Scope, [string]$Expected) {
 
 Reset-Machine
 try {
+    Start-Web
+    Start-Server
     switch ($Case) {
         'a' {
             $before = @{}
@@ -247,6 +256,14 @@ try {
             if (Test-Path -LiteralPath $installDir) { throw "left in ${installDir}: $((Get-ChildItem -LiteralPath $installDir).Name -join ', ')" }
             Write-Host 'no task, adapter, resolver rule, firewall rule, route or program folder is left'
         }
+        'g' {
+            # "latchet update" typed in PowerShell 7 starts Windows PowerShell
+            # with the module path of PowerShell 7.
+            $run = Install -Options '-Name', 'win-g' -JoinKey $key -FromPwsh
+            if ($run.Code -ne 0) { throw 'the install failed' }
+            $run = Install -Version new -FromPwsh
+            if ($run.Code -ne 0 -or (Version-Of $exe) -ne $newVersion) { throw 'the upgrade failed' }
+        }
         default { throw "unknown case $Case" }
     }
     Write-Host "case $Case passed"
@@ -260,4 +277,7 @@ try {
     # A node left running would hold the step open.
     Stop-ScheduledTask -TaskName 'Latchet' -TaskPath '\' -ErrorAction SilentlyContinue
     Get-Process -Name latchet -ErrorAction SilentlyContinue | Stop-Process -Force
+    wsl.exe -- pkill latchet-server
+    Get-Process -Name python -ErrorAction SilentlyContinue | Stop-Process -Force
+    $global:LASTEXITCODE = 0
 }
