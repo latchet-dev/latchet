@@ -441,7 +441,9 @@ async fn cleanup_orphaned_connector_secrets(
 const CONNECTOR_MANAGER: &str = "latchet-connector";
 
 pub(crate) async fn apply(api: &impl K8sApi, path: &str, manager: &str, body: &Value) -> bool {
-    let path = format!("{path}?fieldManager={manager}");
+    // These objects are the operator's alone: a field someone else edited must
+    // not block the update, above all one that withdraws access.
+    let path = format!("{path}?fieldManager={manager}&force=true");
     api.request(
         "PATCH",
         &path,
@@ -1166,5 +1168,30 @@ mod tests {
         .await;
         assert!(creds.revoked.lock().unwrap().is_empty());
         assert!(api.0.secrets.lock().unwrap().contains_key(secret));
+    }
+
+    #[tokio::test]
+    async fn applying_takes_back_fields_someone_else_edited() {
+        struct Paths(Mutex<Vec<String>>);
+        impl K8sApi for Paths {
+            fn request<'a>(
+                &'a self,
+                _method: &'a str,
+                path: &'a str,
+                _content_type: Option<&'a str>,
+                _body: Option<&'a Value>,
+            ) -> BoxFuture<'a, Result<K8sResponse, String>> {
+                self.0.lock().unwrap().push(path.to_owned());
+                Box::pin(async {
+                    Ok(K8sResponse {
+                        status: 200,
+                        body: json!({}),
+                    })
+                })
+            }
+        }
+        let api = Paths(Mutex::default());
+        assert!(apply(&api, "/x", "manager", &json!({})).await);
+        assert!(api.0.lock().unwrap()[0].ends_with("&force=true"));
     }
 }

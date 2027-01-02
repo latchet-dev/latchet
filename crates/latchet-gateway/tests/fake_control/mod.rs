@@ -45,6 +45,8 @@ struct Behaviour {
     attempts: usize,
     /// The name each node key is registered under.
     names: HashMap<NodeId, String>,
+    /// How many renames the network map has seen.
+    renames: u64,
     /// Connections that are registered now, by node key.
     live: HashMap<NodeId, usize>,
 }
@@ -160,7 +162,9 @@ async fn serve(stream: TcpStream, behaviour: Arc<Mutex<Behaviour>>) -> std::io::
                         let response = Response::ok(request.id);
                         send(&mut tls, response.encode().unwrap()).await?;
                         if method == Method::WatchNetmap {
-                            let push = PushEvent::Netmap(Box::new(map(node, &name)));
+                            let mut netmap = map(node, &name);
+                            netmap.version += behaviour.lock().unwrap().renames;
+                            let push = PushEvent::Netmap(Box::new(netmap));
                             send(&mut tls, push.encode().unwrap()).await?;
                         }
                         if method == Method::Logout {
@@ -237,6 +241,13 @@ impl FakeControl {
         let mut behaviour = self.behaviour.lock().unwrap();
         behaviour.names.insert(node, name.to_owned());
         node
+    }
+
+    /// Renames a member; it learns that with its next network map.
+    pub fn rename(&self, node: NodeId, name: &str) {
+        let mut behaviour = self.behaviour.lock().unwrap();
+        behaviour.names.insert(node, name.to_owned());
+        behaviour.renames += 1;
     }
 
     pub fn live(&self, node: NodeId) -> usize {
