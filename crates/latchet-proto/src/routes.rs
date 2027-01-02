@@ -65,6 +65,44 @@ pub fn is_private(ip: Ipv4Addr) -> bool {
     PRIVATE_RANGES.iter().any(|range| range.contains(ip))
 }
 
+/// True when the targets lead to the private address, as in
+/// [check_ip_target]: an exit route does not, unless it names the address or a
+/// private range with it.
+#[cfg(feature = "daemon")]
+pub fn is_private_target(targets: &[RouteTarget], ip: Ipv4Addr) -> bool {
+    explicitly_names(targets, ip, PRIVATE_RANGES)
+        || (!is_exit_route(targets) && targets.iter().any(|target| target.contains_ip(ip)))
+}
+
+/// The addresses of a public name that may cross between an exit node and the
+/// node that asked it, each once.
+///
+/// Both sides drop the others. An exit node would tell what its own network,
+/// its hosts file and its Latchet names hold, and a dishonest one could point
+/// a web site at the local network or the private services of the node that
+/// asked. `198.18.0.0/15` stays: a proxy on the exit node can hand out
+/// addresses in it, and they work through that exit node only. So do private
+/// addresses that are `routed`: approved subnet routes lead there through that
+/// exit node. `own` is the range of the TUN device on the side that calls this.
+#[cfg(feature = "daemon")]
+pub fn public_addresses(
+    found: &[Ipv4Addr],
+    own: Option<Ipv4Cidr>,
+    routed: impl Fn(Ipv4Addr) -> bool,
+) -> Vec<Ipv4Addr> {
+    let mut kept: Vec<Ipv4Addr> = Vec::new();
+    for address in found {
+        if !is_special(*address)
+            && (!is_private(*address) || routed(*address))
+            && !own.is_some_and(|block| block.contains(*address))
+            && !kept.contains(address)
+        {
+            kept.push(*address);
+        }
+    }
+    kept
+}
+
 /// True when the address is inside `100.64.0.0/10`, the shared address space
 /// that route targets may not claim.
 pub fn is_shared_address_space(ip: Ipv4Addr) -> bool {
@@ -1093,6 +1131,47 @@ pub fn targets_cover(existing: &[RouteTarget], wanted: &[RouteTarget]) -> bool {
     wanted
         .iter()
         .all(|wanted| existing.iter().any(|known| known.covers(wanted)))
+}
+
+/// True when `wanted` opens a private or special address that `existing`
+/// refused.
+///
+/// A catch-all covers these ranges as a set but does not open them, so
+/// [targets_cover] alone would call naming one of them no change.
+pub fn opens_more_addresses(existing: &[RouteTarget], wanted: &[RouteTarget]) -> bool {
+    let known = opened_ranges(existing);
+    opened_ranges(wanted)
+        .iter()
+        .any(|wanted| !known.iter().any(|known| range_covers(known, wanted)))
+}
+
+/// The private and special parts of the address space a target list opens.
+fn opened_ranges(targets: &[RouteTarget]) -> Vec<Ipv4Cidr> {
+    let exit = is_exit_route(targets);
+    let mut opened = Vec::new();
+    for target in targets {
+        let cidr = match target {
+            RouteTarget::Ip(ip) => Ipv4Cidr::new(*ip, 32),
+            RouteTarget::Cidr(cidr) => *cidr,
+            RouteTarget::Host(_) => continue,
+        };
+        // Special addresses open only when named from inside their range.
+        if SPECIAL_RANGES
+            .iter()
+            .any(|range| range_covers(range, &cidr))
+        {
+            opened.push(cidr);
+            continue;
+        }
+        for range in PRIVATE_RANGES {
+            if range_covers(range, &cidr) {
+                opened.push(cidr);
+            } else if !exit && range_covers(&cidr, range) && !SPECIAL_RANGES.contains(range) {
+                opened.push(*range);
+            }
+        }
+    }
+    opened
 }
 
 /// Transport kind of an outside IPv4 flow.

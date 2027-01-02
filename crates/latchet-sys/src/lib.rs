@@ -19,6 +19,8 @@
 
 #[cfg(target_os = "linux")]
 mod linux;
+#[cfg(any(unix, windows))]
+mod lookup;
 #[cfg(unix)]
 mod netwatch;
 #[cfg(not(target_os = "linux"))]
@@ -29,10 +31,24 @@ pub use linux::*;
 #[cfg(not(target_os = "linux"))]
 pub use portable::*;
 
+#[cfg(any(unix, windows))]
+pub use lookup::lookup_ipv4;
 #[cfg(unix)]
 pub use netwatch::{drain_network_monitor, open_network_monitor};
 
 use std::net::SocketAddr;
+
+/// True when this process was started with the hangup signal ignored.
+#[cfg(unix)]
+pub fn hangup_ignored() -> bool {
+    // SAFETY: an all-zero sigaction is a valid value to be written over, and
+    // with no new action the call only reads the current one into it.
+    unsafe {
+        let mut current: libc::sigaction = std::mem::zeroed();
+        libc::sigaction(libc::SIGHUP, std::ptr::null(), &mut current) == 0
+            && current.sa_sigaction == libc::SIG_IGN
+    }
+}
 
 /// Takes an exclusive, nonblocking lock until the file is closed.
 pub fn try_lock_exclusive(file: &std::fs::File) -> Result<(), std::fs::TryLockError> {
