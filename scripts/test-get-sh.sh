@@ -585,7 +585,7 @@ exec /usr/bin/mktemp "$@"
 MKTEMP
 chmod +x "$e2e/bin/"*
 upgrade() { # [ENV...]; a fresh home with release 1.0.0 installed and joined
-    rm -rf "$e2e/home"
+    rm -rf "${e2e:?}/home"
     mkdir -p "$e2e/home/.local/bin" "$e2e/home/.latchet"
     : > "$e2e/home/.latchet/state.json"
     fake_latchet "$e2e/home/.local/bin/latchet" 1.0.0
@@ -605,7 +605,7 @@ for step in FAIL_MV=yes FAIL_MV=no; do # the second run fails at daemon-reload
 done
 # Without a service manager the node is a plain process.
 running() { pgrep -f "$e2e/home/.local/bin/latchet up" >/dev/null 2>&1; }
-rm -rf "$e2e/home"
+rm -rf "${e2e:?}/home"
 mkdir -p "$e2e/home/.local/bin" "$e2e/home/.latchet"
 cat > "$e2e/bin/start-node" <<'NODE'
 #!/bin/sh

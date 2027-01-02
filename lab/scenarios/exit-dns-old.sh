@@ -20,6 +20,7 @@ old="$(lab_old_node_binary 0.2.8)" || {
     exit 1
 }
 old_path="/latchet-target/${old#"$ROOT_DIR"/target/}"
+# shellcheck disable=SC2034 # read by ed_setup in exit-dns-lib.sh
 ED_EXIT_BINARY="$old_path"
 
 trap 'ed_cleanup; tl_finish' EXIT
@@ -29,7 +30,8 @@ if ed_wait_names local 60 && ed_names | grep -q "latchet update"; then pass_step
     fail_step "old" "$(ed_names)"
 fi
 address="$(ed_addr "$ED_NAME")"
-[ "$address" = "$ED_FORGED" ]; check_step "as-before" $? "got '$address'"
+if [ "$address" = "$ED_FORGED" ]; then ok=0; else ok=1; fi
+check_step "as-before" "$ok" "got '$address'"
 
 # As an update does it: the old daemon stops and closes its connections.
 on_exit "$old_path" --state-dir "$ED_EXIT" down >/dev/null 2>&1

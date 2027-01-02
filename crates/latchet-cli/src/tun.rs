@@ -3418,7 +3418,15 @@ mod tests {
         let path = temp_dir().join("hosts");
         std::fs::write(&path, "127.0.0.1 localhost\n").expect("write");
         // Stands in the way of the temporary file, as a full disk would.
-        std::fs::create_dir_all(path.with_file_name(temporary_name("hosts", ""))).expect("dir");
+        let blocked = path.with_file_name(temporary_name("hosts", ""));
+        std::fs::create_dir_all(&blocked).expect("dir");
+        // Windows calls this a missing permission, for which writing in place
+        // is the right answer.
+        if std::fs::File::create(&blocked)
+            .is_err_and(|err| err.kind() == std::io::ErrorKind::PermissionDenied)
+        {
+            return;
+        }
         let entries = [(IpAddr::V4(REMOTE_IP), "build.latchet".to_owned())];
         assert!(HostsBlock::new(&path).write(&entries).is_err());
         assert_eq!(

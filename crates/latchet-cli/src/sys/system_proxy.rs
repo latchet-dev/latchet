@@ -578,9 +578,13 @@ fn pac_is_served(url: &str) -> bool {
         let mut stream = std::net::TcpStream::connect_timeout(&address, wait)?;
         stream.set_read_timeout(Some(wait))?;
         stream.set_write_timeout(Some(wait))?;
-        write!(
-            stream,
-            "GET /latchet/proxy.pac HTTP/1.1\r\nHost: {authority}\r\nConnection: close\r\n\r\n"
+        // One write: a server that answers the first part and closes would reset
+        // the connection when the rest arrives.
+        stream.write_all(
+            format!(
+                "GET /latchet/proxy.pac HTTP/1.1\r\nHost: {authority}\r\nConnection: close\r\n\r\n"
+            )
+            .as_bytes(),
         )?;
         let mut head = Vec::new();
         // The script is small; a reset after it is as good as its end.
@@ -3412,6 +3416,10 @@ mod tests {
     #[test]
     fn kde_a_proxy_of_the_whole_desktop_counts() {
         let dir = temp_dir("kde-system");
+        // The list is split at colons, and KDE runs where paths have none.
+        if dir.display().to_string().contains(':') {
+            return;
+        }
         let file = dir.join("kioslaverc");
         std::fs::write(&file, "[Proxy Settings]\nProxyType=1\n").unwrap();
         let dirs = format!("/nonexistent:{}", dir.display());
@@ -3434,7 +3442,14 @@ mod tests {
         );
         std::thread::spawn(move || {
             let (mut stream, _) = listener.accept().unwrap();
-            let _ = stream.read(&mut [0; 512]);
+            let mut request = Vec::new();
+            let mut part = [0; 512];
+            while !request.ends_with(b"\r\n\r\n") {
+                match stream.read(&mut part) {
+                    Ok(read) if read > 0 => request.extend_from_slice(&part[..read]),
+                    _ => return,
+                }
+            }
             let _ = stream.write_all(b"HTTP/1.1 200 OK\r\n\r\nfunction FindProxyForURL(u, h) {}");
         });
         let dir = temp_dir("other-node");

@@ -32,13 +32,17 @@ if ed_wait_names exit 60; then pass_step "taken"; else
     exit 1
 fi
 address="$(ed_addr "$ED_NAME")"
-[ "$address" = "$ED_KNOWN" ]; check_step "resolves" $? "got '$address'"
+if [ "$address" = "$ED_KNOWN" ]; then ok=0; else ok=1; fi
+check_step "resolves" "$ok" "got '$address'"
 asked="$(ed_lan_asked exitonly)"
-[ "$asked" = 0 ]; check_step "lan-silent" $? "asked $asked times"
+if [ "$asked" = 0 ]; then ok=0; else ok=1; fi
+check_step "lan-silent" "$ok" "asked $asked times"
 code="$(ed_code secret.exitonly.test A)"
-[ "$code" = NXDOMAIN ]; check_step "filtered" $? "code '$code'"
+if [ "$code" = NXDOMAIN ]; then ok=0; else ok=1; fi
+check_step "filtered" "$ok" "code '$code'"
 code="$(ed_code "$ED_NAME" MX)"
-[ "$code" = NOTIMP ]; check_step "mx" $? "code '$code'"
+if [ "$code" = NOTIMP ]; then ok=0; else ok=1; fi
+check_step "mx" "$ok" "code '$code'"
 
 on_client resolvectl domain eth0 '~.' >/dev/null 2>&1
 ed_wait_names partial 30; check_step "other-link" $? "$(ed_names)"
@@ -59,11 +63,13 @@ ed_exit_hosts with
 
 on_client "$LATCHET" set exit-node off --state-dir "$ED_CLIENT" >/dev/null 2>&1
 address="$(ed_addr "$ED_NAME")"
-[ "$address" = "$ED_FORGED" ]; check_step "off" $? "got '$address'"
+if [ "$address" = "$ED_FORGED" ]; then ok=0; else ok=1; fi
+check_step "off" "$ok" "got '$address'"
 
 on_client "$LATCHET" set exit-node on --state-dir "$ED_CLIENT" >/dev/null 2>&1
 ed_wait_names exit 30 || fail_step "on-again" "$(ed_names)"
 on_client pkill -9 -f '[u]p --name edclient' >/dev/null 2>&1
 sleep 2
 address="$(ed_addr "$ED_NAME")"
-[ "$address" = "$ED_FORGED" ]; check_step "killed" $? "got '$address'"
+if [ "$address" = "$ED_FORGED" ]; then ok=0; else ok=1; fi
+check_step "killed" "$ok" "got '$address'"
