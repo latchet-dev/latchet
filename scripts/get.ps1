@@ -44,6 +44,11 @@ trap {
 }
 $releaseSigners = '@LATCHET_ALLOWED_SIGNERS@'
 
+# Started from a program that runs under PowerShell 7 ("latchet update"),
+# Windows PowerShell inherits a module path that finds the modules of 7 first
+# and cannot load them.
+if ($PSVersionTable.PSEdition -eq 'Desktop') { $env:PSModulePath = "$PSHOME\Modules;$env:PSModulePath" }
+
 if ([Environment]::OSVersion.Platform -ne [PlatformID]::Win32NT) {
     throw 'This installer needs Windows. On Linux or macOS use @LATCHET_DOWNLOAD_BASE@.'
 }
