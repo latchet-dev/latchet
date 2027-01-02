@@ -21,9 +21,13 @@
 #                     70 % of the speed alone, no interruption over 2 s
 #   udp               300 flows from different source ports in 30 s, 8 of them
 #                     bursting 64 x 1200 bytes every 50 ms both ways (HTTP/3,
-#                     calls): every flow is answered, loss below 3 %. A node
-#                     queues datagrams for about 50 ms and drops what comes on
-#                     top, so a burst this size always loses a little
+#                     calls): every flow is answered, none of them stops on
+#                     the way (loss of each below 10 %), loss below 3 %. Eight
+#                     runs of 15 s lost 0 to 2.4 %: when the lab host pauses
+#                     for 0.2 s, more than a node queues (about 50 ms) arrives
+#                     at once
+#   lookups           1,500 source ports send one datagram each: nearly all are
+#                     answered, and a new connection still works at once
 #   network-change    node_a moves to another LAN during a download: new
 #                     connections work within 5 s, the exit stays selected, and
 #                     the download goes on
@@ -198,9 +202,16 @@ done
 udp="$(helper udp 300 8 30 1200)"
 echo "udp: $udp" >&2
 check udp "$udp" \
-    'd["answered"] == 300 and d["all"]["loss_pct"] < 3 and d["heavy"]["loss_pct"] < 3' \
-    '"answered %s/300 (first try %s/292), loss all=%s%% heavy=%s%% light=%s%%, sent=%s reached the internet=%s echoed=%s" % (d["answered"], d["answered_first_try"], d["all"]["loss_pct"], d["heavy"]["loss_pct"], d["light"]["loss_pct"], d["all"]["sent"], d["server_received"], d["all"]["echoed"])' \
-    "300 answered and loss below 3%"
+    'd["answered"] == 300 and d["all"]["loss_pct"] < 3 and d["heavy"]["loss_pct"] < 3 and d["worst_heavy_pct"] < 10' \
+    '"answered %s/300 (first try %s/292), loss all=%s%% heavy=%s%% (worst flow %s%%) light=%s%%, sent=%s reached the internet=%s echoed=%s" % (d["answered"], d["answered_first_try"], d["all"]["loss_pct"], d["heavy"]["loss_pct"], d["worst_heavy_pct"], d["light"]["loss_pct"], d["all"]["sent"], d["server_received"], d["all"]["echoed"])' \
+    "300 answered, loss below 3%, and below 10% for each heavy flow"
+
+# --- finished UDP flows -------------------------------------------------------
+lookups="$(helper lookups 1500 6)"
+check lookups "$lookups" \
+    'd["answered"] >= 1485 and d["worked"] and d["seconds"] < 2' \
+    '"%s of %s answered, then a connection: %s in %ss" % (d["answered"], d["sent"], d["then"], d["seconds"])' \
+    "99% answered, and a new connection within 2s"
 
 # --- network change ----------------------------------------------------------
 helper down 20 /tmp/wd-progress >"$tmp/roam-down" &

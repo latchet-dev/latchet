@@ -1,7 +1,8 @@
 """Load and servers for whole-device-online: the "internet" side and the device side.
 
 Server: serve-tcp, serve-bulk and serve-udp, one process each so they do not
-share an interpreter lock. Device: burst, down, up, udp, attempt, probe, hold.
+share an interpreter lock. Device: burst, down, up, udp, lookups,
+attempt, probe, hold.
 Every device command prints one JSON object as its last line.
 """
 import asyncio
@@ -358,6 +359,7 @@ def udp(flows, heavy, seconds, size):
         "all": loss(range(flows)),
         "heavy": loss(range(heavy)),
         "light": loss(range(heavy, flows)),
+        "worst_heavy_pct": max((loss([i])["loss_pct"] for i in range(heavy)), default=0),
         "server_received": None if before is None or after is None else after - before,
         "send_errors": errors,
         "bursts": burst_index,
@@ -388,6 +390,26 @@ def probe(limit):
             return {"worked_after_s": round(now() - start, 2), "attempts": attempts}
         time.sleep(0.25)
     return {"worked_after_s": None, "attempts": attempts, "last_error": last}
+
+
+def lookups(count, seconds):
+    """`count` source ports that send one datagram each, like name lookups, then one connection."""
+    selector, answered, start = selectors.DefaultSelector(), set(), now()
+    sent = 0
+    while len(answered) < count and now() - start < seconds + 5:
+        if sent < count and now() - start >= sent * seconds / count:
+            sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+            sock.connect((UDP_HOSTS[sent % len(UDP_HOSTS)], UDP_PORTS[sent % len(UDP_PORTS)]))
+            sock.send(struct.pack("!II", sent, 0))
+            selector.register(sock, selectors.EVENT_READ, sent)
+            sent += 1
+        for key, _ in selector.select(0.001):
+            key.fileobj.recv(2048)
+            answered.add(key.data)
+            selector.unregister(key.fileobj)
+            key.fileobj.close()
+    worked, took, how = attempt(10)
+    return {"sent": sent, "answered": len(answered), "then": how, "worked": worked, "seconds": round(took, 2)}
 
 
 def hold(seconds):
@@ -434,6 +456,8 @@ def main():
         print(json.dumps({"worked": worked, "seconds": round(seconds, 2), "how": how}))
     elif command == "probe":
         print(json.dumps(probe(float(args[0]))))
+    elif command == "lookups":
+        print(json.dumps(lookups(int(args[0]), float(args[1]))))
     elif command == "hold":
         print(json.dumps(hold(float(args[0]))))
 
