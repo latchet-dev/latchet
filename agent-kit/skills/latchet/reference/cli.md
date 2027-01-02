@@ -337,7 +337,7 @@ Output of `latchet status --json`, trimmed to the fields explained below:
 
 ```json
 {
-  "version": "0.2.8",
+  "version": "0.2.9",
   "node": "<node-id>",
   "name": "api",
   "ip6": "fd66:7ced:345f:fe6f:c4bb:5270:641a:4b75",
@@ -988,7 +988,7 @@ Both commands are strictly read-only and advisory: they evaluate only what this 
 
 ```sh
 latchet update                                      # to the latest release
-latchet update --version 0.2.8                      # to a given release
+latchet update --version 0.2.9                      # to a given release
 latchet update --dry-run [--json]                   # preview without updating
 ```
 
@@ -1014,7 +1014,7 @@ can self-update; others (such as containers) return `unsupported`.
 Output of `latchet update --json`:
 
 ```json
-{"from": "0.2.7", "to": "0.2.8", "updated": true}
+{"from": "0.2.8", "to": "0.2.9", "updated": true}
 ```
 
 `updated` is `false` when the latest release already runs, or when the installer

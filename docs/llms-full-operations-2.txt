@@ -7,7 +7,11 @@
 
 What changed for users, newest release first. [What is stable](stability.md) says what an upgrade may change.
 
-## Unreleased
+## 0.2.9 (2027-01-03)
+
+Nodes, servers and relays of 0.2.8 and 0.2.9 work together. `latchet update`
+installs 0.2.9; with Homebrew or WinGet, use the package manager. Read
+[Before you upgrade to 0.2.9](changelog.md#before-you-upgrade-to-029) first.
 
 ### New
 
@@ -237,6 +241,19 @@ What changed for users, newest release first. [What is stable](stability.md) say
   (`networkChanged`), so it reconnects at once.
 - Go: working direct connections are no longer dropped when the node learns a new
   address of its own.
+
+### Before you upgrade to 0.2.9
+
+- With a server of your own, update the server first, then the nodes. Nodes that
+  use another node as a relay lose it for a moment at each reconnect to a 0.2.8
+  server.
+- Policy proposals that wait during the server update have to be made again.
+- Update the exit node to get its higher limits. Devices that use it gain little
+  from updating alone.
+- The program `latchet-mcu-gateway` is called `latchet-gateway` now. Change the
+  name in your service files and scripts.
+- Node.js on Windows x64: a lock file made with an older version has to be
+  renewed with `npm install latchet@0.2.9`, which adds `latchet-windows-x64`.
 
 ## 0.2.8 (2026-12-31)
 
@@ -623,7 +640,7 @@ There, write `sudo /usr/local/bin/latchet` where this page says `sudo latchet`.
 | `--gateway` | Let this node serve public ingress on ports below 1024. |
 | `--ephemeral` | Keep the node identity in memory only. Use it with an ephemeral join key. |
 | `--network <network>` | Preselect the network on the confirmation page. The panel's install command includes it. |
-| `--version <version>` | Install that release, such as `0.2.8` or `v0.2.8`, instead of the latest. |
+| `--version <version>` | Install that release, such as `0.2.9` or `v0.2.9`, instead of the latest. |
 | `-h`, `--help` | List the options. |
 
 With `--user`, the node starts when you log in: a systemd user service on
@@ -786,7 +803,7 @@ Unless you use `-Ephemeral`, the installer adds the installation folder to `PATH
 | `-LocalProxy` | Turn on the local HTTP proxy. |
 | `-Tun` | Turn on TUN, so every program reaches other nodes by name, for example `ping <node-name>`. Needs Administrator rights, so it installs for the whole computer and cannot be combined with `-User` or `-Ephemeral`. |
 | `-NoTun` | Skip TUN on first install. To turn it off later, run `latchet set tun off`. |
-| `-Version <version>` | Install that release, such as `0.2.8` or `v0.2.8`, instead of the latest. Falls back to `LATCHET_VERSION` when omitted. |
+| `-Version <version>` | Install that release, such as `0.2.9` or `v0.2.9`, instead of the latest. Falls back to `LATCHET_VERSION` when omitted. |
 
 With `-LocalProxy` and `-User` (without `-Ephemeral`), Latchet sets the current
 user's automatic proxy URL (PAC) when no other system proxy is active. Browsers

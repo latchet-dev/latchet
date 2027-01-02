@@ -2,7 +2,11 @@
 
 What changed for users, newest release first. [What is stable](stability.md) says what an upgrade may change.
 
-## Unreleased
+## 0.2.9 (2027-01-03)
+
+Nodes, servers and relays of 0.2.8 and 0.2.9 work together. `latchet update`
+installs 0.2.9; with Homebrew or WinGet, use the package manager. Read
+[Before you upgrade to 0.2.9](#before-you-upgrade-to-029) first.
 
 ### New
 
@@ -232,6 +236,19 @@ What changed for users, newest release first. [What is stable](stability.md) say
   (`networkChanged`), so it reconnects at once.
 - Go: working direct connections are no longer dropped when the node learns a new
   address of its own.
+
+### Before you upgrade to 0.2.9
+
+- With a server of your own, update the server first, then the nodes. Nodes that
+  use another node as a relay lose it for a moment at each reconnect to a 0.2.8
+  server.
+- Policy proposals that wait during the server update have to be made again.
+- Update the exit node to get its higher limits. Devices that use it gain little
+  from updating alone.
+- The program `latchet-mcu-gateway` is called `latchet-gateway` now. Change the
+  name in your service files and scripts.
+- Node.js on Windows x64: a lock file made with an older version has to be
+  renewed with `npm install latchet@0.2.9`, which adds `latchet-windows-x64`.
 
 ## 0.2.8 (2026-12-31)
 

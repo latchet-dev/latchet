@@ -72,7 +72,7 @@ There, write `sudo /usr/local/bin/latchet` where this page says `sudo latchet`.
 | `--gateway` | Let this node serve public ingress on ports below 1024. |
 | `--ephemeral` | Keep the node identity in memory only. Use it with an ephemeral join key. |
 | `--network <network>` | Preselect the network on the confirmation page. The panel's install command includes it. |
-| `--version <version>` | Install that release, such as `0.2.8` or `v0.2.8`, instead of the latest. |
+| `--version <version>` | Install that release, such as `0.2.9` or `v0.2.9`, instead of the latest. |
 | `-h`, `--help` | List the options. |
 
 With `--user`, the node starts when you log in: a systemd user service on
@@ -235,7 +235,7 @@ Unless you use `-Ephemeral`, the installer adds the installation folder to `PATH
 | `-LocalProxy` | Turn on the local HTTP proxy. |
 | `-Tun` | Turn on TUN, so every program reaches other nodes by name, for example `ping <node-name>`. Needs Administrator rights, so it installs for the whole computer and cannot be combined with `-User` or `-Ephemeral`. |
 | `-NoTun` | Skip TUN on first install. To turn it off later, run `latchet set tun off`. |
-| `-Version <version>` | Install that release, such as `0.2.8` or `v0.2.8`, instead of the latest. Falls back to `LATCHET_VERSION` when omitted. |
+| `-Version <version>` | Install that release, such as `0.2.9` or `v0.2.9`, instead of the latest. Falls back to `LATCHET_VERSION` when omitted. |
 
 With `-LocalProxy` and `-User` (without `-Ephemeral`), Latchet sets the current
 user's automatic proxy URL (PAC) when no other system proxy is active. Browsers
