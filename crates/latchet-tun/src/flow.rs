@@ -11,7 +11,10 @@ use std::task::{ready, Context, Poll};
 use latchet_core::cut::{carry, Carried, Undelivered};
 use smoltcp::iface::SocketHandle;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, DuplexStream, ReadBuf};
-use tokio::sync::{mpsc, Notify};
+use tokio::sync::{mpsc, Notify, OwnedSemaphorePermit};
+
+/// A datagram and its share of the bytes all flows may have waiting.
+pub(crate) type QueuedDatagram = (Vec<u8>, OwnedSemaphorePermit);
 
 /// Shared wakeup queue recording which TCP sockets and UDP associations have
 /// application-side work.
@@ -239,7 +242,7 @@ impl AsyncWrite for TcpFlow {
 pub struct UdpFlow {
     local: SocketAddr,
     remote: SocketAddr,
-    from_app: mpsc::Receiver<Vec<u8>>,
+    from_app: mpsc::Receiver<QueuedDatagram>,
     to_app: mpsc::Sender<Vec<u8>>,
     wake: Arc<DirtyWake>,
 }
@@ -248,7 +251,7 @@ impl UdpFlow {
     pub(crate) fn new(
         local: SocketAddr,
         remote: SocketAddr,
-        from_app: mpsc::Receiver<Vec<u8>>,
+        from_app: mpsc::Receiver<QueuedDatagram>,
         to_app: mpsc::Sender<Vec<u8>>,
         wake: Arc<DirtyWake>,
     ) -> Self {
@@ -276,12 +279,12 @@ impl UdpFlow {
     /// Returns `None` when the flow is gone: the stack dropped it after the
     /// idle timeout, or it shut down.
     pub async fn recv(&mut self) -> Option<Vec<u8>> {
-        self.from_app.recv().await
+        self.from_app.recv().await.map(|(datagram, _)| datagram)
     }
 
     /// Takes the next datagram the local application sent, if one is waiting.
     pub fn try_recv(&mut self) -> Option<Vec<u8>> {
-        self.from_app.try_recv().ok()
+        self.from_app.try_recv().ok().map(|(datagram, _)| datagram)
     }
 
     /// Writes one payload back to the local application that owns this flow.
@@ -331,13 +334,14 @@ pub(crate) async fn bridge(
     from_app: mpsc::Sender<Vec<u8>>,
     handle: SocketHandle,
     wake: Arc<DirtyWake>,
+    buffer: usize,
 ) {
     let (mut reader, mut writer) = tokio::io::split(stream);
     // The directions run side by side: an application that stopped reading may
     // be waiting for its own bytes to leave.
     let outbound = async {
         let from_app = from_app;
-        let mut buf = vec![0u8; 16 * 1024];
+        let mut buf = vec![0u8; buffer];
         while let Ok(n @ 1..) = reader.read(&mut buf).await {
             if from_app.send(buf[..n].to_vec()).await.is_err() {
                 break;

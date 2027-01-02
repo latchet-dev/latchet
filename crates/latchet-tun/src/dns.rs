@@ -31,6 +31,7 @@ use latchet_proto::ip::Ipv4Cidr;
 use latchet_proto::names::{lookup_name, network_prefix, NameEntry};
 use latchet_proto::netmap::Netmap;
 use latchet_proto::routes::{RouteOut, RouteTarget};
+use latchet_proto::session::LookupName;
 
 use crate::block::LocalBlock;
 use crate::mapping::{self, MappingTable};
@@ -58,6 +59,10 @@ pub const TYPE_AAAA: u16 = 28;
 
 /// Question type PTR: the name behind an address.
 pub const TYPE_PTR: u16 = 12;
+
+/// Question types SVCB and HTTPS: how to connect to a service.
+const TYPE_SVCB: u16 = 64;
+const TYPE_HTTPS: u16 = 65;
 
 /// Question class IN.
 pub const CLASS_IN: u16 = 1;
@@ -235,6 +240,8 @@ enum Answer<'a> {
     None,
     /// One IPv4 address.
     A(Ipv4Addr, u32),
+    /// The IPv4 addresses an exit node found.
+    Found(&'a [Ipv4Addr]),
     /// One IPv6 address.
     Aaaa(Ipv6Addr, u32),
     /// The name behind an address.
@@ -261,7 +268,12 @@ fn encode(query: &Query, rcode: u8, answer: Answer<'_>) -> Option<Vec<u8>> {
     flags |= u16::from(rcode & 0x0f);
     message.extend_from_slice(&flags.to_be_bytes());
     message.extend_from_slice(&1u16.to_be_bytes());
-    message.extend_from_slice(&(u16::from(!matches!(answer, Answer::None))).to_be_bytes());
+    let answers = match answer {
+        Answer::None => 0,
+        Answer::Found(addresses) => addresses.len() as u16,
+        _ => 1,
+    };
+    message.extend_from_slice(&answers.to_be_bytes());
     message.extend_from_slice(&0u16.to_be_bytes());
     message.extend_from_slice(&0u16.to_be_bytes());
     encode_name(&mut message, &query.name)?;
@@ -278,6 +290,16 @@ fn encode(query: &Query, rcode: u8, answer: Answer<'_>) -> Option<Vec<u8>> {
             message.extend_from_slice(&ttl.to_be_bytes());
             message.extend_from_slice(&4u16.to_be_bytes());
             message.extend_from_slice(&address.octets());
+        }
+        Answer::Found(addresses) => {
+            for address in addresses {
+                message.extend_from_slice(&[POINTER, HEADER_LEN as u8]);
+                message.extend_from_slice(&TYPE_A.to_be_bytes());
+                message.extend_from_slice(&CLASS_IN.to_be_bytes());
+                message.extend_from_slice(&TTL_SECS.to_be_bytes());
+                message.extend_from_slice(&4u16.to_be_bytes());
+                message.extend_from_slice(&address.octets());
+            }
         }
         Answer::Aaaa(address, ttl) => {
             message.extend_from_slice(&[POINTER, HEADER_LEN as u8]);
@@ -302,6 +324,42 @@ fn encode(query: &Query, rcode: u8, answer: Answer<'_>) -> Option<Vec<u8>> {
         return None;
     }
     Some(message)
+}
+
+/// What happens to a question about a name that no network of this device has,
+/// while the exit node looks up names.
+pub(crate) enum Public {
+    /// This is the answer; nobody is asked.
+    Answer(Option<Vec<u8>>),
+    /// The exit node is asked for the addresses of the name.
+    Ask(LookupName),
+}
+
+/// Decides about one such question. Only an IPv4 address is worth asking for:
+/// nothing else can leave through an exit node.
+pub(crate) fn public_question(query: &Query) -> Public {
+    let name = LookupName::parse(&query.name).filter(LookupName::is_public);
+    let code = match (query.qclass, query.qtype, name) {
+        (CLASS_IN, TYPE_A, Some(name)) => return Public::Ask(name),
+        // The exit node would only answer for its own network.
+        (CLASS_IN, TYPE_PTR, _) | (CLASS_IN, _, None) => RCODE_NXDOMAIN,
+        // No record, so a program goes on with IPv4 at once.
+        (CLASS_IN, TYPE_AAAA | TYPE_SVCB | TYPE_HTTPS, _) => RCODE_NOERROR,
+        // Not "no record": a mail program that is told that a domain has no MX
+        // record delivers to the address of the domain instead.
+        _ => RCODE_NOTIMP,
+    };
+    Public::Answer(encode(query, code, Answer::None))
+}
+
+/// The answer to an asked question: the addresses, or none where the lookup
+/// failed. An empty list says that there is no such name.
+pub(crate) fn public_answer(query: &Query, found: Option<&[Ipv4Addr]>) -> Option<Vec<u8>> {
+    match found {
+        None => encode(query, RCODE_SERVFAIL, Answer::None),
+        Some([]) => encode(query, RCODE_NXDOMAIN, Answer::None),
+        Some(addresses) => encode(query, RCODE_NOERROR, Answer::Found(addresses)),
+    }
 }
 
 /// Writes a name as a sequence of length-prefixed labels.

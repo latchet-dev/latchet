@@ -28,6 +28,7 @@
 
 pub mod block;
 pub mod dns;
+pub mod exit_names;
 pub mod facts;
 mod flow;
 pub mod joined;
@@ -84,6 +85,17 @@ pub fn is_lost(error: &std::io::Error) -> bool {
     )
 }
 
+/// How long a UDP flow to `port` is kept without datagrams. A name lookup is
+/// over with its answer, and every one comes from a new port: kept as long as
+/// other flows they push live ones out of the table.
+pub(crate) fn udp_idle_ms(port: u16, otherwise: u64) -> u64 {
+    if port == dns::PORT {
+        otherwise.min(15_000)
+    } else {
+        otherwise
+    }
+}
+
 /// Milliseconds since this process loaded the library.
 ///
 /// Every part of one node's packet path has to share a clock: the resolver, the
@@ -129,6 +141,9 @@ pub struct Config {
     pub max_udp_associations: usize,
     /// Maximum number of inbound packets buffered between two polls.
     pub max_queued_packets: usize,
+    /// Most bytes of datagrams that wait for their flows' streams, all flows
+    /// together.
+    pub udp_queue_bytes: usize,
     /// Chunks a flow channel between the stack and one stream can hold.
     pub flow_channel_len: usize,
     /// How long a half-open TCP handshake may stay pending, in milliseconds.
@@ -170,9 +185,15 @@ impl Config {
             udp_rx_bytes: 4 * 1024,
             udp_tx_bytes: 4 * 1024,
             max_connections: 1024,
-            max_pending_handshakes: 128,
-            max_udp_associations: 128,
+            // A browser restoring its tabs opens hundreds at once, and each
+            // waits here until its dial is answered.
+            max_pending_handshakes: 512,
+            // HTTP/3, calls, games and DNS make several hundred within the
+            // idle time.
+            max_udp_associations: 1024,
             max_queued_packets: 64,
+            // Some thousand full datagrams: bursts of many flows at once.
+            udp_queue_bytes: 8 * 1024 * 1024,
             flow_channel_len: 4,
             handshake_timeout_ms: 30_000,
             udp_idle_timeout_ms: 120_000,

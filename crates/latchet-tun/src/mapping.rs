@@ -343,8 +343,14 @@ impl MappingTable {
         let name = normalize(name)?;
         let mut inner = self.lock();
         inner.expire(now_ms);
-        if let Some(address) = inner.by_name.get(&name) {
-            return Some(*address);
+        if let Some(address) = inner.by_name.get(&name).copied() {
+            // A resolver keeps the answer it is about to get this long.
+            let answered =
+                now_ms.saturating_add(self.ttl_ms.min(u64::from(crate::dns::TTL_SECS) * 1_000));
+            if let Some(entry) = inner.entries.get_mut(&address) {
+                entry.expires_ms = entry.expires_ms.max(answered);
+            }
+            return Some(address);
         }
         let owner = inner.owners.of_name(&name);
         let tag = inner.given.tag(owner);
@@ -587,6 +593,18 @@ fn usable_addresses(range: Ipv4Cidr) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_address_answered_again_lasts_as_long_as_the_answer() {
+        let table = MappingTable::new(
+            crate::block::LocalBlock::candidates()[0].dynamic(),
+            8,
+            300_000,
+        );
+        let address = table.bind("db.corp.example", 0).expect("address");
+        assert_eq!(table.bind("db.corp.example", 290_000), Some(address));
+        assert!(table.lookup(address, 340_000).is_some());
+    }
 
     /// An application may keep an address longer than this table lives.
     #[test]
