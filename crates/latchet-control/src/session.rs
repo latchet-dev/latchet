@@ -1553,8 +1553,6 @@ async fn recv_peer_relay(
     }
 }
 
-/// Whether a register request carries a join key, read before its parameters
-/// are checked so the rate limit can be applied first.
 /// Whether `id` spoke although a session that registered after it is open, which
 /// shows that it is alive and not what a lost network left behind. The sessions
 /// are in the order they registered.
@@ -1565,6 +1563,8 @@ fn outlived_newer(sessions: &[ActiveSession], id: u64) -> bool {
         .is_some_and(|at| at + 1 < sessions.len())
 }
 
+/// Whether a register request carries a join key, read before its parameters
+/// are checked so the rate limit can be applied first.
 fn carries_join_secret(params: &serde_json::Value) -> bool {
     !matches!(
         params.get("join_secret"),
