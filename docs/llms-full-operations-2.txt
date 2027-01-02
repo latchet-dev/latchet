@@ -83,7 +83,8 @@ What changed for users, newest release first. [What is stable](stability.md) say
   the new route. A peer that only answers slowly is not moved back and forth.
 - Another network address on the same machine, such as a container network, no
   longer ends working direct connections. Nor does a router that uses another
-  port for each destination.
+  port for each destination. While such addresses come and go all the time, a
+  node still notices a direct route that broke.
 - A paused or cancelled download is less likely to hold up other transfers
   between the same two nodes.
 - Short bursts of UDP, as in video calls and HTTP/3, are no longer dropped on a
@@ -93,9 +94,8 @@ What changed for users, newest release first. [What is stable](stability.md) say
   is renewed.
 - In a local network, calls and games no longer lose packets for a moment every
   ten seconds while much data is sent.
-- On a computer that reaches the network through the virtual network card, a
-  call, a game or an HTTP/3 download that sends and receives a lot at once no
-  longer stops for good.
+- With Latchet as a virtual network interface, a call, a game or an HTTP/3
+  download that sends and receives a lot at once no longer stops for good.
 - A node in a network with more than 1,024 others can reach all of them.
 - On a machine in several networks, one network no longer learns the addresses
   the machine has in the others.
