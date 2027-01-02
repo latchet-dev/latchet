@@ -198,36 +198,31 @@ if ! start_node_a GNOME; then
     fail_step "crash.start" "pac-client did not start for crash recovery"
 else
     a sh -c "pkill -9 -f '[l]atchet up' >/dev/null 2>&1 || true"
-    # Starting under KDE while a stale GNOME backup exists in the same state-dir
-    # must refuse to touch kioslaverc, preserve the GNOME backup, and emit the
-    # GNOME recovery command.
+    # The next start, here under KDE, first puts back what the killed run left
+    # in GNOME, then sets the proxy of the desktop it runs in.
     a sh -c "rm -rf '$KDE_CFG'; mkdir -p '$KDE_CFG'; printf '[Proxy Settings]\nProxyType=0\n' > '$KDE_CFG/kioslaverc'; chown -R pacuser:pacuser '$KDE_CFG'"
     lab_compose exec -T -d -u pacuser node_a env XDG_CURRENT_DESKTOP=KDE XDG_CONFIG_HOME="$KDE_CFG" sh -c '
         export LATCHET_JOIN="$(cat /tmp/lp-pac-join.token)"
         exec "$1" up --state-dir "$2" --name pac-client --local-proxy >"$2.cross.log" 2>&1
     ' sh "$LATCHET" "$STATE_A"
     if ! wait_registered_user "$STATE_A"; then
-        fail_step "cross.apply-refused" "pac-client did not start under KDE with stale GNOME backup"
+        fail_step "cross.start" "pac-client did not start under KDE with stale GNOME backup"
     else
-        cross_sum="$(a_user env XDG_CURRENT_DESKTOP=KDE XDG_CONFIG_HOME="$KDE_CFG" "$LATCHET" --state-dir "$STATE_A" local-proxy --summary)"
+        mode_cross="$(a gsettings get org.gnome.system.proxy mode)"
+        url_cross="$(a gsettings get org.gnome.system.proxy autoconfig-url)"
         kio_cross="$(a cat "$KDE_CFG/kioslaverc")"
-        if grep -Fq 'gsettings set org.gnome.system.proxy mode' <<<"$cross_sum" \
-            && grep -Fq 'ProxyType=0' <<<"$kio_cross" \
-            && ! grep -Fq 'ProxyType=2' <<<"$kio_cross"; then
-            pass_step "cross.apply-refused"
-        else
-            fail_step "cross.apply-refused" "sum=$cross_sum kio=$kio_cross"
-        fi
+        [ "$mode_cross" = "'none'" ] && [ "$url_cross" = "''" ] \
+            && pass_step "cross.stale-restored" || fail_step "cross.stale-restored" "mode=$mode_cross url=$url_cross"
+        grep -Fq 'ProxyType=2' <<<"$kio_cross" \
+            && pass_step "cross.applied" || fail_step "cross.applied" "$kio_cross"
         a sh -c "pkill -9 -f '[l]atchet up' >/dev/null 2>&1 || true"
     fi
 
-    # Now restore with XDG_CURRENT_DESKTOP=KDE: uses saved.backend (GNOME) and
-    # restores GNOME cleanly.
-    a_user env XDG_CURRENT_DESKTOP=KDE "$LATCHET" --state-dir "$STATE_A" local-proxy --restore-system-proxy >/dev/null
-    mode_crash="$(a gsettings get org.gnome.system.proxy mode)"
-    url_crash="$(a gsettings get org.gnome.system.proxy autoconfig-url)"
-    [ "$mode_crash" = "'none'" ] && [ "$url_crash" = "''" ] \
-        && pass_step "crash.restore-state-dir-cross-desktop" || fail_step "crash.restore-state-dir-cross-desktop" "mode=$mode_crash url=$url_crash"
+    # The command restores the desktop the backup is from, whatever runs now.
+    a_user env XDG_CURRENT_DESKTOP=GNOME "$LATCHET" --state-dir "$STATE_A" local-proxy --restore-system-proxy >/dev/null
+    kio_crash="$(a cat "$KDE_CFG/kioslaverc")"
+    grep -Fq 'ProxyType=0' <<<"$kio_crash" \
+        && pass_step "crash.restore-state-dir-cross-desktop" || fail_step "crash.restore-state-dir-cross-desktop" "$kio_crash"
 fi
 
 # ------------------------------------------------------------------ GNOME conflict avoidance
