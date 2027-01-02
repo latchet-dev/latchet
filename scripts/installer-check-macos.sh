@@ -163,15 +163,8 @@ case_c() {
         set timeout 60
         fconfigure stdout -buffering none
         spawn sh -c $env(CMD)
-        expect { -ex {Proceed? [y/N]} { send "y\r" } timeout { puts "no prompt"; exit 3 } eof { exit 4 } }
-        expect {
-            eof {}
-            timeout {
-                puts "the command did not end after y"
-                system {ps axo pid,ppid,stat,command | grep -i "[l]atchet"; for p in $(pgrep -f "latchet uninstall$"); do sudo sample $p 2; done}
-                exit 5
-            }
-        }
+        expect { -ex {Proceed? [y/N]} { send "y\n" } timeout { puts "no prompt"; exit 3 } eof { exit 4 } }
+        expect { eof {} timeout { puts "the command did not end after y"; exit 5 } }
         exit [lindex [wait] 3]
     ' || fail "the printed command failed with $?"
     assert_removed

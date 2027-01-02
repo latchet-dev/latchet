@@ -178,6 +178,8 @@ try {
             if ((Install -Options '-Name', 'win-b' -JoinKey $key).Code -ne 0) { throw 'the install failed' }
             Stop-Server
             try {
+                # A first start that ends within ten seconds is not retried.
+                Start-Sleep -Seconds 12
                 # Each quick end doubles the launcher's wait, up to a minute.
                 foreach ($round in 1..5) {
                     Wait-Until 'the node to be started again' { (Get-Daemons).Count -gt 0 } 90
@@ -210,17 +212,22 @@ try {
             if ((Version-Of $exe) -ne $oldVersion) { throw 'the program changed' }
         }
         'd' {
+            # No service starts a per-user node again, and a node that cannot
+            # reach the server at start gives up, so the upgrade has to say so.
             if ((Install -Options '-User', '-Name', 'win-d' -JoinKey $key).Code -ne 0) { throw 'the user install failed' }
             Stop-Server
             try {
                 $run = Install -Options '-User' -Version new
                 if ((Version-Of $userExe) -ne $newVersion) { throw 'the program was not upgraded' }
-                if ((Get-Daemons).Count -ne 1) { throw "$((Get-Daemons).Count) daemons run after the upgrade, not 1" }
                 if ($run.Text -match 'join key') { throw 'the message asks to check a join key, which this run did not use' }
-                if ($run.Code -ne 0 -and $run.Text -notmatch 'keeps trying') { throw 'the message does not say that the node keeps trying' }
+                $running = (Get-Daemons).Count
+                if (-not $running -and $run.Text -notmatch 'the node is not running\. Run the installer again') { throw 'the node is not running and the message does not say so' }
             } finally {
                 Start-Server
             }
+            # What the message says to do brings the node back.
+            $run = Install -Options '-User'
+            if ($run.Code -ne 0) { throw 'running the installer again failed' }
             Wait-Until 'the node to register' { Test-Registered $userExe $userState } 120
         }
         'e' {
