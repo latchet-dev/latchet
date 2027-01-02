@@ -118,6 +118,7 @@ fn make_conn_entry(conn: &PeerConn) -> (ConnEntry, Arc<ConnectionState>) {
         send_window: None,
         held: 0,
         direction: Direction::Dialed,
+        since: Instant::now(),
         state: state.clone(),
         task: tokio::spawn(std::future::pending()),
         keepalive: tokio::spawn(std::future::pending()),
@@ -253,7 +254,7 @@ async fn enforce_handles_departed_paused_and_policy_revocations_together() {
         Proto::Tcp,
         443,
         Direction::Dialed,
-        ViaTarget::Ip(Ipv4Addr::new(10, 0, 0, 5)),
+        (ViaTarget::Ip(Ipv4Addr::new(10, 0, 0, 5)), None),
         router_state.clone(),
     );
     let revoked_via_stream = layer.inner.streams.register_via(
@@ -261,7 +262,7 @@ async fn enforce_handles_departed_paused_and_policy_revocations_together() {
         Proto::Tcp,
         8443,
         Direction::Dialed,
-        ViaTarget::Ip(Ipv4Addr::new(10, 1, 0, 5)),
+        (ViaTarget::Ip(Ipv4Addr::new(10, 1, 0, 5)), None),
         router_state.clone(),
     );
 
@@ -436,6 +437,7 @@ fn make_conn_entry_for_peer(conn: &PeerConn, peer: NodeKey) -> (ConnEntry, Arc<C
         send_window: None,
         held: 0,
         direction: Direction::Dialed,
+        since: Instant::now(),
         state: state.clone(),
         task: tokio::spawn(std::future::pending()),
         keepalive: tokio::spawn(std::future::pending()),
@@ -901,7 +903,7 @@ async fn window_rebalancing_handles_4096_peers_across_burst_keepalive_and_enforc
 
 /// Two real `SessionLayer` instances wired over an in-memory UDP fabric with
 /// optional Network Lock `SessionAdmission` gates.
-async fn locked_session_pair(
+pub(super) async fn locked_session_pair(
     a_id: Arc<Identity>,
     b_id: Arc<Identity>,
     a_map: Arc<Netmap>,
@@ -971,7 +973,7 @@ async fn locked_session_pair(
     (a_layer, b_layer, a_tx, b_tx, vec![fwd_a_to_b, fwd_b_to_a])
 }
 
-fn pair_netmaps(
+pub(super) fn pair_netmaps(
     a_id: &Identity,
     b_id: &Identity,
     version: u64,

@@ -1331,7 +1331,12 @@ impl Drop for OutcomeSender {
 /// The request counts as one local socket, and the peer can choose a name with
 /// many addresses that do not answer.
 #[cfg(feature = "router")]
-pub(crate) async fn connect_routed(addresses: &[SocketAddr]) -> io::Result<TcpStream> {
+pub(crate) async fn connect_routed(
+    addresses: &[SocketAddr],
+    deadline: tokio::time::Instant,
+) -> io::Result<TcpStream> {
+    let left = deadline.saturating_duration_since(tokio::time::Instant::now());
+    let share = (left / addresses.len().div_ceil(2).max(1) as u32).min(ROUTED_PAIR_TIMEOUT);
     let mut last = None;
     let mut pairs = addresses.chunks(2).peekable();
     while let Some(pair) = pairs.next() {
@@ -1340,7 +1345,7 @@ pub(crate) async fn connect_routed(addresses: &[SocketAddr]) -> io::Result<TcpSt
         if pairs.peek().is_none() {
             return attempt.await;
         }
-        match tokio::time::timeout(ROUTED_PAIR_TIMEOUT, attempt).await {
+        match tokio::time::timeout(share, attempt).await {
             Ok(Ok(stream)) => return Ok(stream),
             Ok(Err(error)) => last = Some(error),
             Err(_) => last = Some(io::ErrorKind::TimedOut.into()),

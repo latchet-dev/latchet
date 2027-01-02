@@ -16,8 +16,8 @@ import (
 )
 
 const (
-	ingressConnections = 256
-	ingressPerSecond   = 50
+	ingressConnections = 1024
+	ingressPerSecond   = 200
 	ingressDial        = 15 * time.Second
 	ingressCheck       = 250 * time.Millisecond
 	ingressRetry       = time.Second
@@ -132,8 +132,13 @@ func (g *gateway) close() {
 
 func (g *gateway) record(i *ingress, source netip.Addr, result session.Result) {
 	ts := control.Now()
-	g.node.emitIngressEvent(i.entry.Name, source.Unmap().String(), i.entry.Target, i.entry.Port, result, ts)
+	g.report(i, source, result, ts)
 	g.node.record(session.Event{Peer: i.entry.Target, Proto: wire.TCP, Port: i.entry.Port, Result: result, Time: ts})
+}
+
+// report tells the local event stream only.
+func (g *gateway) report(i *ingress, source netip.Addr, result session.Result, ts uint64) {
+	g.node.emitIngressEvent(i.entry.Name, source.Unmap().String(), i.entry.Target, i.entry.Port, result, ts)
 }
 
 func (i *ingress) admits(source netip.Addr) bool {
@@ -164,6 +169,7 @@ func (g *gateway) serve(i *ingress) {
 		public := accepted.(*net.TCPConn)
 		source := public.RemoteAddr().(*net.TCPAddr).AddrPort().Addr()
 		if !live(&i.entry) {
+			g.report(i, source, "expired", control.Now())
 			public.Close()
 			continue
 		}
@@ -194,6 +200,15 @@ func (g *gateway) bridge(i *ingress, public *net.TCPConn, source netip.Addr) {
 	stream, err := g.node.session.DialTCP(ctx, i.entry.Target, i.entry.Port, true)
 	cancel()
 	if err != nil {
+		// The session layer has logged a refusal for the network already.
+		result := session.Result("unreachable")
+		switch err.Code {
+		case wire.CodePolicyDenied:
+			result = session.Denied
+		case wire.CodePortNotPublished:
+			result = session.NotPublished
+		}
+		g.report(i, source, result, control.Now())
 		public.Close()
 		return
 	}

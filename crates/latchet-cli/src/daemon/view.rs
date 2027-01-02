@@ -254,6 +254,9 @@ pub struct StatusView {
     pub ready: bool,
     /// Version of the network map in force.
     pub map_version: u64,
+    /// Why the newest network map was refused; gone once one applies.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub netmap_rejected: Option<ErrorObject>,
     /// Number of visible peers.
     pub peers: usize,
     /// How many of them are nodes of other networks this node is shared with.
@@ -327,9 +330,18 @@ pub struct ExitNodeView {
     /// Why the exit node does not carry all of the traffic.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
+    /// Who looks up names, while the routing of the exit node is in place.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dns: Option<super::exit_dns::ExitDnsView>,
 }
 
 impl ExitNodeView {
+    /// The line after it, which says who looks up names.
+    pub fn names_line(&self) -> Option<String> {
+        let router = self.router.as_deref().unwrap_or("the exit node");
+        Some(self.dns.as_ref()?.line(router))
+    }
+
     /// The line status shows; none while the setting is off.
     pub fn status_line(&self) -> Option<String> {
         let router = self.router.as_deref().unwrap_or("the router");
@@ -403,7 +415,7 @@ pub struct ExitNodeListView {
     pub exit_nodes: Vec<ExitRouterView>,
     /// Whether the routing to an exit node is in place on this machine.
     #[serde(default)]
-    pub routing_installed: bool,
+    pub routing_installed: Option<bool>,
     /// The interface public IPv6 traffic leaves through outside the exit node
     /// while that routing is in place.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -419,7 +431,7 @@ impl Default for ExitNodeListView {
             mode: String::from("off"),
             pinned: None,
             exit_nodes: Vec::new(),
-            routing_installed: false,
+            routing_installed: Some(false),
             ipv6_leak: None,
             hint_network: None,
         }
@@ -512,7 +524,7 @@ pub fn exit_node_list_view(
         mode: mode.label().to_owned(),
         pinned,
         exit_nodes,
-        routing_installed: outcome.installed,
+        routing_installed: Some(outcome.installed),
         ipv6_leak: None,
         hint_network: None,
     }
@@ -581,6 +593,7 @@ pub fn exit_node_view(
         router: selected_name.clone(),
         pinned_key: pinned_key.clone(),
         reason,
+        dns: None,
     };
     if !wanted {
         let mut off = view("off", None);
@@ -690,7 +703,7 @@ pub fn exit_node_view(
                 return view(
                     "not_working",
                     Some(format!(
-                        "{} is not reachable, so {blocked}. Start it, switch with latchet set exit-node auto, or run latchet set exit-node off",
+                        "{} is not reachable, so {blocked}. Start it, switch with latchet set exit-node auto, or run latchet set exit-node off. {LOGIN_PAGE}",
                         router.name
                     )),
                 );
@@ -700,7 +713,7 @@ pub fn exit_node_view(
             if !in_use(&route) {
                 let reason = if route.router_enabled {
                     format!(
-                        "{} is not reachable, so public addresses are not either. Start it, or run latchet set exit-node off",
+                        "{} is not reachable, so public addresses are not either. Start it, or run latchet set exit-node off. {LOGIN_PAGE}",
                         route.via
                     )
                 } else {
@@ -744,6 +757,11 @@ fn blocked_traffic_message(ipv6_leak: Option<&str>, covers_ipv6: bool) -> String
         String::from("public traffic is blocked")
     }
 }
+
+/// What helps on a network that lets nothing through before a login: its page
+/// cannot be opened through the exit node.
+const LOGIN_PAGE: &str =
+    "If this Wi-Fi asks for a login, switch the exit node off, log in, and switch it on again";
 
 /// Daemon peer-relay hosting status and aggregate counters (`docs/spec/peer-relay.md` §9.2).
 ///
@@ -935,6 +953,9 @@ pub struct ExposeView {
     /// Whether a PROXY protocol header is written before the forwarded bytes.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub proxy_protocol: bool,
+    /// Why a saved or declared port is not published.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub not_running: Option<String>,
 }
 
 /// A forward helper.
@@ -1196,7 +1217,8 @@ pub struct DialCheckView {
     pub port: u16,
     /// Transport protocol.
     pub proto: String,
-    /// ok, policy_denied, port_not_published or unreachable.
+    /// ok, policy_denied, lock_expired, port_not_published,
+    /// service_unavailable, peer_paused or unreachable.
     pub result: String,
     /// Error code behind the result, for unreachable cases.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -1412,6 +1434,7 @@ pub fn status_view(
             && status.map_version > 0
             && publications.forwards_ready(),
         map_version: status.map_version,
+        netmap_rejected: None,
         peers: status.peers.len(),
         shared_peers: status.peers.iter().filter(|peer| peer.peer.shared).count(),
         published: publications.published_ports().len(),
@@ -1514,7 +1537,7 @@ pub fn services_view(node: &Node, publications: &Publications) -> ServicesView {
         .collect();
     ServicesView {
         published: publications.published_ports(),
-        expose: publications.expose_views(),
+        expose: publications.expose_views_with_down(),
         all_tcp: publications.all_tcp().is_some(),
         forward: publications.forward_views_with_down(),
         proxy: publications.proxy_view().map(without_credentials),
@@ -1598,7 +1621,7 @@ pub fn doctor_snapshot(
         self_node,
         relays,
         peers: peer_views(node, names),
-        expose: publications.expose_views(),
+        expose: publications.expose_views_with_down(),
         forward: publications.forward_views(),
         proxy: publications.proxy_view(),
         routes: route_views(node),

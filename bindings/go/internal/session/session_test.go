@@ -508,6 +508,57 @@ func TestListenerCloseWithdrawsThePort(t *testing.T) {
 	expect(t, err, wire.CodePortNotPublished)
 }
 
+// One request that gets no answer says nothing about a peer that answers the
+// others.
+func TestARequestWithoutAnAnswerKeepsTheOtherStreams(t *testing.T) {
+	t.Parallel()
+	service, client := pair(t)
+	service.allow(client, access{in: []string{"tcp:80-81"}})
+	service.echo(80)
+	proceed := make(chan struct{})
+	defer close(proceed)
+	if _, err := service.ListenTCP(81, func(ctx context.Context) (net.Conn, error) {
+		<-proceed
+		return nil, io.EOF
+	}); err != nil {
+		t.Fatal(err)
+	}
+	first, err := client.DialTCP(context.Background(), service.id.ID, 80, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = client.DialTCP(context.Background(), service.id.ID, 81, true)
+	expect(t, err, wire.CodeTimeout)
+	exchange(t, first, []byte("still here"))
+}
+
+// A peer whose key is the larger one must get a new connection too after it
+// lost the old one.
+func TestAPeerThatLostItsConnectionGetsANewOne(t *testing.T) {
+	service, client := pair(t)
+	if service.id.ID.Compare(client.id.ID) > 0 {
+		service, client = client, service
+	}
+	service.allow(client, access{in: []string{"tcp:80"}, out: []string{"*"}})
+	client.allow(service, access{in: []string{"tcp:80"}, out: []string{"*"}})
+	client.echo(80)
+	service.echo(80)
+	if _, err := service.DialTCP(context.Background(), client.id.ID, 80, true); err != nil {
+		t.Fatal(err)
+	}
+	client.mu.Lock()
+	delete(client.conns, service.id.ID)
+	client.mu.Unlock()
+	service.mu.Lock()
+	service.conns[client.id.ID].since = time.Now().Add(-time.Minute)
+	service.mu.Unlock()
+	stream, err := client.DialTCP(context.Background(), service.id.ID, 80, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	exchange(t, stream, []byte("again"))
+}
+
 // Access that ends while the backend is being connected must not lead to a
 // connection.
 func TestRevocationWhileTheBackendConnects(t *testing.T) {
@@ -1158,5 +1209,76 @@ func TestShutdownIncompleteReportsUndeliveredBytes(t *testing.T) {
 	}
 	if undelivered != uint64(len(payload)) {
 		t.Fatalf("undeliveredBytes = %d, want %d", undelivered, len(payload))
+	}
+}
+
+// Data nobody reads must not stop the other streams of the connection.
+func TestUnreadStreamsLeaveRoomForOthers(t *testing.T) {
+	service, client := pair(t)
+	service.allow(client, access{in: []string{"tcp:80-81"}})
+	service.echo(81)
+	listener, err := service.ListenTCP(80, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	go func() {
+		for {
+			in, err := listener.Accept(nil)
+			if err != nil {
+				return
+			}
+			go in.Stream.Write(make([]byte, 1<<20))
+		}
+	}()
+	for range 2 {
+		if _, err := client.DialTCP(context.Background(), service.id.ID, 80, true); err != nil {
+			t.Fatal(err)
+		}
+	}
+	time.Sleep(time.Second)
+	stream, err := client.DialTCP(context.Background(), service.id.ID, 81, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	exchange(t, stream, []byte("not stuck"))
+}
+
+func TestAReplacedConnectionStillHandsOverWhatArrived(t *testing.T) {
+	service, client := pair(t)
+	service.allow(client, access{in: []string{"tcp:80"}, out: []string{"*"}})
+	client.allow(service, access{in: []string{"tcp:80"}, out: []string{"*"}})
+	client.echo(80)
+	listener, err := service.ListenTCP(80, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sent := bytes.Repeat([]byte("x"), 64<<10)
+	accepted := make(chan *Stream, 1)
+	go func() {
+		in, err := listener.Accept(nil)
+		if err == nil {
+			accepted <- in.Stream
+		}
+	}()
+	out, werr := client.DialTCP(context.Background(), service.id.ID, 80, true)
+	if werr != nil {
+		t.Fatal(werr)
+	}
+	if _, err := out.Write(sent); err != nil {
+		t.Fatal(err)
+	}
+	in := <-accepted
+	time.Sleep(time.Second)
+	// The client forgets the connection, as after a restart, and dials again.
+	client.mu.Lock()
+	delete(client.conns, service.id.ID)
+	client.mu.Unlock()
+	if _, werr := client.DialTCP(context.Background(), service.id.ID, 80, true); werr != nil {
+		t.Fatal(werr)
+	}
+	time.Sleep(200 * time.Millisecond)
+	got := make([]byte, len(sent))
+	if _, err := io.ReadFull(in, got); err != nil {
+		t.Fatal(err)
 	}
 }

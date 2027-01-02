@@ -1,0 +1,76 @@
+From: Patrik Wenger <paddor@gmail.com>
+Subject: [PATCH] proto: don't credit a reset stream's unread data twice on stop
+
+Upstream: https://github.com/quinn-rs/quinn/commit/4b52785a2b315418700f8701cce1830ee381dee6
+on the 0.11.x branch, after quinn-proto 0.11.19.
+License: MIT OR Apache-2.0, as quinn-proto.
+
+The second credit widened the connection window for good, beyond what the
+memory bound of patch 0008 allows for.
+Drop this patch once a quinn-proto 0.11 release contains the change.
+
+diff --git a/src/connection/streams/recv.rs b/src/connection/streams/recv.rs
+index e34930f5..6a3b43eb 100644
+--- a/src/connection/streams/recv.rs
++++ b/src/connection/streams/recv.rs
+@@ -93,8 +93,11 @@ impl Recv {
+ 
+         self.stopped = true;
+         self.assembler.clear();
+-        // Issue flow control credit for unread data
+-        let read_credits = self.end - self.assembler.bytes_read();
++        // Issue flow control credit for unread data, unless a reset already did
++        let read_credits = match self.state {
++            RecvState::ResetRecvd { .. } => 0,
++            _ => self.end - self.assembler.bytes_read(),
++        };
+         // This may send a spurious STOP_SENDING if we've already received all data, but it's a bit
+         // fiddly to distinguish that from the case where we've received a FIN but are missing some
+         // data that the peer might still be trying to retransmit, in which case a STOP_SENDING is
+diff --git a/src/connection/streams/state.rs b/src/connection/streams/state.rs
+index 7a5908d1..9df0b396 100644
+--- a/src/connection/streams/state.rs
++++ b/src/connection/streams/state.rs
+@@ -1891,6 +1891,42 @@ mod tests {
+         assert!(!server.can_send_stream_data());
+     }
+ 
++    #[test]
++    fn stop_after_reset_flow_control() {
++        let mut client = make(Side::Client);
++        let id = StreamId::new(Side::Server, Dir::Uni, 0);
++        let initial_max = client.local_max_data;
++        let _ = client
++            .received(
++                frame::Stream {
++                    id,
++                    offset: 0,
++                    fin: false,
++                    data: Bytes::from_static(&[0; 32]),
++                },
++                32,
++            )
++            .unwrap();
++        let _ = client
++            .received_reset(frame::ResetStream {
++                id,
++                error_code: 0u32.into(),
++                final_offset: 48u32.into(),
++            })
++            .unwrap();
++        assert_eq!(client.local_max_data - initial_max, 48);
++
++        let mut pending = Retransmits::default();
++        RecvStream {
++            id,
++            state: &mut client,
++            pending: &mut pending,
++        }
++        .stop(0u32.into())
++        .unwrap();
++        assert_eq!(client.local_max_data - initial_max, 48);
++    }
++
+     #[test]
+     fn stream_limit_fixed() {
+         let mut client = make(Side::Client);

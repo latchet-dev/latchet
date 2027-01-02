@@ -322,6 +322,20 @@ impl Registry {
         }
     }
 
+    /// The key for a new machine called `name`. A machine that was renamed
+    /// keeps the key of its old name, so that one may be taken.
+    fn free_lan_key(&self, name: &str) -> Vec<u8> {
+        let mut spki = lan_key(name);
+        let mut next = 1;
+        while self.devices.get(&spki).is_some_and(|d| d.name() != name)
+            || self.removing.contains_key(&device_id(&spki))
+        {
+            next += 1;
+            spki = lan_key(&format!("{name}#{next}"));
+        }
+        spki
+    }
+
     /// Whether a device with this key and name can be added.
     fn has_room(&self, spki: &[u8], name: &str) -> Result<(), Failure> {
         if let Some(known) = self.devices.get(spki) {
@@ -617,6 +631,8 @@ impl Gateway {
                 if let Some(assigned) = node.name() {
                     self.keep_name(device, assigned).await;
                 }
+                // A rename that arrived before `events` was there.
+                self.follow_name(owner, node).await;
                 info!(device = %device.name(), identity = %device.identity(), "device node ready");
                 if device.lan().is_none() {
                     unpublished = lock(&device.record).ports.clone();
@@ -666,7 +682,24 @@ impl Gateway {
                         warn!(node = %owner.label(), code = error.code.as_str(), "a node left the network");
                         ended = Some(error.code);
                     }
-                    Some(NodeEvent::Lagged { .. }) => ended = failure(node.status().state),
+                    // The node keeps trying by itself, but the operator has to
+                    // see that something else answers for the server.
+                    Some(NodeEvent::Control(ConnectionState::Reconnecting {
+                        code: Some(code @ ErrorCode::ServerKeyChanged),
+                        ..
+                    })) => *lock(&kept.fault) = Some(code),
+                    Some(NodeEvent::Control(ConnectionState::Registered)) => {
+                        *lock(&kept.fault) = None;
+                    }
+                    Some(NodeEvent::Lagged { .. }) => {
+                        self.follow_name(owner, node).await;
+                        let state = node.status().state;
+                        if state.is_registered() {
+                            *lock(&kept.fault) = None;
+                        }
+                        ended = failure(state);
+                    }
+                    Some(NodeEvent::NetmapApplied { .. }) => self.follow_name(owner, node).await,
                     Some(_) => {}
                     None => kept.cancelled().await,
                 },
@@ -711,6 +744,15 @@ impl Gateway {
             changed
         })
         .await;
+    }
+
+    /// A child can be renamed on the server while it runs.
+    async fn follow_name(&self, owner: &Owner, node: &Node) {
+        let map = node.runtime_unstable().netmap();
+        if let (Owner::Device(device), Some(map)) = (owner, map) {
+            let name = map.self_node.name.as_str().to_owned();
+            self.keep_name(device, name).await;
+        }
     }
 
     /// Records where a device connected from. An approval that is not finished
@@ -1093,8 +1135,8 @@ impl Gateway {
         check_forwards(address, forwards)?;
         self.check_listen(address, forwards)?;
         let device = {
-            let spki = lan_key(name);
             let mut registry = self.registry();
+            let spki = registry.free_lan_key(name);
             registry.has_room(&spki, name)?;
             registry.is_free(address, name)?;
             let device = Device::new(
@@ -1426,6 +1468,8 @@ impl Gateway {
     )> {
         sys::keepalive(&stream).ok()?;
         sys::user_timeout(&stream).ok()?;
+        // A small message must not wait for the device's delayed ACK.
+        stream.set_nodelay(true).ok()?;
         let socket = sys::watch_socket(&stream).ok()?;
         let accepted = tokio::time::timeout(HANDSHAKE_TIMEOUT, async {
             match self.acceptor.accept(stream).into_fallible().await {
@@ -1769,6 +1813,36 @@ mod tests {
             Ok(device) => panic!("approved {}", device.name()),
             Err(failure) => failure.code,
         }
+    }
+
+    #[test]
+    fn the_name_of_a_renamed_machine_can_be_used_again() {
+        let dir = std::env::temp_dir().join(format!("mcu-rekey-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let gateway = Gateway::open(&dir).unwrap();
+        let spki = lan_key("cam");
+        let record = Record {
+            key: hex::encode(&spki),
+            name: "front".to_owned(),
+            tags: Vec::new(),
+            ports: Vec::new(),
+            status: Status::Active,
+            key_id: None,
+            address: None,
+            lan: Some(IpAddr::from([192, 0, 2, 1])),
+            forwards: Vec::new(),
+            hardware: None,
+        };
+        let mut registry = gateway.registry();
+        registry
+            .devices
+            .insert(spki.clone(), Device::new(spki.clone(), record));
+        let fresh = registry.free_lan_key("cam");
+        assert_ne!(fresh, spki);
+        assert!(registry.has_room(&fresh, "cam").is_ok());
+        assert_eq!(registry.free_lan_key("yard"), lan_key("yard"));
+        drop(registry);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

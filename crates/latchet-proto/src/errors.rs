@@ -448,7 +448,7 @@ impl ErrorCode {
             ErrorCode::Cancelled => "Run the operation again.",
             ErrorCode::InvalidJoinToken => "Copy the whole join key, including its latchet1. or latchet1_ prefix, and try again.",
             ErrorCode::ServerKeyChanged => {
-                "Get a join key with the current server key and rejoin."
+                "Try another network, as this one may inspect connections. If the server was set up again, use a new join key."
             }
             ErrorCode::DiscoveryUnreachable => {
                 "Check that the domain in the join key serves /.well-known/latchet-join over HTTPS from this host, or use the full join key."
@@ -481,7 +481,7 @@ impl ErrorCode {
             ErrorCode::ServiceInvalid => "Publish distinct tcp or udp ports between 1 and 65535, without duplicates.",
             ErrorCode::NetmapInvalid => "Report this to the network operator: the server produced a map this client cannot apply.",
             ErrorCode::NetmapTooLarge => "Ask the operator to tighten the policy so fewer peers appear in this node's map.",
-            ErrorCode::PolicyModified => "Restore the policy file from a proposal and apply it again; only the server may write it.",
+            ErrorCode::PolicyModified => "Stop the server and restore the last backup; only the server may write its state.",
             ErrorCode::ConfirmationRequired => "Review the diff in an interactive terminal, or pass --yes-i-reviewed with the proposal id.",
             ErrorCode::EndpointConflict => "Pick a different name, listen port or gateway, or remove the conflicting ingress.",
             ErrorCode::Unknown => "Update the client to a version that knows this error code.",

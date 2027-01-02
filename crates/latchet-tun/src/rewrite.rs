@@ -43,19 +43,22 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::pin::Pin;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
+use std::time::Duration;
 
+use crate::exit_names::Reply;
 use crate::probe::{
     classify_peer_probe, classify_routed_probe, PeerProbeDecision, ProbeSlots, RoutedProbeDecision,
     EXIT_PING_TIMEOUT, ROUTED_PROBE_TIMEOUT,
 };
 use crate::source::HostSources;
 
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, OwnedSemaphorePermit, Semaphore};
 use tracing::debug;
 
-use latchet_core::cut::{carry, LocalStream};
+use latchet_core::cut::{carry, LocalStream, DRAIN_TIME};
 use latchet_proto::identity::NodeId;
 use latchet_proto::policy::Proto;
+use socket2::{SockRef, TcpKeepalive};
 
 const IPV4_HEADER_LEN: usize = 20;
 const IPV6_HEADER_LEN: usize = 40;
@@ -77,14 +80,27 @@ const ICMPV6_CODE_PORT_UNREACHABLE: u8 = 4;
 const ICMPV6_TIME_EXCEEDED: u8 = 3;
 const ICMPV6_ECHO_REQUEST: u8 = 128;
 const ICMPV6_ECHO_REPLY: u8 = 129;
-/// Capacity of the queue between this module and one flow task.
-const FLOW_QUEUE: usize = 16;
+/// Datagrams one flow can have waiting for its task: a QUIC sender bursts up
+/// to 64, and the task may be scheduled only after the next burst began.
+const FLOW_QUEUE: usize = 128;
+/// Bytes of datagrams all flow tasks may have waiting for the network.
+const OUTBOUND_BYTES: usize = 8 * 1024 * 1024;
 /// Capacity of the queue from flow tasks back to the engine.
 ///
 /// This queue carries peer-influenced events (a UDP reply per datagram the
 /// remote sends). The caller may poll slowly, so it must never grow without a
-/// bound; entries that do not fit are dropped and counted.
-const MESSAGE_QUEUE: usize = 256;
+/// bound; entries that do not fit are dropped and counted. A download brings
+/// tens of datagrams per millisecond on several flows at once.
+const MESSAGE_QUEUE: usize = 4096;
+/// Bytes of replies that may wait for the engine, of all flows and of one: one
+/// flow that floods leaves room for the others.
+const REPLY_BYTES: usize = 8 * 1024 * 1024;
+const FLOW_REPLY_BYTES: usize = 512 * 1024;
+/// A connection without data for this long may make room for a new one. A
+/// shorter pause is what a long poll or an idle shell looks like.
+const TCP_EVICT_IDLE_MS: u64 = 300_000;
+/// How long the kernel may take to connect after its SYN was passed on.
+const ACCEPT_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Where a virtual destination really goes.
 ///
@@ -287,6 +303,12 @@ pub trait RewriteHost: Send + Sync + 'static {
     fn serve_udp(&self, _destination: SocketAddr, _payload: &[u8]) -> Option<Vec<u8>> {
         None
     }
+
+    /// Answers a question to the name answerer while the exit node looks up
+    /// names, or returns `None` to go on as without one.
+    fn serve_names(&self, _destination: SocketAddr, _payload: &[u8]) -> Option<Reply> {
+        None
+    }
 }
 
 /// Limits and addresses of one rewrite terminator.
@@ -346,8 +368,12 @@ impl RewriteConfig {
             flow_identity_base: crate::mapping::FLOW_IDENTITY_CIDR.network(),
             flow_identity_prefix: crate::mapping::FLOW_IDENTITY_CIDR.prefix(),
             mtu: 1500,
-            max_tcp_flows: 1024,
-            max_udp_flows: 128,
+            // A browser restoring a session keeps hundreds open, and every
+            // other program of the computer has its own.
+            max_tcp_flows: 4096,
+            // HTTP/3, calls, games and DNS make several hundred within the
+            // idle time.
+            max_udp_flows: 1024,
             tcp_idle_ms: 600_000,
             udp_idle_ms: 120_000,
             done_grace_ms: 10_000,
@@ -433,6 +459,42 @@ pub enum RewriteConfigError {
     Timeouts,
 }
 
+/// Keeps a silent connection from looking dead: the probes cross the device,
+/// where the application's kernel answers them, and one whose application side
+/// is gone ends when they go unanswered.
+fn keep_alive(kernel: &tokio::net::TcpStream, idle_ms: u64) {
+    let idle = Duration::from_millis(idle_ms);
+    let second = Duration::from_secs(1);
+    let probes = TcpKeepalive::new()
+        .with_time((idle / 3).max(second))
+        .with_interval((idle / 20).max(second))
+        .with_retries(6);
+    if let Err(error) = SockRef::from(kernel).set_tcp_keepalive(&probes) {
+        debug!(%error, "the rewrite flow has no keepalive");
+    }
+}
+
+/// Waits until the application acknowledged what was written to its kernel.
+async fn delivered(kernel: &LocalStream) {
+    let start = tokio::time::Instant::now();
+    while !kernel.delivered() && start.elapsed() < DRAIN_TIME {
+        tokio::time::sleep(Duration::from_secs(1)).await;
+    }
+}
+
+/// False when the flow or all flows together have too much waiting.
+fn queue_datagram(
+    room: &Arc<Semaphore>,
+    queue: &mpsc::Sender<QueuedDatagram>,
+    datagram: Vec<u8>,
+) -> bool {
+    let bytes = datagram.len().max(64) as u32;
+    let Ok(room) = room.clone().try_acquire_many_owned(bytes) else {
+        return false;
+    };
+    queue.try_send((datagram, room)).is_ok()
+}
+
 /// State of one terminated TCP flow.
 struct TcpFlow {
     /// Local application endpoint (source of its packets).
@@ -453,19 +515,28 @@ struct TcpFlow {
     /// Stops the bridging task and closes the kernel socket with a reset.
     abort: mpsc::Sender<()>,
     last_active_ms: u64,
+    /// When data last went either way. Keepalive probes do not count, so a
+    /// silent connection can still make room in a full table.
+    last_data_ms: u64,
     done_at: Option<u64>,
 }
 
 /// State of one directly handled UDP flow.
 struct UdpFlow {
     /// Datagrams on their way to the node association.
-    to_network: mpsc::Sender<Vec<u8>>,
+    to_network: mpsc::Sender<QueuedDatagram>,
+    /// Tells this flow from an earlier one between the same two endpoints.
+    id: u64,
     /// True when this flow uses the default (`0.0.0.0/0`) exit route.
     exit: bool,
     /// Stops the association task.
     abort: mpsc::Sender<()>,
     last_active_ms: u64,
+    idle_ms: u64,
 }
+
+/// A datagram and its share of the bytes all flows may have waiting.
+type QueuedDatagram = (Vec<u8>, OwnedSemaphorePermit);
 
 /// What a flow task sends back to the engine.
 enum Message {
@@ -491,15 +562,23 @@ enum Message {
         app: SocketAddr,
         remote: SocketAddr,
         payload: Vec<u8>,
+        /// Freed when the engine takes the reply.
+        _room: (OwnedSemaphorePermit, OwnedSemaphorePermit),
     },
     /// The UDP association task ended.
-    UdpDone { app: SocketAddr, remote: SocketAddr },
+    UdpDone {
+        app: SocketAddr,
+        remote: SocketAddr,
+        id: u64,
+    },
     /// A session ping or traceroute probe finished; the reply is written if
     /// answered inside the deadline.
     PingDone {
         slot: (IpAddr, u8),
         reply: Option<Vec<u8>>,
     },
+    /// The exit node looked a name up.
+    NameDone(Option<Vec<u8>>),
 }
 
 /// The system-stack termination engine.
@@ -511,6 +590,10 @@ pub struct RewriteTerminator {
     out: Vec<Vec<u8>>,
     messages: mpsc::Receiver<Message>,
     message_tx: mpsc::Sender<Message>,
+    /// A message [ready](Self::ready) took and no poll has handled yet.
+    received: Option<Message>,
+    reply_room: Arc<Semaphore>,
+    outbound_room: Arc<Semaphore>,
     /// Messages a flow task could not queue because the queue was full.
     dropped_messages: Arc<AtomicU64>,
     /// app endpoint -> remote endpoint -> flow.
@@ -532,6 +615,8 @@ pub struct RewriteTerminator {
     /// total, so a flood cannot occupy every session slot. Ordinary ping uses
     /// `ttl_tag == 0`; traceroute probes use their IPv4 TTL (`1..=30`).
     probe_slots: ProbeSlots,
+    /// The questions whose answer comes from the exit node.
+    names_asked: usize,
     dropped: u64,
     /// Earliest expiry deadline across `tcp` and `udp` (conservative lower bound).
     next_expiry_ms: Option<u64>,
@@ -555,6 +640,9 @@ impl RewriteTerminator {
             out: Vec::new(),
             messages,
             message_tx,
+            received: None,
+            reply_room: Arc::new(Semaphore::new(REPLY_BYTES)),
+            outbound_room: Arc::new(Semaphore::new(OUTBOUND_BYTES)),
             dropped_messages: Arc::new(AtomicU64::new(0)),
             tcp: HashMap::new(),
             tcp_by_identity: HashMap::new(),
@@ -565,6 +653,7 @@ impl RewriteTerminator {
             total_tcp_flows: 0,
             total_udp_flows: 0,
             probe_slots: ProbeSlots::new(),
+            names_asked: 0,
             dropped: 0,
             next_expiry_ms: None,
         })
@@ -598,7 +687,7 @@ impl RewriteTerminator {
 
     /// True while any TCP/UDP flow or ICMP ping/probe is in flight.
     pub fn has_pending_work(&self) -> bool {
-        self.active_flows() > 0 || self.probe_slots.in_flight() > 0
+        self.active_flows() > 0 || self.probe_slots.in_flight() > 0 || self.names_asked > 0
     }
 
     /// Aborts and removes all active default-route (`0.0.0.0/0`) TCP and UDP
@@ -805,7 +894,7 @@ impl RewriteTerminator {
     }
 
     fn udp_deadline(&self, flow: &UdpFlow) -> u64 {
-        flow.last_active_ms.saturating_add(self.config.udp_idle_ms)
+        flow.last_active_ms.saturating_add(flow.idle_ms)
     }
 
     fn note_expiry(&mut self, deadline: u64) {
@@ -821,8 +910,25 @@ impl RewriteTerminator {
         }
     }
 
+    /// Waits until a flow task has something for [poll](Self::poll), so that a
+    /// reply does not wait for the next packet of an application or the next
+    /// deadline. Can be dropped and called again without losing anything.
+    pub async fn ready(&mut self) {
+        if self.received.is_none() {
+            self.received = self.messages.recv().await;
+        }
+    }
+
     fn drain_messages(&mut self, now_ms: u64) {
-        while let Ok(message) = self.messages.try_recv() {
+        // What does not fit the packet queue waits for the next poll.
+        while self.out.len() < self.config.max_queued_packets {
+            let Some(message) = self
+                .received
+                .take()
+                .or_else(|| self.messages.try_recv().ok())
+            else {
+                break;
+            };
             self.handle_message(message, now_ms);
         }
     }
@@ -833,6 +939,7 @@ impl RewriteTerminator {
                 if let Some(flow) = self.tcp.get_mut(&(app, remote)) {
                     flow.connecting = false;
                     flow.last_active_ms = now_ms;
+                    flow.last_data_ms = now_ms;
                     self.queue(syn);
                 }
             }
@@ -866,6 +973,7 @@ impl RewriteTerminator {
                 app,
                 remote,
                 payload,
+                ..
             } => {
                 if let Some(flow) = self.udp.get_mut(&(app, remote)) {
                     flow.last_active_ms = now_ms;
@@ -880,8 +988,16 @@ impl RewriteTerminator {
                     self.queue(reply);
                 }
             }
-            Message::UdpDone { app, remote } => {
-                if self.udp.remove(&(app, remote)).is_some() {
+            Message::NameDone(packet) => {
+                self.names_asked = self.names_asked.saturating_sub(1);
+                if let Some(packet) = packet {
+                    self.queue(packet);
+                }
+            }
+            Message::UdpDone { app, remote, id } => {
+                let key = (app, remote);
+                if self.udp.get(&key).is_some_and(|flow| flow.id == id) {
+                    self.udp.remove(&key);
                     self.clear_expiry_if_empty();
                 }
             }
@@ -991,6 +1107,9 @@ impl RewriteTerminator {
                         return;
                     }
                     flow.last_active_ms = now_ms;
+                    if tcp.payload(payload).len() > 1 {
+                        flow.last_data_ms = now_ms;
+                    }
                     flow.received
                         .1
                         .acknowledge(&tcp, tcp.payload(payload).len());
@@ -1032,6 +1151,9 @@ impl RewriteTerminator {
 
         if let Some(flow) = self.tcp.get_mut(&key) {
             flow.last_active_ms = now_ms;
+            if tcp.payload(payload).len() > 1 {
+                flow.last_data_ms = now_ms;
+            }
             let kernel_peer = SocketAddr::from((flow.fake_ip, src.port()));
             let kernel_local = SocketAddr::from((nic_addr, flow.listener_port));
             if let Some(rewritten) =
@@ -1062,7 +1184,7 @@ impl RewriteTerminator {
         now_ms: u64,
     ) {
         let (src, dst) = key;
-        if self.tcp.len() >= self.config.max_tcp_flows {
+        if self.tcp.len() >= self.config.max_tcp_flows && !self.drop_idle_tcp(now_ms) {
             self.dropped = self.dropped.saturating_add(1);
             if let Some(reset) = header.tcp_reset(tcp, 0) {
                 self.queue(reset);
@@ -1118,6 +1240,7 @@ impl RewriteTerminator {
         let runtime = self.runtime.clone();
         let host = Arc::clone(&self.host);
         let port = dst.port();
+        let idle_ms = self.config.tcp_idle_ms;
         let Some(syn) = header.rewrite_tcp(tcp, kernel_peer, kernel_local, tcp.payload(payload))
         else {
             self.dropped = self.dropped.saturating_add(1);
@@ -1229,9 +1352,14 @@ impl RewriteTerminator {
             // in flight. Only the kernel connection carrying the rewritten flow
             // comes from its fake identity and the application's port; anything
             // else would borrow this node's identity, so it is closed unbridged.
+            // An application that gave up while the peer was dialled refuses
+            // the late SYN-ACK, and no connection ever arrives.
+            let given_up = tokio::time::sleep(ACCEPT_TIMEOUT);
+            tokio::pin!(given_up);
             let accepted = loop {
                 let accepted = tokio::select! {
                     accepted = listener.accept() => accepted,
+                    _ = &mut given_up => break Err(io::ErrorKind::TimedOut.into()),
                     _ = abort_rx.recv() => return,
                 };
                 match accepted {
@@ -1241,6 +1369,8 @@ impl RewriteTerminator {
                     other => break other,
                 }
             };
+            // Thousands of flows would otherwise each keep a second socket.
+            drop(listener);
             let Ok((kernel, _)) = accepted else {
                 send_control(
                     &message_tx,
@@ -1258,11 +1388,21 @@ impl RewriteTerminator {
             // closes the kernel side: with a FIN when the application was sent
             // everything, and with a reset when it was not, when the node is
             // gone or when the flow was aborted.
+            keep_alive(&kernel, idle_ms);
             let mut kernel = LocalStream::new(kernel);
             let lost = tokio::select! {
-                copied = carry(&mut stream, &mut kernel) => {
-                    copied.is_err_and(|error| crate::is_lost(&error))
-                }
+                lost = async {
+                    match carry(&mut stream, &mut kernel).await {
+                        // The flow's packets are forwarded only while it is
+                        // known, so it must last until the application has
+                        // what was written, however slowly it reads.
+                        Ok(()) => {
+                            delivered(&kernel).await;
+                            false
+                        }
+                        Err(error) => crate::is_lost(&error),
+                    }
+                } => lost,
                 _ = abort_rx.recv() => true,
             };
             if lost {
@@ -1291,6 +1431,7 @@ impl RewriteTerminator {
                 received: (header.clone(), tcp.clone()),
                 abort,
                 last_active_ms: now_ms,
+                last_data_ms: now_ms,
                 done_at: None,
             },
         );
@@ -1299,6 +1440,36 @@ impl RewriteTerminator {
             .insert((fake_ip, src.port()), (src, dst));
         self.total_tcp_flows = self.total_tcp_flows.saturating_add(1);
         self.note_expiry(now_ms.saturating_add(self.config.tcp_idle_ms));
+    }
+
+    /// A full table takes a new connection only in place of one that has been
+    /// idle for long; its application gets a reset.
+    fn drop_idle_tcp(&mut self, now_ms: u64) -> bool {
+        let idle = self
+            .tcp
+            .iter()
+            .filter(|(_, flow)| {
+                !flow.connecting && now_ms.saturating_sub(flow.last_data_ms) >= TCP_EVICT_IDLE_MS
+            })
+            .min_by_key(|(_, flow)| flow.last_data_ms)
+            .map(|(key, _)| *key);
+        let Some(key) = idle else {
+            return false;
+        };
+        self.reset_flow(key);
+        true
+    }
+
+    /// A full table makes room as a NAT does: the flow idle longest goes.
+    fn drop_idlest_udp(&mut self) {
+        let idlest = self
+            .udp
+            .iter()
+            .min_by_key(|(_, flow)| flow.last_active_ms)
+            .map(|(key, _)| *key);
+        if let Some(flow) = idlest.and_then(|key| self.udp.remove(&key)) {
+            let _ = flow.abort.try_send(());
+        }
     }
 
     fn ingest_udp(&mut self, header: &IpHeader, payload: &[u8], now_ms: u64) {
@@ -1312,7 +1483,7 @@ impl RewriteTerminator {
         let datagram = udp.datagram(payload).to_vec();
         if let Some(flow) = self.udp.get_mut(&key) {
             flow.last_active_ms = now_ms;
-            if flow.to_network.try_send(datagram).is_err() {
+            if !queue_datagram(&self.outbound_room, &flow.to_network, datagram) {
                 self.dropped = self.dropped.saturating_add(1);
             }
             return;
@@ -1320,14 +1491,30 @@ impl RewriteTerminator {
         if self.refuses(src.ip()) {
             return;
         }
+        match self.host.serve_names(dst, &datagram) {
+            None => {}
+            Some(Reply::Now(reply)) => {
+                let packet = reply.and_then(|reply| build_udp_packet(dst, src, &reply));
+                if let Some(packet) = packet {
+                    self.queue(packet);
+                }
+                return;
+            }
+            Some(Reply::Later(later)) => {
+                self.names_asked += 1;
+                let tx = self.message_tx.clone();
+                self.runtime.spawn(async move {
+                    let reply = later.await;
+                    let packet = reply.and_then(|reply| build_udp_packet(dst, src, &reply));
+                    let _ = tx.send(Message::NameDone(packet)).await;
+                });
+                return;
+            }
+        }
         if let Some(reply) = self.host.serve_udp(dst, &datagram) {
             if let Some(packet) = build_udp_packet(dst, src, &reply) {
                 self.queue(packet);
             }
-            return;
-        }
-        if self.udp.len() >= self.config.max_udp_flows {
-            self.dropped = self.dropped.saturating_add(1);
             return;
         }
         let Some(target) = self
@@ -1342,14 +1529,21 @@ impl RewriteTerminator {
             }
             return;
         };
+        if self.udp.len() >= self.config.max_udp_flows {
+            self.drop_idlest_udp();
+        }
         let is_exit = target.is_exit();
+        let idle_ms = crate::udp_idle_ms(dst.port(), self.config.udp_idle_ms);
         let (abort, mut abort_rx) = mpsc::channel::<()>(1);
         let message_tx = self.message_tx.clone();
         let dropped_messages = Arc::clone(&self.dropped_messages);
         let runtime = self.runtime.clone();
         let host = Arc::clone(&self.host);
         let port = dst.port();
-        let (to_network, mut from_app) = mpsc::channel::<Vec<u8>>(FLOW_QUEUE);
+        let id = self.total_udp_flows;
+        let reply_room = Arc::clone(&self.reply_room);
+        let flow_room = Arc::new(Semaphore::new(FLOW_REPLY_BYTES));
+        let (to_network, mut from_app) = mpsc::channel::<QueuedDatagram>(FLOW_QUEUE);
         // Picks the node now, as for TCP.
         let open = host.open_udp(target, port);
         runtime.spawn(async move {
@@ -1366,6 +1560,7 @@ impl RewriteTerminator {
                         Message::UdpDone {
                             app: src,
                             remote: dst,
+                            id,
                         },
                     )
                     .await;
@@ -1376,7 +1571,7 @@ impl RewriteTerminator {
                 tokio::select! {
                     _ = abort_rx.recv() => break,
                     from_app = from_app.recv() => match from_app {
-                        Some(payload) => {
+                        Some((payload, _)) => {
                             if association.to_network.send(payload).await.is_err() {
                                 break;
                             }
@@ -1385,6 +1580,16 @@ impl RewriteTerminator {
                     },
                     received = association.from_network.recv() => match received {
                         Some(payload) => {
+                            let bytes = payload.len().max(64) as u32;
+                            let room = flow_room
+                                .clone()
+                                .try_acquire_many_owned(bytes)
+                                .ok()
+                                .zip(reply_room.clone().try_acquire_many_owned(bytes).ok());
+                            let Some(room) = room else {
+                                dropped_messages.fetch_add(1, Ordering::Relaxed);
+                                continue;
+                            };
                             try_send_message(
                                 &message_tx,
                                 &dropped_messages,
@@ -1392,6 +1597,7 @@ impl RewriteTerminator {
                                     app: src,
                                     remote: dst,
                                     payload,
+                                    _room: room,
                                 },
                             );
                         }
@@ -1405,22 +1611,25 @@ impl RewriteTerminator {
                 Message::UdpDone {
                     app: src,
                     remote: dst,
+                    id,
                 },
             )
             .await;
         });
-        if to_network.try_send(datagram).is_ok() {
+        if queue_datagram(&self.outbound_room, &to_network, datagram) {
             self.udp.insert(
                 key,
                 UdpFlow {
                     to_network,
+                    id,
                     exit: is_exit,
                     abort,
                     last_active_ms: now_ms,
+                    idle_ms,
                 },
             );
             self.total_udp_flows = self.total_udp_flows.saturating_add(1);
-            self.note_expiry(now_ms.saturating_add(self.config.udp_idle_ms));
+            self.note_expiry(now_ms.saturating_add(idle_ms));
         } else {
             self.dropped = self.dropped.saturating_add(1);
         }

@@ -16,6 +16,7 @@ use std::sync::Arc;
 use latchet_proto::identity::NodeId;
 use latchet_proto::ip::EndpointAddr;
 use latchet_proto::relay::{encode_tcp_frame, relay_wire_id, Hello, MultihopMessage, RelayMessage};
+use latchet_relay::config::RelayLimits;
 use rustls::pki_types::ServerName;
 use support::{expect_recv, network, Cluster, TcpNode};
 use tokio::io::AsyncReadExt;
@@ -354,4 +355,37 @@ async fn an_authenticated_connection_outlives_the_authentication_deadline() {
     let mut node = TcpNode::connect(&cluster, 0x5a, network()).await;
     node.authenticate(&cluster, 3600).await.expect("auth");
     assert_eq!(keep_talking(&mut node, 13).await, None);
+}
+
+#[tokio::test]
+async fn one_source_cannot_hold_every_fallback_slot_by_saying_nothing() {
+    let cluster = Cluster::start_with(RelayLimits {
+        max_tcp_connections: 80,
+        ..RelayLimits::default()
+    })
+    .await;
+
+    // Authenticated connections do not count against the source's share.
+    let mut members = Vec::new();
+    for seed in 0..45u8 {
+        let mut node = TcpNode::connect(&cluster, 0x90 + seed, network()).await;
+        node.authenticate(&cluster, 3600).await.expect("auth");
+        members.push(node);
+    }
+
+    let mut silent = Vec::new();
+    for _ in 0..80 {
+        silent.push(TcpStream::connect(cluster.tcp()).await.expect("connect"));
+    }
+
+    // Somebody at another address still gets in.
+    let other = tokio::net::TcpSocket::new_v4().expect("socket");
+    other
+        .bind("127.0.0.2:0".parse().expect("address"))
+        .expect("bind");
+    let mut other = other.connect(cluster.tcp()).await.expect("connect");
+    let mut byte = [0u8; 1];
+    let closed =
+        tokio::time::timeout(std::time::Duration::from_secs(1), other.read(&mut byte)).await;
+    assert!(closed.is_err(), "the relay closed the other source");
 }

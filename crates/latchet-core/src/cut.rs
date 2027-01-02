@@ -52,6 +52,12 @@ impl LocalStream {
     pub fn abandon(&mut self) {
         self.finished = false;
     }
+
+    /// Whether the other end has acknowledged everything. Only known once the
+    /// write side is shut down.
+    pub fn delivered(&self) -> bool {
+        crate::sys::delivered(&self.stream)
+    }
 }
 
 impl Drop for LocalStream {

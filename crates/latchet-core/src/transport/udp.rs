@@ -92,8 +92,8 @@ const TWIN_SLOTS: usize = 256;
 /// no memory or hashing.
 const TWIN_WATCH: u32 = 4096;
 
-/// Default cap on registered peers for one socket.
-pub const DEFAULT_MAX_PEERS: usize = 1024;
+/// Default cap on registered peers for one socket: every peer of a network map.
+pub const DEFAULT_MAX_PEERS: usize = latchet_proto::limits::MAX_NETMAP_PEERS;
 /// Default cap on queued inbound datagrams.
 pub const DEFAULT_INBOUND_QUEUE: usize = 1024;
 /// Bounded queue slot that accommodates the largest direct QUIC datagram.
@@ -1277,6 +1277,20 @@ mod tests {
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .push((peer, datagram.to_vec(), segment_size));
+        }
+    }
+
+    #[test]
+    fn every_peer_of_a_full_network_map_has_a_place() {
+        let sock = PeerSocket::new(
+            "127.0.0.1:1".parse().expect("address"),
+            Arc::new(RecordingSender::default()),
+            Config::default(),
+        );
+        for peer in 0..latchet_proto::limits::MAX_NETMAP_PEERS {
+            let mut key = [0u8; 32];
+            key[..8].copy_from_slice(&peer.to_le_bytes());
+            sock.register_peer(key).expect("register");
         }
     }
 

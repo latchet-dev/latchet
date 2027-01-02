@@ -48,6 +48,7 @@ Each bidirectional stream opens with a header up to `259` bytes (`1 + 2 + 1 +
 | `0x04` | `TCP_CONNECT_VIA` | `port` u16 big-endian, `len` u8, target `len` bytes | status byte (`0x00` -> raw bytes) |
 | `0x05` | `UDP_ASSOC_VIA` | `port` u16 big-endian, `len` u8, target `len` bytes | status byte (`0x00` -> varint `flow_id`) |
 | `0x06` | `ICMP_ECHO_VIA` | `len` u8, target `len` bytes, `id` u16, `seq` u16, `ttl` u8, `payload_len` u16 (`<= 1024`), `payload` | status/tag byte (`0x00`: `rtt_us` u32, `payload_len` u16, `payload`; `0x05`: `hop` IPv4[4], `rtt_us` u32) |
+| `0x07` | `LOOKUP` | `type` u16 big-endian, `len` u8, name `len` bytes (`<= 253`) | status byte (`0x00` -> `rcode` u8, IPv4[4] × 0–15) |
 | `0x10` | reserved | none (`1` byte total) | status `0x04` `unsupported`, close |
 | any other | unknown | — | reset stream with `0x01` `unknown_stream_type` |
 
@@ -70,6 +71,9 @@ additional `0x05` TimeExceeded tag defined in section 4.6):
 Non-`0x00` replies close the stream immediately (except `0x00`/`0x05` payloads
 in `ICMP_ECHO_VIA`); on standard stream types (`0x01`, `0x03`, `0x04`, `0x05`,
 `0x10`), values `5..255` are treated as `unsupported`.
+
+A node accepts 1024 new streams per second on one connection, with a burst of
+the same size; the excess waits.
 
 ## 4. Type behaviour
 
@@ -113,8 +117,10 @@ type u8 || flow_id varint || [packet u64 || offset u16 || total u16] || payload
 * Maximum original UDP payload: `65,507` bytes.
 * Accepters allocate sequential `flow_id`s starting at 0. Exhausting `2^62 - 1`
   closes the connection with `0x04` `too_many_streams`.
-* At most 256 concurrent UDP associations are allowed per connection. Excess
-  opens fail with status `0x03`.
+* At most 1024 concurrent UDP associations are allowed per connection. Excess
+  opens fail with status `0x03`. Each association holds a stream, so a node
+  advertises at least 1024 concurrent bidirectional streams, and 1536 where
+  memory allows.
 * Fragments exceeding `total`, overlapping/conflicting lengths, or >64
   fragments / >1 s partial lifetime are discarded silently without retransmission.
 * A receiver holds at most 8 incomplete payloads per association and 256 KiB of
@@ -149,7 +155,37 @@ source, sending an unprivileged ICMP echo (1 s timeout):
 * **`0x03` / `0x01` / `0x02` / `0x04`:** timeout/unreachable, denied, router
   off, or OS refuses unprivileged ICMP / TTL error delivery.
 
-### 4.7 Reserved (`0x10`)
+### 4.7 `LOOKUP` (`0x07`)
+
+A node that uses an exit node asks it for the IPv4 addresses of a public name.
+Addresses travel, not DNS messages. The only `type` is `1` (A); another one is
+answered with `0x04`, and so is any lookup while the exit node itself uses an
+exit node. The name is in lower case without a trailing dot: labels of letters,
+digits, hyphens and underscores.
+
+After status `0x00` comes `rcode`: `0` with the addresses, or `3` when there is
+no such name, which has none. A node that does not know the stream type resets
+the stream with `0x01`.
+
+The exit node answers a source only while one of its own exit routes in
+`self.routes_in` names it, whatever the ports of that route. It answers `0x01`
+otherwise, and also when its router role offers only chosen address ranges or
+it takes part in cross-organization access, and `0x02` while the router role is
+off. It asks its system resolver without its search domains. It answers
+`rcode` `3`, without asking, for a single label, a last label that starts with a
+digit, and names under `local`, `internal` and `localhost`. It drops special-use
+addresses (`198.18.0.0/15` stays, for a proxy that hands out addresses from it),
+the block of its own TUN device and private addresses, except those that an
+approved subnet route of the asking node reaches through this exit node; a name
+with no address left is answered like one that does not exist. The asking node
+drops the same addresses again. The permission is checked again before the
+answer is sent.
+
+An exit node runs at most 64 lookups per source and 256 in all at once, holds at
+most 512 per source and 2,048 in all, and lets the others wait. It answers
+`0x03` beyond what it holds, and when it has no answer after 3 seconds.
+
+### 4.8 Reserved (`0x10`)
 
 One-byte header answered with status `0x04` `unsupported` and immediate close.
 
@@ -188,18 +224,28 @@ against `self.routes_in` (after confirming router role is active, else `0x02`):
    refused, even when a route names it.
 6. Per-source router limits (`<= 1024` concurrent routed streams, `<= 512` new
    routed connections/s, `<= 64` hostname resolutions in flight) are satisfied
-   (else status `0x03`).
+   (else status `0x03`). A router that reached the first limit ends the routed
+   UDP association of that source which has been idle longest and admits the new
+   request; it may keep part of the places free of UDP. The source opens the
+   association again with its next datagram.
 
 For TCP and UDP, the route MUST still be valid when the router sends the success
 reply. A router that lost the route while it was resolving or connecting closes
 the target connection and refuses the request.
+
+A router answers within 4 seconds, resolving included; a target that did not
+answer by then is unreachable. A node that waited 5 seconds for an answer on a
+connection it reuses gives the connection up only when the peer has sent nothing
+in the meantime.
 
 ## 6. Connection reuse and tie-break
 
 One QUIC connection exists per peer pair for both directions. When both nodes
 initiate simultaneously, the connection initiated by the lexicographically
 smaller NodeId (32-byte comparison) is kept, and the other MUST be closed with
-`0x02` `duplicate_connection`. Dial attempts share one setup per peer with
+`0x02` `duplicate_connection`. A connection that arrives more than 15 seconds
+after the existing one was opened is not simultaneous: the peer lost the old
+one, and the new one replaces it. Dial attempts share one setup per peer with
 `1, 2, 4, 8, 10 s` backoff; normal shutdown sends `0x00` `no_error`.
 
 ### 6.1 Keepalive and idle close

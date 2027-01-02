@@ -7,7 +7,7 @@
 use crate::codec::{CodecError, Reader};
 use crate::errors::ErrorCode;
 #[cfg(feature = "daemon")]
-use crate::limits::MAX_ICMP_ECHO_PAYLOAD;
+use crate::limits::{MAX_ICMP_ECHO_PAYLOAD, MAX_LOOKUP_ADDRESSES, MAX_LOOKUP_NAME_LEN};
 use crate::limits::{MAX_UDP_FLOWS, MAX_UDP_PAYLOAD, MAX_VIA_TARGET_LEN};
 use crate::routes::ViaTarget;
 use crate::varint;
@@ -24,6 +24,9 @@ pub const STREAM_TCP_CONNECT_VIA: u8 = 0x04;
 pub const STREAM_UDP_ASSOC_VIA: u8 = 0x05;
 /// Stream type of an ICMP echo request routed through another node.
 pub const STREAM_ICMP_ECHO_VIA: u8 = 0x06;
+/// Stream type of a name lookup on an exit node.
+#[cfg(feature = "daemon")]
+pub const STREAM_LOOKUP: u8 = 0x07;
 /// Stream type reserved for L3 tunnelling; version 1 rejects it.
 pub const STREAM_RESERVED_L3: u8 = 0x10;
 
@@ -36,6 +39,13 @@ pub const MAX_ICMP_ECHO_REPLY_LEN: usize = 1 + 4 + 2 + MAX_ICMP_ECHO_PAYLOAD;
 /// Tag byte inside [IcmpEchoReply] indicating an intermediate router replied ICMP Time Exceeded.
 #[cfg(feature = "daemon")]
 pub const ICMP_ECHO_REPLY_TIME_EXCEEDED: u8 = 0x05;
+
+/// The record type of a lookup that asks for IPv4 addresses, as in DNS.
+#[cfg(feature = "daemon")]
+pub const LOOKUP_TYPE_A: u16 = 1;
+/// Largest encoded answer to a name lookup, in bytes.
+#[cfg(feature = "daemon")]
+pub const MAX_LOOKUP_REPLY_LEN: usize = 2 + 4 * MAX_LOOKUP_ADDRESSES;
 
 /// Number of random bytes a PING stream carries.
 pub const PING_NONCE_LEN: usize = 8;
@@ -87,6 +97,9 @@ pub enum StreamType {
     UdpAssocVia,
     /// An ICMP echo request to an external target routed through another node.
     IcmpEchoVia,
+    /// A name lookup on an exit node.
+    #[cfg(feature = "daemon")]
+    Lookup,
     /// A cheap session ping.
     Ping,
     /// The reserved L3 type, answered with status 4.
@@ -103,6 +116,8 @@ impl StreamType {
             StreamType::TcpConnectVia => STREAM_TCP_CONNECT_VIA,
             StreamType::UdpAssocVia => STREAM_UDP_ASSOC_VIA,
             StreamType::IcmpEchoVia => STREAM_ICMP_ECHO_VIA,
+            #[cfg(feature = "daemon")]
+            StreamType::Lookup => STREAM_LOOKUP,
             StreamType::ReservedL3 => STREAM_RESERVED_L3,
         }
     }
@@ -116,6 +131,8 @@ impl StreamType {
             STREAM_TCP_CONNECT_VIA => Some(StreamType::TcpConnectVia),
             STREAM_UDP_ASSOC_VIA => Some(StreamType::UdpAssocVia),
             STREAM_ICMP_ECHO_VIA => Some(StreamType::IcmpEchoVia),
+            #[cfg(feature = "daemon")]
+            STREAM_LOOKUP => Some(StreamType::Lookup),
             STREAM_RESERVED_L3 => Some(StreamType::ReservedL3),
             _ => None,
         }
@@ -159,6 +176,14 @@ pub enum StreamHeader {
         /// Target address or host name, never a wildcard.
         target: ViaTarget,
     },
+    /// A name lookup on an exit node.
+    #[cfg(feature = "daemon")]
+    Lookup {
+        /// The record type, numbered as in DNS. Only [LOOKUP_TYPE_A] is served.
+        record: u16,
+        /// The name to look up.
+        name: LookupName,
+    },
     /// The reserved L3 stream type.
     ReservedL3,
 }
@@ -173,6 +198,8 @@ impl StreamHeader {
             StreamHeader::TcpConnectVia { .. } => StreamType::TcpConnectVia,
             StreamHeader::UdpAssocVia { .. } => StreamType::UdpAssocVia,
             StreamHeader::IcmpEchoVia { .. } => StreamType::IcmpEchoVia,
+            #[cfg(feature = "daemon")]
+            StreamHeader::Lookup { .. } => StreamType::Lookup,
             StreamHeader::ReservedL3 => StreamType::ReservedL3,
         }
     }
@@ -184,6 +211,8 @@ impl StreamHeader {
             StreamHeader::TcpConnectVia { target, .. }
             | StreamHeader::UdpAssocVia { target, .. } => 4 + target.as_text().len(),
             StreamHeader::IcmpEchoVia { target } => 2 + target.as_text().len(),
+            #[cfg(feature = "daemon")]
+            StreamHeader::Lookup { name, .. } => 4 + name.as_str().len(),
             StreamHeader::Ping { .. } => 9,
             StreamHeader::ReservedL3 => 1,
         }
@@ -208,6 +237,12 @@ impl StreamHeader {
                 let text = target.as_text();
                 out.push(text.len() as u8);
                 out.extend_from_slice(text.as_bytes());
+            }
+            #[cfg(feature = "daemon")]
+            StreamHeader::Lookup { record, name } => {
+                out.extend_from_slice(&record.to_be_bytes());
+                out.push(name.as_str().len() as u8);
+                out.extend_from_slice(name.as_str().as_bytes());
             }
             StreamHeader::Ping { nonce } => out.extend_from_slice(nonce),
             StreamHeader::ReservedL3 => {}
@@ -244,6 +279,11 @@ impl StreamHeader {
             STREAM_ICMP_ECHO_VIA => StreamHeader::IcmpEchoVia {
                 target: decode_via_target(&mut reader)?,
             },
+            #[cfg(feature = "daemon")]
+            STREAM_LOOKUP => StreamHeader::Lookup {
+                record: reader.u16_be()?,
+                name: decode_lookup_name(&mut reader)?,
+            },
             STREAM_RESERVED_L3 => StreamHeader::ReservedL3,
             other => return Err(CodecError::UnknownType(other)),
         };
@@ -277,6 +317,129 @@ fn decode_via_target(reader: &mut Reader<'_>) -> Result<ViaTarget, CodecError> {
     ViaTarget::parse_wire(bytes).map_err(|_| {
         CodecError::Invalid("a routed stream target is not a host name or IPv4 address")
     })
+}
+
+#[cfg(feature = "daemon")]
+fn decode_lookup_name(reader: &mut Reader<'_>) -> Result<LookupName, CodecError> {
+    let length = reader.u8()? as usize;
+    let bytes = reader.take_limited(length, MAX_LOOKUP_NAME_LEN)?;
+    std::str::from_utf8(bytes)
+        .ok()
+        .and_then(LookupName::parse)
+        .ok_or(CodecError::Invalid("a name lookup carries no host name"))
+}
+
+/// The name of a lookup on an exit node: lower-cased labels without a trailing
+/// dot.
+#[cfg(feature = "daemon")]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LookupName(String);
+
+#[cfg(feature = "daemon")]
+impl LookupName {
+    /// Checks a lower-cased name. Besides letters, digits and hyphens a label
+    /// may hold an underscore, which names that hosting services make up have.
+    pub fn parse(name: &str) -> Option<Self> {
+        let valid = name.len() <= MAX_LOOKUP_NAME_LEN
+            && name.split('.').all(|label| {
+                (1..=63).contains(&label.len())
+                    && label
+                        .bytes()
+                        .all(|byte| matches!(byte, b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_'))
+            });
+        valid.then(|| Self(name.to_owned()))
+    }
+
+    /// The name.
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+
+    /// Whether the public DNS can know the name. It knows no single word, no
+    /// address and nothing under the domains that are set aside for private
+    /// networks, which is also where Latchet's own names are. Nobody is asked
+    /// for those: the question alone would tell of them.
+    pub fn is_public(&self) -> bool {
+        let Some((_, last)) = self.0.rsplit_once('.') else {
+            return false;
+        };
+        // No top-level domain starts with a digit, and the system would take
+        // such a name for an address.
+        !last.starts_with(|first: char| first.is_ascii_digit())
+            && !matches!(last, "local" | "internal" | "localhost")
+    }
+}
+
+/// The answer to a [StreamHeader::Lookup].
+#[cfg(feature = "daemon")]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LookupReply {
+    /// The name exists and has these addresses, which can be none.
+    Found(Vec<std::net::Ipv4Addr>),
+    /// There is no such name.
+    NoSuchName,
+    /// The exit node did not look the name up.
+    Refused {
+        /// Why not.
+        status: StreamStatus,
+    },
+}
+
+#[cfg(feature = "daemon")]
+impl LookupReply {
+    /// Encodes `status || rcode || addresses`, or the status alone.
+    pub fn encode(&self) -> Result<Vec<u8>, CodecError> {
+        let success = StreamStatus::Success.as_byte();
+        match self {
+            LookupReply::Found(addresses) => {
+                if addresses.len() > MAX_LOOKUP_ADDRESSES {
+                    return Err(CodecError::LimitExceeded {
+                        limit: MAX_LOOKUP_ADDRESSES,
+                        actual: addresses.len(),
+                    });
+                }
+                let mut out = vec![success, 0];
+                out.extend(addresses.iter().flat_map(|address| address.octets()));
+                Ok(out)
+            }
+            LookupReply::NoSuchName => Ok(vec![success, 3]),
+            LookupReply::Refused { status } if status.is_success() => Err(CodecError::Invalid(
+                "a refused name lookup cannot carry the success status",
+            )),
+            LookupReply::Refused { status } => Ok(vec![status.as_byte()]),
+        }
+    }
+
+    /// Decodes one whole answer.
+    pub fn decode(bytes: &[u8]) -> Result<Self, CodecError> {
+        if bytes.len() > MAX_LOOKUP_REPLY_LEN {
+            return Err(CodecError::LimitExceeded {
+                limit: MAX_LOOKUP_REPLY_LEN,
+                actual: bytes.len(),
+            });
+        }
+        let mut reader = Reader::new(bytes);
+        let status = StreamStatus::from_byte(reader.u8()?);
+        let reply = if !status.is_success() {
+            LookupReply::Refused { status }
+        } else {
+            match reader.u8()? {
+                0 => {
+                    let mut addresses = Vec::with_capacity(reader.remaining() / 4);
+                    while reader.remaining() > 0 {
+                        addresses.push(reader.array::<4>()?.into());
+                    }
+                    LookupReply::Found(addresses)
+                }
+                3 => LookupReply::NoSuchName,
+                _ => return Err(CodecError::Invalid("unknown result of a name lookup")),
+            }
+        };
+        match reader.remaining() {
+            0 => Ok(reply),
+            rest => Err(CodecError::TrailingBytes(rest)),
+        }
+    }
 }
 
 /// The status byte that answers a TCP_CONNECT, UDP_ASSOC or reserved L3 stream.
@@ -775,8 +938,8 @@ mod tests {
     #[test]
     fn stream_header_rejects_unknown_types_and_bad_lengths() {
         assert_eq!(
-            StreamHeader::decode(&[0x07]).unwrap_err(),
-            CodecError::UnknownType(0x07)
+            StreamHeader::decode(&[0x08]).unwrap_err(),
+            CodecError::UnknownType(0x08)
         );
         assert_eq!(
             StreamHeader::decode(&[0x11, 0, 0]).unwrap_err(),
@@ -1052,5 +1215,101 @@ mod tests {
         .is_err());
         assert!(StreamStatus::from_known_byte(ICMP_ECHO_REPLY_TIME_EXCEEDED).is_none());
         assert!(IcmpEchoReply::decode(&[ICMP_ECHO_REPLY_TIME_EXCEEDED]).is_err());
+    }
+
+    #[cfg(feature = "daemon")]
+    #[test]
+    fn a_lookup_header_has_its_fixed_shape_and_bounded_names() {
+        let header = StreamHeader::Lookup {
+            record: LOOKUP_TYPE_A,
+            name: LookupName::parse("example.com").unwrap(),
+        };
+        let encoded = header.encode();
+        assert_eq!(encoded, b"\x07\x00\x01\x0bexample.com");
+        assert_eq!(encoded.len(), header.wire_len());
+        assert_eq!(StreamHeader::decode_exact(&encoded).unwrap(), header);
+        // A later record type is another question, not a malformed one.
+        let later = b"\x07\x00\x1c\x0bexample.com";
+        assert!(StreamHeader::decode_exact(later).is_ok());
+
+        let longest = [&"a".repeat(63)[..]; 4].join(".")[..253].to_owned();
+        let header = StreamHeader::Lookup {
+            record: LOOKUP_TYPE_A,
+            name: LookupName::parse(&longest).unwrap(),
+        };
+        assert!(header.wire_len() <= MAX_STREAM_HEADER_LEN);
+        for name in [
+            format!("{longest}a"),
+            format!("{}.com", "a".repeat(64)),
+            String::new(),
+            String::from("example.com."),
+            String::from(".example.com"),
+            String::from("a..b"),
+            String::from("Example.com"),
+            String::from("a b.com"),
+            String::from("a%eth0.com"),
+            String::from("a\0.com"),
+        ] {
+            assert_eq!(LookupName::parse(&name), None, "{name:?}");
+            let mut raw = vec![STREAM_LOOKUP, 0, 1, name.len() as u8];
+            raw.extend_from_slice(name.as_bytes());
+            assert!(StreamHeader::decode_exact(&raw).is_err(), "{name:?}");
+        }
+    }
+
+    #[cfg(feature = "daemon")]
+    #[test]
+    fn only_names_the_public_dns_can_know_are_public() {
+        let public = |name: &str| LookupName::parse(name).unwrap().is_public();
+        for name in ["example.com", "my_bucket.example.com", "xn--p1ai.xn--p1ai"] {
+            assert!(public(name), "{name}");
+        }
+        for name in [
+            "nas",
+            "printer.local",
+            "db.corp.internal",
+            "app.localhost",
+            "10.1.2.3",
+            "127.1",
+            "0x7f.0x1",
+        ] {
+            assert!(!public(name), "{name}");
+        }
+    }
+
+    #[cfg(feature = "daemon")]
+    #[test]
+    fn a_lookup_reply_has_its_fixed_shape_and_bounds() {
+        let address = std::net::Ipv4Addr::new(192, 0, 2, 7);
+        for (reply, wire) in [
+            (LookupReply::Found(vec![address]), &[0, 0, 192, 0, 2, 7][..]),
+            (LookupReply::Found(Vec::new()), &[0, 0]),
+            (LookupReply::NoSuchName, &[0, 3]),
+            (
+                LookupReply::Refused {
+                    status: StreamStatus::Unsupported,
+                },
+                &[4],
+            ),
+        ] {
+            assert_eq!(reply.encode().unwrap(), wire);
+            assert_eq!(LookupReply::decode(wire).unwrap(), reply);
+        }
+        let most = LookupReply::Found(vec![address; MAX_LOOKUP_ADDRESSES]);
+        assert_eq!(most.encode().unwrap().len(), MAX_LOOKUP_REPLY_LEN);
+        assert!(LookupReply::Found(vec![address; MAX_LOOKUP_ADDRESSES + 1])
+            .encode()
+            .is_err());
+        assert!(LookupReply::decode(&[0; MAX_LOOKUP_REPLY_LEN + 4]).is_err());
+        for wire in [
+            &[][..],
+            &[0],
+            &[0, 2],
+            &[0, 0, 1, 2, 3],
+            &[0, 3, 1],
+            &[1, 0],
+        ] {
+            assert!(LookupReply::decode(wire).is_err(), "{wire:?}");
+        }
     }
 }

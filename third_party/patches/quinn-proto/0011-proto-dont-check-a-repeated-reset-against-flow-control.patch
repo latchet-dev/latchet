@@ -1,0 +1,166 @@
+From: Turone <1109439+turone@users.noreply.github.com>
+Subject: [PATCH] proto: don't check a repeated RESET_STREAM against flow control again
+
+Upstream: https://github.com/quinn-rs/quinn/commit/e388a7e645a40d25a93e7287167e1b34b564b2ce
+on the 0.11.x branch, after quinn-proto 0.11.19.
+License: MIT OR Apache-2.0, as quinn-proto.
+
+A second copy of a RESET_STREAM, which loss recovery and the route change of
+patch 0010 produce, was checked against the connection window again and could
+close the connection of an honest peer.
+Drop this patch once a quinn-proto 0.11 release contains the change.
+
+diff --git a/src/connection/streams/recv.rs b/src/connection/streams/recv.rs
+index 3bddbee9..a5bc2b14 100644
+--- a/src/connection/streams/recv.rs
++++ b/src/connection/streams/recv.rs
+@@ -191,11 +191,11 @@ impl Recv {
+                 "lower than high water mark",
+             ));
+         }
+-        self.credit_consumed_by(final_offset.into(), received, max_data)?;
+-
+         if matches!(self.state, RecvState::ResetRecvd { .. }) {
+             return Ok(false);
+         }
++        self.credit_consumed_by(final_offset.into(), received, max_data)?;
++
+         self.state = RecvState::ResetRecvd {
+             size: final_offset.into(),
+             error_code,
+diff --git a/src/connection/streams/state.rs b/src/connection/streams/state.rs
+index 0ced4b0a..45e42f5d 100644
+--- a/src/connection/streams/state.rs
++++ b/src/connection/streams/state.rs
+@@ -1381,6 +1381,57 @@ mod tests {
+         assert_eq!(client.data_recvd, 4096);
+     }
+ 
++    #[test]
++    fn duplicate_reset_with_used_receive_window() {
++        let mut client = StreamsState::new(
++            Side::Client,
++            128u32.into(),
++            128u32.into(),
++            1024 * 1024,
++            100u32.into(),
++            (1024 * 1024u32).into(),
++        );
++        let reset = |final_offset: u32| frame::ResetStream {
++            id: StreamId::new(Side::Server, Dir::Uni, 0),
++            error_code: 0u32.into(),
++            final_offset: final_offset.into(),
++        };
++        // The stream is reset before any of its data arrives. Its final size counts against the
++        // receive window, and is credited back at once, as none of it will be read.
++        let _ = client.received_reset(reset(60)).unwrap();
++        assert_eq!(client.data_recvd, 60);
++        assert_eq!(client.local_max_data, 160);
++
++        // Another stream uses most of the window
++        let _ = client
++            .received(
++                frame::Stream {
++                    id: StreamId::new(Side::Server, Dir::Uni, 1),
++                    offset: 0,
++                    fin: false,
++                    data: Bytes::from_static(&[0; 80]),
++                },
++                80,
++            )
++            .unwrap();
++        assert_eq!(client.data_recvd, 140);
++
++        // The same reset again, as loss recovery sends it, consumes nothing: the window doesn't
++        // need room for its final size a second time
++        assert_eq!(
++            client.received_reset(reset(60)).unwrap(),
++            ShouldTransmit(false)
++        );
++        assert_eq!(client.data_recvd, 140);
++        assert_eq!(client.local_max_data, 160);
++
++        // A reset with another final size is still an error
++        assert_eq!(
++            client.received_reset(reset(61)).unwrap_err().code,
++            TransportErrorCode::FINAL_SIZE_ERROR
++        );
++    }
++
+     #[test]
+     fn recv_stopped() {
+         let mut client = make(Side::Client);
+diff --git a/src/tests/mod.rs b/src/tests/mod.rs
+index cb688398..4e2945eb 100644
+--- a/src/tests/mod.rs
++++ b/src/tests/mod.rs
+@@ -2099,6 +2099,69 @@ fn conn_flow_control() {
+     );
+ }
+ 
++/// A RESET_STREAM frame that arrives twice is harmless, whatever became of the receive window
++/// in between
++///
++/// The packet with the reset is delayed, the client declares it lost and sends the frame again,
++/// and the delayed packet arrives after all.
++#[test]
++fn repeated_reset_stream_flow_control() {
++    let _guard = subscribe();
++    let mut pair = Pair::new(
++        Default::default(),
++        ServerConfig {
++            transport: Arc::new(TransportConfig {
++                receive_window: 100u32.into(),
++                ..TransportConfig::default()
++            }),
++            ..server_config()
++        },
++    );
++    let (client_ch, server_ch) = pair.connect();
++
++    let s = pair.client_streams(client_ch).open(Dir::Uni).unwrap();
++    assert_eq!(pair.client_send(client_ch, s).write(&[0xAB; 60]), Ok(60));
++    pair.client_send(client_ch, s).reset(VarInt(42)).unwrap();
++    pair.drive_client();
++    // The network holds that packet back
++    let delayed = pair.server.inbound.pop_back().unwrap();
++    assert!(pair.server.inbound.is_empty());
++
++    // Later packets get through, until the client declares the first one lost and sends the
++    // reset again. A second stream then uses the flow control credit which the reset returned.
++    let s2 = pair.client_streams(client_ch).open(Dir::Uni).unwrap();
++    let mut written = 0;
++    for _ in 0..20 {
++        if let Ok(n) = pair
++            .client_send(client_ch, s2)
++            .write(&[0xCD; 80][written..])
++        {
++            written += n;
++        }
++        if written == 80 {
++            break;
++        }
++        pair.client_conn_mut(client_ch).ping();
++        pair.drive();
++    }
++    assert_eq!(written, 80, "the retransmitted reset returned its credit");
++    pair.drive();
++    let resets_received = |pair: &mut Pair| {
++        pair.server_conn_mut(server_ch)
++            .stats()
++            .frame_rx
++            .reset_stream
++    };
++    assert_eq!(resets_received(&mut pair), 1);
++
++    // The delayed packet arrives at last
++    pair.server.inbound.push_back(delayed);
++    pair.drive();
++    assert_eq!(resets_received(&mut pair), 2);
++    assert!(!pair.server_conn_mut(server_ch).is_closed());
++    assert!(!pair.client_conn_mut(client_ch).is_closed());
++}
++
+ #[test]
+ fn stop_opens_bidi() {
+     let _guard = subscribe();

@@ -103,7 +103,7 @@ TOPOLOGIES = [
         "router-runtime"),
     ("ad", "node_a2", "node-sharing relay-dnat"),
     ("ad", "node_ds router_ds", "nat-asymmetric"),
-    ("ade", "", "pmtu-df policed-upload"),
+    ("ade", "", "pmtu-df policed-upload whole-device-online"),
     ("ad", "node_standby", "path-choice path-choice-lossy-relay path-choice-new-direct path-choice-stalled-relay path-choice-upload peer-relay-policy peer-relay-selection"),
     ("adj", "node_standby", "peer-relay-chain peer-relay-stall"),
     ("d", "systemd", "exit-node-service"),

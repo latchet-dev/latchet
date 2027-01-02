@@ -197,6 +197,7 @@ impl K8sSecretStore {
                 format!("Kubernetes Secret response was not valid JSON: {error}."),
             )
         })?;
+        let mut restored = BTreeMap::new();
         if let Some(data) = body.get("data").and_then(Value::as_object) {
             for &file in MANAGED_FILES {
                 let Some(encoded) = data.get(file).and_then(Value::as_str) else {
@@ -227,9 +228,12 @@ impl K8sSecretStore {
                         ),
                     )
                 })?;
+                restored.insert(file, decoded);
             }
         }
-        snapshot_digest(state_dir)
+        // Of what the Secret holds, not of the directory: a container that
+        // restarts finds files there that never reached the Secret.
+        Ok(digest_of(&restored))
     }
 
     /// Patches the Secret if any managed file in `state_dir` changed since `last`.
@@ -767,16 +771,28 @@ fn parse_pem_roots(pem: &str, path: &Path) -> Result<RootCertStore, ErrorObject>
     Ok(roots)
 }
 
-fn snapshot_digest(state_dir: &Path) -> Result<StateDigest, ErrorObject> {
-    let (digest, _) = read_managed_files(state_dir)?;
-    Ok(digest)
+fn digest_of(files: &BTreeMap<&'static str, Vec<u8>>) -> StateDigest {
+    let mut ctx = DigestContext::new(&SHA256);
+    for &file in MANAGED_FILES {
+        ctx.update(file.as_bytes());
+        match files.get(file) {
+            Some(bytes) => {
+                ctx.update(&[1]);
+                ctx.update(&(bytes.len() as u64).to_be_bytes());
+                ctx.update(bytes);
+            }
+            None => ctx.update(&[0]),
+        }
+    }
+    let mut out = [0u8; 32];
+    out.copy_from_slice(ctx.finish().as_ref());
+    StateDigest(out)
 }
 
 fn read_managed_files(
     state_dir: &Path,
 ) -> Result<(StateDigest, BTreeMap<&'static str, Vec<u8>>), ErrorObject> {
     let mut files = BTreeMap::new();
-    let mut ctx = DigestContext::new(&SHA256);
     for &file in MANAGED_FILES {
         let path = state_dir.join(file);
         match std::fs::read(&path) {
@@ -790,16 +806,9 @@ fn read_managed_files(
                         ),
                     ));
                 }
-                ctx.update(file.as_bytes());
-                ctx.update(&[1]);
-                ctx.update(&(bytes.len() as u64).to_be_bytes());
-                ctx.update(&bytes);
                 files.insert(file, bytes);
             }
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                ctx.update(file.as_bytes());
-                ctx.update(&[0]);
-            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
             Err(error) => {
                 return Err(ErrorObject::new(
                     ErrorCode::IoError,
@@ -808,10 +817,7 @@ fn read_managed_files(
             }
         }
     }
-    let digest = ctx.finish();
-    let mut out = [0u8; 32];
-    out.copy_from_slice(digest.as_ref());
-    Ok((StateDigest(out), files))
+    Ok((digest_of(&files), files))
 }
 
 #[cfg(test)]
@@ -1012,6 +1018,15 @@ mod tests {
 
         let reqs = requests.lock().expect("reqs").clone();
         assert_eq!(reqs.len(), 3);
+
+        // A restarted container whose first upload failed has the files and
+        // an empty Secret.
+        stored.lock().expect("stored").clear();
+        let mut digest = store.pull(&state_a).await.expect("pull of an empty Secret");
+        assert!(store
+            .push_if_changed(&state_a, &mut digest)
+            .await
+            .expect("uploads what only the directory has"));
         assert!(reqs[0].starts_with("GET /api/v1/namespaces/latchet/secrets/latchet-state"));
         assert!(reqs[1].starts_with("PATCH /api/v1/namespaces/latchet/secrets/latchet-state"));
         assert!(reqs[2].starts_with("GET /api/v1/namespaces/latchet/secrets/latchet-state"));

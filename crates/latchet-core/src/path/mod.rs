@@ -619,6 +619,12 @@ enum Segmented {
     Failed,
 }
 
+/// An unreachable address or an oversized probe says nothing about load.
+#[cfg(feature = "daemon")]
+fn send_congested(result: &io::Result<usize>) -> bool {
+    matches!(result, Err(error) if error.kind() == io::ErrorKind::WouldBlock)
+}
+
 fn segmented_outcome(result: &Result<usize, latchet_sys::UdpError>) -> Segmented {
     match result {
         Ok(_) => Segmented::Sent,
@@ -946,8 +952,6 @@ impl Sender for PathLayer {
                     SendCounters::add(&self.sends.direct_would_block, packets);
                 }
                 Segmented::Failed => {
-                    #[cfg(feature = "daemon")]
-                    self.note_own_send_congested();
                     SendCounters::add(&self.sends.direct_failed, packets);
                     self.note_direct_send_error(peer);
                 }
@@ -1492,9 +1496,6 @@ impl PathLayer {
             .map(|peer| *peer.key.as_bytes())
             .collect();
         let socket = self.socket();
-        for peer in &netmap.peers {
-            let _ = socket.register_peer(*peer.key.as_bytes());
-        }
         {
             let mut peers = self.peers.lock().expect("peer table");
             for peer in &netmap.peers {
@@ -1511,6 +1512,19 @@ impl PathLayer {
                 }
             }
             crate::shrink_map_if_sparse(&mut peers, 16);
+        }
+        // After the departed ones are released, so that a full table takes
+        // their replacements.
+        let refused = netmap
+            .peers
+            .iter()
+            .filter(|peer| socket.register_peer(*peer.key.as_bytes()).is_err())
+            .count();
+        if refused > 0 {
+            warn!(
+                refused,
+                "too many peers; some in the network map cannot be reached"
+            );
         }
         let paused = self.is_paused();
         if !paused {
@@ -2388,9 +2402,12 @@ impl PathLayer {
 
     /// Re-evaluates the preferred relay and refreshes our candidates.
     async fn home_relay_loop(self: Arc<Self>, mut shutdown: watch::Receiver<bool>) {
-        let mut last_candidates = std::time::Instant::now() - CANDIDATE_REFRESH;
+        // None is due at once. An earlier time cannot be named on Windows
+        // right after boot.
+        let mut last_candidates: Option<std::time::Instant> = None;
         let mut next_direct_tick = std::time::Instant::now();
         let mut last_trim = std::time::Instant::now();
+        let mut restless = false;
         let mut monitor = match crate::sys::NetworkMonitor::open() {
             Ok(monitor) => Some(monitor),
             Err(error) => {
@@ -2417,6 +2434,7 @@ impl PathLayer {
             let tick_wait = if self.multihop_active_map.load(Ordering::Relaxed)
                 || self.multihop_has_flows.load(Ordering::Relaxed)
                 || self.peer_relay_fast_tick.load(Ordering::Relaxed)
+                || restless
             {
                 multihop::EVAL_INTERVAL
             } else {
@@ -2450,7 +2468,7 @@ impl PathLayer {
                 if let Some(monitor) = monitor.as_mut() {
                     monitor.discard_pending();
                 }
-                last_candidates = std::time::Instant::now();
+                last_candidates = Some(std::time::Instant::now());
                 // A new network comes up in steps: the address appears, then
                 // the routes, and only then do packets get through. Whatever
                 // was sent at the first step is often lost, so every further
@@ -2541,7 +2559,7 @@ impl PathLayer {
                 self.dispatch_path_messages(out);
                 if announce {
                     now = self.announce_network_change().await;
-                    last_candidates = now;
+                    last_candidates = Some(now);
                 }
                 #[cfg(feature = "daemon")]
                 if let Some(host) = self
@@ -2552,7 +2570,11 @@ impl PathLayer {
                 {
                     host.tick();
                 }
+            } else if restless {
+                let out = lock_unpoison(&self.direct).tick(now);
+                self.dispatch_path_messages(out);
             }
+            restless = lock_unpoison(&self.direct).restless();
             if self.multihop_active_map.load(Ordering::Relaxed)
                 || self.multihop_has_flows.load(Ordering::Relaxed)
             {
@@ -2564,8 +2586,8 @@ impl PathLayer {
                 self.evaluate_peer_relay(now);
             }
             self.notice_routes();
-            if last_candidates.elapsed() >= CANDIDATE_REFRESH {
-                last_candidates = std::time::Instant::now();
+            if last_candidates.is_none_or(|at| at.elapsed() >= CANDIDATE_REFRESH) {
+                last_candidates = Some(std::time::Instant::now());
                 self.refresh_candidates().await;
             }
             if last_trim.elapsed() >= HOME_RELAY_TICK {
@@ -2894,6 +2916,14 @@ impl PathLayer {
             .store(pr.has_active_or_dual(), Ordering::Release);
     }
 
+    /// The server refused a request to keep a peer on a relay that is in use.
+    pub fn on_peer_relay_server_cannot_keep(&self) {
+        let mut pr = self.lock_peer_relay();
+        pr.on_server_cannot_keep();
+        self.peer_relay_active
+            .store(pr.has_active_or_dual(), Ordering::Release);
+    }
+
     /// The server did not wake `peer` for `relay` because of a limit.
     pub fn on_peer_relay_wake_refused(&self, relay: NodeId, peer: NodeId) {
         self.lock_peer_relay().on_wake_refused(relay, peer);
@@ -3153,7 +3183,7 @@ impl PathLayer {
 
     #[cfg(feature = "daemon")]
     fn note_own_udp_send(&self, result: &io::Result<usize>) {
-        if result.is_err() {
+        if send_congested(result) {
             self.note_own_send_congested();
         }
     }
@@ -4041,7 +4071,9 @@ fn is_own_overlay(ip: IpAddr, own_ip6: Option<Ipv6Addr>) -> bool {
 pub(crate) fn is_tun_adapter(ip: IpAddr, prefix_len: u8) -> bool {
     match ip {
         IpAddr::V4(v4) => is_overlay_v4_interface(v4, prefix_len),
-        IpAddr::V6(v6) => is_overlay_v6_interface(v6, prefix_len),
+        IpAddr::V6(v6) => {
+            is_overlay_v6_interface(v6, prefix_len, crate::egress::several_networks())
+        }
     }
 }
 
@@ -4064,8 +4096,12 @@ const OVERLAY_V6_PREFIX_LEN: u8 = 48;
 /// local address with the network's /48. Another daemon on the same host, or
 /// this one before its map arrived, has one, and it is no direct path either.
 /// A LAN's unique local addresses come as /64 and stay candidates.
-fn is_overlay_v6_interface(ip: Ipv6Addr, prefix_len: u8) -> bool {
-    (ip.segments()[0] & 0xfe00) == 0xfc00 && prefix_len == OVERLAY_V6_PREFIX_LEN
+///
+/// One interface that carries several networks has each address as a /128.
+/// A LAN may hand out those too, so they count only with several networks.
+fn is_overlay_v6_interface(ip: Ipv6Addr, prefix_len: u8, several: bool) -> bool {
+    (ip.segments()[0] & 0xfe00) == 0xfc00
+        && (prefix_len == OVERLAY_V6_PREFIX_LEN || several && prefix_len == 128)
 }
 
 /// The adapter address inside each candidate block.
@@ -4408,10 +4444,22 @@ mod tests {
     #[test]
     fn overlay_ipv6_addresses_of_any_adapter_are_not_candidates() {
         let other: std::net::Ipv6Addr = "fdaa:b2e9:7684:358e::1".parse().unwrap();
-        assert!(super::is_overlay_v6_interface(other, 48));
-        assert!(!super::is_overlay_v6_interface(other, 64));
+        assert!(super::is_overlay_v6_interface(other, 48, false));
+        assert!(!super::is_overlay_v6_interface(other, 64, true));
+        assert!(super::is_overlay_v6_interface(other, 128, true));
+        assert!(!super::is_overlay_v6_interface(other, 128, false));
         let global: std::net::Ipv6Addr = "2001:db8::1".parse().unwrap();
-        assert!(!super::is_overlay_v6_interface(global, 48));
+        assert!(!super::is_overlay_v6_interface(global, 48, true));
+        assert!(!super::is_overlay_v6_interface(global, 128, true));
+    }
+
+    #[cfg(feature = "daemon")]
+    #[test]
+    fn only_a_full_send_buffer_counts_as_congestion() {
+        use std::io::{Error, ErrorKind};
+        assert!(super::send_congested(&Err(ErrorKind::WouldBlock.into())));
+        assert!(!super::send_congested(&Err(Error::other("no route"))));
+        assert!(!super::send_congested(&Ok(1)));
     }
 
     use crate::server_key::ServerKeyTrust;

@@ -174,10 +174,14 @@ administration machine (see
 [Operate a Latchet server](<DOCS_URL>/operator/server.md)):
 
 ```sh
-latchet-server --data /var/lib/latchet admin key create --tags orchestrator --reusable --ttl 1h \
+latchet-server --data /var/lib/latchet admin key create --tags orchestrator \
     --delegable-tags agent --delegable-max-ttl 10m --delegable-max-children 4 \
     --yes-delegable
 ```
+
+The key admits one orchestrator. Keep its state directory, so that it can
+restart without a new key. Do not add `--ttl` here: a node admitted by a key
+with a lifetime leaves the network when that time has passed since it joined.
 
 Review the scope before passing `--yes-delegable`. Without that flag the command
 prompts on a terminal and rejects non-interactive runs. `admin node list` shows

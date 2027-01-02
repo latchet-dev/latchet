@@ -12,6 +12,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use latchet_proto::control::EventResult;
 use latchet_proto::identity::{NodeId, NodeName, Tag};
+use latchet_proto::limits::MAX_PORTS_PER_RULE;
 use latchet_proto::policy::{Expect, PolicyDocument, PolicyTest, PortSpec, Proto, Rule, Selector};
 
 use crate::model::{NodeInfo, ObservedAccess};
@@ -22,6 +23,23 @@ type PortSet = Vec<(Proto, u16)>;
 /// A merged rule in progress, keyed by the text form of its destination
 /// selector so that selectors without an ordering compare deterministically.
 type GroupedRules = BTreeMap<String, (Selector, PortSet)>;
+
+/// One rule per destination, or several when there are more ports than one rule
+/// may list.
+fn push_rules(rules: &mut Vec<Rule>, source: &Selector, grouped: &GroupedRules) {
+    for (destination, ports) in grouped.values() {
+        for ports in ports.chunks(MAX_PORTS_PER_RULE) {
+            rules.push(Rule {
+                src: vec![source.clone()],
+                dst: vec![destination.clone()],
+                ports: ports
+                    .iter()
+                    .map(|(proto, port)| port_spec(*proto, *port))
+                    .collect(),
+            });
+        }
+    }
+}
 
 /// Builds a minimal draft that preserves the observed allowed traffic.
 ///
@@ -136,32 +154,14 @@ pub fn suggest(
 
     let mut rules: Vec<Rule> = Vec::new();
     for (tag, grouped) in &tag_rules {
-        for (destination, ports) in grouped.values() {
-            rules.push(Rule {
-                src: vec![Selector::Tag(tag.clone())],
-                dst: vec![destination.clone()],
-                ports: ports
-                    .iter()
-                    .map(|(proto, port)| port_spec(*proto, *port))
-                    .collect(),
-            });
-        }
+        push_rules(&mut rules, &Selector::Tag(tag.clone()), grouped);
     }
     for (source_id, grouped) in &per_source {
         if grouped_sources.contains(source_id) {
             continue;
         }
         let source = Selector::Node(by_id[source_id].name.clone());
-        for (destination, ports) in grouped.values() {
-            rules.push(Rule {
-                src: vec![source.clone()],
-                dst: vec![destination.clone()],
-                ports: ports
-                    .iter()
-                    .map(|(proto, port)| port_spec(*proto, *port))
-                    .collect(),
-            });
-        }
+        push_rules(&mut rules, &source, grouped);
     }
     rules.sort_by_key(|rule| {
         (

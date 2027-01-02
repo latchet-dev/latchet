@@ -119,6 +119,9 @@ Call `node.set_power_mode(latchet::PowerMode::Background)`,
 control and data traffic until resumed (`Silent` pauses control and emits zero
 packets until switched back).
 
+On a host that reports network changes only to the application, call
+`node.network_changed()` so the node connects again at once.
+
 The SDK's structs and enums are `#[non_exhaustive]`: match with a wildcard arm.
 
 ## Routes

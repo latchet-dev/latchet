@@ -21,7 +21,7 @@ import (
 )
 
 const (
-	proxyTunnels = 64
+	proxyTunnels = 1024
 	proxyHeader  = 8 << 10
 	// Longer than a dial may take, so a dial that fails is answered with its
 	// own reason.

@@ -18,15 +18,20 @@ include = ["Cargo.toml", "src/**"]
 # The DNS records and route targets come from the network map types, so this
 # crate uses the same parsing and matching code as the node instead of a second
 # copy of it.
-latchet-proto = { version = "0.2.8", path = "../latchet-proto" }
+latchet-proto = { version = "0.2.9", path = "../latchet-proto", features = ["daemon"] }
 # The networks a device is in are followed through their nodes.
-latchet-core = { version = "0.2.8", path = "../latchet-core", features = ["tun-state"] }
+latchet-core = { version = "0.2.9", path = "../latchet-core", features = ["tun-state", "routed-icmp"] }
 # SHA-256 spreads peer names over the pinned local addresses. ring is already
 # the one cryptography provider of the protocol crate, so this adds no crate.
 ring = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 smoltcp = { workspace = true }
+socket2 = { workspace = true }
 tokio = { workspace = true }
 thiserror = { workspace = true }
 tracing = { workspace = true }
+
+[dev-dependencies]
+# A paused clock for the deadlines of the packet stack.
+tokio = { workspace = true, features = ["test-util"] }

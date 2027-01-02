@@ -81,6 +81,10 @@ impl Rtts {
         self.len = (self.len + 1).min(RTTS as u8);
     }
 
+    pub(super) fn longest(&self) -> u16 {
+        self.ms.into_iter().max().unwrap_or(0)
+    }
+
     /// The median and the distance between the quartiles, once there are
     /// enough round trips for them.
     fn middle(&self) -> Option<(f64, f64)> {
@@ -300,6 +304,11 @@ impl Choice {
         } else {
             0.0
         }
+    }
+
+    /// Whether the current path, whose probes lose `probes`, is a bad one.
+    pub fn loses_much(&self, probes: f64) -> bool {
+        self.loss().max(probes) >= HEAVY_LOSS
     }
 
     /// Which of `groups` groups of relays should be measured while the direct

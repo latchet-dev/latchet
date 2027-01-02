@@ -116,6 +116,7 @@ pub async fn start(
     options.dns = dns.enabled;
     options.dns_resolv_conf = dns.resolv_conf;
     options.state_dir = state_dir;
+    options.exit_names = Some(Arc::clone(exit.names()));
     let applied = networks.applied();
     let view = networks.refresh();
     let overlay6_cidr = view.first().map(|id| {
@@ -208,6 +209,9 @@ pub async fn start(
     lock_files(&files).set_checks(Arc::clone(&checks));
     let (shutdown, shutdown_rx) = watch::channel(false);
     let (ended_tx, ended) = watch::channel(false);
+    exit.names()
+        .connect(Arc::new(tun_names::SystemResolver(Arc::clone(&files))));
+    let exit_names = super::follow_names(&exit, &networks, &guard);
     let exit = ExitNode::new(
         exit,
         bridge.device_name(),
@@ -229,6 +233,7 @@ pub async fn start(
         responder,
         listeners,
         exit,
+        exit_names,
         mapped: false,
     };
     // The route targets are routed before the bridge counts as started.
@@ -264,6 +269,7 @@ struct Attached {
     responder: Arc<std::sync::Mutex<latchet_tun::Responder>>,
     listeners: Vec<JoinHandle<()>>,
     exit: ExitNode,
+    exit_names: JoinHandle<()>,
     /// A map was applied, so there may be something to take back.
     mapped: bool,
 }
@@ -327,6 +333,7 @@ impl Attached {
 
     async fn stop(mut self) {
         self.name_sync.stop();
+        self.exit_names.abort();
         for listener in &self.listeners {
             listener.abort();
         }

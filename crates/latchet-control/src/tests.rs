@@ -2946,3 +2946,70 @@ async fn revoke_child_key_rate_limit_persists_across_reconnects() {
         other => panic!("unexpected {}", describe(other)),
     }
 }
+
+/// More current nodes behind one address than lookups run at once all get back
+/// in, whatever the join budget of the address says.
+#[tokio::test]
+async fn a_site_of_current_nodes_reconnects_at_once() {
+    let config = Config {
+        registration_attempts_per_minute: 0,
+        ..Config::default()
+    };
+    let server = TestServer::start(config).await;
+    let gate = Arc::new(tokio::sync::Notify::new());
+    *server.handler.current_node_gate.lock().unwrap() = Some(Arc::clone(&gate));
+    let nodes = crate::limits::CURRENT_MISSES_PER_MINUTE + 2;
+    let mut tasks = Vec::new();
+    for round in 0..nodes {
+        let mut seed = [7u8; 32];
+        seed[..4].copy_from_slice(&round.to_be_bytes());
+        let identity = Identity::from_seed(&seed).unwrap();
+        let key = identity.node_key();
+        server.handler.state.lock().unwrap().registered.insert(key);
+        let (addr, server_key) = (server.addr, server.server_key);
+        tasks.push(tokio::spawn(async move {
+            let mut client = Client::connect_with(addr, server_key, identity).await;
+            let params = serde_json::to_value(Client::register_params()).unwrap();
+            client.send(1, Method::Register, params).await;
+            matches!(client.next().await, Message::Response(Response::Ok { .. }))
+        }));
+    }
+    let open = async {
+        loop {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            gate.notify_waiters();
+        }
+    };
+    let all = async {
+        for task in tasks {
+            assert!(task.await.unwrap(), "a current node was refused");
+        }
+    };
+    tokio::select! {
+        () = all => {}
+        () = open => {}
+        () = tokio::time::sleep(Duration::from_secs(10)) => panic!("registers did not finish"),
+    }
+}
+
+#[tokio::test]
+async fn a_silent_connection_makes_room_for_the_node_that_left_it() {
+    let server = TestServer::start(Config::default()).await;
+    let seed = [91u8; 32];
+    let connect = || {
+        Client::connect_with(
+            server.addr,
+            server.server_key,
+            Identity::from_seed(&seed).unwrap(),
+        )
+    };
+    let mut first = connect().await;
+    first.register().await;
+    let mut second = connect().await;
+    second.register().await;
+    for sessions in server.control.connections.lock().unwrap().values_mut() {
+        sessions[0].last_activity -= Duration::from_secs(60);
+    }
+    let mut third = connect().await;
+    third.register().await;
+}

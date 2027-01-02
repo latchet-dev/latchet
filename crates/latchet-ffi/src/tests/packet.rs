@@ -1,6 +1,6 @@
 use super::test_support::{
     ipv4, open_tcp_flow_with_data, tcp_packet_with_payload, udp_packet, wait_for_map_version,
-    PacketTestEnv, RouterBehavior,
+    LookupMode, PacketTestEnv, RouterBehavior,
 };
 use super::*;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -2981,4 +2981,164 @@ fn latchet_packet_input_rejects_when_queue_is_full_and_recovers_after_draining()
     assert_eq!(status, crate::error::STATUS_INVALID_ARGUMENT);
 
     assert_eq!(detach(handle), crate::error::STATUS_OK);
+}
+
+/// A DNS question as a program on the device asks it, through the interface,
+/// and the code and address of the answer.
+fn resolve_through(
+    packet: LatchetPacket,
+    written: &Arc<Mutex<Vec<Vec<u8>>>>,
+    name: &str,
+    port: u16,
+) -> (u8, Option<Ipv4Addr>) {
+    let block = registry()
+        .packet(packet.raw())
+        .unwrap()
+        .addresses()
+        .unwrap()
+        .block;
+    let mut message = vec![0, 7, 1, 0, 0, 1, 0, 0, 0, 0, 0, 0];
+    for label in name.split('.') {
+        message.push(label.len() as u8);
+        message.extend_from_slice(label.as_bytes());
+    }
+    message.extend_from_slice(&[0, 0, 1, 0, 1]);
+    let query = udp_packet(block.self_addr(), port, block.dns(), 53, &message);
+    // SAFETY: the packet is readable for its length.
+    let sent =
+        unsafe { latchet_packet_input(packet, query.as_ptr(), query.len(), std::ptr::null_mut()) };
+    assert_eq!(sent, crate::error::STATUS_OK);
+    let deadline = Instant::now() + Duration::from_secs(8);
+    loop {
+        let reply = written.lock().unwrap().iter().find_map(|bytes| {
+            let ours = bytes.len() > 40
+                && bytes[9] == 17
+                && u16::from_be_bytes([bytes[22], bytes[23]]) == port;
+            ours.then(|| bytes[28..].to_vec())
+        });
+        if let Some(reply) = reply {
+            let address = (reply[7] > 0).then(|| {
+                let last: [u8; 4] = reply[reply.len() - 4..].try_into().unwrap();
+                Ipv4Addr::from(last)
+            });
+            return (reply[3] & 15, address);
+        }
+        assert!(Instant::now() < deadline, "no answer for {name}");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+#[test]
+fn the_resolver_of_the_interface_has_the_exit_node_look_names_up() {
+    use latchet_tun::exit_names::{Failure, Standing, Why};
+    const SERVFAIL: u8 = 2;
+    const REFUSED: u8 = 5;
+    unsafe extern "C" fn capture_write(context: *mut c_void, packet: *const u8, len: usize) -> i32 {
+        // SAFETY: the context outlives the interface.
+        let out = unsafe { &*(context.cast::<Arc<Mutex<Vec<Vec<u8>>>>>()) };
+        // SAFETY: the packet is readable for its length during the call.
+        let bytes = unsafe { std::slice::from_raw_parts(packet, len) };
+        out.lock().unwrap().push(bytes.to_vec());
+        0
+    }
+    let none: *mut *mut c_char = std::ptr::null_mut();
+    let rt = runtime().expect("ffi runtime");
+    let root = std::env::temp_dir().join(format!("latchet-names-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    for older in [false, true] {
+        let dir = root.join(older.to_string());
+        std::fs::create_dir_all(&dir).unwrap();
+        let env = rt.block_on(PacketTestEnv::start_at(ALPHA.0, ALPHA.1, Some(&dir)));
+        let written: Arc<Mutex<Vec<Vec<u8>>>> = Arc::default();
+        let context = Box::into_raw(Box::new(Arc::clone(&written)));
+        let handle = registry().insert(Entry::Node(Arc::clone(&env.node)));
+        let mut packet = LatchetPacket::from_raw(0);
+        // SAFETY: every pointer is null where that is allowed or points at a local.
+        unsafe {
+            let opened = latchet_packet_open(
+                std::ptr::null(),
+                Some(capture_write),
+                context.cast(),
+                &mut packet,
+                none,
+            );
+            assert_eq!(opened, 0);
+            assert_eq!(
+                latchet_packet_add(packet, LatchetNode::from_raw(handle), none),
+                0
+            );
+        }
+        let state = registry().packet(packet.raw()).unwrap();
+        let device = Arc::clone(state.device().unwrap());
+        drop(state);
+        let standing = |what: &str, done: &dyn Fn(Standing) -> bool| {
+            let deadline = Instant::now() + Duration::from_secs(20);
+            while !done(device.exit_names.standing()) {
+                let now = device.exit_names.standing();
+                assert!(Instant::now() < deadline, "{what}: {now:?}");
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        };
+        let mut port = 48000;
+        let mut resolve = || {
+            port += 1;
+            resolve_through(packet, &written, "site.example", port)
+        };
+        let path = std::ffi::CString::new(dir.to_str().unwrap()).unwrap();
+        let on = || {
+            // SAFETY: the path is a string that lives through the call.
+            let chosen = unsafe {
+                latchet_packet_choose_exit(packet, path.as_ptr(), std::ptr::null(), none)
+            };
+            assert_eq!(chosen, 0);
+        };
+        let off = || {
+            // SAFETY: null stands for no exit node.
+            let chosen = unsafe {
+                latchet_packet_choose_exit(packet, std::ptr::null(), std::ptr::null(), none)
+            };
+            assert_eq!(chosen, 0);
+        };
+        let set = |mode| {
+            *env.primary.lookups.lock().unwrap() = mode;
+            *env.standby.lookups.lock().unwrap() = mode;
+        };
+        let address = Ipv4Addr::new(192, 0, 2, 9);
+        assert_eq!(resolve(), (REFUSED, None), "no exit node");
+        if older {
+            set(LookupMode::Old);
+            on();
+            standing("an older exit node", &|now| {
+                matches!(now, Standing::Own(Why::Old(_)))
+            });
+            assert_eq!(resolve(), (REFUSED, None), "as without an exit node");
+        } else {
+            set(LookupMode::Answer(address));
+            on();
+            standing("the exit node looks up", &|now| {
+                matches!(now, Standing::Exit(_))
+            });
+            assert_eq!(resolve(), (0, Some(address)));
+
+            set(LookupMode::Broken);
+            assert_eq!(resolve(), (SERVFAIL, None));
+            standing("its name server is dead", &|now| {
+                matches!(now, Standing::Failing(_, Failure::Resolver))
+            });
+            set(LookupMode::Silent);
+            let started = Instant::now();
+            assert_eq!(resolve(), (SERVFAIL, None));
+            assert!(started.elapsed() < Duration::from_secs(6));
+            set(LookupMode::Answer(address));
+            assert_eq!(resolve(), (0, Some(address)), "it is back");
+        }
+        off();
+        assert_eq!(resolve(), (REFUSED, None), "the exit node is off");
+        assert_eq!(detach(packet), crate::error::STATUS_OK);
+        drop(registry().take_node(handle));
+        // SAFETY: the interface is gone, so nothing writes any more.
+        drop(unsafe { Box::from_raw(context) });
+        rt.block_on(env.shutdown());
+    }
+    let _ = std::fs::remove_dir_all(&root);
 }

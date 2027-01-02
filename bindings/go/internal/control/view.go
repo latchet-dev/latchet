@@ -90,9 +90,11 @@ func (v *view) expire(now time.Time) outcome {
 
 func (v *view) part(p *wire.Part, now time.Time) outcome {
 	switch {
-	case v.pending:
+	// The answer to a request for a whole map can itself come in parts. Only a
+	// sequence from its start is that answer, and delta still refuses a change.
+	case v.pending && v.count == 0 && p.Index != 0:
 		return waiting
-	case p.Version <= v.applied():
+	case !v.pending && p.Version <= v.applied():
 		return ignored
 	case v.count == 0:
 		if p.Index != 0 {

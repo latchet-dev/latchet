@@ -26,7 +26,7 @@ use latchet_proto::identity::{NetworkId, NodeId, NodeName};
 use latchet_proto::netmap::{Netmap, Network, Peer, RelayTicket, SelfNode, Service};
 use latchet_proto::policy::{AllowList, PortSpec, Proto};
 #[cfg(feature = "router")]
-use latchet_proto::routes::{RouteIn, RouteTarget, ViaTarget};
+use latchet_proto::routes::{HostPattern, RouteIn, RouteTarget, ViaTarget};
 #[cfg(feature = "router")]
 use latchet_proto::session::{StreamHeader, StreamStatus, UdpDatagram};
 use latchet_proto::session::{CLOSE_DUPLICATE_CONNECTION, STREAM_RESERVED_L3, STREAM_TCP_CONNECT};
@@ -1012,6 +1012,53 @@ async fn open_routed_udp(cross_org: bool, switched_off: bool) -> RoutedUdp {
 
 #[cfg(feature = "router")]
 #[tokio::test]
+async fn targets_that_do_not_answer_keep_no_other_request_waiting() {
+    let pair = acceptor_and_raw(NodePlan::new("router")).await;
+    let backend = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+        .await
+        .expect("backend");
+    let port = backend.local_addr().expect("address").port();
+    let dead = Ipv4Addr::new(192, 0, 2, 1);
+    let mut map = Netmap::clone(&pair.acceptor.netmap.borrow());
+    map.version += 1;
+    map.self_node.routes_in = Some(vec![RouteIn {
+        name: "targets".into(),
+        src: vec![NodeId::from_bytes(pair.raw.key())],
+        targets: ["127.0.0.1", "192.0.2.1"]
+            .map(|target| RouteTarget::parse(target).expect("target"))
+            .into(),
+        ports: AllowList::canonicalise(vec![tcp(port)]),
+    }]);
+    pair.acceptor
+        .layer
+        .update_netmap(&map)
+        .expect("apply route");
+    pair.acceptor.layer.set_router(true);
+    let conn = pair.raw.connect(pair.acceptor.id()).await;
+    let open = async |target| {
+        let (mut send, recv) = conn.open_bi().await.expect("open routed stream");
+        let header = StreamHeader::TcpConnectVia {
+            port,
+            target: ViaTarget::Ip(target),
+        };
+        write_header(&mut send, &header.encode()).await;
+        (send, recv)
+    };
+    // More than the streams one connection may be opening at a time.
+    let mut waiting = Vec::new();
+    for _ in 0..200 {
+        waiting.push(open(dead).await);
+    }
+    let (_send, mut recv) = open(Ipv4Addr::LOCALHOST).await;
+    // Well before a dead target is given up.
+    let status = timeout(Duration::from_secs(3), read_status(&mut recv))
+        .await
+        .expect("the request waited behind the dead targets");
+    assert_eq!(status, StreamStatus::Success.as_byte());
+}
+
+#[cfg(feature = "router")]
+#[tokio::test]
 async fn routed_udp_passes_on_an_ordinary_router() {
     let (status, _) = routed_udp_status(false, false).await;
     assert_eq!(status, StreamStatus::Success.as_byte());
@@ -1054,13 +1101,10 @@ async fn a_router_switched_off_refuses_the_next_routed_request() {
     assert_eq!(status, StreamStatus::PortNotPublished.as_byte());
 }
 
-/// Connecting to a routed target can take seconds. A map that takes the route
-/// away in the meantime has to stop the request, although no stream existed yet
-/// when the map was enforced.
+/// A target whose full accept queue leaves the next connection attempt without
+/// an answer.
 #[cfg(all(feature = "router", target_os = "linux"))]
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_route_removed_while_its_target_connects_opens_nothing() {
-    // A full accept queue keeps the router's connection attempt waiting.
+async fn silent_target() -> (tokio::net::TcpListener, Vec<tokio::net::TcpStream>) {
     let socket = tokio::net::TcpSocket::new_v4().expect("socket");
     socket
         .bind(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)))
@@ -1076,6 +1120,90 @@ async fn a_route_removed_while_its_target_connects_opens_nothing() {
     {
         waiting.push(stream.expect("fill the accept queue"));
     }
+    (target, waiting)
+}
+
+/// Opens a route of the router for the raw peer.
+#[cfg(feature = "router")]
+fn open_route(pair: &AcceptorAndRaw, version: u64, target: &str, port: u16) {
+    let (router, raw) = (NodePlan::new("router"), NodePlan::new("raw"));
+    let mut map = build_map(version, pair.acceptor.key(), &router, pair.raw.key(), &raw);
+    map.self_node.routes_in = Some(vec![RouteIn {
+        name: "local".to_owned(),
+        src: vec![NodeId::from_bytes(pair.raw.key())],
+        targets: vec![RouteTarget::parse(target).expect("target")],
+        ports: AllowList::canonicalise(vec![tcp(port)]),
+    }]);
+    pair.acceptor.layer.update_netmap(&map).expect("route");
+    pair.acceptor.layer.set_router(true);
+}
+
+/// Nodes drop a session that does not answer within five seconds, and with it
+/// every other connection through the router.
+#[cfg(all(feature = "router", target_os = "linux"))]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_router_answers_for_a_silent_target_before_the_source_gives_up() {
+    let (target, _waiting) = silent_target().await;
+    let port = target.local_addr().expect("address").port();
+    let pair = acceptor_and_raw(NodePlan::new("router")).await;
+    open_route(&pair, 2, "127.0.0.0/8", port);
+
+    let conn = pair.raw.connect(pair.acceptor.id()).await;
+    let (mut send, mut recv) = conn.open_bi().await.expect("open routed stream");
+    let header = StreamHeader::TcpConnectVia {
+        port,
+        target: ViaTarget::Ip(Ipv4Addr::LOCALHOST),
+    }
+    .encode();
+    write_header(&mut send, &header).await;
+    let status = timeout(Duration::from_millis(4_700), read_status(&mut recv))
+        .await
+        .expect("the answer came too late");
+    assert_eq!(status, StreamStatus::TargetUnreachable.as_byte());
+}
+
+/// A name that only an address range admits is allowed for the address it led
+/// to, so the stream ends with that range.
+#[cfg(feature = "router")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_named_target_ends_with_the_range_that_allowed_its_address() {
+    let target = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+        .await
+        .expect("target");
+    let port = target.local_addr().expect("address").port();
+    let pair = acceptor_and_raw(NodePlan::new("router")).await;
+    open_route(&pair, 2, "127.0.0.0/8", port);
+
+    let conn = pair.raw.connect(pair.acceptor.id()).await;
+    let (mut send, mut recv) = conn.open_bi().await.expect("open routed stream");
+    let header = StreamHeader::TcpConnectVia {
+        port,
+        target: ViaTarget::Host(HostPattern::parse("localhost").expect("name")),
+    }
+    .encode();
+    write_header(&mut send, &header).await;
+    assert_eq!(
+        read_status(&mut recv).await,
+        StreamStatus::Success.as_byte()
+    );
+
+    open_route(&pair, 3, "127.0.0.1/32", port);
+    send.write_all(b"still open").await.expect("write");
+    open_route(&pair, 4, "127.0.0.2/32", port);
+    let end = timeout(STEP, recv.read(&mut [0u8; 1]))
+        .await
+        .expect("the stream outlived its route");
+    assert!(end.is_err(), "{end:?}");
+}
+
+/// Connecting to a routed target can take seconds. A map that takes the route
+/// away in the meantime has to stop the request, although no stream existed yet
+/// when the map was enforced.
+#[cfg(all(feature = "router", target_os = "linux"))]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_route_removed_while_its_target_connects_opens_nothing() {
+    let (target, _waiting) = silent_target().await;
+    let address = target.local_addr().expect("address");
 
     let plan = NodePlan::new("router");
     let pair = acceptor_and_raw(plan.clone()).await;
@@ -2022,6 +2150,129 @@ async fn shutdown_waits_for_the_peer_to_acknowledge_written_data() {
         payload.len()
     );
     assert_eq!(received, payload);
+}
+
+/// A peer may open a stream while the last data of a node that shuts down is
+/// still on its way.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_new_stream_does_not_cut_off_the_last_data_of_a_shutdown() {
+    let setup = acceptor_and_raw(NodePlan::new("server").allow_in(vec![tcp(9001)])).await;
+    let mut listener = setup.acceptor.layer.listen_tcp(9001).expect("listen");
+    let conn = setup.raw.connect(setup.acceptor.id()).await;
+    let (mut send, mut recv) = conn.open_bi().await.expect("open");
+    write_header(&mut send, &[STREAM_TCP_CONNECT, 0x23, 0x29]).await;
+    assert_eq!(read_status(&mut recv).await, 0);
+    let (mut stream, _peer) = listener.accept().await.expect("accept");
+    // Nothing reaches the peer from here on, so the last data stays on its way.
+    for reader in &setup.raw._readers {
+        reader.abort();
+    }
+    stream.write_all(b"last").await.expect("write");
+    stream.shutdown().await.expect("half close");
+    let server = setup.acceptor.layer.clone();
+    let started = std::time::Instant::now();
+    let patience = Duration::from_millis(600);
+    let stopping = tokio::spawn(async move { server.shutdown(patience).await });
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let (mut send, _late) = conn.open_bi().await.expect("open while stopping");
+    write_header(&mut send, &[STREAM_TCP_CONNECT, 0x23, 0x29]).await;
+    let report = stopping.await.expect("shutdown");
+    assert_eq!(report.unacknowledged_streams, 1);
+    assert!(
+        started.elapsed() >= patience,
+        "gave up after {:?}",
+        started.elapsed()
+    );
+}
+
+/// One request that gets no answer says nothing about a peer that answers the
+/// others.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_request_without_an_answer_does_not_end_the_other_streams() {
+    let port = tcp(9002);
+    let setup = acceptor_and_raw(NodePlan::new("client").allow_out(vec![port])).await;
+    let transport = setup.raw.transport.clone();
+    let peer = tokio::spawn(async move {
+        let conn = transport.accept().await.expect("accept");
+        let (mut send, mut recv) = conn.accept_bi().await.expect("first stream");
+        let mut header = [0; 3];
+        recv.read_exact(&mut header).await.expect("header");
+        send.write_all(&[0]).await.expect("status");
+        let _silent = conn.accept_bi().await.expect("second stream");
+        let mut byte = [0];
+        recv.read_exact(&mut byte)
+            .await
+            .expect("the first stream was cut");
+        send.write_all(&byte).await.expect("echo");
+        conn.connection().closed().await;
+    });
+    let (layer, raw) = (&setup.acceptor.layer, NodeId::from_bytes(setup.raw.key()));
+    let mut first = timeout(STEP, layer.dial_tcp(raw, 9002))
+        .await
+        .expect("dial timed out")
+        .expect("dial");
+    let second = layer.dial_tcp(raw, 9002).await;
+    assert!(matches!(second, Err(SessionError::Timeout)), "{second:?}");
+    first.write_all(b"x").await.expect("write");
+    let mut echoed = [0];
+    timeout(STEP, first.read_exact(&mut echoed))
+        .await
+        .expect("read timed out")
+        .expect("read");
+    assert_eq!(&echoed, b"x");
+    peer.abort();
+}
+
+/// A session that no longer answers is replaced even when a new request starts
+/// before the last one gave up.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn requests_that_overlap_do_not_keep_a_session_without_answers() {
+    let port = tcp(9002);
+    let setup = acceptor_and_raw(NodePlan::new("client").allow_out(vec![port])).await;
+    let transport = setup.raw.transport.clone();
+    let peer = tokio::spawn(async move {
+        let conn = transport.accept().await.expect("accept");
+        let (mut send, mut recv) = conn.accept_bi().await.expect("first stream");
+        recv.read_exact(&mut [0; 3]).await.expect("header");
+        send.write_all(&[0]).await.expect("status");
+        send.finish().expect("finish");
+        let silent = tokio::spawn(async move {
+            let mut streams = Vec::new();
+            while let Ok(stream) = conn.accept_bi().await {
+                streams.push(stream);
+            }
+        });
+        let second = transport.accept().await.expect("accept again");
+        let mut streams = Vec::new();
+        while let Ok((mut send, recv)) = second.accept_bi().await {
+            send.write_all(&[0]).await.expect("status");
+            streams.push((send, recv));
+        }
+        silent.abort();
+    });
+    let (layer, raw) = (&setup.acceptor.layer, NodeId::from_bytes(setup.raw.key()));
+    drop(layer.dial_tcp(raw, 9002).await.expect("the first answer"));
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let mut dials = tokio::task::JoinSet::new();
+    let found = timeout(Duration::from_secs(16), async {
+        let mut every = tokio::time::interval(Duration::from_secs(2));
+        loop {
+            tokio::select! {
+                _ = every.tick() => {
+                    let layer = Arc::clone(layer);
+                    dials.spawn(async move { layer.dial_tcp(raw, 9002).await });
+                }
+                Some(dialled) = dials.join_next() => {
+                    if dialled.expect("dial task").is_ok() {
+                        break;
+                    }
+                }
+            }
+        }
+    })
+    .await;
+    assert!(found.is_ok(), "no request got a new session");
+    peer.abort();
 }
 
 /// A peer that stops acknowledging packets cannot confirm everything in flight,

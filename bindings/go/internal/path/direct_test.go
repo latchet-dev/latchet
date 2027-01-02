@@ -788,3 +788,44 @@ func TestLayerDirectSendErrorOnlyOnDataSend(t *testing.T) {
 			events[1], FallbackDirectSendError)
 	}
 }
+
+func TestALearnedAddressKeepsPathsThatWork(t *testing.T) {
+	d, _, peer := known()
+	now := time.Now()
+	p := d.peers[peer.id]
+	c := &p.candidates[d.ensure(p, there, now)]
+	c.status, c.lastRx, c.verified = statusVerified, now, now
+	d.activate(now, peer.id)
+	d.localChanged(now)
+	if p.selected != there {
+		t.Fatal("a new own address took the working path away")
+	}
+}
+
+// A NAT that uses a port per destination reports more addresses than are kept.
+func TestLearnedAddressesDoNotTakeTurns(t *testing.T) {
+	d, _, _ := known()
+	now := time.Now()
+	at := func(port uint16) netip.AddrPort { return netip.AddrPortFrom(there.Addr(), port) }
+	for i := range maxLearnedReflexive {
+		if !d.learnReflexive(at(uint16(1000+i)), now) {
+			t.Fatal("not learned")
+		}
+	}
+	if d.learnReflexive(at(2000), now.Add(time.Second)) {
+		t.Fatal("a ninth address pushed one out")
+	}
+	if !d.learnReflexive(at(2000), now.Add(learnedReflexiveAge)) {
+		t.Fatal("an unused address was never replaced")
+	}
+}
+
+func TestAddressesOfSeveralNetworksAreRecognised(t *testing.T) {
+	address := func(text string, bits int) net.Addr {
+		return &net.IPNet{IP: net.ParseIP(text), Mask: net.CIDRMask(bits, 128)}
+	}
+	one := []net.Addr{address("fd00:1:1::1", 128), address("fd00:1:1::2", 128), address("fd00:2:2::1", 64)}
+	if severalNetworks(one) || !severalNetworks(append(one, address("fd00:3:3::1", 128))) {
+		t.Fatal("the addresses of a second network were not told apart")
+	}
+}

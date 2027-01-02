@@ -1,6 +1,7 @@
 package path
 
 import (
+	"bytes"
 	"encoding/hex"
 	"net"
 	"net/netip"
@@ -206,6 +207,7 @@ func readHost(relays []netip.AddrPort, own netip.Addr) (*host, bool) {
 	}
 	unusable, temporary := ipv6Flags()
 	h := &host{hints: addrHints{temporary: temporary}, routes: map[netip.AddrPort]netip.Addr{}}
+	several := severalNetworks(addrs)
 	for _, addr := range addrs {
 		network, ok := addr.(*net.IPNet)
 		if !ok {
@@ -220,7 +222,7 @@ func readHost(relays []netip.AddrPort, own netip.Addr) (*host, bool) {
 		if !usable(netip.AddrPortFrom(ip, 1)) || unusable[ip] || ip == own ||
 			overlayReserved.Contains(ip) ||
 			bits == 32 && slices.Contains(overlaySelf, ip) ||
-			bits == 48 && ip.Is6() && uniqueLocal.Contains(ip) {
+			(bits == 48 || bits == 128 && several) && ip.Is6() && uniqueLocal.Contains(ip) {
 			continue
 		}
 		h.addrs = append(h.addrs, ip)
@@ -235,6 +237,29 @@ func readHost(relays []netip.AddrPort, own netip.Addr) (*host, bool) {
 		}
 	}
 	return h, true
+}
+
+// severalNetworks reports whether a daemon on this host is in several networks.
+// It then gives its interface one /128 address per network, each from another
+// /48. A LAN may hand out /128 addresses too, but from one /48.
+func severalNetworks(addrs []net.Addr) bool {
+	var first []byte
+	for _, addr := range addrs {
+		network, ok := addr.(*net.IPNet)
+		if !ok {
+			continue
+		}
+		ip := network.IP.To16()
+		if bits, size := network.Mask.Size(); bits != 128 || size != 128 || network.IP.To4() != nil || ip[0]&0xfe != 0xfc {
+			continue
+		}
+		if first == nil {
+			first = ip[:6]
+		} else if !bytes.Equal(first, ip[:6]) {
+			return true
+		}
+	}
+	return false
 }
 
 // routeSource asks the kernel which local address it would use to reach a

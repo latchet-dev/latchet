@@ -158,10 +158,8 @@ func credentials(ctx context.Context, config Config, saved *statedir.State, prox
 		if err != nil {
 			return nil, unreadable
 		}
-		if saved != nil {
-			if key, err := wire.ParseNodeID(saved.ServerKey); err == nil && short.Pins(key) {
-				return nil, nil
-			}
+		if saved != nil && namesSaved(saved, short.Pins) {
+			return nil, nil
 		}
 		if token, err = control.Discover(ctx, short, proxy); err != nil {
 			return nil, asError(err, wire.CodeDiscoveryUnreachable)
@@ -304,17 +302,23 @@ func newNode(config Config, dir *statedir.Dir, token *wire.JoinToken, proxy *egr
 		}
 		var werr *wire.Error
 		networkLock, werr = lock.FromToken(token, self.ID, lockedName, control.Now())
+		if werr == nil && config.StateDir != "" {
+			werr = networkLock.WithStateDir(dir)
+		}
+		// A member restarts after its grant's admission window, or under a new
+		// host name, with the key it enrolled with.
+		if werr != nil && saved != nil {
+			if enrolled := lock.Enrolled(dir, self.ID, token); enrolled != nil && (config.Name == "" || config.Name == enrolled.Name()) {
+				networkLock, werr = enrolled, nil
+			}
+		}
 		// Drop the admission key immediately once the member declaration is signed.
 		token.Lock = nil
 		if werr != nil {
 			return nil, werr
 		}
-		if config.StateDir != "" {
-			if werr = networkLock.WithStateDir(dir); werr != nil {
-				return nil, werr
-			}
-		}
-		n.config.Name = lockedName
+		// A member keeps the name it signed, whatever the host is called now.
+		n.config.Name = networkLock.Name()
 	} else if token == nil {
 		var werr *wire.Error
 		networkLock, werr = lock.FromStateDir(dir, self.ID)
@@ -326,13 +330,12 @@ func newNode(config Config, dir *statedir.Dir, token *wire.JoinToken, proxy *egr
 		n.lock = networkLock
 		n.admission = session.NewAdmission()
 	}
+	// A saved registration with the server the join key names, or with the one
+	// that took over from it, is newer than the join key: its server key and
+	// addresses come first, and a replaced key is never pinned again.
+	known := saved != nil && (token == nil || namesSaved(saved, func(key wire.NodeID) bool { return key == token.ServerKey }))
 	var pinned wire.NodeID
-	if token != nil {
-		// The secret is kept even when the node is registered: the server may
-		// have forgotten it.
-		n.endpoints, pinned = token.Endpoints, token.ServerKey
-		n.secret, n.join = token.Secret, saved == nil
-	} else {
+	if known {
 		all, err := saved.Endpoints()
 		if err != nil {
 			return nil, asError(err, wire.CodeStateCorrupt)
@@ -343,14 +346,25 @@ func newNode(config Config, dir *statedir.Dir, token *wire.JoinToken, proxy *egr
 		}
 		n.active = &all[0]
 		n.endpoints = []wire.Endpoint{primary}
+		if token != nil {
+			all = append(all, token.Endpoints...)
+		}
 		for _, endpoint := range all {
-			if !slices.Contains(n.endpoints, endpoint) {
+			// The state file holds no more than this.
+			if !slices.Contains(n.endpoints, endpoint) && len(n.endpoints) <= wire.MaxExtraEndpoints {
 				n.endpoints = append(n.endpoints, endpoint)
 			}
 		}
 		if pinned, err = wire.ParseNodeID(saved.ServerKey); err != nil {
 			return nil, asError(err, wire.CodeStateCorrupt)
 		}
+	} else {
+		n.endpoints, pinned = token.Endpoints, token.ServerKey
+	}
+	if token != nil {
+		// The secret is kept even when the node is registered: the server may
+		// have forgotten it.
+		n.secret, n.join = token.Secret, saved == nil
 	}
 	var next *statedir.NextKey
 	if saved != nil && saved.ServerKey == pinned.String() {
@@ -444,6 +458,8 @@ func (n *Node) ready(ctx context.Context) *wire.Error {
 func (n *Node) startupTimedOut(refused string) *wire.Error {
 	seconds := int(startupTimeout.Seconds())
 	switch {
+	case refused == wire.CodeServerKeyChanged:
+		return control.KeyChanged()
 	case refused == wire.CodeRateLimited:
 		return wire.Errorf(wire.CodeRateLimited, "The node did not register within %d seconds: the control plane refused it because too many registrations came from this address in the last minute.", seconds).
 			WithHint("Wait a minute and start the node again.")
@@ -576,6 +592,9 @@ func (n *Node) supervise() {
 				send, restart = wanted, true
 			case !r.passing:
 				client.Stop()
+				if r.ended && (r.err.Code == wire.CodeNodeRemoved || r.err.Code == wire.CodeNodeExpired) {
+					n.dropPeers()
+				}
 				n.setState(State{Name: Failed, Err: r.err})
 				return
 			}
@@ -593,7 +612,10 @@ func flipSecret(code string, send bool) (wanted, flip bool) {
 	default:
 		return send, false
 	}
-	return wanted, wanted != send
+	// The client sends the key once, and a server that was too busy to admit the
+	// node then does not know the next attempt. So a node that needs its key is
+	// started with it again even if it already had it.
+	return wanted, wanted || send
 }
 
 // handle receives the events of the control client, one at a time.
@@ -622,9 +644,11 @@ func (n *Node) handle(event control.Event, refused chan refusal) {
 		}
 	case control.KeyAnnounced:
 		_ = n.dir.SaveNextKey(&e.Next)
+	case control.KeyWithdrawn:
+		_ = n.dir.SaveNextKey(nil)
 	case control.KeyPinned:
 		if saved, err := n.dir.Load(); err == nil && saved != nil {
-			saved.ServerKey = e.Key.String()
+			saved.ReplaceServerKey(e.Key.String())
 			_ = n.dir.Save(saved)
 		}
 		_ = n.dir.SaveNextKey(nil)
@@ -671,6 +695,7 @@ func (n *Node) registered(e control.Registered) *wire.Error {
 		Network:      statedir.StateNetwork{ID: e.Registration.Network.String(), Suffix: e.Registration.Suffix},
 		LockRequired: n.lock != nil,
 	}
+	n.keepFormerKeys(state)
 	ordered := []wire.Endpoint{e.Active}
 	for _, endpoint := range e.Endpoints {
 		if endpoint != e.Active {
@@ -714,7 +739,27 @@ func (n *Node) save() error {
 	}
 	state.SetEndpoints(ordered, n.endpoints[0])
 	n.mu.Unlock()
+	n.keepFormerKeys(state)
 	return n.dir.Save(state)
+}
+
+// keepFormerKeys carries the replaced server keys over. They belong to this
+// server's registration only.
+func (n *Node) keepFormerKeys(state *statedir.State) {
+	if saved, err := n.dir.Load(); err == nil && saved != nil && saved.ServerKey == state.ServerKey {
+		state.FormerServerKeys = saved.FormerServerKeys
+	}
+}
+
+// namesSaved reports whether a join key is for the server of a saved
+// registration: its key, or one it has replaced since.
+func namesSaved(saved *statedir.State, names func(wire.NodeID) bool) bool {
+	for _, text := range append([]string{saved.ServerKey}, saved.FormerServerKeys...) {
+		if key, err := wire.ParseNodeID(text); err == nil && names(key) {
+			return true
+		}
+	}
+	return false
 }
 
 // apply puts a newer network map in force.
@@ -788,6 +833,35 @@ func (n *Node) apply(netmap *wire.Netmap) {
 	if renamed {
 		_ = n.save()
 	}
+}
+
+// dropPeers closes everything towards the peers once the server says this node
+// is no longer a member: no further map will tell it.
+func (n *Node) dropPeers() {
+	n.applying.Lock()
+	defer n.applying.Unlock()
+	n.mu.Lock()
+	current, sessions, gateway := n.netmap, n.session, n.gateway
+	n.mu.Unlock()
+	if current == nil {
+		return
+	}
+	trimmed := *current
+	trimmed.Version++
+	trimmed.Peers, trimmed.Ingress = nil, nil
+	// The copy builds the peer index anew.
+	empty := trimmed.Clone()
+	if sessions != nil {
+		sessions.Apply(empty)
+	}
+	if gateway != nil {
+		gateway.apply(empty)
+	}
+	n.mu.Lock()
+	n.netmap = empty
+	n.wake()
+	n.mu.Unlock()
+	n.emitNetmapEvent(empty.Version)
 }
 
 // request sends one request to the control plane.

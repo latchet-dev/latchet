@@ -24,6 +24,19 @@ pub(super) enum RouterBehavior {
     Hold,
 }
 
+/// What a router says to a name lookup.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum LookupMode {
+    /// Every name has this address.
+    Answer(Ipv4Addr),
+    /// Its own DNS server gives it none.
+    Broken,
+    /// An older version, which does not know the request.
+    Old,
+    /// No answer at all.
+    Silent,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct RecordedDial {
     pub(super) router: ProtoNodeId,
@@ -45,6 +58,7 @@ pub(super) struct FakeRouter {
     pub(super) key: ProtoNodeId,
     pub(super) addr: SocketAddr,
     behavior: Arc<Mutex<RouterBehavior>>,
+    pub(super) lookups: Arc<Mutex<LookupMode>>,
     pub(super) release_hold: Arc<tokio::sync::Notify>,
     dials: Arc<Mutex<Vec<RecordedDial>>>,
     pub(super) tcp_resets: Arc<AtomicUsize>,
@@ -138,6 +152,8 @@ impl FakeRouter {
 
         let behavior = Arc::new(Mutex::new(RouterBehavior::Echo));
         let release_hold = Arc::new(tokio::sync::Notify::new());
+        let lookups = Arc::new(Mutex::new(LookupMode::Answer(Ipv4Addr::new(192, 0, 2, 1))));
+        let lookup_mode = Arc::clone(&lookups);
         let tcp_resets = Arc::new(AtomicUsize::new(0));
         let tcp_fins = Arc::new(AtomicUsize::new(0));
         let tcp_bytes = Arc::new(Mutex::new(Vec::new()));
@@ -160,6 +176,7 @@ impl FakeRouter {
                 let fins = Arc::clone(&fins);
                 let bytes = Arc::clone(&bytes);
                 let dgrams = Arc::clone(&dgrams);
+                let lookup_mode = Arc::clone(&lookup_mode);
                 tokio::spawn(async move {
                     let Ok(conn) = incoming.await else {
                         return;
@@ -186,6 +203,7 @@ impl FakeRouter {
                         let fins = Arc::clone(&fins);
                         let bytes = Arc::clone(&bytes);
                         let next_flow = Arc::clone(&next_flow);
+                        let lookup_mode = Arc::clone(&lookup_mode);
                         tokio::spawn(async move {
                             let mut hdr = [0u8; 300];
                             if recv.read_exact(&mut hdr[..1]).await.is_err() {
@@ -218,6 +236,32 @@ impl FakeRouter {
                                         return;
                                     }
                                     let _ = send.write_all(&hdr[1..9]).await;
+                                    let _ = send.finish();
+                                    return;
+                                }
+                                latchet_proto::session::STREAM_LOOKUP => {
+                                    use latchet_proto::session::{LookupReply, StreamStatus};
+                                    let mode = *lookup_mode.lock().unwrap();
+                                    let reply = match mode {
+                                        LookupMode::Answer(address) => {
+                                            LookupReply::Found(vec![address])
+                                        }
+                                        LookupMode::Broken => LookupReply::Refused {
+                                            status: StreamStatus::TargetUnreachable,
+                                        },
+                                        LookupMode::Old => {
+                                            let code =
+                                                latchet_proto::session::STREAM_ERROR_UNKNOWN_STREAM_TYPE;
+                                            let _ = send.reset(code.into());
+                                            return;
+                                        }
+                                        LookupMode::Silent => {
+                                            let _ = send.stopped().await;
+                                            return;
+                                        }
+                                    };
+                                    let _ = recv.read_to_end(300).await;
+                                    let _ = send.write_all(&reply.encode().expect("reply")).await;
                                     let _ = send.finish();
                                     return;
                                 }
@@ -339,6 +383,7 @@ impl FakeRouter {
             key,
             addr,
             behavior,
+            lookups,
             release_hold,
             dials,
             tcp_resets,

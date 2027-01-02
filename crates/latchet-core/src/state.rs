@@ -55,6 +55,8 @@ pub const STATE_VERSION: u32 = 1;
 const MAX_NODE_CONFIG_BYTES: usize = 512;
 /// Length of the stored node key seed.
 pub const SEED_LEN: usize = 32;
+/// How many replaced server keys `state.json` remembers.
+const MAX_FORMER_SERVER_KEYS: usize = 8;
 /// Largest `state.json` this node accepts, so a damaged file cannot be parsed
 /// without bound.
 const MAX_STATE_BYTES: usize = 64 * 1024;
@@ -147,6 +149,10 @@ pub struct NodeState {
     pub control_address: Option<std::net::IpAddr>,
     /// The server key the control channel certificate must match.
     pub server_key: NodeId,
+    /// Server keys this registration replaced. A join key naming one of them is
+    /// for this server; none of them is trusted again.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub former_server_keys: Vec<NodeId>,
     /// Network id and suffix.
     ///
     /// A file written by release 0.1.1 also records the network's address range;
@@ -195,6 +201,7 @@ impl NodeState {
             control_reached: None,
             control_address: None,
             server_key,
+            former_server_keys: Vec::new(),
             network: result.network.clone(),
             lock_required: false,
         }
@@ -247,6 +254,17 @@ impl NodeState {
             .chain(&self.control_fallbacks)
             .map(|text| ControlEndpoint::parse(text).map_err(|_| corrupt()))
             .collect()
+    }
+
+    /// Follows a rotation of the server key.
+    pub(crate) fn replace_server_key(&mut self, key: NodeId) {
+        let old = std::mem::replace(&mut self.server_key, key);
+        self.former_server_keys
+            .retain(|former| *former != old && *former != key);
+        self.former_server_keys.push(old);
+        if self.former_server_keys.len() > MAX_FORMER_SERVER_KEYS {
+            self.former_server_keys.remove(0);
+        }
     }
 
     /// True when this state was written for `identity`'s key.
@@ -345,6 +363,10 @@ pub struct NodePreferences {
     /// Absent when `exit_node` is off or in automatic mode.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub exit_node_peer: Option<NodeId>,
+    /// The node has run as a cross-organization connector: it may not route
+    /// without its grant directory.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub cross_org: bool,
 }
 
 /// In-memory tri-state view of [`NodePreferences::exit_node`] and
@@ -873,6 +895,7 @@ pub fn forget_network_roles(location: &StateLocation) -> Result<(), ErrorObject>
     let kept = NodePreferences {
         router: false,
         gateway: false,
+        cross_org: false,
         // Hosting peer relays is on by default; only the refusal is the user's.
         relay: saved.relay.filter(|on| !on),
         ..saved
@@ -1123,6 +1146,12 @@ pub fn load_or_create_identity(location: &StateLocation) -> Result<Arc<Identity>
     let path = directory.join(NODE_KEY_FILE);
     sys::secure_existing_node_key(&path)
         .map_err(|error| io_error("secure the node key", &path, error))?;
+    // A first write cut short leaves an empty file. No node registered with it,
+    // or there would be a state file.
+    if fs::metadata(&path).is_ok_and(|meta| meta.len() == 0) && !directory.join(STATE_FILE).exists()
+    {
+        remove_saved_file(directory, NODE_KEY_FILE)?;
+    }
     let bytes = match fs::read(&path) {
         Ok(bytes) => bytes,
         Err(error) if error.kind() == io::ErrorKind::NotFound => {

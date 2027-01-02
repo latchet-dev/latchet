@@ -369,6 +369,8 @@ fn the_pac_sends_private_names_to_the_proxy_and_the_rest_direct() {
     assert!(pac.contains("var below = [\"apps.example.org\",\"corp.example\"];"));
     assert!(pac.contains("[\"10.8.0.0/255.255.0.0\",\"192.0.2.7/255.255.255.255\"]"));
     assert!(pac.contains("return \"DIRECT\";"));
+    // a fully qualified name is the same name
+    assert!(pac.contains(r#"host.toLowerCase().replace(/\.+$/, "")"#));
     assert!(pac.contains("function FindProxyForURL(url, host)"));
     // no unfilled placeholder is left behind
     assert!(!pac.contains("{suffixes}") && !pac.contains("{exact}") && !pac.contains("{{"));

@@ -41,10 +41,16 @@ network as port 8000 of the node `web`.
 
 ```python
 import asyncio, threading
-from http.server import HTTPServer, SimpleHTTPRequestHandler
+from http.server import BaseHTTPRequestHandler, HTTPServer
 import latchet
 
-threading.Thread(target=HTTPServer(("127.0.0.1", 8080), SimpleHTTPRequestHandler).serve_forever, daemon=True).start()
+class Hello(BaseHTTPRequestHandler):
+    def do_GET(self):
+        self.send_response(200)
+        self.end_headers()
+        self.wfile.write(b"hello\n")
+
+threading.Thread(target=HTTPServer(("127.0.0.1", 8080), Hello).serve_forever, daemon=True).start()
 
 async def main():
     node = await latchet.up(name="web", state_dir="./web-state")  # reads LATCHET_JOIN

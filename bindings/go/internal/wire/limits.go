@@ -43,7 +43,7 @@ const (
 	MaxNames             = 1024
 	MaxNameTargets       = 8
 	MaxUDPPayload        = 65507
-	MaxUDPFlows          = 256
+	MaxUDPFlows          = 1024
 	MaxRelayDatagram     = 1400
 	MaxRelayPayload      = 1350
 	MaxRelayTCPMessage   = MaxRelayDatagram

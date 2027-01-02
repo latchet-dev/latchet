@@ -2031,6 +2031,27 @@ pub unsafe extern "C" fn latchet_set_power_mode(
     })
 }
 
+/// Tells the node that the host's network changed, for example from a mobile
+/// operating system's connectivity callback.
+///
+/// The node connects to its relays again and probes its peers at once. Hosts
+/// whose kernel reports network changes do not need this. The call returns
+/// immediately.
+///
+/// # Safety
+///
+/// The handle must be a value returned by `latchet_up` or zero.
+#[no_mangle]
+pub unsafe extern "C" fn latchet_network_changed(
+    node: LatchetNode,
+    out_error: *mut *mut c_char,
+) -> i32 {
+    call(out_error, || {
+        node_of(node)?.network_changed();
+        Ok(())
+    })
+}
+
 /// Round trips a small encrypted message to another member.
 ///
 /// This opens the session to the peer if there is none, checking the path, the

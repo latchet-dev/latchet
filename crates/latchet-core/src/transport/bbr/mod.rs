@@ -592,7 +592,8 @@ impl Bbr {
     }
 
     fn probe_rtt_cwnd(&self) -> u64 {
-        self.target_cwnd(PROBE_RTT_GAIN)
+        let shortest = self.bw() as u128 * PROBE_RTT_MIN_WINDOW.as_micros() / 1_000_000;
+        self.target_cwnd(PROBE_RTT_GAIN).max(shortest as u64)
     }
 
     fn calculate_cwnd(&mut self, bytes_acked: u64, excess_acked: u64) {
@@ -1061,6 +1062,12 @@ const STARTUP_GROWTH_TARGET: f32 = 1.25;
 const STARTUP_ROUNDS_WITHOUT_GROWTH: u64 = 3;
 const MIN_RTT_EXPIRY: Duration = Duration::from_secs(10);
 const PROBE_RTT_TIME: Duration = Duration::from_millis(200);
+/// What the path carries in this time stays in flight during ProbeRtt. In a
+/// local network the hosts take longer to answer than the packets travel: a
+/// window of 0.2 ms with answers after 1 ms sends at a fraction of the rate for
+/// the whole probe, and datagrams in real time are lost. The queue this may
+/// leave is as short.
+const PROBE_RTT_MIN_WINDOW: Duration = Duration::from_millis(2);
 /// Shortest policer sampling interval in rounds; the longest is four times
 /// this.
 const INTERVAL_MIN_ROUNDS: u32 = 4;

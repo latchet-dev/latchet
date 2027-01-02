@@ -1,6 +1,10 @@
 //! The settings of the device: what `latchet set` changes and `latchet status`
 //! shows about them.
 
+use latchet_proto::identity::NodeId;
+use latchet_tun::exit_names::Standing;
+
+use super::exit_dns::{failure_hint, failure_text};
 use super::*;
 
 /// How long a server may take to answer a check with the exit node on.
@@ -142,6 +146,16 @@ impl Machine {
             *self.setting_error.lock().expect("setting error") = None;
             return value(json!({ "name": change.name(), "restart": false }));
         }
+        // With one network the start needs the server, so a restart now would
+        // end the connections that still work and leave no daemon.
+        let joined = latchet_tun::joined::is_joined(&self.state_dir) == Some(true);
+        if !joined && first.is_some_and(|first| !first.inner.node.status().state.is_registered()) {
+            return Err(ErrorObject::new(
+                ErrorCode::ControlUnavailable,
+                format!("{} needs the node to start again, which needs the server. The server cannot be reached, so nothing changed.", change.name()),
+            )
+            .with_hint("Run latchet status, and try again once it says registered."));
+        }
         let location = StateLocation::directory(self.state_dir.clone());
         latchet_core::state::save_preferences(&location, &after)?;
         *self.restart.lock().expect("restart") = Some(Restart {
@@ -164,6 +178,7 @@ impl Machine {
         pref: latchet_core::state::ExitNodePreference,
         further: bool,
         controls: Vec<SocketAddr>,
+        node: Option<Node>,
     ) -> Result<Value, ErrorObject> {
         let change = settings::Change::ExitNode(target);
         // A start option says that an exit node is used, not whose.
@@ -176,6 +191,10 @@ impl Machine {
         let newly_on = mode.is_enabled() && !self.exit.outcome().installed;
         // Only what works before can show that the exit node broke it.
         let can_check = newly_on && reaches_any(&controls).await;
+        let picked = mode.watch_value();
+        if mode.is_enabled() {
+            self.exit.names().forget();
+        }
         self.apply_exit_node(mode, pref, further).await?;
         if can_check && self.exit.outcome().installed && !reaches_any(&controls).await {
             tracing::warn!(
@@ -188,6 +207,21 @@ impl Machine {
                 "With the exit node on, Latchet itself could not reach its server any more, so the exit node was switched off again. This machine's traffic goes out directly, as before.",
             )
             .with_hint("Another VPN, a firewall or a virtual machine program may change how this machine sends its traffic. Stop it and try again."));
+        }
+        if self.exit.outcome().installed {
+            // Also for a change of the exit node: the command line shows who
+            // looks up names right after this.
+            let standing = self.exit.names().decided(picked).await;
+            if let (true, Standing::Failing(exit, failure)) = (newly_on, standing) {
+                let map = node.and_then(|node| node.netmap());
+                let exit = peer_name(map.as_deref(), exit);
+                self.switch_exit_off().await;
+                return Err(ErrorObject::new(
+                    ErrorCode::ServiceUnavailable,
+                    format!("With the exit node on, no name could be looked up, so the exit node was switched off again: {exit} {}. This machine's traffic goes out directly, as before.", failure_text(failure)),
+                )
+                .with_hint(format!("{}, and try again.", failure_hint(&exit, failure))));
+            }
         }
         *self.setting_error.lock().expect("setting error") = None;
         value(json!({ "name": change.name(), "restart": false }))
@@ -300,7 +334,13 @@ impl Machine {
         let device = tun
             .map(|tun| tun.device)
             .filter(|_| wanted && outcome.installed);
-        let (taken, ipv6_leak) = match device {
+        let map = through.and_then(|unit| unit.inner.node.netmap());
+        let routes = through
+            .map(|unit| route_views(&unit.inner.node))
+            .unwrap_or_default();
+        let names_taken = self.exit.names().is_taken();
+        let standing = self.exit.names().standing();
+        let (taken, ipv6_leak, servers, others) = match device {
             Some(device) => tokio::task::spawn_blocking(move || {
                 let taken = tun_bridge::exit::taken_elsewhere(&device, |address| {
                     crate::sys::host_net::route_get(address).ok().flatten()
@@ -308,25 +348,49 @@ impl Machine {
                 let ipv6_leak = crate::sys::host_net::public_ipv6_egress(&device)
                     .ok()
                     .flatten();
-                (taken, ipv6_leak)
+                let others = match names_taken {
+                    true => crate::sys::resolver::other_links_now(&device),
+                    false => Vec::new(),
+                };
+                let servers = super::exit_dns::own_servers(&device);
+                (taken, ipv6_leak, servers, others)
             })
             .await
             .unwrap_or_default(),
             None => Default::default(),
         };
-        view::exit_node_view(
+        let mut view = view::exit_node_view(
             &mode,
             pinned_name.as_deref(),
             &self.access.view(),
             &outcome,
             &taken,
-            fake_ip,
+            // The DNS server that gave such an answer is not asked any more.
+            fake_ip && !names_taken,
             ipv6_leak.as_deref(),
-            &through
-                .map(|unit| route_views(&unit.inner.node))
-                .unwrap_or_default(),
-        )
+            &routes,
+        );
+        if wanted && outcome.installed {
+            let router = view.router.as_deref().unwrap_or("the exit node");
+            let own = super::exit_dns::own_servers_view(
+                router,
+                &servers,
+                map.as_deref(),
+                mode.watch_value(),
+            );
+            let name_of = |key| peer_name(map.as_deref(), key);
+            view.dns = Some(super::exit_dns::standing_view(
+                standing, name_of, &others, own,
+            ));
+        }
+        view
     }
+}
+
+/// The name of a peer, or its short key when the map does not have it.
+fn peer_name(map: Option<&latchet_proto::netmap::Netmap>, key: NodeId) -> String {
+    map.and_then(|map| map.peers.iter().find(|peer| peer.key == key))
+        .map_or_else(|| key.short(), |peer| peer.name.as_str().to_owned())
 }
 
 /// The first network, for the role only it has.

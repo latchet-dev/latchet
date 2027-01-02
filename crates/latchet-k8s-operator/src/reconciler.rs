@@ -76,6 +76,15 @@ impl<A: K8sApi> Reconciler<A> {
 
     /// Runs one full idempotent reconciliation pass across all watched Services.
     pub async fn reconcile_all(&self) -> Result<ReconcileSummary, String> {
+        self.reconcile_all_reporting(&|| {}).await
+    }
+
+    /// Like `reconcile_all`, calling `step` before each Service and proxy:
+    /// a pass can outlast the liveness age while the cloud does not answer.
+    pub async fn reconcile_all_reporting(
+        &self,
+        step: &(dyn Fn() + Sync),
+    ) -> Result<ReconcileSummary, String> {
         let (raw_services, resource_version) = self.list(&self.services_list_path()).await?;
         let mut status_maps = self.list_status_config_maps().await?;
         let mut proxy_pods = self.list_proxy_pods().await?;
@@ -104,6 +113,7 @@ impl<A: K8sApi> Reconciler<A> {
         }
 
         for raw in &raw_services {
+            step();
             let svc = match K8sService::from_json(raw) {
                 Ok(s) => s,
                 Err(error) => {
@@ -182,6 +192,7 @@ impl<A: K8sApi> Reconciler<A> {
                                 Ok(done) => waiting |= !done,
                                 Err(error) => {
                                     warn!(proxy=%replica,%error,"failed cleaning up replica");
+                                    self.report_removal_failure(&svc, &error).await;
                                     waiting = true;
                                 }
                             }
@@ -221,6 +232,7 @@ impl<A: K8sApi> Reconciler<A> {
                                 %error,
                                 "failed tearing down proxy for Service; will retry"
                             );
+                            self.report_removal_failure(&svc, &error).await;
                             summary.needs_fast_requeue = true;
                         }
                     }
@@ -314,16 +326,60 @@ impl<A: K8sApi> Reconciler<A> {
                             )
                             .await;
                     }
-                    for replica in &plans {
-                        let result = self.reconcile_proxy(replica, &mut summary).await;
+                    // Replicas behind one name are restarted one at a time.
+                    let mut settled = Vec::new();
+                    if plans.len() > 1 {
+                        for replica in &plans {
+                            settled.push(
+                                self.deployment(&replica.proxy_name)
+                                    .await
+                                    .is_ok_and(|dep| dep.as_ref().is_some_and(rolled_out)),
+                            );
+                        }
+                    }
+                    let mut keep_endpoints = false;
+                    for (index, replica) in plans.iter().enumerate() {
+                        step();
+                        let mut pass = ProxyPass {
+                            hold: settled.get(index) == Some(&true) && settled.contains(&false),
+                            ..ProxyPass::default()
+                        };
+                        let result = self.reconcile_proxy(replica, &mut pass, &mut summary).await;
+                        if pass.changed {
+                            if let Some(settled) = settled.get_mut(index) {
+                                *settled = false;
+                            }
+                        }
                         if replica.mode == ProxyMode::Egress {
-                            if let Some(pods) = proxy_pods.get_mut(&replica.proxy_name) {
-                                for pod in pods {
-                                    pod.ready &= result.is_ok()
-                                        && pod.service_uid.as_deref() == Some(replica.uid.as_str())
-                                        && pod.group.as_deref()
-                                            == replica.service_group.as_ref().map(|g| g.as_str())
-                                        && pod.egress_revision.as_ref() == result.as_ref().ok();
+                            // After a failed call the Pods that match what is
+                            // applied go on serving. A policy that could not be
+                            // applied withdraws them.
+                            let wanted = match &result {
+                                Ok(revision) => Ok(Some(revision.clone())),
+                                Err(_) if pass.policy_failed => Ok(None),
+                                Err(_) => self
+                                    .deployment(&replica.proxy_name)
+                                    .await
+                                    .map(|dep| dep.as_ref().and_then(egress_revision)),
+                            };
+                            match wanted {
+                                Err(_) => keep_endpoints = true,
+                                Ok(wanted) => {
+                                    for pod in proxy_pods
+                                        .get_mut(&replica.proxy_name)
+                                        .into_iter()
+                                        .flatten()
+                                    {
+                                        pod.ready &= wanted.is_some()
+                                            && pod.service_uid.as_deref()
+                                                == Some(replica.uid.as_str())
+                                            && pod.group.as_deref()
+                                                == replica
+                                                    .service_group
+                                                    .as_ref()
+                                                    .map(|g| g.as_str())
+                                            && pod.egress_revision == wanted;
+                                    }
                                 }
                             }
                         }
@@ -357,6 +413,11 @@ impl<A: K8sApi> Reconciler<A> {
                     {
                         active_proxies.extend(previous);
                         summary.needs_fast_requeue = true;
+                        continue;
+                    }
+                    // What is applied could not be read: leave the Endpoints alone.
+                    if keep_endpoints {
+                        active_proxies.extend(previous);
                         continue;
                     }
                     match self
@@ -408,9 +469,35 @@ impl<A: K8sApi> Reconciler<A> {
             .await;
     }
 
+    async fn report_removal_failure(&self, svc: &K8sService, error: &str) {
+        let message = format!(
+            "Service {}/{} cannot be removed yet: {}. {}",
+            svc.namespace,
+            svc.name,
+            error.trim_end_matches('.'),
+            credential_advice(error)
+        );
+        self.report(svc, "CleanupFailed", &message).await;
+    }
+
+    /// The proxy's Deployment, or `None` if there is none.
+    async fn deployment(&self, proxy_name: &str) -> Result<Option<Value>, String> {
+        let path = format!(
+            "/apis/apps/v1/namespaces/{}/deployments/{proxy_name}",
+            self.cfg.proxy_namespace
+        );
+        let resp = self.api.request("GET", &path, None, None).await?;
+        if resp.status == 404 {
+            return Ok(None);
+        }
+        expect_ok(&resp, "GET", &path)?;
+        Ok(Some(resp.body))
+    }
+
     async fn reconcile_proxy(
         &self,
         plan: &ServicePlan,
+        pass: &mut ProxyPass,
         summary: &mut ReconcileSummary,
     ) -> Result<String, String> {
         let names = ProxyResourceNames::for_proxy(&plan.proxy_name);
@@ -462,16 +549,24 @@ impl<A: K8sApi> Reconciler<A> {
         )
         .await?;
 
+        let netpol = format!(
+            "/apis/networking.k8s.io/v1/namespaces/{ns}/networkpolicies/{}",
+            names.netpol
+        );
         if self.cfg.manage_network_policies {
-            self.apply_object(
-                &format!("/apis/networking.k8s.io/v1/namespaces/{ns}/networkpolicies"),
-                &format!(
-                    "/apis/networking.k8s.io/v1/namespaces/{ns}/networkpolicies/{}",
-                    names.netpol
-                ),
-                &build_network_policy(&self.cfg, plan),
-            )
-            .await?;
+            let applied = self
+                .apply_object(
+                    &format!("/apis/networking.k8s.io/v1/namespaces/{ns}/networkpolicies"),
+                    &netpol,
+                    &build_network_policy(&self.cfg, plan),
+                )
+                .await;
+            pass.policy_failed = applied.is_err();
+            applied?;
+        } else {
+            // One made before the setting was turned off would stay in force
+            // and no longer follow the Service.
+            self.delete_if_present(&netpol).await?;
         }
 
         let mut dep = build_deployment(&self.cfg, plan, &join.secret, &join.key);
@@ -498,13 +593,39 @@ impl<A: K8sApi> Reconciler<A> {
             ]));
             template["metadata"]["annotations"]["latchet.dev/egress-revision"] = json!(revision);
         }
+        let path = format!(
+            "/apis/apps/v1/namespaces/{ns}/deployments/{}",
+            names.deployment
+        );
+        if let Some(current) = self.deployment(&names.deployment).await? {
+            pass.changed = current["metadata"]["annotations"][ANN_SPEC_HASH] != hash_json(&dep);
+            if pass.changed && pass.hold {
+                pass.changed = false;
+                summary.needs_fast_requeue = true;
+                // The key to revoke if the Secret is deleted is already the new one.
+                let record = json!({"metadata": {"annotations": {
+                    "latchet.dev/cloud-key-id": dep["metadata"]["annotations"]["latchet.dev/cloud-key-id"],
+                    "latchet.dev/issuer": dep["metadata"]["annotations"]["latchet.dev/issuer"],
+                }}});
+                if record["metadata"]["annotations"]["latchet.dev/cloud-key-id"].is_string() {
+                    let resp = self
+                        .api
+                        .request(
+                            "PATCH",
+                            &path,
+                            Some("application/merge-patch+json"),
+                            Some(&record),
+                        )
+                        .await?;
+                    expect_ok(&resp, "PATCH", &path)?;
+                }
+                return Ok(egress_revision(&current).unwrap_or_default());
+            }
+        }
         let created = self
             .apply_object(
                 &format!("/apis/apps/v1/namespaces/{ns}/deployments"),
-                &format!(
-                    "/apis/apps/v1/namespaces/{ns}/deployments/{}",
-                    names.deployment
-                ),
+                &path,
                 &dep,
             )
             .await?;
@@ -1226,6 +1347,30 @@ impl<A: K8sApi> Reconciler<A> {
         }
         Err(format!("DELETE {path} returned HTTP {}", resp.status))
     }
+}
+
+/// What one reconcile of a proxy may do, and what it did.
+#[derive(Default)]
+struct ProxyPass {
+    /// Leave a Deployment that would change: another replica is not ready.
+    hold: bool,
+    changed: bool,
+    policy_failed: bool,
+}
+
+/// Whether the Pod of the Deployment's current template is ready.
+fn rolled_out(dep: &Value) -> bool {
+    let count = |field: &str| dep["status"][field].as_u64().unwrap_or(0);
+    count("observedGeneration") >= dep["metadata"]["generation"].as_u64().unwrap_or(1)
+        && count("replicas") == 1
+        && count("updatedReplicas") == 1
+        && count("readyReplicas") == 1
+}
+
+fn egress_revision(dep: &Value) -> Option<String> {
+    dep["spec"]["template"]["metadata"]["annotations"]["latchet.dev/egress-revision"]
+        .as_str()
+        .map(str::to_owned)
 }
 
 fn hash_json(value: &Value) -> String {
@@ -2454,5 +2599,184 @@ mod tests {
             &["svc-1", "svc-2"]
         );
         assert!(api.get(&deployment).is_none());
+    }
+
+    #[tokio::test]
+    async fn one_failed_call_does_not_empty_egress_endpoints() {
+        let api = Arc::new(FakeK8s::default());
+        let cloud = Arc::new(Cloud::default());
+        let rec = Reconciler::new(api.clone(), cloud.clone(), test_cfg());
+        api.insert(
+            "/api/v1/namespaces/shop/services/db",
+            json!({
+                "metadata":{"namespace":"shop","name":"db","uid":"db-id",
+                    "annotations":{"latchet.dev/target":"database:5432"}},
+                "spec":{"type":"ClusterIP","ports":[{"port":5432,"protocol":"TCP"}]}
+            }),
+        );
+        rec.reconcile_all().await.unwrap();
+        let proxy = proxy_resource_name("shop", "db");
+        let ns = "namespaces/latchet-system";
+        let deployment = format!("/apis/apps/v1/{ns}/deployments/{proxy}");
+        let mut metadata = api.get(&deployment).unwrap()["spec"]["template"]["metadata"].clone();
+        metadata["name"] = json!("db-pod");
+        api.insert(
+            "/api/v1/namespaces/latchet-system/pods/db-pod",
+            json!({"metadata": metadata, "status": {"podIP": "10.1.0.7",
+                "conditions": [{"type": "Ready", "status": "True"}]}}),
+        );
+        let endpoints = "/api/v1/namespaces/shop/endpoints/db";
+        rec.reconcile_all().await.unwrap();
+        let serving = api.get(endpoints).unwrap()["subsets"].clone();
+        assert_eq!(serving[0]["addresses"][0]["ip"], "10.1.0.7");
+
+        let role = format!("/apis/rbac.authorization.k8s.io/v1/{ns}/roles/{proxy}-rbac");
+        for failing in [&role, &deployment] {
+            api.fail_paths.lock().unwrap().insert(failing.clone());
+            rec.reconcile_all().await.unwrap();
+            assert_eq!(api.get(endpoints).unwrap()["subsets"], serving, "{failing}");
+            api.fail_paths.lock().unwrap().clear();
+        }
+
+        let netpol = format!("/apis/networking.k8s.io/v1/{ns}/networkpolicies/{proxy}-netpol");
+        api.fail_paths.lock().unwrap().insert(netpol);
+        rec.reconcile_all().await.unwrap();
+        assert_eq!(api.get(endpoints).unwrap()["subsets"], json!([]));
+    }
+
+    #[tokio::test]
+    async fn turning_network_policies_off_removes_the_ones_made_before() {
+        let api = Arc::new(FakeK8s::default());
+        api.insert(
+            "/api/v1/namespaces/shop/services/web",
+            json!({
+                "metadata":{"namespace":"shop","name":"web","uid":"u1",
+                   "annotations":{"latchet.dev/expose":"true"}},
+                "spec":{"type":"ClusterIP","clusterIP":"10.43.0.9","ports":[{"port":80}]}
+            }),
+        );
+        let creds = Arc::new(Cloud::default());
+        let netpol = format!(
+            "/apis/networking.k8s.io/v1/namespaces/latchet-system/networkpolicies/{}-netpol",
+            proxy_resource_name("shop", "web")
+        );
+        let rec = Reconciler::new(api.clone(), creds.clone(), test_cfg());
+        rec.reconcile_all().await.unwrap();
+        assert!(api.get(&netpol).is_some());
+        let mut off = test_cfg();
+        off.manage_network_policies = false;
+        let rec = Reconciler::new(api.clone(), creds, off);
+        rec.reconcile_all().await.unwrap();
+        assert!(api.get(&netpol).is_none());
+    }
+
+    #[tokio::test]
+    async fn replicas_behind_one_name_restart_one_at_a_time() {
+        let api = Arc::new(FakeK8s::default());
+        api.insert(
+            "/api/v1/namespaces/shop/services/web",
+            json!({
+                "metadata":{"namespace":"shop","name":"web","uid":"u1",
+                   "annotations":{"latchet.dev/expose":"true","latchet.dev/replicas":"3"}},
+                "spec":{"type":"ClusterIP","clusterIP":"10.43.0.9","ports":[{"port":80}]}
+            }),
+        );
+        let creds = Arc::new(Cloud::default());
+        let seen = std::sync::atomic::AtomicUsize::new(0);
+        let count = || {
+            seen.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        };
+        let rec = Reconciler::new(api.clone(), creds.clone(), test_cfg());
+        rec.reconcile_all_reporting(&count).await.unwrap();
+        // Once for the Service and once for each proxy.
+        assert_eq!(seen.load(std::sync::atomic::Ordering::Relaxed), 4);
+
+        let paths: Vec<_> = (0..3)
+            .map(|i| {
+                format!(
+                    "/apis/apps/v1/namespaces/latchet-system/deployments/{}",
+                    proxy_resource_name("shop", &format!("web#{i}"))
+                )
+            })
+            .collect();
+        let status = |path: &str, ready: u64| {
+            api.objects.lock().unwrap().get_mut(path).unwrap()["status"] = json!({
+                "observedGeneration": 1, "replicas": 1,
+                "updatedReplicas": 1, "readyReplicas": ready
+            });
+        };
+        paths.iter().for_each(|path| status(path, 1));
+        let mut newer = test_cfg();
+        newer.proxy_image = "ghcr.io/latchet-dev/latchet:next".to_owned();
+        let rec = Reconciler::new(api.clone(), creds, newer);
+        let updated = || {
+            paths
+                .iter()
+                .filter(|path| {
+                    api.get(path).unwrap()["spec"]["template"]["spec"]["containers"][0]["image"]
+                        == "ghcr.io/latchet-dev/latchet:next"
+                })
+                .count()
+        };
+        assert!(rec.reconcile_all().await.unwrap().needs_fast_requeue);
+        assert_eq!(updated(), 1);
+        status(&paths[0], 0);
+        rec.reconcile_all().await.unwrap();
+        assert_eq!(updated(), 1);
+        status(&paths[0], 1);
+        rec.reconcile_all().await.unwrap();
+        assert_eq!(updated(), 2);
+    }
+
+    #[tokio::test]
+    async fn a_removal_that_fails_says_why_on_the_service() {
+        let api = Arc::new(FakeK8s::default());
+        let cloud = Arc::new(Cloud::default());
+        let rec = Reconciler::new(api.clone(), cloud.clone(), test_cfg());
+        let service = "/api/v1/namespaces/shop/services/web";
+        api.insert(
+            service,
+            json!({
+                "metadata":{"namespace":"shop","name":"web","uid":"web-id",
+                    "annotations":{"latchet.dev/expose":"true"}},
+                "spec":{"type":"ClusterIP","clusterIP":"10.43.0.22","ports":[{"port":80}]}
+            }),
+        );
+        rec.reconcile_all().await.unwrap();
+        api.objects.lock().unwrap().get_mut(service).unwrap()["metadata"]["annotations"] =
+            json!({});
+        cloud
+            .revoke_down
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+        rec.reconcile_all().await.unwrap();
+        assert!(api
+            .objects
+            .lock()
+            .unwrap()
+            .values()
+            .any(|o| o["reason"] == "CleanupFailed"));
+    }
+
+    #[tokio::test]
+    async fn a_headless_service_is_reached_on_its_target_port() {
+        let svc = |target: Value| {
+            crate::config::K8sService::from_json(&json!({
+                "metadata":{"namespace":"shop","name":"web","uid":"u1",
+                    "annotations":{"latchet.dev/expose":"true"}},
+                "spec":{"type":"ClusterIP","clusterIP":"None",
+                    "ports":[{"port":80,"targetPort":target}]}
+            }))
+            .unwrap()
+            .classify("lab")
+        };
+        let ServiceDisposition::Manage(plan) = svc(json!(8080)) else {
+            panic!("a numeric targetPort is published");
+        };
+        assert!(crate::resources::render_node_conf(&plan)
+            .contains("expose 80 --target web.shop.svc:8080"));
+        assert!(matches!(
+            svc(json!("http")),
+            ServiceDisposition::Invalid { .. }
+        ));
     }
 }

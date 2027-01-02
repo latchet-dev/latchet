@@ -19,7 +19,7 @@ use std::sync::{Arc, RwLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use latchet_proto::identity::NodeId;
-use latchet_proto::netmap::ServerKeyNext;
+use latchet_proto::netmap::{RelayTicket, ServerKeyNext};
 use latchet_proto::sign::relay_ticket_signing_input;
 use ring::signature::UnparsedPublicKey;
 
@@ -139,6 +139,21 @@ impl ServerKeyTrust {
         UnparsedPublicKey::new(&ring::signature::ED25519, self.pinned().as_bytes())
             .verify(&input, &signature)
             .is_ok()
+    }
+
+    /// Forgets an announced key that the server no longer announces, as one
+    /// restored from before the announcement does. `ticket` is from a whole map
+    /// without one: it has to be signed by the pinned key, and that key still be
+    /// accepted.
+    pub fn withdraw(&self, ticket: &RelayTicket, now: u64) -> bool {
+        let pinned = self.pinned();
+        let (Ok(payload), Ok(signature)) = (ticket.payload_bytes(), ticket.signature()) else {
+            return false;
+        };
+        let signed = UnparsedPublicKey::new(&ring::signature::ED25519, pinned.as_bytes())
+            .verify(&relay_ticket_signing_input(&payload), &signature)
+            .is_ok();
+        signed && self.accepts(pinned, now) && write(&self.next).take().is_some()
     }
 
     /// Records a verified announcement. Returns true when the stored next key

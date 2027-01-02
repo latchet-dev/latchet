@@ -128,6 +128,15 @@ backup sits next to the file and is named `resolv.conf.latchet.bak` or
 `resolv.conf.latchet-<instance>.bak`). Plain `--dns` leaves this file alone and is not
 affected.
 
+### Large UDP datagrams do not arrive
+
+Through the TUN device and the phone VPN, one UDP datagram has to fit one
+network packet: at most 1252 bytes of payload on a computer and 1472 bytes on a
+phone. Larger ones are dropped without an error, while small ones to the same
+service work. Make the program send smaller datagrams (for DNS, a smaller EDNS
+buffer size), or use `latchet forward` or the SDK, which carry up to 65,507
+bytes.
+
 ### TUN is off and the node uses the local proxy
 
 `latchet status` shows a line such as:
@@ -494,14 +503,21 @@ support to raise the limit.
 
 ### `server_key_changed`
 
-**When it appears.** The control plane rotated its server key and this node pins
-only the old key, so it cannot authenticate. Retrying does not help.
+**When it appears.** The server that answered has a key this node does not know.
+Either a Wi-Fi or company network that inspects connections answered in its
+place, or the server key was rotated while this node was away. A node that has
+joined keeps trying; joining a new node stops.
 
 **How to confirm.** `latchet doctor --json` reports this code on the control
 check.
 
-**What to do.** Sign in again with `latchet login`, or create a new join key in
-the panel, put it in `LATCHET_JOIN`, and start the same node again. The join key
+**What to do.** Try another network first: the node connects again by itself. If
+the error stays and the server was set up again, join again. On a machine with the
+installed `latchet` command, run `latchet logout --network NAME --force` and join
+with a new key.
+
+For an SDK node, or `latchet up` with its own state directory, create a new join
+key, put it in `LATCHET_JOIN`, and start the same node again. The join key
 carries the current server key.
 
 ### `discovery_unreachable`
@@ -1487,14 +1503,15 @@ These codes appear only here:
 
 ### `policy_modified`
 
-**When it appears.** The server's `policy.json` file changed
-outside the proposal and approval flow. The server refuses to load it.
+**When it appears.** The policy stored in the server's `server.json` was changed
+outside the proposal and approval flow. The server does not start.
 
-**How to confirm.** Run `latchet-server --data <dir> admin policy show` and compare
-its version with the last proposal you approved. The server log names the file.
+**How to confirm.** The server prints this code when it starts.
 
-**What to do.** Restore the policy file from a proposal and apply it again. Only
-the server writes the policy file.
+**What to do.** With the server stopped, restore your last backup:
+`latchet-server restore --from <backup> --data <dir> --force`. The restore also
+undoes what you changed after that backup. See
+[Backup and restore](operator/server.md#backup-and-restore).
 
 ### `audit_log_invalid`
 

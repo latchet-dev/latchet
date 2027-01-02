@@ -77,6 +77,8 @@ struct Grant {
     expires_at: u64,
     /// The other networks this node is shared into.
     shared_into: Vec<NetworkId>,
+    /// Whether and how the node may use multihop.
+    multihop: (Option<bool>, Option<u8>),
 }
 
 impl Grant {
@@ -86,20 +88,22 @@ impl Grant {
             |payload| Self {
                 expires_at: payload.exp,
                 shared_into: payload.xn.unwrap_or_default(),
+                multihop: (payload.mh, payload.cp),
             },
         )
     }
 }
 
 /// Tells when a session must be authenticated again because the ticket names
-/// other networks than the relay was told about: until then the relay drops what
-/// the nodes of a new one send here, and still passes on what the nodes of one
-/// that is gone send.
+/// other networks or multihop rights than the relay was told about: until then
+/// the relay drops what the nodes of a new network send here, still passes on
+/// what the nodes of one that is gone send, and drops multihop packets.
 struct SharedNetworks {
     /// `None` once the path layer is gone.
     tickets: Option<watch::Receiver<Option<RelayTicket>>>,
     known: Vec<NetworkId>,
-    /// When to authenticate again, if the ticket names other networks.
+    multihop: (Option<bool>, Option<u8>),
+    /// When to authenticate again, if the ticket says something else.
     due_at: Option<Instant>,
 }
 
@@ -108,6 +112,7 @@ impl SharedNetworks {
         let mut networks = Self {
             tickets: Some(config.ticket.clone()),
             known: Vec::new(),
+            multihop: (None, None),
             due_at: None,
         };
         networks.renewed(grant);
@@ -121,6 +126,7 @@ impl SharedNetworks {
     /// The relay accepted a ticket with these networks.
     fn renewed(&mut self, grant: &Grant) {
         self.known.clone_from(&grant.shared_into);
+        self.multihop = grant.multihop;
         self.due_at = None;
         self.check();
     }
@@ -137,7 +143,10 @@ impl SharedNetworks {
         // Both lists have the one order a valid ticket has.
         let same = ticket
             .and_then(|ticket| ticket.decoded_payload().ok())
-            .is_none_or(|payload| payload.xn.unwrap_or_default() == self.known);
+            .is_none_or(|payload| {
+                (payload.mh, payload.cp) == self.multihop
+                    && payload.xn.unwrap_or_default() == self.known
+            });
         if same {
             self.due_at = None;
         } else if self.due_at.is_none() {
@@ -436,7 +445,7 @@ enum Served {
     /// The session ended; authenticate again after a backoff.
     Ended,
     /// A UDP session replaced the TCP fallback and is ready to serve.
-    Switched(Session),
+    Switched(Box<Session>),
 }
 
 fn request_nonce() -> Option<Nonce> {
@@ -462,7 +471,8 @@ struct Probe {
 
 enum ProbeRequest {
     Hello(Nonce),
-    Auth(Nonce, Grant),
+    /// With the HELLO to CHALLENGE round trip.
+    Auth(Nonce, Grant, Duration),
 }
 
 /// Transport restriction for relay measurement probes.
@@ -538,7 +548,7 @@ async fn run_inner(
                         }
                     }
                 } else {
-                    match udp_authenticate(&mut config, &credentials, &mut deferred).await {
+                    match udp_authenticate(&mut config, &credentials, &mut deferred, None).await {
                         Ok(session) => session,
                         Err(AuthFailure::Unanswered) => {
                             // The UDP wait can end because the path layer retired
@@ -625,7 +635,7 @@ async fn run_inner(
         let _ = config.state.send(State::Idle);
         match served {
             Served::Stop => return,
-            Served::Switched(session) => pending = Some(session),
+            Served::Switched(session) => pending = Some(*session),
             Served::Ended => {
                 if !backoff(&mut config).await {
                     return;
@@ -683,20 +693,22 @@ fn outside_own_tunnel(addr: SocketAddr) -> bool {
     }
 }
 
-/// Authenticates over UDP.
+/// Authenticates over UDP, starting at `first` when it is one of the addresses.
 async fn udp_authenticate(
     config: &mut ClientConfig,
     credentials: &Credentials,
     deferred: &mut Deferred,
+    first: Option<SocketAddr>,
 ) -> Result<Session, AuthFailure> {
     if config.addrs.is_empty() {
         return Err(AuthFailure::Unanswered);
     }
+    let first = config.addrs.iter().position(|addr| Some(*addr) == first);
     for attempt in 0..MAX_UDP_ATTEMPTS {
         if stopping(config) {
             return Err(AuthFailure::Retry);
         }
-        let addr = config.addrs[attempt as usize % config.addrs.len()];
+        let addr = config.addrs[(first.unwrap_or(0) + attempt as usize) % config.addrs.len()];
         if !outside_own_tunnel(addr) {
             continue;
         }
@@ -1138,14 +1150,19 @@ async fn serve_udp(config: &mut ClientConfig, mut session: Session) -> Served {
     let activity = Arc::clone(&config.activity);
     let mut delivered = activity.load(Ordering::Relaxed);
     let mut shared_networks = SharedNetworks::new(config, &session.grant);
+    let mut renew_after = Instant::now();
     loop {
         // Renew the session on the same link before its ticket runs out. Renewal
         // only happens when a later ticket has already arrived with a map, so a
         // removed node cannot extend its own relay access.
-        if shared_networks.is_due() || reauth_due(config, session.grant.expires_at, unix_now()) {
+        if shared_networks.is_due()
+            || (Instant::now() >= renew_after
+                && reauth_due(config, session.grant.expires_at, unix_now()))
+        {
             if let Some(credentials) = credentials(config) {
                 let mut deferred = Deferred::default();
-                match udp_authenticate(config, &credentials, &mut deferred).await {
+                let first = session.link.udp_addr();
+                match udp_authenticate(config, &credentials, &mut deferred, first).await {
                     Ok(mut refreshed) => {
                         debug!(relay = %relay, "renewed the relay session with a newer ticket");
                         shared_networks.renewed(&refreshed.grant);
@@ -1163,6 +1180,9 @@ async fn serve_udp(config: &mut ClientConfig, mut session: Session) -> Served {
                     Err(_) => {
                         debug!(relay = %relay, "the relay session could not be renewed");
                         shared_networks.retry_after(config.fallback.handshake_backoff);
+                        renew_after = Instant::now() + config.fallback.handshake_backoff;
+                        // The old session still carries them.
+                        deferred.flush(&mut session).await;
                     }
                 }
             }
@@ -1330,13 +1350,20 @@ async fn serve_tcp(config: &mut ClientConfig, session: Session, skip_udp_retry: 
     let mut probe: Option<Probe> = None;
     let mut next_udp = 0usize;
     let mut shared_networks = SharedNetworks::new(config, &grant);
+    // A black-holed connection leaves a write pending for many minutes, and
+    // the loop sees no keepalive meanwhile.
+    let write_limit = keepalive * MAX_MISSED_KEEPALIVES;
 
     let served = 'serve: loop {
         // Renew the session on the same link before its ticket runs out, with
         // the later ticket that arrived with a map. A node the server has
         // removed stops receiving maps, so it cannot renew beyond its ticket.
         if shared_networks.is_due() || reauth_due(config, grant.expires_at, unix_now()) {
-            match tcp_reauth_inline(config, &mut writer, &mut inbound).await {
+            let reauth = tokio::time::timeout(
+                write_limit + fallback.udp_handshake_timeout * 6,
+                tcp_reauth_inline(config, &mut writer, &mut inbound),
+            );
+            match reauth.await.ok().flatten() {
                 Some((ok, renewed)) => {
                     debug!(relay = %relay, "renewed the relay session with a newer ticket");
                     shared_networks.renewed(&renewed);
@@ -1374,7 +1401,9 @@ async fn serve_tcp(config: &mut ClientConfig, session: Session, skip_udp_retry: 
                     break Served::Ended;
                 }
                 let Some(nonce) = request_nonce() else { break Served::Ended; };
-                if send_frame(&mut writer, &RelayMessage::Keepalive(nonce)).await.is_err() {
+                let keepalive = RelayMessage::Keepalive(nonce);
+                let sent = tokio::time::timeout(write_limit, send_frame(&mut writer, &keepalive));
+                if !matches!(sent.await, Ok(Ok(()))) {
                     break Served::Ended;
                 }
                 replies.keepalive = Some(nonce);
@@ -1405,10 +1434,8 @@ async fn serve_tcp(config: &mut ClientConfig, session: Session, skip_udp_retry: 
                 None => break 'serve Served::Stop,
                 Some(action) => {
                     let out = drain_outbound(actions, action);
-                    if flush_tcp_sends(&mut writer, &out.sends, &mut replies)
-                        .await
-                        .is_err()
-                    {
+                    let flush = flush_tcp_sends(&mut writer, &out.sends, &mut replies);
+                    if !matches!(tokio::time::timeout(write_limit, flush).await, Ok(Ok(()))) {
                         break 'serve Served::Ended;
                     }
                     let mut inbounds = out.inbounds.into_iter();
@@ -1423,7 +1450,11 @@ async fn serve_tcp(config: &mut ClientConfig, session: Session, skip_udp_retry: 
                                                 if udp.send_to(&bytes, current.addr).await.is_ok() {
                                                     probe = Some(Probe {
                                                         deadline: Instant::now() + fallback.udp_handshake_timeout * 2,
-                                                        request: ProbeRequest::Auth(auth_nonce, grant),
+                                                        request: ProbeRequest::Auth(
+                                                            auth_nonce,
+                                                            grant,
+                                                            current.sent_at.elapsed(),
+                                                        ),
                                                         addr: current.addr,
                                                         sent_at: current.sent_at,
                                                     });
@@ -1434,7 +1465,7 @@ async fn serve_tcp(config: &mut ClientConfig, session: Session, skip_udp_retry: 
                                         probe = Some(current);
                                     }
                                 }
-                                ProbeRequest::Auth(nonce, grant) => match auth_reply(message, &credentials, *nonce) {
+                                ProbeRequest::Auth(nonce, grant, rtt) => match auth_reply(message, &credentials, *nonce) {
                                     Some(Ok(ok)) => {
                                         debug!(relay = %relay, "UDP answers again; moving the session off TCP");
                                         // The relay forwards over UDP right after
@@ -1452,12 +1483,12 @@ async fn serve_tcp(config: &mut ClientConfig, session: Session, skip_udp_retry: 
                                         if outside_own_tunnel(current.addr) {
                                             crate::egress::prove_server(credentials.local_id, current.addr);
                                         }
-                                        break 'serve Served::Switched(build_session(
+                                        break 'serve Served::Switched(Box::new(build_session(
                                             ok,
                                             grant.clone(),
                                             Link::udp(udp, current.addr),
-                                            current.sent_at.elapsed(),
-                                        ));
+                                            *rtt,
+                                        )));
                                     }
                                     Some(Err(code)) => {
                                         debug!(relay = %relay, code = %code.name(), "the UDP probe was refused");
@@ -1505,7 +1536,8 @@ async fn serve_tcp(config: &mut ClientConfig, session: Session, skip_udp_retry: 
             probe = None;
         }
     };
-    let _ = writer.shutdown().await;
+    // The close has to be written after whatever is still stuck.
+    let _ = tokio::time::timeout(Duration::from_secs(1), writer.shutdown()).await;
     parts.reader.abort();
     served
 }
@@ -2466,6 +2498,7 @@ mod tests {
             grant: Grant {
                 expires_at: 4_000_000_000,
                 shared_into: Vec::new(),
+                multihop: (None, None),
             },
             link: Link::Tcp(tcp),
             keepalive: Duration::from_secs(60),
@@ -2563,6 +2596,8 @@ mod tests {
             signature: auth_ok_sig,
         });
 
+        // A slow AUTH_OK is not part of the measured round trip.
+        tokio::time::sleep(Duration::from_millis(500)).await;
         actions_tx
             .try_send(Action::Inbound(auth_ok))
             .expect("queue AUTH_OK");
@@ -2590,6 +2625,10 @@ mod tests {
             .expect("serve_tcp timeout")
             .expect("serve_tcp join");
         assert!(
+            matches!(served, Served::Switched(ref switched) if switched.rtt < Some(Duration::from_millis(500))),
+            "the round trip ends at the CHALLENGE"
+        );
+        assert!(
             matches!(served, Served::Switched(ref switched) if switched.link.transport() == RelayTransport::Udp),
             "serve_tcp must switch back to UDP on AUTH_OK"
         );
@@ -2608,6 +2647,229 @@ mod tests {
             expected_sends,
             "sends drained in the same batch as the UDP-switch AUTH_OK must be flushed before exiting"
         );
+    }
+
+    /// A client with a valid ticket whose session a test drives by hand.
+    struct Driven {
+        config: ClientConfig,
+        actions: mpsc::Sender<Action>,
+        tickets: watch::Sender<Option<RelayTicket>>,
+        relay: UdpSocket,
+        client: Arc<UdpSocket>,
+        _shutdown: watch::Sender<bool>,
+        _state: watch::Receiver<State>,
+    }
+
+    fn signed_ticket(multihop: bool) -> RelayTicket {
+        use ring::signature::KeyPair;
+        let server = Ed25519KeyPair::from_seed_unchecked(&[0x53; 32]).expect("server");
+        let client = Ed25519KeyPair::from_seed_unchecked(&[0x52; 32]).expect("client");
+        let mut payload = RelayTicketPayload::new(
+            NodeId::from_slice(client.public_key().as_ref()).expect("node id"),
+            NetworkId::from_bytes([0x31; 16]),
+            4_000_000_000,
+        );
+        payload.mh = multihop.then_some(true);
+        let payload = serde_json::to_vec(&payload).expect("ticket payload");
+        let mut signature = [0u8; 64];
+        signature.copy_from_slice(
+            server
+                .sign(&latchet_proto::sign::relay_ticket_signing_input(&payload))
+                .as_ref(),
+        );
+        RelayTicket::from_raw(&payload, &signature)
+    }
+
+    async fn driven(relay_key: NodeKey, tcp_addrs: Vec<SocketAddr>) -> Driven {
+        use crate::transport::udp::{Config as SocketConfig, PeerKey, PeerSocket, Sender};
+        use ring::signature::KeyPair;
+
+        #[derive(Debug)]
+        struct NullSender;
+        impl Sender for NullSender {
+            fn send(&self, _peer: PeerKey, _datagram: &[u8]) {}
+        }
+
+        let server = Ed25519KeyPair::from_seed_unchecked(&[0x53; 32]).expect("server");
+        let client = Ed25519KeyPair::from_seed_unchecked(&[0x52; 32]).expect("client");
+        let relay = UdpSocket::bind("127.0.0.1:0").await.expect("relay udp");
+        let udp = Arc::new(UdpSocket::bind("127.0.0.1:0").await.expect("client udp"));
+        let (actions, actions_rx) = mpsc::channel(ACTION_QUEUE);
+        let (tickets, ticket) = watch::channel(Some(signed_ticket(false)));
+        let (state, state_rx) = watch::channel(State::Idle);
+        let (shutdown, shutdown_rx) = watch::channel(false);
+        let config = ClientConfig {
+            id: "r1".parse().expect("relay id"),
+            relay_key,
+            addrs: vec![relay.local_addr().expect("relay addr")],
+            tcp_addrs,
+            local: client.public_key().as_ref().try_into().expect("key"),
+            seed: [0x52; 32],
+            server_keys: ServerKeyTrust::new(
+                NodeId::from_slice(server.public_key().as_ref()).expect("server key"),
+                None,
+            ),
+            udp: udp.clone(),
+            ticket,
+            socket: PeerSocket::new(
+                udp.local_addr().expect("client addr"),
+                Arc::new(NullSender),
+                SocketConfig::default(),
+            ),
+            actions: actions_rx,
+            activity: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+            state,
+            shutdown: shutdown_rx,
+            fallback: FallbackConfig {
+                udp_handshake_timeout: Duration::from_millis(100),
+                handshake_backoff: Duration::from_secs(30),
+                tcp_connect_timeout: Duration::from_secs(2),
+                retry_udp_after: Duration::from_secs(60),
+            },
+            proxy: None,
+            keepalive_secs: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+            path_layer: None,
+        };
+        Driven {
+            config,
+            actions,
+            tickets,
+            relay,
+            client: udp,
+            _shutdown: shutdown,
+            _state: state_rx,
+        }
+    }
+
+    fn driven_session(link: Link, keepalive: Duration, expires_at: u64) -> Session {
+        Session {
+            grant: Grant {
+                expires_at,
+                ..Grant::default()
+            },
+            link,
+            keepalive,
+            observed: EndpointAddr::new(std::net::Ipv4Addr::LOCALHOST, 1),
+            rtt: None,
+            replies: PendingReplies::default(),
+        }
+    }
+
+    async fn next_datagram(relay: &UdpSocket, wait: Duration) -> Option<RelayMessage> {
+        let mut buffer = [0u8; 2048];
+        let (len, _) = tokio::time::timeout(wait, relay.recv_from(&mut buffer))
+            .await
+            .ok()?
+            .expect("receive");
+        Some(RelayMessage::decode(&buffer[..len]).expect("decode"))
+    }
+
+    #[tokio::test]
+    async fn a_failed_renewal_keeps_the_old_session_sending_and_waits() {
+        let driven = driven([0x61; 32], Vec::new()).await;
+        let session = driven_session(
+            Link::udp(driven.client, driven.config.addrs[0]),
+            Duration::from_secs(60),
+            unix_now() + 60,
+        );
+        let mut config = driven.config;
+        let serve = tokio::spawn(async move { serve_udp(&mut config, session).await });
+        let wait = Duration::from_secs(2);
+        assert!(matches!(
+            next_datagram(&driven.relay, wait).await,
+            Some(RelayMessage::Hello(_))
+        ));
+        let message =
+            RelaySend::encode_parts([1; 16], &NodeId::from_bytes([2; 32]), b"held").expect("send");
+        driven
+            .actions
+            .try_send(Action::Send { message })
+            .expect("queue");
+        // The other attempts of this renewal, then what it held.
+        loop {
+            match next_datagram(&driven.relay, wait).await {
+                Some(RelayMessage::Hello(_)) => {}
+                Some(RelayMessage::Send(_)) => break,
+                other => panic!("the held datagram was lost: {other:?}"),
+            }
+        }
+        assert!(next_datagram(&driven.relay, Duration::from_millis(500))
+            .await
+            .is_none());
+        serve.abort();
+    }
+
+    #[tokio::test]
+    async fn a_ticket_that_adds_multihop_renews_the_session() {
+        let driven = driven([0x61; 32], Vec::new()).await;
+        let session = driven_session(
+            Link::udp(driven.client, driven.config.addrs[0]),
+            Duration::from_secs(60),
+            4_000_000_000,
+        );
+        let mut config = driven.config;
+        let serve = tokio::spawn(async move { serve_udp(&mut config, session).await });
+        assert!(next_datagram(&driven.relay, Duration::from_millis(200))
+            .await
+            .is_none());
+        driven
+            .tickets
+            .send(Some(signed_ticket(true)))
+            .expect("send");
+        assert!(matches!(
+            next_datagram(&driven.relay, Duration::from_secs(2)).await,
+            Some(RelayMessage::Hello(_))
+        ));
+        serve.abort();
+    }
+
+    #[tokio::test]
+    async fn a_black_holed_tcp_session_ends_while_data_is_being_sent() {
+        let identity = crate::tls::Identity::from_seed(&[0x51; 32]).expect("relay identity");
+        let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(
+            crate::tls::server_config_relay_fallback(&identity).expect("relay TLS config"),
+        ));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let address = listener.local_addr().expect("address");
+        // Accepts and then reads nothing.
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.expect("accept");
+            let _tls = acceptor.accept(stream).await.expect("tls accept");
+            std::future::pending::<()>().await;
+        });
+        let driven = driven(identity.node_key(), vec![address]).await;
+        let tcp = TcpLink::connect(
+            identity.node_key(),
+            address,
+            Duration::from_secs(2),
+            driven.config.shutdown.clone(),
+            None,
+        )
+        .await
+        .expect("connect");
+        let session = driven_session(Link::Tcp(tcp), Duration::from_secs(1), 4_000_000_000);
+        let actions = driven.actions.clone();
+        let feeder = tokio::spawn(async move {
+            while actions
+                .send(Action::Send {
+                    message: vec![0; 1300],
+                })
+                .await
+                .is_ok()
+            {}
+        });
+        let mut config = driven.config;
+        let served = tokio::time::timeout(
+            Duration::from_secs(20),
+            serve_tcp(&mut config, session, true),
+        )
+        .await
+        .expect("the stuck write has a limit");
+        assert!(matches!(served, Served::Ended));
+        feeder.abort();
+        server.abort();
     }
 
     #[cfg(feature = "transport-probe")]

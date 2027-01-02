@@ -13,6 +13,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"slices"
 
 	"latchet.dev/latchet/internal/wire"
 )
@@ -34,6 +35,8 @@ const (
 	temporaryAdded = ".tmp"
 )
 
+const maxFormerServerKeys = 8
+
 // Files the native node or its daemon may leave in the same directory. They
 // belong to the registration and go away with it.
 var registrationFiles = []string{
@@ -43,15 +46,20 @@ var registrationFiles = []string{
 
 // State is what the node learned when it joined.
 type State struct {
-	Version          uint32       `json:"version"`
-	NodeID           string       `json:"node_id"`
-	Name             string       `json:"name"`
-	Control          string       `json:"control"`
-	ControlFallbacks []string     `json:"control_fallbacks,omitempty"`
-	ControlPrimary   string       `json:"control_primary,omitempty"`
-	ServerKey        string       `json:"server_key"`
-	Network          StateNetwork `json:"network"`
-	LockRequired     bool         `json:"lock_required,omitempty"`
+	Version          uint32   `json:"version"`
+	NodeID           string   `json:"node_id"`
+	Name             string   `json:"name"`
+	Control          string   `json:"control"`
+	ControlFallbacks []string `json:"control_fallbacks,omitempty"`
+	ControlPrimary   string   `json:"control_primary,omitempty"`
+	ServerKey        string   `json:"server_key"`
+
+	// FormerServerKeys are the keys this registration replaced. A join key
+	// naming one of them is for this server; none of them is trusted again.
+	FormerServerKeys []string `json:"former_server_keys,omitempty"`
+
+	Network      StateNetwork `json:"network"`
+	LockRequired bool         `json:"lock_required,omitempty"`
 }
 
 // StateNetwork names the network the node belongs to.
@@ -347,6 +355,18 @@ func (d *Dir) SaveLock(state *LockState) error {
 	return d.write(lockStateFile, data)
 }
 
+// ReplaceServerKey follows a rotation of the server key.
+func (s *State) ReplaceServerKey(key string) {
+	old := s.ServerKey
+	s.ServerKey = key
+	s.FormerServerKeys = append(slices.DeleteFunc(s.FormerServerKeys, func(former string) bool {
+		return former == old || former == key
+	}), old)
+	if extra := len(s.FormerServerKeys) - maxFormerServerKeys; extra > 0 {
+		s.FormerServerKeys = s.FormerServerKeys[extra:]
+	}
+}
+
 // Endpoints returns the saved control addresses, the last used one first.
 func (s *State) Endpoints() ([]wire.Endpoint, error) {
 	if len(s.ControlFallbacks) > wire.MaxExtraEndpoints {
@@ -422,13 +442,21 @@ func (d *Dir) Identity() (ed25519.PrivateKey, error) {
 		return nil, ioError("secure the node key", path, err)
 	}
 	info, err := os.Stat(path)
+	// A first write cut short leaves an empty file. No node registered with it,
+	// or there would be a state file.
+	if err == nil && info.Size() == 0 {
+		if _, missing := os.Stat(filepath.Join(d.path, stateFile)); errors.Is(missing, fs.ErrNotExist) {
+			err = fs.ErrNotExist
+		}
+	}
 	if errors.Is(err, fs.ErrNotExist) {
 		key, err := newKey()
 		if err != nil {
 			return nil, err
 		}
-		if err := writeNewPrivate(path, key.Seed()); err != nil {
-			return nil, ioError("write", path, err)
+		// Through a temporary file, so that a full disk leaves no half key.
+		if err := d.write(keyFile, key.Seed()); err != nil {
+			return nil, err
 		}
 		return key, nil
 	}

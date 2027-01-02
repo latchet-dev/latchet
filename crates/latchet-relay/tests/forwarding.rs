@@ -490,3 +490,34 @@ async fn re_authenticating_on_the_same_address_keeps_the_session_limits() {
         .await;
     receiver.expect_silence().await;
 }
+
+/// The test runtime has one thread, shared by the forwarding tasks and the
+/// timer below.
+#[tokio::test]
+async fn a_flood_does_not_keep_other_tasks_from_running() {
+    let cluster = Cluster::start().await;
+    let relay = cluster.udp();
+    let until = std::time::Instant::now() + std::time::Duration::from_secs(6);
+    let floods: Vec<_> = (0..16)
+        .map(|_| {
+            std::thread::spawn(move || {
+                let socket = std::net::UdpSocket::bind("127.0.0.1:0").expect("flood socket");
+                while std::time::Instant::now() < until {
+                    let _ = socket.send_to(&[0xff; 32], relay);
+                }
+            })
+        })
+        .collect();
+    let started = std::time::Instant::now();
+    for _ in 0..10 {
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    let elapsed = started.elapsed();
+    for flood in floods {
+        flood.join().expect("flood thread");
+    }
+    assert!(
+        elapsed < std::time::Duration::from_secs(4),
+        "timers waited {elapsed:?} behind the flood"
+    );
+}

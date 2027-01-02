@@ -2685,3 +2685,128 @@ fn a_document_may_keep_the_names_of_removed_nodes_but_not_add_unknown_ones() {
     open.endpoints[0].expires_at = Some(UtcTimestamp::from_unix(NOW - 1));
     assert!(refused(&open, &limits).contains("expired"));
 }
+
+#[test]
+fn a_gateway_that_lost_its_tag_leaves_only_its_ingress_inactive() {
+    let nodes = vec![node(1, "gw", &[]), node(2, "web", &[])];
+    let policy = document(
+        vec![rule(&["node:gw"], &["node:web"], &["tcp:80"])],
+        vec![],
+        vec![ingress(
+            "demo",
+            "gw",
+            8443,
+            "web",
+            8000,
+            &["0.0.0.0/0"],
+            None,
+        )],
+    );
+    let compiled = compile(&policy, &nodes, NOW).unwrap();
+    assert!(!compiled.is_gateway(node_id(1)));
+    assert_eq!(
+        compiled.allowed(node_id(1), node_id(2)).as_slice(),
+        &[PortSpec::tcp(80)]
+    );
+    diff(&policy, &agent_db_policy(), &nodes, NOW).expect("the policy can still be replaced");
+    assert!(validate_apply(&policy, &nodes, &PolicyLimits::default(), NOW).is_err());
+}
+
+#[test]
+fn naming_a_private_or_metadata_address_under_an_exit_route_is_widening() {
+    let route = |targets: &[&str]| {
+        route_document(vec![route_spec(
+            "internet",
+            "connector1",
+            targets,
+            &["tcp:443"],
+            &["tag:saas"],
+        )])
+    };
+    let widens = |old: &[&str], new: &[&str]| {
+        diff(&route(old), &route(new), &route_nodes(), NOW)
+            .unwrap()
+            .widening
+    };
+    let exit = ["0.0.0.0/0"];
+    assert!(widens(&exit, &["0.0.0.0/0", "10.0.0.0/8"]));
+    assert!(widens(&exit, &["0.0.0.0/0", "169.254.169.254"]));
+    assert!(widens(&exit, &["10.0.0.0/8"]));
+    assert!(widens(&["169.0.0.0/8"], &["169.254.169.254"]));
+    assert!(!widens(&exit, &["0.0.0.0/0", "203.0.113.0/24"]));
+    assert!(!widens(&exit, &["203.0.113.0/24"]));
+    assert!(!widens(&["0.0.0.0/0", "10.0.0.0/8"], &["10.1.0.0/16"]));
+    assert!(!widens(&["10.0.0.0/8"], &["10.1.0.0/16"]));
+}
+
+#[test]
+fn a_selector_that_only_future_nodes_match_is_widening() {
+    let nodes = vec![node(1, "web1", &["web"]), node(2, "db", &[])];
+    let rules = |rules: Vec<Rule>| document(rules, vec![], vec![]);
+    let old = rules(vec![rule(&["node:web1"], &["node:db"], &["tcp:5432"])]);
+    let widens = |old: &PolicyDocument, new: Vec<Rule>| {
+        let difference = diff(old, &rules(new), &nodes, NOW).unwrap();
+        if difference.widening {
+            assert!(difference.widening_reason().is_some_and(|r| !r.is_empty()));
+        }
+        difference.widening
+    };
+    let mut added = old.rules.clone();
+    added.push(rule(&["*"], &["tag:cache"], &["tcp:6379"]));
+    assert!(widens(&old, added));
+    assert!(widens(
+        &old,
+        vec![rule(&["tag:web"], &["node:db"], &["tcp:5432"])]
+    ));
+    assert!(widens(
+        &old,
+        vec![rule(&["*"], &["node:db"], &["tcp:5432"])]
+    ));
+    let tagged = rules(vec![rule(&["tag:web"], &["node:db"], &["tcp:5432"])]);
+    assert!(!widens(&tagged, old.rules.clone()));
+    let any = rules(vec![rule(&["*"], &["*"], &["*"])]);
+    assert!(!widens(
+        &any,
+        vec![rule(&["tag:cache"], &["node:db"], &["tcp:6379"])]
+    ));
+
+    // A route source no node carries yet compiles to nothing on both sides.
+    let route = |source: &str| {
+        route_document(vec![route_spec(
+            "crm",
+            "web1",
+            &["10.20.0.0/24"],
+            &["tcp:5432"],
+            &[source],
+        )])
+    };
+    assert!(
+        diff(&route("tag:a"), &route("tag:b"), &nodes, NOW)
+            .unwrap()
+            .widening
+    );
+}
+
+#[test]
+fn suggestions_split_a_busy_pair_into_rules_that_can_be_proposed() {
+    let nodes = vec![node(1, "scanner", &[]), node(2, "db", &[])];
+    let events: Vec<ObservedAccess> = (1000..1100)
+        .map(|port| ObservedAccess {
+            src: node_id(1),
+            dst: node_id(2),
+            proto: Proto::Tcp,
+            port,
+            result: EventResult::Allowed,
+        })
+        .collect();
+    let draft = suggest(&document(vec![], vec![], vec![]), &nodes, &events);
+    validate_draft(&draft, &nodes, &PolicyLimits::default(), NOW).unwrap();
+    assert_eq!(
+        draft
+            .rules
+            .iter()
+            .map(|rule| rule.ports.len())
+            .sum::<usize>(),
+        100
+    );
+}

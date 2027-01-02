@@ -13,11 +13,14 @@ Calls that wait for the network are `suspend` functions. Connections expose
 ```kotlin
 val node = Latchet.up(
     joinKey = BuildConfig.LATCHET_JOIN,                  // or null to read LATCHET_JOIN
-    stateDir = File(context.filesDir, "latchet").path,   // keeps the key and the identity
+    stateDir = File(context.noBackupFilesDir, "latchet").path,   // keeps the key and the identity
     name = "phone-app",                                  // requested on the first registration
     timeout = 30.seconds,                                // default deadline for control calls
 )
 ```
+
+Use `noBackupFilesDir`: a key that is backed up and restored to another device
+makes two devices one node. A new device joins again.
 
 Pass either `stateDir` or `ephemeral = true` (`invalid_argument` otherwise).
 Keep the join key out of source control and logs. Call `node.shutdown()` from a
@@ -67,7 +70,17 @@ reply.
 
 ### OkHttp and other HTTP clients
 
-`proxy()` returns a `LoopbackProxy` requiring its credential:
+For a plain `http://` service, forward a local port to it:
+
+```kotlin
+val port = node.forward(0, "db", 8080)
+client.newCall(Request.Builder().url("http://127.0.0.1:$port/health").build()).execute()
+```
+
+Android must permit cleartext traffic to `127.0.0.1` for this.
+
+For `https://` services, `proxy()` returns a `LoopbackProxy` requiring its
+credential. It only tunnels, so it does not work for `http://` URLs:
 
 ```kotlin
 val proxy = node.proxy()
@@ -77,7 +90,7 @@ val client = OkHttpClient.Builder()
         response.request.newBuilder().header("Proxy-Authorization", proxy.authorization).build()
     }
     .build()
-client.newCall(Request.Builder().url("http://db.latchet.internal:8080/health").build()).execute()
+client.newCall(Request.Builder().url("https://db.latchet.internal:8443/health").build()).execute()
 ```
 
 For clients that cannot use a proxy, call `node.forward(...)` instead.
@@ -121,6 +134,7 @@ val status = node.status()          // state, node id, name, ip6, peers with pat
 node.peers()
 val routes = node.routes()          // List<RouteInfo> { name, via, targets, ports, standby }
 status.peers.map { it.services }    // PeerStatus.services: the ports each peer published
+node.networkChanged()               // call from ConnectivityManager's onAvailable
 node.ping("db")                     // session round trip, needs no published port
 node.whois("127.0.0.1:51234")       // the member behind a connection an exposed service saw
 // with both addresses the answer is for exactly this connection

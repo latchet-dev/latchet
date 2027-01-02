@@ -91,6 +91,9 @@ pub struct IcmpSupport {
     pub fix_hint: Option<String>,
 }
 
+#[cfg(all(feature = "daemon", not(test)))]
+pub(crate) use latchet_sys::lookup_ipv4;
+
 #[cfg(unix)]
 mod unix;
 #[cfg(all(unix, feature = "daemon"))]
@@ -104,7 +107,8 @@ pub use unix::{
 };
 #[cfg(unix)]
 pub(crate) use unix::{
-    forbid_fragmentation, ipv6_address_flags, set_reuse_port, undelivered, NetworkMonitor,
+    delivered, forbid_fragmentation, ipv6_address_flags, set_reuse_port, undelivered,
+    NetworkMonitor,
 };
 #[cfg(all(unix, feature = "daemon"))]
 pub use unix::{probe_unprivileged_icmp, process_rss_bytes, send_icmp_echo, send_icmp_probe};
@@ -137,7 +141,7 @@ pub use windows::{
 };
 #[cfg(windows)]
 pub(crate) use windows::{
-    forbid_fragmentation, ipv6_address_flags, secure_existing_node_key, set_reuse_port,
+    delivered, forbid_fragmentation, ipv6_address_flags, secure_existing_node_key, set_reuse_port,
     undelivered, NetworkMonitor,
 };
 #[cfg(windows)]

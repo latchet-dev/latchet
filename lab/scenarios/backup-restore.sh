@@ -9,6 +9,8 @@
 #   backup                   admin backup writes one JSON bundle, mode 0600, with
 #                            the server key, the policy, the approval log files and
 #                            the recorded state schema
+#   restart-after-backup     the server restarts once, so the node is ahead of the
+#                            backup's map counter
 #   refuse-while-running     restore refuses a data directory a server still holds
 #   backup-deleted           the whole data directory is removed
 #   restore                  the bundle recreates the data directory file for file
@@ -19,6 +21,8 @@
 #                            online again without a new join key
 #   audit-verifies-offline   the exported log verifies offline with the saved key
 #   log-continues            a third approval appends to the restored log
+#   maps-advance             the node that never stopped takes a map the restored
+#                            server sends: it sees a node that joins afterwards
 #
 # Usage: bash lab/lock.sh lab/scenarios/backup-restore.sh
 set -uo pipefail
@@ -147,7 +151,7 @@ stop_server() {
 
 lab_reset
 lab_compose exec -T node_wan rm -rf "$BACKUP" "$EXPORT_DIR" /tmp/s35-draft-*.json >/dev/null 2>&1 || true
-lab_compose exec -T node_a rm -rf "$NODE_STATE" "$NODE_LOG" >/dev/null 2>&1 || true
+lab_compose exec -T node_a rm -rf "$NODE_STATE" "${NODE_STATE}2" "$NODE_LOG" >/dev/null 2>&1 || true
 
 if ! lab_network_init; then
     result_emitted=1
@@ -213,6 +217,19 @@ if [ "$backup_status" -eq 0 ] && [ "$backup_files" = "6" ] && [ "$backup_schema"
     pass_step "backup"
 else
     fail_step "backup" "status=$backup_status files=$backup_files schema=$backup_schema leaves=$backup_leaves mode=$backup_mode"
+fi
+
+# The restart raises the map counter the node sees above the one in the bundle.
+if stop_server && start_server; then
+    deadline=$((SECONDS + 120))
+    while [ "$SECONDS" -lt "$deadline" ] && ! node_online; do
+        sleep 0.5
+    done
+fi
+if node_online; then
+    pass_step "restart-after-backup"
+else
+    fail_step "restart-after-backup" "the node did not come back"
 fi
 
 # A restore never runs next to a live server.
@@ -323,6 +340,19 @@ if [ -n "$(apply_draft /tmp/s35-draft-3.json)" ]; then
     fi
 else
     fail_step "log-continues" "the third proposal was not applied"
+fi
+
+# A map older than the one the node holds would be ignored without a word.
+write_draft /tmp/s35-draft-4.json '{"rules":[{"src":["*"],"dst":["*"],"ports":["*"]}],"tests":[],"endpoints":[]}'
+if [ -n "$(apply_draft /tmp/s35-draft-4.json)" ]; then
+    lab_exec_detached node_a sh -c "LATCHET_JOIN=\$(cat /lab-secrets/join.token) $(lab_binary node-wait) --name app2 --state-dir ${NODE_STATE}2 --interval-ms 1000 --seconds 120 >/tmp/s35-node2.log 2>&1"
+    if lab_wait_for_text node_a "$NODE_LOG" '"app2"' 60; then
+        pass_step "maps-advance"
+    else
+        fail_step "maps-advance" "the running node never saw the new peer"
+    fi
+else
+    fail_step "maps-advance" "the proposal was not applied"
 fi
 
 result_emitted=1

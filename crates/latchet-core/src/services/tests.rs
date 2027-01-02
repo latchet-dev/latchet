@@ -353,9 +353,14 @@ fn a_bad_endpoint_is_an_invalid_argument() {
 #[derive(Debug, Default)]
 struct ProbeHost {
     reports: Mutex<Vec<(Proto, u16, bool)>>,
+    pause: Option<watch::Receiver<bool>>,
 }
 
 impl ServiceHost for ProbeHost {
+    fn pause_watch(&self) -> Option<watch::Receiver<bool>> {
+        self.pause.clone()
+    }
+
     fn session(&self) -> Result<Arc<SessionLayer>, ErrorObject> {
         Err(ErrorObject::new(
             ErrorCode::Internal,
@@ -433,6 +438,29 @@ async fn a_probe_reports_reachability_only_when_it_changes() {
 
     shutdown.send_replace(true);
     probe.abort();
+}
+
+#[tokio::test]
+async fn a_probe_ends_when_its_node_is_gone() {
+    let (paused, pause) = watch::channel(false);
+    drop(paused);
+    let host = Arc::new(ProbeHost {
+        pause: Some(pause),
+        ..ProbeHost::default()
+    });
+    let (_shutdown, shutdown_rx) = watch::channel(false);
+    let local = SocketAddr::from((Ipv4Addr::LOCALHOST, 9));
+    let probe = probe_loop(
+        host,
+        Proto::Tcp,
+        8000,
+        local.into(),
+        Duration::from_secs(60),
+        shutdown_rx,
+    );
+    tokio::time::timeout(Duration::from_secs(10), probe)
+        .await
+        .expect("the probe kept running");
 }
 
 #[test]

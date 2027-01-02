@@ -702,6 +702,20 @@ void latchet_events_free(latchet_event_stream stream);
 int32_t latchet_set_power_mode(latchet_node node, int32_t mode, char ** out_error);
 
 /*
+ * Tells the node that the host's network changed, for example from a mobile
+ * operating system's connectivity callback.
+ *
+ * The node connects to its relays again and probes its peers at once. Hosts
+ * whose kernel reports network changes do not need this. The call returns
+ * immediately.
+ *
+ * Safety:
+ *
+ * The handle must be a value returned by latchet_up or zero.
+ */
+int32_t latchet_network_changed(latchet_node node, char ** out_error);
+
+/*
  * Round trips a small encrypted message to another member.
  *
  * This opens the session to the peer if there is none, checking the path, the

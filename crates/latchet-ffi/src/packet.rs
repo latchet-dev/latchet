@@ -85,11 +85,16 @@
 //! accepted locally and then reset; UDP is dropped. Nothing is sent to the
 //! physical network in either case.
 //!
-//! The resolver at `dns` answers only the network's own names and refuses all
-//! others, and the library chooses no public resolver. Queries the host sends
-//! to a public resolver address through the interface go through the exit
-//! router, which needs `udp:53` (and `tcp:53` for large answers) in the route.
-//! Queries the host forwards from a socket outside the tunnel do not.
+//! The resolver at `dns` answers the network's own names and refuses all
+//! others, and the library chooses no public resolver. While an exit node
+//! chosen with [latchet_packet_choose_exit] can look up names, the resolver has
+//! it look up the IPv4 addresses of every other name, whatever ports the route
+//! allows; it refuses only `lan`, `home.arpa` and `localdomain` names then, and
+//! a lookup that fails is answered as failed. An exit node of an older version
+//! cannot, and everything stays as without one. Queries the host sends to a
+//! public resolver address through the interface go through the exit router,
+//! which needs `udp:53` (and `tcp:53` for large answers) in the route. Queries
+//! the host forwards from a socket outside the tunnel do not.
 //!
 //! # Buffers
 //!
@@ -120,6 +125,7 @@ use latchet_proto::routes::{
 };
 use latchet_tun::block::{self, HostAddress, HostFacts, LocalBlock};
 use latchet_tun::dns::Records;
+use latchet_tun::exit_names::ExitNames;
 use latchet_tun::joined::{self, MAX_NETWORKS};
 use latchet_tun::mapping::{ipv4_route_targets, route_for_hostname, MappingTable};
 use latchet_tun::names::LocalNames;
@@ -165,10 +171,22 @@ impl LatchetPacket {
 pub const MTU: usize = 1500;
 
 /// How many inbound packets wait between the host and the stack.
-const PACKET_QUEUE: usize = 64;
+const PACKET_QUEUE: usize = if cfg!(feature = "packet-extension") {
+    // Two bursts of a QUIC sender.
+    128
+} else {
+    // Bursts of several flows while the stack waits for a thread.
+    512
+};
 
 /// How many new flows wait between the stack and the flow tasks.
-const EVENT_QUEUE: usize = 32;
+// Every handshake that may be pending has room to be announced, so that a
+// browser opening hundreds of connections at once gets none of them reset.
+const EVENT_QUEUE: usize = if cfg!(feature = "packet-extension") {
+    128
+} else {
+    1024
+};
 
 /// How many routed echo requests wait for their answer at once.
 const PING_LIMIT: usize = 8;
@@ -204,12 +222,23 @@ fn stack_config(block: LocalBlock) -> StackConfig {
     // only those of the networks that have one.
     config.overlay_v6 = Some((LOCAL_DEVICE_IPV6, 128));
     // Keep room for QUIC, the network map and the system extension itself.
+    // With every table and buffer full these take about 15 MB of the 50 MB the
+    // system allows: some 50 KB a connection with its copy buffers, 8 KB a
+    // UDP flow and 1 MB of waiting datagrams. The windows are between this
+    // device and its own applications, so small ones keep the rate.
     #[cfg(feature = "packet-extension")]
     {
-        config.max_connections = 64;
-        config.max_pending_handshakes = 16;
-        config.max_udp_associations = 32;
-        config.flow_channel_len = 2;
+        config.max_connections = 256;
+        config.max_pending_handshakes = 128;
+        config.max_udp_associations = 256;
+        config.tcp_rx_bytes = 8 * 1024;
+        config.tcp_tx_bytes = 8 * 1024;
+        config.app_buffer_bytes = 4 * 1024;
+        config.flow_channel_len = 1;
+        // One full datagram in and two out; the rest waits outside.
+        config.udp_rx_bytes = 2 * 1024;
+        config.udp_tx_bytes = 4 * 1024;
+        config.udp_queue_bytes = 1024 * 1024;
     }
     config
 }
@@ -719,6 +748,8 @@ struct Device {
     reserved: Mutex<Vec<(NetworkId, PathBuf)>>,
     /// The network whose exit node is on, or none, as the host last said.
     exit: Mutex<Option<Option<NetworkId>>>,
+    /// Who looks up public names while an exit node is on.
+    exit_names: Arc<ExitNames>,
 }
 
 impl Device {
@@ -731,6 +762,7 @@ impl Device {
             revision: Mutex::default(),
             reserved: Mutex::default(),
             exit: Mutex::default(),
+            exit_names: ExitNames::new(true),
         }
     }
 
@@ -829,6 +861,10 @@ impl Device {
             None => ExitUse::Off,
         });
         self.refresh(true);
+        match exit {
+            Some(network) if network != NOBODY => self.exit_names.routed(),
+            _ => self.exit_names.give_back(),
+        }
         true
     }
 
@@ -1348,6 +1384,9 @@ fn start_interface(
 
     stack.set_defer_routed_icmp(true);
     let _ = state.resets.set(stack.resets());
+    stack.set_exit_names(Arc::clone(&device.exit_names));
+    let follow_names = Arc::clone(&device.exit_names)
+        .follow(Arc::clone(&device.networks), state.pinned_exit.subscribe());
     let (events, event_queue) = mpsc::channel(EVENT_QUEUE);
     let (updates, update_queue) = mpsc::channel(PING_LIMIT);
     let io = PacketIo {
@@ -1360,6 +1399,7 @@ fn start_interface(
             // the stack reads end of file, or the stack reports a device error.
             let _ = run_controlled(stack, io, events, update_queue).await;
         });
+        let names_task = runtime.spawn(follow_names);
         let exit_watch = state.pinned_exit.subscribe();
         let pump_task = runtime.spawn(pump_flows(
             event_queue,
@@ -1371,10 +1411,10 @@ fn start_interface(
         // The extension consumes map notifications itself. Only publish
         // records when it takes the matching system settings snapshot.
         if cfg!(feature = "packet-extension") {
-            vec![packet_task, pump_task]
+            vec![packet_task, pump_task, names_task]
         } else {
             let watch_task = runtime.spawn(watch_netmaps(device));
-            vec![packet_task, pump_task, watch_task]
+            vec![packet_task, pump_task, names_task, watch_task]
         }
     });
     if started {
@@ -1879,6 +1919,9 @@ unsafe fn router_in(router: *const c_char) -> Result<Option<ProtoNodeId>, FfiErr
 /// among the exit routers of that network. A change closes the existing
 /// default-route connections. Read the configuration again afterwards.
 ///
+/// While one is on and able to, it also looks up the names that the resolver of
+/// the interface would otherwise refuse.
+///
 /// # Safety
 ///
 /// `state_dir` and `router` must each be null or point to a readable,
@@ -2278,7 +2321,11 @@ async fn pump_flows(
                 exit.borrow_and_update();
                 match event {
                     Some(Event::Tcp(flow)) if flow.remote_addr() == resolver => {
-                        flows.spawn(crate::sys::serve_dns(flow, device.responder.clone()));
+                        flows.spawn(crate::sys::serve_dns(
+                            flow,
+                            device.responder.clone(),
+                            device.exit_names.clone(),
+                        ));
                     }
                     Some(Event::Tcp(flow)) => match way_to(&state, &device, flow.remote_addr().ip()) {
                         Some(way) => {

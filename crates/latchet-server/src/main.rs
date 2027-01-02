@@ -366,7 +366,8 @@ enum KeyCommand {
         /// The key may admit more than one node.
         #[arg(long)]
         reusable: bool,
-        /// Lifetime such as 24h, 90m or 3600s, measured from creation.
+        /// Lifetime such as 24h, 90m or 3600s, measured from creation. A node
+        /// the key admits also leaves the network this long after it joins.
         #[arg(long)]
         ttl: Option<String>,
         /// Maximum number of admitted nodes; needs --reusable.
@@ -1092,6 +1093,16 @@ fn restore(
             "network: {}  state schema: {}  approval log entries: {}",
             report.network_id, report.schema_version, report.audit_leaves
         );
+        let next_key = latchet_server::keys::SERVER_KEY_NEXT_FILE;
+        if !report.files.iter().any(|name| name == next_key)
+            && report.data_dir.join(next_key).exists()
+        {
+            println!("kept {next_key}: a server key change was announced after this backup");
+        }
+        println!(
+            "the backup was taken at {} (UNIX seconds). Node removals, join key revocations and policy changes made after that are undone: repeat them once the server runs. Nodes that joined after it have to join again",
+            report.created_at
+        );
         println!(
             "start the server with `{server_command} run`; its first start verifies the approval log checkpoint signature"
         );
@@ -1804,6 +1815,9 @@ async fn audit_command(
             Ok(())
         }
         AuditCommand::Export { out } => {
+            // The server writes it, and would resolve a relative path from its
+            // own working directory.
+            let out = absolute_path(&out)?;
             let result = request(
                 data,
                 "audit.export",
@@ -1926,6 +1940,9 @@ async fn server_key_command(
                 );
                 println!(
                     "connected nodes receive the announcement with the next network map; join keys created until the switch carry the current key, those created after it carry the next one"
+                );
+                println!(
+                    "take a new backup now: an older one does not hold the next key, and nodes accept no other after the switch"
                 );
             });
             Ok(())
@@ -2569,12 +2586,23 @@ async fn policy_command(
         PolicyCommand::Propose { file } => {
             let server_command = admin::server_command(&data);
             let bytes = read_policy_file(&file)?;
-            let result = request(data, "policy.propose", json!({ "policy": bytes })).await?;
+            let result =
+                request(data.clone(), "policy.propose", json!({ "policy": bytes })).await?;
+            let findings = if json_output {
+                Value::Null
+            } else {
+                // The proposal exists either way, so a failure here is not one
+                // of the command.
+                request(data, "policy.diff", json!({ "id": result["id"] }))
+                    .await
+                    .unwrap_or_default()
+            };
             print_value(json_output, &result, || {
                 println!(
                     "proposal {} created (widening: {})",
                     result["id"], result["widening"]
                 );
+                print_warnings(&findings["warnings"]);
                 println!(
                     "apply it with: {server_command} admin policy apply {} --yes-i-reviewed {}",
                     result["id"], result["id"]
@@ -2606,9 +2634,9 @@ async fn policy_command(
             not_after,
             revoked_before,
         } => {
-            let signer = latchet_server::lock::PolicySigner::open(&path)?;
+            let mut signer = latchet_server::lock::PolicySigner::open(&path)?;
             let (review, _) =
-                review_locked_policy(data, id, &signer, not_after, revoked_before).await?;
+                review_locked_policy(data, id, &mut signer, not_after, revoked_before).await?;
             show_locked_review(id, &review, json_output);
             Ok(())
         }
@@ -2637,12 +2665,15 @@ async fn policy_command(
             revoked_before,
         } => {
             let (params, _signing_guard) = if let Some(path) = network_key.as_deref() {
-                let signer = latchet_server::lock::PolicySigner::open(path)?;
+                let mut signer = latchet_server::lock::PolicySigner::open(path)?;
                 let (review, body_digest) =
-                    review_locked_policy(data.clone(), id, &signer, not_after, revoked_before)
+                    review_locked_policy(data.clone(), id, &mut signer, not_after, revoked_before)
                         .await?;
                 if !json_output {
                     show_locked_review(id, &review, false);
+                    let findings =
+                        request(data.clone(), "policy.diff", json!({ "id": id })).await?;
+                    print_warnings(&findings["warnings"]);
                 }
                 let approved = confirm_locked_apply(
                     id,
@@ -2668,6 +2699,7 @@ async fn policy_command(
                         println!("reason: {reason}");
                     }
                     print_policy_changes(&diff["diff"]);
+                    print_warnings(&diff["warnings"]);
                 }
                 confirm_apply(id, yes_i_reviewed)?;
                 (
@@ -2694,7 +2726,7 @@ async fn policy_command(
 async fn review_locked_policy(
     data: PathBuf,
     id: u64,
-    signer: &latchet_server::lock::PolicySigner,
+    signer: &mut latchet_server::lock::PolicySigner,
     not_after: Option<u64>,
     revoked_before: Option<u64>,
 ) -> Result<(latchet_server::lock::PolicyReview, String), ErrorObject> {
@@ -2741,6 +2773,7 @@ async fn review_locked_policy(
                 .collect::<Result<_, _>>()?
         },
     };
+    signer.accept_restored(&material.active_policy)?;
     let review = signer.review(&material.active_digest, policy, &material.policy_sha256)?;
     Ok((review, material.policy_sha256))
 }
@@ -3077,10 +3110,15 @@ fn ingress_line(entry: &Value) -> String {
 
 /// One route with the router it uses and the targets and ports it opens.
 fn route_line(entry: &Value) -> String {
+    // The standby routers see the traffic too, so the reviewer has to see them.
+    let mut via = entry["via"].as_str().unwrap_or("-").to_owned();
+    for standby in entry["standby"].as_array().into_iter().flatten() {
+        via.push_str(", ");
+        via.push_str(standby.as_str().unwrap_or("-"));
+    }
     format!(
-        "{}: via {}, targets {}, ports {}, src {}",
+        "{}: via {via}, targets {}, ports {}, src {}",
         entry["name"].as_str().unwrap_or("-"),
-        entry["via"].as_str().unwrap_or("-"),
         text_list(&entry["targets"]),
         text_list(&entry["ports"]),
         match text_list(&entry["sources"]) {
@@ -3378,6 +3416,19 @@ mod tests {
                 "the change lines do not name {expected:?}:\n{text}"
             );
         }
+    }
+
+    #[test]
+    fn policy_change_lines_name_the_standby_routers() {
+        let diff = json!({
+            "added": [], "removed": [],
+            "routes_added": [{
+                "name": "crm-db", "via": "connector1", "standby": ["connector2"],
+                "sources": [], "targets": ["10.20.0.5"], "ports": ["tcp:5432"]
+            }]
+        });
+        let text = policy_change_lines(&diff).join("\n");
+        assert!(text.contains("via connector1, connector2,"), "{text}");
     }
 
     #[test]

@@ -3,8 +3,8 @@
 //! Both `doctor` (checking whether an outbound proxy intercepts TLS) and
 //! `login` (detecting whether an address speaks the control-plane protocol)
 //! need a TLS 1.3 client that offers `CONTROL_ALPN`, sends no client
-//! certificate, disables early data, rejects certificate chains with
-//! intermediates, and records the leaf certificate presented by the peer.
+//! certificate, disables early data, records the leaf certificate presented by
+//! the peer and rejects certificate chains with intermediates.
 
 use std::sync::{Arc, Mutex};
 
@@ -22,7 +22,7 @@ pub(crate) type ObservedCert = Arc<Mutex<Option<Vec<u8>>>>;
 /// Records the leaf certificate a TLS 1.3 peer presents without trusting it.
 ///
 /// Any certificate chain containing intermediate certificates is rejected so
-/// probes fail closed rather than recording or accepting multi-cert chains.
+/// probes fail closed; the leaf is recorded either way.
 #[derive(Debug)]
 struct ObservingCertVerifier {
     seen: ObservedCert,
@@ -38,11 +38,13 @@ impl ServerCertVerifier for ObservingCertVerifier {
         _ocsp_response: &[u8],
         _now: UnixTime,
     ) -> Result<ServerCertVerified, Error> {
-        if !intermediates.is_empty() {
-            return Err(Error::InvalidCertificate(CertificateError::BadEncoding));
-        }
+        // Recorded first: an intercepting proxy usually sends its CA with the
+        // leaf, and doctor names it from the leaf.
         if let Ok(mut seen) = self.seen.lock() {
             *seen = Some(end_entity.as_ref().to_vec());
+        }
+        if !intermediates.is_empty() {
+            return Err(Error::InvalidCertificate(CertificateError::BadEncoding));
         }
         Ok(ServerCertVerified::assertion())
     }
