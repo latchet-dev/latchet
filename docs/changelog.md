@@ -86,6 +86,8 @@ What changed for users, newest release first. [What is stable](stability.md) say
 - On a network that blocks UDP, a node reconnects when its connection to the
   relay dies silently, and keeps that connection when its relay session
   is renewed.
+- In a local network, calls and games no longer lose packets for a moment every
+  ten seconds while much data is sent.
 - A node in a network with more than 1,024 others can reach all of them.
 - On a machine in several networks, one network no longer learns the addresses
   the machine has in the others.
@@ -109,7 +111,8 @@ What changed for users, newest release first. [What is stable](stability.md) say
 
 - Internet access through an exit node no longer fails with "connection reset"
   when a device opens many connections at once. An exit node took 16 new and 64
-  open connections from a device; it now takes 512 and 1,024. The limit is in the
+  open connections from a device; it now takes 512 and 1,024. Finished name
+  lookups and calls no longer count against new connections. The limit is in the
   exit node, so update that one.
 - One address that does not answer no longer cuts all other traffic through the
   exit node after five seconds.
