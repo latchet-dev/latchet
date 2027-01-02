@@ -1385,8 +1385,10 @@ try {
                     continue
                 }
                 $reported = Get-LatchetDaemonError $daemonLog
-                if ($reported) { throw $reported }
-                throw $waitError
+                if (-not $reported) { throw $waitError }
+                # Nothing starts this node again by itself.
+                if ($registered) { $reported += "`r`n`r`nLatchet is installed, but the node is not running. Run the installer again to start it." }
+                throw $reported
             }
         }
         Write-LatchetResult $status
