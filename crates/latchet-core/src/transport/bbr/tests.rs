@@ -241,6 +241,21 @@ fn probe_rtt_waits_ten_seconds_after_first_ack_before_entering() {
 }
 
 #[test]
+fn probe_rtt_keeps_the_rate_of_a_local_network() {
+    let window = |min_rtt| {
+        let mut bbr = Bbr::new(MSS as u16);
+        bbr.min_rtt = min_rtt;
+        bbr.max_bandwidth.max_filter.update_max(1, 20 * FAST);
+        bbr.mode = Mode::ProbeRtt;
+        bbr.window()
+    };
+    // 200 Mbit/s with answers after 1 ms, although packets travel for 0.1 ms.
+    assert!(window(Duration::from_micros(100)) >= 20 * FAST / 1000);
+    // A longer path still gives up a quarter of its window.
+    assert_eq!(window(RTT), 20 * FAST / 20 * 3 / 4);
+}
+
+#[test]
 fn probe_bw_cruise_and_drain_trim_standing_queue_headroom() {
     let mut bbr = Bbr::new(MSS as u16);
     bbr.min_rtt = RTT;
