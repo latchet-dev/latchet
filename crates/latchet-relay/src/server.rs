@@ -18,9 +18,10 @@
 //!
 //! Everything that runs before an AUTH is deliberately incapable of storing
 //! per-client state: the cookie is a keyed hash recomputed from the AUTH, and
-//! the only structure touched before authentication is the fixed capacity
-//! source address limiter.
+//! what is kept before authentication is the fixed capacity source address
+//! limiter and, for open fallback connections only, a count per source.
 
+use std::collections::HashMap;
 use std::io;
 use std::net::{IpAddr, SocketAddr};
 use std::path::PathBuf;
@@ -30,7 +31,7 @@ use std::time::Duration;
 
 use latchet_core::tls::server_config_relay_fallback;
 use latchet_proto::identity::NodeId;
-use latchet_proto::ip::EndpointAddr;
+use latchet_proto::ip::{source_prefix, EndpointAddr};
 use latchet_proto::limits::{MAX_LINK_PROBE_LEN, MAX_RELAY_DATAGRAM, MAX_RELAY_TCP_MESSAGE};
 use latchet_proto::relay::{
     auth_ok_signing_input, relay_wire_id, AuthErr, AuthErrCode, AuthOk, KeepaliveAck, NatProbeEcho,
@@ -69,6 +70,12 @@ const TLS_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 const TCP_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
 /// How long a fallback connection has to authenticate, whatever it sends.
 const TCP_AUTH_TIMEOUT: Duration = Duration::from_secs(10);
+/// Unauthenticated fallback connections one source may hold once slots are scarce.
+const MAX_UNPROVEN_PER_SOURCE: usize = 32;
+/// Pause after a failed accept.
+const ACCEPT_ERROR_PAUSE: Duration = Duration::from_millis(50);
+/// Receive batches one forwarding task handles before it lets other tasks run.
+const BATCHES_PER_TURN: usize = 64;
 /// How long one frame may wait for a peer that does not read.
 const TCP_WRITE_TIMEOUT: Duration = Duration::from_secs(10);
 
@@ -167,6 +174,8 @@ pub(crate) struct RelayInner {
     pub(crate) shutdown: watch::Receiver<bool>,
     pub(crate) expiry_ms: u64,
     pub(crate) tcp_connections: Arc<AtomicUsize>,
+    /// Fallback connections per source prefix that have not authenticated.
+    unproven: Arc<Mutex<HashMap<IpAddr, usize>>>,
 }
 
 pub(crate) struct State {
@@ -309,6 +318,7 @@ impl Relay {
             shutdown: shutdown_rx,
             expiry_ms: SESSION_EXPIRY_SECS * 1000,
             tcp_connections: Arc::new(AtomicUsize::new(0)),
+            unproven: Arc::default(),
         });
 
         let mut tasks = Vec::with_capacity(inner.udp.len() + 3);
@@ -450,16 +460,10 @@ impl Relay {
     ) {
         let peer = canonical_peer(peer);
         let inner = Arc::clone(&self.inner);
-        let count = inner.tcp_connections.fetch_add(1, Ordering::AcqRel) + 1;
-        if count > inner.limits.max_tcp_connections {
-            inner.tcp_connections.fetch_sub(1, Ordering::AcqRel);
-            debug!(%peer, "relay refused a fallback connection above the limit");
+        let Some((_guard, unproven)) = admit_connection(&inner, peer) else {
             return;
-        }
-        let _guard = ConnectionGuard {
-            count: Arc::clone(&inner.tcp_connections),
         };
-        run_tcp_session(inner, stream, peer).await;
+        run_tcp_session(inner, stream, peer, unproven).await;
     }
 
     /// This relay's public key.
@@ -570,6 +574,7 @@ async fn run_udp_batched(inner: Arc<RelayInner>, udp: Arc<UdpSocket>) {
                 if buffer.is_empty() {
                     buffer = vec![0u8; batch_size * max_len];
                 }
+                let mut batches = 0;
                 while let Ok(batch) = udp.try_io(Interest::READABLE, || {
                     latchet_sys::recv_batch(fd, &mut buffer, batch_size, max_len)
                         .map_err(udp_error_to_io)
@@ -611,6 +616,13 @@ async fn run_udp_batched(inner: Arc<RelayInner>, udp: Arc<UdpSocket>) {
                     for (datagram, to) in owned_outbox.drain(..) {
                         let _ = udp.send_to(&datagram, udp_target(is_ipv6, to)).await;
                     }
+                    // Nothing above has to wait, so a socket that never runs dry
+                    // would keep every other task on this thread from running.
+                    batches += 1;
+                    if batches == BATCHES_PER_TURN {
+                        tokio::task::yield_now().await;
+                        break;
+                    }
                 }
             }
         }
@@ -647,10 +659,10 @@ async fn flush_udp_batch(
             Ok(0) => break,
             Ok(count) => sent += count,
             Err(_) => {
+                // One destination the kernel refuses must not cost the others
+                // their datagrams.
                 for (payload, address) in rest {
-                    if udp.send_to(payload, *address).await.is_err() {
-                        return;
-                    }
+                    let _ = udp.send_to(payload, *address).await;
                 }
                 return;
             }
@@ -710,25 +722,27 @@ async fn run_tcp_accept(inner: Arc<RelayInner>, listener: TcpListener, acceptor:
         tokio::select! {
             _ = stopped(&mut shutdown) => break,
             accepted = listener.accept() => {
-                let Ok((stream, peer)) = accepted else {
-                    continue;
+                let (stream, peer) = match accepted {
+                    Ok(accepted) => accepted,
+                    Err(error) => {
+                        // Out of descriptors leaves the listener readable: without
+                        // a pause this loop would take a whole core.
+                        warn!(%error, "relay fallback accept failed");
+                        tokio::time::sleep(ACCEPT_ERROR_PAUSE).await;
+                        continue;
+                    }
                 };
                 let peer = canonical_peer(peer);
-                let count = inner.tcp_connections.fetch_add(1, Ordering::AcqRel) + 1;
-                if count > inner.limits.max_tcp_connections {
-                    inner.tcp_connections.fetch_sub(1, Ordering::AcqRel);
-                    debug!(%peer, "relay refused a fallback connection above the limit");
+                let Some((guard, unproven)) = admit_connection(&inner, peer) else {
                     drop(stream);
                     continue;
-                }
+                };
                 let inner = Arc::clone(&inner);
                 let acceptor = acceptor.clone();
                 tokio::spawn(async move {
-                    let _guard = ConnectionGuard {
-                        count: Arc::clone(&inner.tcp_connections),
-                    };
+                    let _guard = guard;
                     match tokio::time::timeout(TLS_HANDSHAKE_TIMEOUT, acceptor.accept(stream)).await {
-                        Ok(Ok(tls)) => run_tcp_session(inner, tls, peer).await,
+                        Ok(Ok(tls)) => run_tcp_session(inner, tls, peer, unproven).await,
                         Ok(Err(error)) => debug!(%peer, %error, "relay tls handshake failed"),
                         Err(_) => debug!(%peer, "relay tls handshake timed out"),
                     }
@@ -740,7 +754,59 @@ async fn run_tcp_accept(inner: Arc<RelayInner>, listener: TcpListener, acceptor:
 
 type FallbackStream = tokio_rustls::server::TlsStream<TcpStream>;
 
-async fn run_tcp_session(inner: Arc<RelayInner>, stream: FallbackStream, peer: SocketAddr) {
+/// A fallback connection's place under its source's share, given up when it
+/// authenticates or ends.
+struct Unproven {
+    held: Arc<Mutex<HashMap<IpAddr, usize>>>,
+    source: IpAddr,
+}
+
+impl Drop for Unproven {
+    fn drop(&mut self) {
+        let mut held = self.held.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(count) = held.get_mut(&self.source) {
+            *count -= 1;
+            if *count == 0 {
+                held.remove(&self.source);
+            }
+        }
+    }
+}
+
+/// Takes a slot for one fallback connection. Once half of the slots are taken,
+/// one source may hold only a few that have not authenticated, so that it
+/// cannot keep everybody else out by opening connections and saying nothing.
+fn admit_connection(inner: &RelayInner, peer: SocketAddr) -> Option<(ConnectionGuard, Unproven)> {
+    let max = inner.limits.max_tcp_connections;
+    let count = inner.tcp_connections.fetch_add(1, Ordering::AcqRel) + 1;
+    let guard = ConnectionGuard {
+        count: Arc::clone(&inner.tcp_connections),
+    };
+    if count > max {
+        debug!(%peer, "relay refused a fallback connection above the limit");
+        return None;
+    }
+    let source = source_prefix(peer.ip());
+    let mut held = inner.unproven.lock().unwrap_or_else(|e| e.into_inner());
+    let waiting = held.entry(source).or_default();
+    if count > max / 2 && *waiting >= MAX_UNPROVEN_PER_SOURCE {
+        debug!(%peer, "relay refused a fallback connection above the share of its source");
+        return None;
+    }
+    *waiting += 1;
+    let unproven = Unproven {
+        held: Arc::clone(&inner.unproven),
+        source,
+    };
+    Some((guard, unproven))
+}
+
+async fn run_tcp_session(
+    inner: Arc<RelayInner>,
+    stream: FallbackStream,
+    peer: SocketAddr,
+    unproven: Unproven,
+) {
     // The fallback frames are only defined under the relay ALPN; a client that
     // negotiated nothing does not speak them.
     if stream.get_ref().1.alpn_protocol() != Some(latchet_proto::naming::RELAY_ALPN) {
@@ -762,7 +828,7 @@ async fn run_tcp_session(inner: Arc<RelayInner>, stream: FallbackStream, peer: S
         }
     };
     tokio::select! {
-        _ = read_frames(Arc::clone(&inner), read_half, peer, &queue) => {}
+        _ = read_frames(Arc::clone(&inner), read_half, peer, &queue, unproven) => {}
         _ = unauthenticated => {
             debug!(%peer, "relay closed a fallback connection that did not authenticate");
         }
@@ -779,8 +845,10 @@ async fn read_frames(
     mut reader: tokio::io::ReadHalf<FallbackStream>,
     peer: SocketAddr,
     queue: &Arc<OutQueue>,
+    unproven: Unproven,
 ) {
     let key = SourceAddr::tcp(peer);
+    let mut unproven = Some(unproven);
     let mut length = [0u8; 2];
     let mut filled: usize;
     let mut message = vec![0u8; 0];
@@ -831,7 +899,11 @@ async fn read_frames(
             Ok(Outcome::Complete) => {}
             Ok(Outcome::Closed) | Err(_) => return,
         }
-        match handle_message(&inner, &mut message, peer, Transport::Tcp, Some(queue)) {
+        let next = handle_message(&inner, &mut message, peer, Transport::Tcp, Some(queue));
+        if unproven.is_some() && inner.lock().sessions.get(&key).is_some() {
+            unproven = None;
+        }
+        match next {
             Next::Nothing => {}
             Next::Reply(reply) => {
                 if let Some(frame) = Frame::from_message(&reply) {
@@ -1626,6 +1698,28 @@ mod tests {
         assert!(records_auth_failure(AuthErrCode::NodeMismatch));
         // A spoofed AUTH does not spend the real client's failure budget.
         assert!(records_auth_failure(AuthErrCode::NodeSigInvalid));
+    }
+
+    #[tokio::test]
+    async fn a_refused_destination_does_not_drop_the_rest_of_a_batch() {
+        if !latchet_sys::batching_supported() {
+            return;
+        }
+        let socket = UdpSocket::bind("127.0.0.1:0").await.expect("socket");
+        let receiver = UdpSocket::bind("127.0.0.1:0").await.expect("receiver");
+        let refused: SocketAddr = "127.0.0.1:0".parse().expect("address");
+        let outbox = [
+            (0, 1, refused),
+            (1, 1, receiver.local_addr().expect("address")),
+        ];
+        let fd = latchet_sys::socket_of(&socket);
+        flush_udp_batch(&socket, false, fd, b"ab", &outbox).await;
+        let mut got = [0u8; 4];
+        let len = tokio::time::timeout(Duration::from_secs(5), receiver.recv(&mut got))
+            .await
+            .expect("the datagram behind the refused one arrives")
+            .expect("recv");
+        assert_eq!(&got[..len], b"b");
     }
 
     #[tokio::test]

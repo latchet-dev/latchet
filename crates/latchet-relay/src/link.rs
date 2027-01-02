@@ -34,6 +34,8 @@ use ring::signature::{Ed25519KeyPair, UnparsedPublicKey, ED25519};
 const HANDSHAKE_RETRY_MS: u64 = 500;
 const MTU_PROBE_RETRY_MS: u64 = 500;
 const MTU_PROBE_TIMEOUT_MS: u64 = 1_500;
+/// How long a link stays unused after an MTU check before it is set up again.
+const MTU_RECHECK_MS: u64 = 60_000;
 const PROBE_INTERVAL_MS: u64 = 1_000;
 const PROBE_TIMEOUT_MS: u64 = 1_000;
 const MAX_RTT_SAMPLES: usize = 64;
@@ -43,7 +45,7 @@ enum MtuState {
     Unverified,
     Pending { started_ms: u64, last_sent_ms: u64 },
     Verified,
-    Insufficient,
+    Insufficient { since_ms: u64 },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -491,7 +493,7 @@ impl LinkTable {
         let was_healthy = ep.is_healthy();
         ep.outbound = OutboundPhase::Authenticated;
         ep.consecutive_misses = 0;
-        let reply = if matches!(ep.mtu, MtuState::Unverified | MtuState::Insufficient) {
+        let reply = if matches!(ep.mtu, MtuState::Unverified | MtuState::Insufficient { .. }) {
             ep.start_mtu_probe(now_ms, now_us)
         } else {
             None
@@ -748,7 +750,7 @@ fn advance_authenticated_endpoint(
                 ep.pending_probe = None;
                 ep.probes_sent = ep.probes_sent.saturating_add(1);
                 ep.probes_lost = ep.probes_lost.saturating_add(1);
-                ep.mtu = MtuState::Insufficient;
+                ep.mtu = MtuState::Insufficient { since_ms: now_ms };
                 mtu_insufficient_drops.fetch_add(1, Ordering::Relaxed);
                 return None;
             }
@@ -775,7 +777,17 @@ fn advance_authenticated_endpoint(
             }
             return None;
         }
-        MtuState::Insufficient => return None,
+        MtuState::Insufficient { since_ms } => {
+            // A loss burst looks the same as a small MTU, and a peer that
+            // restarted needs a new handshake before it answers at all.
+            if now_ms.saturating_sub(since_ms) >= MTU_RECHECK_MS {
+                ep.outbound = OutboundPhase::Idle {
+                    next_attempt_ms: now_ms,
+                };
+                ep.mtu = MtuState::Unverified;
+            }
+            return None;
+        }
         MtuState::Verified => {}
     }
 
@@ -947,6 +959,15 @@ mod tests {
         assert!(!snap.is_healthy(peer, Some(peer_v4_ep)));
         assert!(snap.is_healthy(peer, Some(peer_v6_ep)));
         assert_eq!(snap.select_addr(peer, None), Some(peer_v6));
+
+        // The failed check is not final: the link is set up again later.
+        let _ = links_a.poll_outbound(62_000, &drops);
+        let retried = links_a.poll_outbound(62_001, &drops);
+        assert!(retried.iter().any(|pkt| pkt.to == peer_v4
+            && matches!(
+                RelayLinkMessage::decode(&pkt.bytes),
+                Ok(RelayLinkMessage::Hello(_))
+            )));
     }
 
     fn assert_snapshot_matches_fresh_scan(
