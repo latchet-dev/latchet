@@ -55,7 +55,7 @@ use crate::source::HostSources;
 use tokio::sync::{mpsc, OwnedSemaphorePermit, Semaphore};
 use tracing::debug;
 
-use latchet_core::cut::{carry, Carried, LocalStream, Undelivered, DRAIN_TIME};
+use latchet_core::cut::{carry, LocalStream, DRAIN_TIME};
 use latchet_proto::identity::NodeId;
 use latchet_proto::policy::Proto;
 use socket2::{SockRef, TcpKeepalive};
@@ -475,9 +475,9 @@ fn keep_alive(kernel: &tokio::net::TcpStream, idle_ms: u64) {
 }
 
 /// Waits until the application acknowledged what was written to its kernel.
-async fn delivered(kernel: &mut LocalStream) {
+async fn delivered(kernel: &LocalStream) {
     let start = tokio::time::Instant::now();
-    while matches!(kernel.undelivered(), Undelivered::Bytes(1..)) && start.elapsed() < DRAIN_TIME {
+    while !kernel.delivered() && start.elapsed() < DRAIN_TIME {
         tokio::time::sleep(Duration::from_secs(1)).await;
     }
 }
@@ -1397,7 +1397,7 @@ impl RewriteTerminator {
                         // known, so it must last until the application has
                         // what was written, however slowly it reads.
                         Ok(()) => {
-                            delivered(&mut kernel).await;
+                            delivered(&kernel).await;
                             false
                         }
                         Err(error) => crate::is_lost(&error),

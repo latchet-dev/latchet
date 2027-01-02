@@ -52,9 +52,9 @@ regexes = [
 ]
 
 [[rules.allowlists]]
-description = "The Go lock test constructs synthetic join token secrets."
+description = "The Go lock and restart tests construct synthetic join token secrets."
 condition = "AND"
-paths = ['^bindings/go/internal/engine/lock_test\.go$']
+paths = ['^bindings/go/internal/engine/(lock|restart)_test\.go$']
 regexTarget = "secret"
 regexes = [
   '^1234567890abcdef$',

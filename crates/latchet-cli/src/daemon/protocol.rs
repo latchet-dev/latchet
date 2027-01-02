@@ -1138,10 +1138,13 @@ mod tests {
         assert_eq!(sys_joined.code, ErrorCode::NotRunning);
         assert!(sys_joined.message.contains("/var/lib/latchet"));
         assert!(!sys_joined.message.contains("not logged in"));
-        assert!(sys_joined
-            .hint
-            .contains(&crate::sys::state_dir::system_start_command()));
-        assert!(!sys_joined.hint.contains("latchet up"));
+        assert_eq!(
+            sys_joined.hint,
+            format!(
+                "Start it with {}.",
+                crate::sys::state_dir::system_start_command()
+            )
+        );
 
         let user_unjoined = not_running_error_with(
             user_dir,
