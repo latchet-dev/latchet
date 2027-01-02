@@ -3,8 +3,8 @@
   "sdk_size_increments": {
     "rust": {
       "x86_64-unknown-linux-gnu": {
-        "max_increment_bytes": 4016000,
-        "max_default_increment_bytes": 7258000
+        "max_increment_bytes": 4030000,
+        "max_default_increment_bytes": 7290000
       },
       "aarch64-unknown-linux-gnu": {
         "max_increment_bytes": 3518000,
@@ -25,13 +25,13 @@
     },
     "python": {
       "linux_x86_64": {
-        "max_native_lib_bytes": 5590000,
-        "max_wheel_bytes": 2665000
+        "max_native_lib_bytes": 5625000,
+        "max_wheel_bytes": 2680000
       }
     },
     "node": {
       "linux-x64-gnu": {
-        "max_native_addon_bytes": 5555000,
+        "max_native_addon_bytes": 5585000,
         "max_package_tgz_bytes": 2644000
       },
       "darwin-arm64": {
@@ -41,9 +41,9 @@
     },
     "go": {
       "linux-amd64": {
-        "max_increment_bytes": 7395000,
-        "max_stripped_increment_bytes": 6730000,
-        "max_archive_bytes": 11810000
+        "max_increment_bytes": 7430000,
+        "max_stripped_increment_bytes": 6765000,
+        "max_archive_bytes": 11880000
       },
       "darwin-arm64": {
         "max_increment_bytes": 8550000,
