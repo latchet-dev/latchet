@@ -34,6 +34,8 @@ use tokio::sync::{watch, Semaphore};
 use tokio::task::JoinHandle;
 use tracing::debug;
 
+#[cfg(feature = "daemon")]
+use crate::cut::Carried;
 use crate::cut::{carry, LocalStream};
 use crate::node::{Target, UdpDropReason};
 use crate::own_ports::OwnPort;
@@ -1369,16 +1371,11 @@ pub(crate) async fn proxy_loop(
     }
 }
 
-/// The far end of a tunnel: a session stream to a peer, or a direct connection.
-#[cfg(feature = "daemon")]
-trait TunnelStream: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send {}
-#[cfg(feature = "daemon")]
-impl<T: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send> TunnelStream for T {}
-
 /// One tunnelled connection, ready to be spliced.
 struct Tunnel {
+    /// A session stream to a peer, or a direct connection.
     #[cfg(feature = "daemon")]
-    remote: Box<dyn TunnelStream>,
+    remote: Box<dyn Carried>,
     #[cfg(not(feature = "daemon"))]
     remote: session::TcpStream,
     /// Bytes the client sent after its HTTP head; they belong to the tunnel.
@@ -1819,7 +1816,7 @@ async fn open_remote(
     services: &Arc<Services>,
     access: &ProxyAccess,
     target: &ProxyTarget,
-) -> Result<Box<dyn TunnelStream>, ErrorObject> {
+) -> Result<Box<dyn Carried>, ErrorObject> {
     let through;
     let services = match access {
         ProxyAccess::Token(_) => services,
@@ -1862,7 +1859,7 @@ async fn connect_direct(
     host: &str,
     port: u16,
     refused_address: impl Fn(std::net::SocketAddr) -> bool,
-) -> Result<Box<dyn TunnelStream>, ErrorObject> {
+) -> Result<Box<dyn Carried>, ErrorObject> {
     if port == 0 {
         return Err(ErrorObject::new(
             ErrorCode::InvalidArgument,

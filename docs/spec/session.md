@@ -74,6 +74,18 @@ Status `0x00` is followed by unframed raw application bytes in both directions,
 propagating FIN/half-close and stream resets faithfully. QUIC stream reset/close
 codes map to string error codes as listed in section 7 and [Error codes](errors.md).
 
+A node that carries a stream to another connection MUST NOT end one side with a
+FIN when the other side broke off: it resets it, a QUIC stream with code `0x00`.
+A reset discards what the other end has not read, so the node first hands over
+what it has:
+
+* A direction that fails, or that the peer stopped with `STOP_SENDING`, ends
+  alone. The other direction goes on, so an answer sent before the break arrives.
+* The reset follows once nothing has moved for 1 second (3 seconds after more
+  than 320 KiB in one direction) and no bytes are known to wait for the reader
+  of a local connection.
+* The reset follows at the latest 120 seconds after the break.
+
 ### 4.2 `PING` (`0x02`)
 
 Echoes the 8 nonce bytes verbatim and closes both sides.
@@ -169,8 +181,8 @@ against `self.routes_in` (after confirming router role is active, else `0x02`):
    route explicitly names them.
 5. An address in the block that the router's own TUN device uses is always
    refused, even when a route names it.
-6. Per-source router limits (`<= 64` concurrent routed streams, `<= 16` new
-   routed connections/s, `<= 16` hostname resolutions in flight) are satisfied
+6. Per-source router limits (`<= 1024` concurrent routed streams, `<= 512` new
+   routed connections/s, `<= 64` hostname resolutions in flight) are satisfied
    (else status `0x03`).
 
 For TCP and UDP, the route MUST still be valid when the router sends the success
@@ -220,6 +232,7 @@ String mappings are defined in [Error codes](errors.md).
 
 | Stream error code | Name | Meaning |
 |---|---|---|
+| `0x00` | `no_error` | what the stream carried broke off; the peer did not violate the protocol |
 | `0x01` | `unknown_stream_type` | unknown stream type byte |
 | `0x02` | `malformed_header` | invalid header length or target syntax |
 | `0x03` | `flow_id_exhausted` | reserved stream code (connection closes with `0x04` `too_many_streams`) |

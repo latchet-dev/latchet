@@ -240,6 +240,9 @@ func (s *Stream) Write(p []byte) (int, error) {
 
 func (s *Stream) writtenBytes() uint64 { return s.written.Load() }
 
+// Moved changes while what was written is still on its way to the peer.
+func (s *Stream) Moved() int64 { return s.progress.moved.Load() }
+
 // CloseWrite tells the peer that nothing more follows.
 func (s *Stream) CloseWrite() error {
 	s.writing.Lock()

@@ -22,6 +22,8 @@ impl RustEnd {
     }
 }
 
+impl latchet_core::cut::Carried for RustEnd {}
+
 impl AsyncRead for RustEnd {
     fn poll_read(
         self: Pin<&mut Self>,

@@ -299,7 +299,8 @@ who can create Pods in it can use its join key.
   superseded keys; rotate the operator token itself in
   `latchet-operator-cloud-token` before it expires. If the key leaks, revoke it
   on the **Join keys** tab and then delete `latchet-sidecar-join`: the operator
-  makes a new one. Deleting the Secret alone leaves the old key valid.
+  makes a new one. Deleting the Secret also makes the operator revoke the old
+  key once it has the new one.
 * **With a join key:** create a separate key, made like the first one, with only
   the tags these Pods need, such as `k8s-sidecar`, and store it in
   `latchet-sidecar-join` before enabling `injection.namespace`:

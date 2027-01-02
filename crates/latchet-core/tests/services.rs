@@ -871,6 +871,75 @@ async fn a_connection_that_broke_off_does_not_look_finished() {
     }
 }
 
+/// What one side wrote before it ended arrives: the last words of a client that
+/// takes no more of an answer, and an answer that is still on its way to a slow
+/// reader when the service breaks off.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn what_was_written_before_the_end_arrives() {
+    let pair = start_pair(
+        NodePlan::new("local")
+            .allow_out(vec![tcp(8004)])
+            .peer_services(vec![service(Proto::Tcp, 8004)]),
+        NodePlan::new("api").allow_in(vec![tcp(8004)]),
+    )
+    .await;
+    let backend = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let listener = pair.b.layer.listen_tcp(8004).expect("listen");
+    let api = FakeHost::new(&pair.b).services();
+    let _published = api.expose_tcp(listener, 8004, backend.local_addr().unwrap());
+    let connect = async || {
+        let dialed = pair.a.layer.dial_tcp(pair.b.id(), 8004).await;
+        let mut client = dialed.expect("dial");
+        client.write_all(b"request").await.unwrap();
+        // The first connection may be the reachability probe.
+        loop {
+            let (mut service, _) = timeout(STEP, backend.accept()).await.unwrap().unwrap();
+            let mut request = [0u8; 7];
+            if service.read_exact(&mut request).await.is_ok() {
+                break (client, service);
+            }
+        }
+    };
+
+    for _ in 0..5 {
+        let (mut client, service) = connect().await;
+        let (mut read, mut write) = service.into_split();
+        let answer =
+            tokio::spawn(async move { while write.write_all(&[7; 4096]).await.is_ok() {} });
+        client.read_exact(&mut [0; 65536]).await.unwrap();
+        client.write_all(b"last words").await.unwrap();
+        drop(client);
+        let mut got = [0; 10];
+        let read = timeout(STEP, read.read_exact(&mut got)).await.unwrap();
+        read.expect("the last words");
+        assert_eq!(&got, b"last words");
+        answer.abort();
+    }
+
+    const SIZE: usize = 5_000_000;
+    let (mut client, mut service) = connect().await;
+    let answer = tokio::spawn(async move {
+        service.write_all(&vec![7; SIZE]).await.unwrap();
+        // A reset discards what the system has not passed on to the node yet.
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        service.set_zero_linger().unwrap();
+    });
+    let (mut got, mut buffer) = (0, vec![0; 32 * 1024]);
+    let end = loop {
+        tokio::time::sleep(Duration::from_millis(15)).await;
+        match client.read(&mut buffer).await {
+            Ok(0) => break Ok(()),
+            Ok(count) => got += count,
+            Err(error) => break Err(error.kind()),
+        }
+    };
+    assert_eq!(
+        (got, end),
+        (SIZE, Err(std::io::ErrorKind::ConnectionAborted))
+    );
+    answer.await.unwrap();
+}
+
 #[cfg(feature = "daemon")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_source_that_loses_a_forward_has_its_connections_closed() {

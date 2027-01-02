@@ -44,7 +44,9 @@ type progress struct {
 	// done is closed when the peer has everything, or wants nothing more.
 	done    chan struct{}
 	stopped bool
-	over    func()
+	// moved counts the signs that the peer receives and reads the stream.
+	moved atomic.Int64
+	over  func()
 }
 
 func (p *progress) finish(stopped bool) {
@@ -98,6 +100,8 @@ func (t *tracker) RecordEvent(event qlogwriter.Event) {
 			switch f := f.Frame.(type) {
 			case *qlog.AckFrame:
 				t.acknowledged(f)
+			case *qlog.MaxStreamDataFrame:
+				t.reading(int64(f.StreamID))
 			case *qlog.StopSendingFrame:
 				t.stopped(int64(f.StreamID))
 			case *qlog.ConnectionCloseFrame:
@@ -126,6 +130,14 @@ func (t *tracker) RecordEvent(event qlogwriter.Event) {
 			}
 		}
 	}
+}
+
+func (t *tracker) reading(stream int64) {
+	t.mu.Lock()
+	if p := t.streams[stream]; p != nil {
+		p.moved.Add(1)
+	}
+	t.mu.Unlock()
 }
 
 func (t *tracker) stopped(stream int64) {
@@ -182,6 +194,7 @@ func (t *tracker) credit(f sentFrame) *progress {
 	if p == nil {
 		return nil
 	}
+	p.moved.Add(1)
 	if f.fin {
 		p.final = f.to
 	}

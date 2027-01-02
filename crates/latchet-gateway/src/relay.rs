@@ -9,6 +9,7 @@ use std::ops::{Deref, DerefMut};
 use std::pin::Pin;
 use std::task::{Context, Poll};
 
+use latchet_core::cut::{Carried, Undelivered};
 use latchet_core::session;
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 
@@ -98,6 +99,12 @@ impl<P: Reset + AsyncWrite + Unpin> AsyncWrite for PeerStream<P> {
     }
 }
 
+impl<P: Reset + Carried> Carried for PeerStream<P> {
+    fn undelivered(&mut self) -> Undelivered {
+        self.stream.undelivered()
+    }
+}
+
 /// Carries bytes both ways until both directions end or one fails. A socket
 /// whose sending side the device closed is no longer read, so its failure, a
 /// keepalive probe included, is asked for. Returns whether both directions ended
@@ -108,8 +115,8 @@ pub(crate) async fn relay<D, P>(
     socket: &socket2::Socket,
 ) -> bool
 where
-    D: AsyncRead + AsyncWrite + Unpin + Send,
-    P: Reset + AsyncRead + AsyncWrite + Unpin + Send,
+    D: Carried,
+    P: Reset + Carried,
 {
     let copy = latchet_core::cut::carry(&mut device, &mut peer);
     tokio::pin!(copy);
@@ -211,6 +218,10 @@ mod tests {
             Poll::Ready(Ok(()))
         }
     }
+
+    impl Carried for Peer {}
+
+    impl Carried for Device {}
 
     fn socket() -> socket2::Socket {
         socket2::Socket::new(socket2::Domain::IPV4, socket2::Type::STREAM, None).unwrap()

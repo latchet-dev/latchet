@@ -74,17 +74,20 @@ type halfCloser interface {
 
 var copyBuffers = sync.Pool{New: func() any { return new([copyBuffer]byte) }}
 
-type onlyReader struct{ io.Reader }
-
-type onlyWriter struct{ io.Writer }
-
 // drainTime is how long a stopping node still hands over data it has already
 // acknowledged to the peer.
 const drainTime = time.Second
 
-// resetDelay is how long a broken connection stays open for what was sent before
-// the break: a reset discards what the other side has not received yet.
-const resetDelay = time.Second
+// A broken connection is reset once nothing has moved for quiet and no bytes are
+// known to wait, because a reset discards what the other side has not read yet.
+// Past largeCopy bytes that takes three times as long: a peer that reads slowly
+// says so only once per eighth of its window. breakLimit is the longest it is
+// kept, however slow the reader is.
+const (
+	quiet      = time.Second
+	largeCopy  = 320 << 10
+	breakLimit = 2 * time.Minute
+)
 
 // closeSide closes a connection. Its other end gets an error unless it was told
 // that nothing more follows, or it would take what it has for the whole.
@@ -100,45 +103,127 @@ func closeSide(c halfCloser, told bool) {
 	c.Close()
 }
 
-// splice carries bytes both ways until both directions are over. A direction
-// that breaks ends the other one too. A stopping node ends both after drain.
-func (n *Node) splice(a, b halfCloser, drain time.Duration) {
+// side is one end of a splice.
+type side struct {
+	halfCloser
+	// told is set once the end knows that nothing more follows.
+	told atomic.Bool
+	// taken counts the bytes written to it.
+	taken   atomic.Int64
+	writing atomic.Bool
+	// failed is set when a write took the error of a socket with it, so that
+	// reads see an ordinary end.
+	failed atomic.Bool
+	// lost is set when the side takes nothing any more, whatever its socket says.
+	lost atomic.Bool
+}
+
+func (s *side) Write(p []byte) (int, error) {
+	s.writing.Store(true)
+	n, err := s.halfCloser.Write(p)
+	if err != nil {
+		s.lost.Store(true)
+	}
+	if socket := new(net.OpError); errors.As(err, &socket) && !errors.Is(err, syscall.EPIPE) {
+		s.failed.Store(true)
+	}
+	s.writing.Store(false)
+	s.taken.Add(int64(n))
+	return n, err
+}
+
+// brokeOff reports whether the end of what the side sent is a break after all.
+func (s *side) brokeOff() bool {
+	if s.writing.Load() {
+		// A write that fails has just returned, or returns now.
+		time.Sleep(5 * time.Millisecond)
+	}
+	return s.failed.Load()
+}
+
+// undelivered returns how many of the bytes written to the side wait for its
+// reader, as far as that is known, and a number that changes while others are on
+// their way.
+func (s *side) undelivered() (waiting, moved int64) {
+	if s.lost.Load() {
+		return 0, 0
+	}
+	switch c := s.halfCloser.(type) {
+	case interface{ Moved() int64 }:
+		return 0, c.Moved()
+	case syscall.Conn:
+		if raw, err := c.SyscallConn(); err == nil {
+			return unacknowledged(raw), 0
+		}
+	}
+	return 0, 0
+}
+
+// splice carries bytes both ways until both directions are over. When one breaks
+// off, the other still hands over what there is, and both end once that has
+// arrived. A stopping node ends both after drain.
+func (n *Node) splice(first, second halfCloser, drain time.Duration) {
+	a, b := &side{halfCloser: first}, &side{halfCloser: second}
 	var broken sync.Once
-	var toldA, toldB atomic.Bool
 	ended := make(chan struct{})
 	end := func() {
 		broken.Do(func() {
 			close(ended)
-			closeSide(a, toldA.Load())
-			closeSide(b, toldB.Load())
+			closeSide(first, a.told.Load())
+			closeSide(second, b.told.Load())
 		})
 	}
 	// A side that neither reads nor sends blocks both directions, so neither
 	// would notice that access was withdrawn or that the node is stopping.
-	for _, side := range []halfCloser{a, b} {
-		if stream, ok := side.(interface{ OnRevoked(func()) }); ok {
+	for _, c := range []halfCloser{first, second} {
+		if stream, ok := c.(interface{ OnRevoked(func()) }); ok {
 			stream.OnRevoked(end)
 		}
 	}
 	defer context.AfterFunc(n.ctx, func() { time.AfterFunc(drain, end) })()
-	pump := func(to, from halfCloser, told *atomic.Bool) {
+	settle := func() {
+		before := [4]int64{-1}
+		for limit := time.Now().Add(breakLimit); time.Now().Before(limit); {
+			waitingA, movedA := a.undelivered()
+			waitingB, movedB := b.undelivered()
+			now := [4]int64{a.taken.Load(), b.taken.Load(), movedA, movedB}
+			if now == before && waitingA+waitingB == 0 {
+				return
+			}
+			before = now
+			wait := quiet
+			if max(now[0], now[1]) > largeCopy {
+				wait *= 3
+			}
+			select {
+			case <-ended:
+				return
+			case <-n.ctx.Done():
+				return
+			case <-time.After(wait):
+			}
+		}
+	}
+	pump := func(to, from *side) {
 		buffer := copyBuffers.Get().(*[copyBuffer]byte)
 		defer copyBuffers.Put(buffer)
 		// Hiding the other methods keeps the pooled buffer in use.
-		_, err := io.CopyBuffer(onlyWriter{to}, onlyReader{from}, buffer[:])
+		_, err := io.CopyBuffer(struct{ io.Writer }{to}, struct{ io.Reader }{from}, buffer[:])
+		if err != nil && !to.lost.Load() {
+			from.lost.Store(true)
+		}
+		if err == nil && from.brokeOff() {
+			err = syscall.ECONNRESET
+		}
 		if err == nil {
 			if err = to.CloseWrite(); err == nil {
-				told.Store(true)
+				to.told.Store(true)
 			}
 		}
 		if err != nil {
-			select {
-			case <-ended:
-			case <-n.ctx.Done():
-			case <-time.After(resetDelay):
-			}
+			settle()
 			end()
-		} else if peer, ok := from.(interface{ OnBroken(func()) }); ok {
+		} else if peer, ok := from.halfCloser.(interface{ OnBroken(func()) }); ok {
 			// The peer finished sending, so no read notices when it goes away.
 			// Without this a silent service would keep its connection for good.
 			peer.OnBroken(end)
@@ -147,12 +232,12 @@ func (n *Node) splice(a, b halfCloser, drain time.Duration) {
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
-		pump(a, b, &toldA)
+		pump(a, b)
 	}()
-	pump(b, a, &toldB)
+	pump(b, a)
 	<-done
-	a.Close()
-	b.Close()
+	first.Close()
+	second.Close()
 }
 
 // parseLocal checks the address of a local service.

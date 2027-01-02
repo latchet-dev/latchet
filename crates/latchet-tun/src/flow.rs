@@ -4,10 +4,11 @@ use std::collections::HashSet;
 use std::io;
 use std::net::SocketAddr;
 use std::pin::Pin;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::task::{Context, Poll};
+use std::task::{ready, Context, Poll};
 
+use latchet_core::cut::{carry, Carried, Undelivered};
 use smoltcp::iface::SocketHandle;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, DuplexStream, ReadBuf};
 use tokio::sync::{mpsc, Notify};
@@ -66,6 +67,15 @@ impl DirtyWake {
     }
 }
 
+/// What the stack tells a flow about its socket.
+#[derive(Default)]
+pub(crate) struct SocketState {
+    /// Set before the end of the stream when the application broke off.
+    pub(crate) cut: AtomicBool,
+    /// How many of the bytes written to the flow the application has.
+    pub(crate) received: AtomicU64,
+}
+
 /// One TCP connection terminated by the stack.
 ///
 /// The flow is an ordinary async byte stream: bytes written to it are sent to
@@ -77,8 +87,8 @@ pub struct TcpFlow {
     remote: SocketAddr,
     stream: DuplexStream,
     abort: mpsc::Sender<()>,
-    /// Set before the end of the stream when the application broke off.
-    cut: Arc<AtomicBool>,
+    socket: Arc<SocketState>,
+    written: u64,
     /// The application was told that everything was sent.
     finished: bool,
     handle: SocketHandle,
@@ -91,7 +101,7 @@ impl TcpFlow {
         remote: SocketAddr,
         stream: DuplexStream,
         abort: mpsc::Sender<()>,
-        cut: Arc<AtomicBool>,
+        socket: Arc<SocketState>,
         handle: SocketHandle,
         wake: Arc<DirtyWake>,
     ) -> Self {
@@ -100,7 +110,8 @@ impl TcpFlow {
             remote,
             stream,
             abort,
-            cut,
+            socket,
+            written: 0,
             finished: false,
             handle,
             wake,
@@ -145,17 +156,17 @@ impl TcpFlow {
     /// call.
     pub async fn bridge<S>(&mut self, stream: &mut S) -> io::Result<()>
     where
-        S: AsyncRead + AsyncWrite + Unpin + Send,
+        S: Carried,
     {
         let reset = self.aborter();
-        let copied = latchet_core::cut::carry(stream, self).await;
+        let copied = carry(stream, self).await;
         if copied
             .as_ref()
             .is_err_and(|error| !self.finished || crate::is_lost(error))
         {
             reset();
         }
-        copied.map(drop)
+        copied
     }
 }
 
@@ -165,6 +176,13 @@ impl std::fmt::Debug for TcpFlow {
             .field("local", &self.local)
             .field("remote", &self.remote)
             .finish()
+    }
+}
+
+impl Carried for TcpFlow {
+    fn undelivered(&mut self) -> Undelivered {
+        let received = self.socket.received.load(Ordering::Relaxed);
+        Undelivered::Bytes(self.written.saturating_sub(received))
     }
 }
 
@@ -180,7 +198,7 @@ impl AsyncRead for TcpFlow {
         let ended = matches!(read, Poll::Ready(Ok(())))
             && buf.filled().len() == before
             && buf.remaining() > 0;
-        if ended && this.cut.load(Ordering::Acquire) {
+        if ended && this.socket.cut.load(Ordering::Acquire) {
             return Poll::Ready(Err(io::ErrorKind::ConnectionReset.into()));
         }
         read
@@ -193,7 +211,10 @@ impl AsyncWrite for TcpFlow {
         cx: &mut Context<'_>,
         buf: &[u8],
     ) -> Poll<io::Result<usize>> {
-        Pin::new(&mut self.get_mut().stream).poll_write(cx, buf)
+        let this = self.get_mut();
+        let written = ready!(Pin::new(&mut this.stream).poll_write(cx, buf))?;
+        this.written += written as u64;
+        Poll::Ready(Ok(written))
     }
 
     fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {

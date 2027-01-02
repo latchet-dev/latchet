@@ -211,6 +211,19 @@ build_linux_once() {
     fi
 }
 
+# Archive members belong to root, not to whoever builds: unpacking under sudo
+# keeps the stored owner, and that account could then replace the program.
+# macOS archives are packed by BSD tar, which spells the options differently.
+root_tar() {
+    local owner=(--owner=0 --group=0)
+    case "$(tar --version)" in
+        *'GNU tar'*) ;;
+        *) owner=(--uid 0 --gid 0 --uname '' --gname '') ;;
+    esac
+    # COPYFILE_DISABLE=1 stops BSD tar from adding AppleDouble ._* metadata entries.
+    COPYFILE_DISABLE=1 tar "${owner[@]}" --numeric-owner "$@"
+}
+
 stage_installer() (
     local target="$1" binary="${2:-}" os arch format exe unit libc=
     case "$target" in
@@ -291,13 +304,12 @@ PY
             echo "zopfli is needed to pack the Linux archives; install the zopfli package" >&2
             return 1
         fi
-        COPYFILE_DISABLE=1 tar -cf "$scratch/payload.tar" -C "$scratch/payload" "$exe" "$unit"
+        root_tar -cf "$scratch/payload.tar" -C "$scratch/payload" "$exe" "$unit"
         zopfli --i5 -c "$scratch/payload.tar" >"$scratch/$archive"
     elif [ "$format" = zip ]; then
         python3 -m zipfile -c "$scratch/$archive" "$scratch/payload/$exe"
     else
-        # COPYFILE_DISABLE=1 stops macOS BSD tar from adding AppleDouble ._* metadata entries.
-        COPYFILE_DISABLE=1 tar -czf "$scratch/$archive" -C "$scratch/payload" "$exe" "$unit"
+        root_tar -czf "$scratch/$archive" -C "$scratch/payload" "$exe" "$unit"
     fi
     mv -f -- "$scratch/$archive" "$INSTALLER_DIST/$archive"
     printf 'staged %s\n' "$INSTALLER_DIST/$archive"
@@ -325,7 +337,7 @@ stage_gateway() (
     trap 'rm -rf -- "$scratch"' EXIT
     install -m 0755 "$binary" "$scratch/latchet-gateway"
     archive="latchet-gateway-linux-$arch.tar.gz"
-    COPYFILE_DISABLE=1 tar -cf "$scratch/payload.tar" -C "$scratch" latchet-gateway
+    root_tar -cf "$scratch/payload.tar" -C "$scratch" latchet-gateway
     zopfli --i5 -c "$scratch/payload.tar" >"$scratch/$archive"
     mv -f -- "$scratch/$archive" "$INSTALLER_DIST/$archive"
     printf 'staged %s\n' "$INSTALLER_DIST/$archive"

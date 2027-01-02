@@ -38,9 +38,26 @@ What changed for users, newest release first. [What is stable](stability.md) say
 - When the Kubernetes operator cannot set up a Service, it writes an event on that
   Service with the reason and what to check: `kubectl describe service` shows it.
 - `latchet status` says why a node may list no peers.
+- Node.js and Python SDKs: a read on a broken connection now reports
+  `peer_unreachable` or `policy_denied` instead of `io_error`.
 
 ### Fixed
 
+- Linux: with DNS over TLS turned on for the whole machine in
+  systemd-resolved (`DNSOverTLS=yes`), Latchet names now resolve.
+- Internet access through an exit node no longer fails with "connection reset"
+  when a device opens many connections at once. An exit node took 16 new and 64
+  open connections from a device; it now takes 512 and 1,024. The limit is in the
+  exit node, so update that one.
+- Windows: with an exit node on, some computers had no network at all. This
+  happened when the network card forwards packets or allows weak host sends, as
+  virtual machine and internet sharing programs set it. Weak host sends are now
+  off while the exit node is in use and come back after it. With forwarding on,
+  the exit node is not used and `latchet status` says why. If forwarding is
+  switched on while the exit node is in use, nothing gets out until it is off
+  again. Network cards without a cable are no longer chosen either.
+- `latchet set exit-node on` checks that Latchet still reaches its server. If it
+  does not, the exit node is switched off again with an error.
 - Access rules that name a removed node no longer keep other rules from being
   changed. Before, such names had to go all at once. A rule for a node that was
   never there is still refused.

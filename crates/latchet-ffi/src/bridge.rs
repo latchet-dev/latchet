@@ -11,7 +11,6 @@ use std::sync::atomic::Ordering;
 use std::task::Poll;
 
 use latchet_core::cut;
-use tokio::io::{AsyncRead, AsyncWrite};
 
 use crate::sys::RustEnd;
 
@@ -36,7 +35,7 @@ pub(crate) async fn run<S>(
     sent: impl Future<Output = ()>,
 ) -> std::io::Result<()>
 where
-    S: AsyncRead + AsyncWrite + Unpin + Send,
+    S: cut::Carried,
 {
     let buffer = if latchet_core::sys::MEMORY_FIRST {
         // Halves per-stream resident buffers when many bridged sockets sit idle
@@ -50,7 +49,7 @@ where
     let mut sent = pin!(sent);
     poll_fn(|context| {
         if let Poll::Ready(copied) = copy.as_mut().poll(context) {
-            return Poll::Ready(copied.map(drop));
+            return Poll::Ready(copied);
         }
         if ending.left.load(Ordering::Relaxed) {
             return sent.as_mut().poll(context).map(Ok);
@@ -160,6 +159,8 @@ mod tests {
         }
     }
 
+    impl super::cut::Carried for Answer {}
+
     impl AsyncWrite for Answer {
         fn poll_write(
             self: Pin<&mut Self>,
@@ -226,6 +227,42 @@ mod tests {
         caller.write_all(b"more").await.expect("write to the pair");
         pump.await.expect("the task").expect_err("nobody takes it");
         assert!(!ending.broken.load(Ordering::Acquire));
+    }
+
+    /// A peer can answer early and take no more of the request.
+    #[tokio::test]
+    async fn an_early_answer_arrives_while_the_caller_still_sends() {
+        let (mut caller, local) = pair();
+        let ending = local.ending();
+        caller.write_all(b"upload").await.expect("write");
+        let answer = Answer {
+            data: b"denied",
+            breaks: None,
+        };
+        run(answer, local, pending()).await.expect_err("refused");
+        let mut got = Vec::new();
+        caller.read_to_end(&mut got).await.expect("end of file");
+        assert_eq!(got, b"denied");
+        assert!(!ending.broken.load(Ordering::Acquire));
+    }
+
+    /// The peer reads on only once its answer is out of the way.
+    #[tokio::test]
+    async fn an_answer_nobody_takes_does_not_hold_up_what_was_sent() {
+        let (stream_side, mut peer) = tokio::io::duplex(64);
+        let (mut caller, local) = pair();
+        let pump = tokio::spawn(run(stream_side, local, pending()));
+        caller.write_all(&[7; 1000]).await.expect("write");
+        drop(caller);
+        let mut got = Vec::new();
+        let peer = async {
+            peer.write_all(&[7; 100_000]).await.expect("answer");
+            peer.read_to_end(&mut got).await.expect("read to the end");
+        };
+        let limit = std::time::Duration::from_secs(10);
+        tokio::time::timeout(limit, peer).await.expect("not stuck");
+        assert_eq!(got.len(), 1000);
+        pump.abort();
     }
 
     /// The peer is still answering when the caller closes. What the caller wrote

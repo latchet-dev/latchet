@@ -395,7 +395,10 @@ pub const MAX_VIA_RESOLVED_ADDRESSES: usize = 16;
 
 /// Largest number of concurrent VIA connections one source node may hold on one
 /// router.
-pub const MAX_VIA_CONNECTIONS_PER_SOURCE: usize = 64;
+///
+/// Behind an exit node this is everything a whole device has open. It equals
+/// the streams one peer connection may carry.
+pub const MAX_VIA_CONNECTIONS_PER_SOURCE: usize = 1024;
 
 /// Largest number of host name resolutions a router may have in flight at once.
 ///
@@ -403,16 +406,14 @@ pub const MAX_VIA_CONNECTIONS_PER_SOURCE: usize = 64;
 /// opens many routed streams to host names could otherwise exhaust the pool and
 /// stall every other task of the process. Above this count requests are refused
 /// instead of queued.
-pub const MAX_VIA_CONCURRENT_RESOLUTIONS: usize = 32;
+pub const MAX_VIA_CONCURRENT_RESOLUTIONS: usize = 128;
 
-/// Largest number of those resolutions one source node may hold at a time. As
-/// many as the connections it may open per second, so a burst that the
-/// connection limit accepts is not refused for its names.
-pub const MAX_VIA_RESOLUTIONS_PER_SOURCE: usize = 16;
+/// Largest number of those resolutions one source node may hold at a time.
+pub const MAX_VIA_RESOLUTIONS_PER_SOURCE: usize = 64;
 
 /// Largest number of new VIA connections one source node may open per second on
-/// one router.
-pub const MAX_VIA_CONNECTIONS_PER_SECOND: u32 = 16;
+/// one router. A browser that restores its tabs opens hundreds at once.
+pub const MAX_VIA_CONNECTIONS_PER_SECOND: u32 = 512;
 
 /// Seconds a host name resolution may take on a router.
 pub const VIA_RESOLVE_TIMEOUT_SECS: u64 = 5;

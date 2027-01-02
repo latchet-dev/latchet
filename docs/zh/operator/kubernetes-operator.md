@@ -1,4 +1,4 @@
-<!-- source-sha256: eb3936ef00af5f17e051f91aaa733e589e79d99538a87f6b5fabbc45889216ab -->
+<!-- source-sha256: 3bd6fa0749baceddffd63fb4f114f835ec0663d674118c2c19d50f4546f87134 -->
 # Kubernetes operator
 
 `latchet-k8s-operator` 把标准的 Kubernetes `Service` 映射为相互隔离的 Latchet 代理节点。每个副本对应一个非 root 的代理 `Deployment`，各自拥有独立的内存 Ed25519 身份、节点名和 Latchet IP。
@@ -208,7 +208,7 @@ Operator 会启动 `web-0`、`web-1` 和 `web-2`，每个副本用自己的密�
 
 需要 Kubernetes 1.30 或更高版本。选一个应用命名空间。能在里面创建 Pod 的人都能用到它的加入密钥。
 
-* **用 Operator 令牌：** 创建令牌时把 `operator_namespace` 设为该应用命名空间、开启 `operator_allow_sidecars: true`，并把 sidecar 需要的标签加入 `key_allowed_tags`。同时设置明确且唯一的 `clusterName`（不能用默认值 `default`），升级 chart 时加上 `--set clusterName=<集群名> --set injection.namespace=<命名空间> --set 'injection.tags={k8s-sidecar}'`，避免同一网络上的两个集群互相续期对方的 sidecar 密钥，并让访问规则能按标签匹配注入的 sidecar。Operator 会自动在该命名空间签发并轮换 `latchet-sidecar-join` 并撤销旧密钥；请记得在到期前轮换 `latchet-operator-cloud-token` 中的 Operator 令牌本身。密钥泄露时，先在**加入密钥**页撤销它，再删除 `latchet-sidecar-join`，Operator 会换一把新的。只删 Secret，旧密钥仍然有效。
+* **用 Operator 令牌：** 创建令牌时把 `operator_namespace` 设为该应用命名空间、开启 `operator_allow_sidecars: true`，并把 sidecar 需要的标签加入 `key_allowed_tags`。同时设置明确且唯一的 `clusterName`（不能用默认值 `default`），升级 chart 时加上 `--set clusterName=<集群名> --set injection.namespace=<命名空间> --set 'injection.tags={k8s-sidecar}'`，避免同一网络上的两个集群互相续期对方的 sidecar 密钥，并让访问规则能按标签匹配注入的 sidecar。Operator 会自动在该命名空间签发并轮换 `latchet-sidecar-join` 并撤销旧密钥；请记得在到期前轮换 `latchet-operator-cloud-token` 中的 Operator 令牌本身。密钥泄露时，先在**加入密钥**页撤销它，再删除 `latchet-sidecar-join`，Operator 会换一把新的。删除 Secret 后，Operator 拿到新密钥时也会撤销旧密钥。
 * **用加入密钥：** 照第一把的设置再建一把，只带这些 Pod 需要的标签，比如 `k8s-sidecar`，在开启 `injection.namespace` 前存入 `latchet-sidecar-join`：
 
 运行下一行，粘贴刚创建的密钥，按回车。再运行剩下的命令。
