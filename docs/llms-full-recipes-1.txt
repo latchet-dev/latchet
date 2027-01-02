@@ -306,8 +306,8 @@ if err := node.Expose(8000, "127.0.0.1:8000"); err != nil {
 ## 3. Reach other members
 
 ```go
-// A member's published port.
-response, err := node.HTTPClient().Get("http://billing.latchet.internal:8080/health")
+// A member's published port (import "latchet.dev/latchet/latchethttp").
+response, err := latchethttp.Client(node).Get("http://billing.latchet.internal:8080/health")
 
 // A database driver: dial through the node and hand the connection over.
 raw, err := node.Dial(ctx, "db", 5432)

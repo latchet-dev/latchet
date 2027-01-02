@@ -1,7 +1,13 @@
-<!-- source-sha256: 2f61393639dfe80311fdbfbf2db2b72e79bb63025c0100b6f3ec4659d7af6664 -->
+<!-- source-sha256: 9a97f8e99bfe88a435a1ecb9102179b904f08300f56ecf71e366c697149a2a8d -->
 # 更新记录
 
 每个版本对使用者有什么变化，新版本在前。升级可能改变哪些接口，见[哪些接口是稳定的](stability.md)。
+
+## 未发布
+
+### 升级前要知道
+
+- Go SDK：`node.HTTPClient()` 和 `node.HTTPTransport()` 移到了 `latchet.dev/latchet/latchethttp` 包，不用 `net/http` 的程序不再链接它。请导入 `latchet.dev/latchet/latchethttp`，把 `node.HTTPClient()` 改为 `latchethttp.Client(node)`，把 `node.HTTPTransport()` 改为 `latchethttp.Transport(node)`。
 
 ## 0.2.9（2027-01-03）
 

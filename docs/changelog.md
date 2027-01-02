@@ -2,6 +2,16 @@
 
 What changed for users, newest release first. [What is stable](stability.md) says what an upgrade may change.
 
+## Unreleased
+
+### Before you upgrade
+
+- Go SDK: `node.HTTPClient()` and `node.HTTPTransport()` moved to package
+  `latchet.dev/latchet/latchethttp` so programs that do not use `net/http` no
+  longer link it. Import `latchet.dev/latchet/latchethttp` and replace
+  `node.HTTPClient()` with `latchethttp.Client(node)` and
+  `node.HTTPTransport()` with `latchethttp.Transport(node)`.
+
 ## 0.2.9 (2027-01-03)
 
 Nodes, servers and relays of 0.2.8 and 0.2.9 work together. `latchet update`
