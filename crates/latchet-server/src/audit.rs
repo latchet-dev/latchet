@@ -24,6 +24,8 @@ use std::collections::HashSet;
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Arc;
 
 use latchet_audit::{
     encode_leaves_file, leaf_entry, leaf_hash, parse_leaves_file, root_hash, sign_checkpoint,
@@ -35,6 +37,37 @@ use latchet_proto::errors::{ErrorCode, ErrorObject};
 use latchet_proto::naming;
 use ring::rand::SystemRandom;
 use ring::signature::{Ed25519KeyPair, KeyPair};
+
+/// How full the approval log is, readable without waiting for a write to it.
+///
+/// A join asks while it holds the server state, which every other request
+/// needs, so it must not wait for the log's file I/O.
+#[derive(Default)]
+pub(crate) struct LogFill {
+    leaves: AtomicUsize,
+    bytes: AtomicUsize,
+}
+
+impl LogFill {
+    /// Refuses a persistent child unless the log, with `entries` more, stays
+    /// within half of its limits. Children join without an administrator, so
+    /// the other half is kept for administrators.
+    pub(crate) fn check_child_room(&self, entries: usize) -> Result<(), ErrorObject> {
+        if self.leaves.load(Ordering::Relaxed) + entries > MAX_LEAVES / 2
+            || self.bytes.load(Ordering::Relaxed) + entries * (4 + MAX_LEAF_BYTES)
+                > MAX_EXPORT_BYTES / 2
+        {
+            return Err(ErrorObject::new(
+                ErrorCode::ResourceLimit,
+                "The approval log has no room for another persistent child.",
+            )
+            .with_hint(
+                "An administrator has to start a new approval log on the server host, as the server documentation describes.",
+            ));
+        }
+        Ok(())
+    }
+}
 
 /// The approval log of one data directory.
 pub struct AuditLog {
@@ -50,6 +83,8 @@ pub struct AuditLog {
     /// Size of the leaves file. A file above [`MAX_EXPORT_BYTES`] could neither
     /// be read at the next start nor be verified.
     bytes: usize,
+    /// Copy of the entry count and size for readers that must not wait.
+    fill: Arc<LogFill>,
     /// The tree over `leaves`. An approval waits for the append, so it adds
     /// one leaf to this instead of hashing the whole history again.
     tree: MerkleAccumulator,
@@ -95,6 +130,7 @@ impl AuditLog {
             leaf_hashes: HashSet::new(),
             latest_policy: None,
             bytes: LEAVES_FILE_PREFIX.len(),
+            fill: Arc::default(),
             tree: MerkleAccumulator::new(),
             checkpoint: Vec::new(),
         };
@@ -104,6 +140,7 @@ impl AuditLog {
                 "The approval log file could not be created: {error}."
             ))
         })?;
+        log.publish_fill();
         log.write_checkpoint()?;
         Ok(log)
     }
@@ -161,9 +198,11 @@ impl AuditLog {
             leaves,
             leaf_hashes,
             latest_policy,
+            fill: Arc::default(),
             tree,
             checkpoint: Vec::new(),
         };
+        log.publish_fill();
         let recomputed_root = log.root();
         let checkpoint_ok = if checkpoint_path.exists() {
             let bytes = fs::read(&checkpoint_path).map_err(|error| {
@@ -224,22 +263,13 @@ impl AuditLog {
         self.check_fits(entries, entries * (4 + MAX_LEAF_BYTES))
     }
 
-    /// Refuses a persistent child unless the log, with `entries` more, stays
-    /// within half of its limits. Children join without an administrator, so
-    /// the other half is kept for administrators.
-    pub(crate) fn check_child_room(&self, entries: usize) -> Result<(), ErrorObject> {
-        if self.leaves.len() + entries > MAX_LEAVES / 2
-            || self.bytes + entries * (4 + MAX_LEAF_BYTES) > MAX_EXPORT_BYTES / 2
-        {
-            return Err(ErrorObject::new(
-                ErrorCode::ResourceLimit,
-                "The approval log has no room for another persistent child.",
-            )
-            .with_hint(
-                "An administrator has to start a new approval log on the server host, as the server documentation describes.",
-            ));
-        }
-        Ok(())
+    pub(crate) fn fill(&self) -> Arc<LogFill> {
+        Arc::clone(&self.fill)
+    }
+
+    fn publish_fill(&self) {
+        self.fill.leaves.store(self.leaves.len(), Ordering::Relaxed);
+        self.fill.bytes.store(self.bytes, Ordering::Relaxed);
     }
 
     fn check_fits(&self, entries: usize, bytes: usize) -> Result<(), ErrorObject> {
@@ -257,6 +287,7 @@ impl AuditLog {
     #[cfg(test)]
     pub(crate) fn leave_room(&mut self, room: usize) {
         self.bytes = MAX_EXPORT_BYTES - room;
+        self.publish_fill();
     }
 
     pub(crate) fn reconcile_policy(
@@ -394,6 +425,7 @@ impl AuditLog {
             return Err(error);
         }
         self.bytes += added;
+        self.publish_fill();
         for payload in &self.leaves[before..] {
             let hash = leaf_hash(payload);
             if let Ok(latchet_audit::LeafKind::Policy(policy)) = Leaf::decode_kind(payload) {
@@ -460,10 +492,20 @@ impl AuditLog {
                     "The approval log file could not be opened: {error}."
                 ))
             })?;
-        let length_before = file
+        let mut length_before = file
             .metadata()
             .map_err(|error| io_error(format!("The approval log file is not readable: {error}.")))?
             .len();
+        // A write that failed and could not be rolled back left bytes behind.
+        // An entry after them could not be read.
+        if length_before > self.bytes as u64 {
+            file.set_len(self.bytes as u64).map_err(|error| {
+                io_error(format!(
+                    "The approval log file could not be repaired: {error}."
+                ))
+            })?;
+            length_before = self.bytes as u64;
+        }
         if let Err(error) = file.write_all(&entry) {
             // A short write would leave a truncated entry that makes the whole
             // log unreadable on the next start; roll the file back instead.
@@ -485,6 +527,7 @@ impl AuditLog {
         self.tree.push(hash);
         self.leaf_hashes.insert(hash);
         self.leaves.push(payload);
+        self.publish_fill();
         self.checkpoint.clear();
         self.write_checkpoint()
     }
@@ -961,6 +1004,35 @@ mod tests {
         assert_eq!(reopened.audit_summary().leaves, 2);
         let bytes = std::fs::read(directory.join(naming::AUDIT_LEAVES_FILE)).expect("leaves");
         assert_eq!(parse_leaves_file(&bytes, 16).expect("entries").len(), 2);
+        let _ = std::fs::remove_dir_all(&directory);
+    }
+
+    #[test]
+    fn a_single_entry_replaces_what_a_failed_write_left_behind() {
+        let directory = test_directory("single-leftover");
+        std::fs::create_dir_all(&directory).expect("dir");
+        let mut log = AuditLog::create(&directory, "net-single").expect("create");
+        log.append_missing(&[child_leaf(1)]).expect("append");
+        let mut file = std::fs::OpenOptions::new()
+            .append(true)
+            .open(directory.join(naming::AUDIT_LEAVES_FILE))
+            .expect("open leaves");
+        file.write_all(&[0x00, 0x00, 0x00, 0x40, 0xde, 0xad, 0xbe])
+            .expect("write leftover");
+        drop(file);
+
+        log.append_node_tags(&latchet_audit::NodeTagsLeaf {
+            node: [0x11; 32],
+            before_sha256: [0x22; 32],
+            after_sha256: [0x33; 32],
+            operator_uid: 1000,
+            recorded_at: 1_760_000_000,
+        })
+        .expect("append tags");
+        drop(log);
+
+        let reopened = AuditLog::open(&directory, "net-single").expect("reopen");
+        assert_eq!(reopened.summary().leaves, 2);
         let _ = std::fs::remove_dir_all(&directory);
     }
 

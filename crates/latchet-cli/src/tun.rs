@@ -893,13 +893,10 @@ fn sync_routes_with(
     }
     // Last: one of the new routes can take over a part of an old one, and what
     // it carries must not leave another way in between.
-    if !unwanted.is_empty() {
+    if let Some(first) = unwanted.first() {
         let (gone, mut kept) = (unwanted.clone(), installed.clone());
-        kept.extend(
-            unwanted
-                .iter()
-                .flat_map(|plan| addresses.routes(&plan.device)),
-        );
+        // All of them are routes of the one device.
+        kept.extend(addresses.routes(&first.device));
         resets.reset(move |address| {
             let covered = |plans: &[RoutePlan]| plans.iter().any(|plan| plan.covers(address));
             covered(&gone) && !covered(&kept)

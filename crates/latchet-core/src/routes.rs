@@ -45,6 +45,12 @@ pub fn set_own_block(block: Option<Ipv4Cidr>) {
     *OWN_BLOCK.write().unwrap_or_else(|error| error.into_inner()) = block;
 }
 
+/// Whether this process has a TUN device of its own.
+#[cfg(feature = "daemon")]
+pub(crate) fn has_own_block() -> bool {
+    own_block().is_some()
+}
+
 fn own_block() -> Option<Ipv4Cidr> {
     *OWN_BLOCK.read().unwrap_or_else(|error| error.into_inner())
 }
