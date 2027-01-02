@@ -46,6 +46,7 @@
 #   failover            the next connection avoids a target that went away
 #   tag                 a tag target follows a newly registered node
 #   dnssec              the private names resolve with DNSSEC=yes as well
+#   dns-over-tls        and with DNSOverTLS=yes, asked of the answerer itself
 #   restore             stopping the daemon reverts the link and the files
 #
 # Usage: lab/scenarios/dns-split.sh
@@ -507,12 +508,13 @@ if [ -n "$first_ci" ] && [ -n "$ci_moved" ]; then pass_step "tag.new-node-takes-
     fail_step "tag.new-node-takes-over" "first=$first_ci moved=$ci_moved"
 fi
 
-# --- 15. DNSSEC validation on ---------------------------------------------------
-# The private names carry no signatures. With validation on the daemon's link
-# must be exempt, or every answer would be treated as forged. The daemon starts
+# --- 15. DNSSEC validation and DNS over TLS on ------------------------------------
+# The private names carry no signatures and the answerer speaks plain DNS. With
+# both turned on globally the daemon's link must be exempt. resolved does not
+# read the hosts file here, so a query reaches the answerer. The daemon starts
 # again because a resolved restart drops the link settings.
 stop_daemon systemd /tmp/ds-tun
-on_systemd sh -c "printf '[Resolve]\nDNS=$DNS_ADDR\nDomains=~.\nDNSSEC=yes\n' > /etc/systemd/resolved.conf.d/ds.conf && systemctl restart systemd-resolved" >/dev/null 2>&1
+on_systemd sh -c "printf '[Resolve]\nDNS=$DNS_ADDR\nDomains=~.\nDNSSEC=yes\nDNSOverTLS=yes\nReadEtcHosts=no\n' > /etc/systemd/resolved.conf.d/ds.conf && systemctl restart systemd-resolved" >/dev/null 2>&1
 lab_systemd_resolved_up >/dev/null 2>&1
 start_daemon systemd dsclient /tmp/ds-tun client --tun --dns
 if wait_registered systemd dsclient /tmp/ds-tun; then
@@ -520,6 +522,10 @@ if wait_registered systemd dsclient /tmp/ds-tun; then
     yes_custom="$(until_ok 60 resolves_private systemd api.example.com)"
     if [ -n "$yes_node" ] && [ -n "$yes_custom" ]; then pass_step "dnssec.validation-yes"; else
         fail_step "dnssec.validation-yes" "node=$yes_node custom=$yes_custom"
+    fi
+    queried="$(on_systemd resolvectl query --legend=no -4 "web1.$SUFFIX" 2>&1 | tr -d '\r' | head -1)"
+    if printf '%s' "$queried" | grep -q 'link: latchet0'; then pass_step "dns-over-tls.global-yes"; else
+        fail_step "dns-over-tls.global-yes" "$queried"
     fi
 else
     fail_step "dnssec.validation-yes" "the daemon did not register again"

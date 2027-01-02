@@ -20,6 +20,7 @@ import json
 import os
 import signal
 import socket
+import struct
 import subprocess
 import sys
 import textwrap
@@ -33,6 +34,8 @@ from conftest import (
     HARNESS_DIR,
     _wait_for_file,
     PORT_CLI,
+    PORT_CUT,
+    PORT_DROP,
     PORT_EMITTER,
     PORT_EVENTS,
     PORT_EXPOSE,
@@ -200,6 +203,19 @@ def dial_udp_sync(node, name: str, port: int, timeout: float = DIAL_TIMEOUT):
     )
 
 
+async def dial_published(node, name: str, port: int):
+    """Dials once the publication has reached this node's map."""
+    await wait_for_peer(node, name)
+    deadline = time.monotonic() + DIAL_TIMEOUT
+    while True:
+        try:
+            return await node.dial(name, port)
+        except latchet.LatchetError as error:
+            if error.code != "port_not_published" or time.monotonic() > deadline:
+                raise
+        await asyncio.sleep(0.25)
+
+
 async def read_request_head(reader: asyncio.StreamReader, limit: int = 16 * 1024) -> bytes:
     head = b""
     while b"\r\n\r\n" not in head and len(head) < limit:
@@ -364,6 +380,66 @@ def test_expose_forward_and_whois(lab):
             finally:
                 server.close()
                 await server.wait_closed()
+
+    asyncio.run(scenario())
+
+
+@requires_lab
+def test_reading_a_broken_connection_reports_peer_unreachable():
+    async def cut(reader, writer):
+        writer.write(b"part")
+        # Break off only once the reader has the bytes. A zero linger time
+        # turns the close into a reset.
+        if await reader.read(1):
+            writer.get_extra_info("socket").setsockopt(
+                socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0)
+            )
+        writer.transport.abort()
+
+    async def scenario():
+        server = await asyncio.start_server(cut, "127.0.0.1", 0)
+        try:
+            async with joined(unique("pycutsrv")) as server_node:
+                await server_node.expose(PORT_CUT, f"127.0.0.1:{server_port(server)}")
+                async with joined(unique("pycut")) as client_node:
+                    for read in (
+                        lambda conn: conn.read(64),
+                        lambda conn: conn.readexactly(64),
+                    ):
+                        conn = await dial_published(client_node, server_node.name, PORT_CUT)
+                        assert await asyncio.wait_for(conn.readexactly(4), TIMEOUT) == b"part"
+                        await conn.write(b"k")
+                        with pytest.raises(latchet.LatchetError) as broken:
+                            await asyncio.wait_for(read(conn), TIMEOUT)
+                        assert broken.value.code == "peer_unreachable"
+                        assert broken.value.hint
+        finally:
+            server.close()
+
+    asyncio.run(scenario())
+
+
+@requires_lab
+def test_data_written_before_a_connection_is_dropped_arrives_in_full():
+    payload = pattern(b"drop", 1024 * 1024)
+
+    async def scenario():
+        async with joined(unique("pydropsrv")) as server_node:
+            listener = await server_node.listen(PORT_DROP)
+
+            async def send_and_drop():
+                conn, _ = await listener.accept()
+                conn.write_nowait(payload)
+                del conn
+                gc.collect()
+
+            sender = asyncio.ensure_future(send_and_drop())
+            async with joined(unique("pydrop")) as client_node:
+                conn = await dial_published(client_node, server_node.name, PORT_DROP)
+                received = await asyncio.wait_for(conn.read(-1), TIMEOUT)
+                assert len(received) == len(payload)
+                assert received == payload
+                await sender
 
     asyncio.run(scenario())
 

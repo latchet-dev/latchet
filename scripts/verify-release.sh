@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Check, from the outside, that every place a user gets Latchet from serves one
 # release: the registries, the container images and chart, the Go module, the
-# download site (installers, versioned copies, SDK bundles, provenance) and the
+# download site (installers, versioned copies, SDK bundles, the Android app) and the
 # docs site. Each check fetches what a user would fetch; nothing is trusted from
 # a build log. Exits non-zero when any check fails and prints every failure.
 #
@@ -29,6 +29,7 @@ validate_version GO_VERSION "$GO_VERSION"
 GET="${LATCHET_GET:-https://get.latchet.dev}"
 DOCS="${LATCHET_DOCS:-https://docs.latchet.dev}"
 APP="${LATCHET_APP:-https://app.latchet.dev}"
+ANDROID_RELEASES="https://github.com/latchet-dev/latchet-android/releases/download"
 failures=0
 ok() { printf 'ok    %s\n' "$1"; }
 bad() { printf 'FAIL  %s\n' "$1"; failures=$((failures + 1)); }
@@ -54,8 +55,8 @@ bodies_equal() {
 }
 sha256_matches() {
     local sums_url="$1" file_url="$2" name="$3" want got
-    want="$(curl -fsS --max-time 20 "$sums_url" | awk -v name="$name" '$2 == name {print $1}')" || return 1
-    got="$(curl -fsS --max-time 20 "$file_url" | python3 -c 'import hashlib,sys; print(hashlib.sha256(sys.stdin.buffer.read()).hexdigest())')" || return 1
+    want="$(curl -fsSL --max-time 60 "$sums_url" | awk -v name="$name" '$2 == name {print $1}')" || return 1
+    got="$(curl -fsSL --max-time 60 "$file_url" | python3 -c 'import hashlib,sys; print(hashlib.sha256(sys.stdin.buffer.read()).hexdigest())')" || return 1
     [ -n "$want" ] && [ "$want" = "$got" ]
 }
 
@@ -117,6 +118,10 @@ fi
 check "$GET/sdk/$VERSION/SHA256SUMS" has "$GET/sdk/$VERSION/SHA256SUMS"
 check "$GET/sdk/$VERSION/SHA256SUMS.sig" has "$GET/sdk/$VERSION/SHA256SUMS.sig"
 check "get.sh installs $VERSION" body_contains "$GET/get.sh" 'SHA256SUMS'
+# The Android app is built and uploaded separately. Its file name has no version,
+# so it is compared with the app release of the same version.
+check "$GET/android/latchet.apk is $VERSION" sha256_matches \
+    "$ANDROID_RELEASES/v$VERSION/SHA256SUMS" "$GET/android/latchet.apk" latchet-universal.apk
 
 # Docs site.
 # The install page pins the Go module to the release; llms.txt only names the

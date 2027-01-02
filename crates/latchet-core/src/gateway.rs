@@ -28,13 +28,12 @@ use latchet_proto::identity::NodeId;
 use latchet_proto::limits::MAX_INGRESS_PER_GATEWAY;
 use latchet_proto::netmap::{IngressEndpoint, Netmap};
 use latchet_proto::policy::{PortSpec, Proto};
-use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{watch, Notify, OwnedSemaphorePermit, Semaphore};
 use tokio::task::JoinHandle;
 use tracing::{debug, info, warn};
 
-use crate::cut::{carry, LocalStream};
+use crate::cut::{carry, Carried, LocalStream};
 use crate::node::{unix_now, NetmapSink, NodeEvent, WeakNode};
 use crate::own_ports::OwnPort;
 
@@ -136,16 +135,8 @@ pub struct IngressConnection {
     pub ts: u64,
 }
 
-/// A byte stream a public connection can be spliced with.
-///
-/// The session stream and a loopback test stream are different types, so the
-/// gateway sees both behind this one interface.
-pub(crate) trait BridgeIo: AsyncRead + AsyncWrite + Unpin + Send {}
-
-impl<T: AsyncRead + AsyncWrite + Unpin + Send> BridgeIo for T {}
-
 type DialFuture =
-    Pin<Box<dyn Future<Output = Result<Box<dyn BridgeIo>, ErrorObject>> + Send + 'static>>;
+    Pin<Box<dyn Future<Output = Result<Box<dyn Carried>, ErrorObject>> + Send + 'static>>;
 
 /// What the ingress loops need from the node they belong to.
 ///
@@ -189,7 +180,7 @@ impl IngressHost for NodeHost {
             if !listed {
                 return Err(ErrorObject::from_code(ErrorCode::PortNotPublished));
             }
-            Ok(Box::new(stream.reset_unless_finished()) as Box<dyn BridgeIo>)
+            Ok(Box::new(stream.reset_unless_finished()) as Box<dyn Carried>)
         })
     }
 
@@ -778,7 +769,7 @@ mod tests {
                 let stream = TcpStream::connect(address)
                     .await
                     .map_err(|_| ErrorObject::from_code(ErrorCode::PeerUnreachable))?;
-                Ok(Box::new(stream) as Box<dyn BridgeIo>)
+                Ok(Box::new(stream) as Box<dyn Carried>)
             })
         }
 

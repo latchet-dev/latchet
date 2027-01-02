@@ -353,6 +353,13 @@ pub async fn connect_past_tunnel<A: ToSocketAddrs>(target: A) -> io::Result<TcpS
     race.await.map(|(stream, _)| stream)
 }
 
+/// [connect_tcp_addrs] on the way the connection to a control server takes. Only
+/// what the tunnel would carry is held to the interface of the transport.
+#[cfg(feature = "daemon")]
+pub async fn connect_as_control(addresses: Vec<SocketAddr>) -> io::Result<TcpStream> {
+    connect_relay(addresses).await.map(|(stream, _)| stream)
+}
+
 /// [bind_udp] on the interface of the transport.
 #[cfg(feature = "daemon")]
 pub async fn bind_past_tunnel(address: SocketAddr) -> io::Result<UdpSocket> {
@@ -1500,6 +1507,38 @@ mod tests {
         let task =
             tokio::spawn(async move { while let Ok((_stream, _)) = listener.accept().await {} });
         (addr, task)
+    }
+
+    /// Only a transport that cannot be held to its interface tells the two ways
+    /// apart without a second network card. The test runs in its own process,
+    /// because the interface is that of the whole process.
+    #[cfg(all(feature = "daemon", target_os = "linux"))]
+    #[tokio::test]
+    async fn a_server_outside_the_tunnel_is_checked_on_its_own_route() {
+        const CHILD: &str = "LATCHET_TEST_OWN_PROCESS";
+        const NAME: &str = "egress::tests::a_server_outside_the_tunnel_is_checked_on_its_own_route";
+        if std::env::var_os(CHILD).is_none() {
+            let status = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([NAME, "--exact"])
+                .env(CHILD, "1")
+                .status()
+                .unwrap();
+            assert!(status.success());
+            return;
+        }
+        let address = if_addrs::get_if_addrs()
+            .unwrap()
+            .into_iter()
+            .find(|interface| !interface.is_loopback() && interface.ip().is_ipv4())
+            .expect("a network card")
+            .ip();
+        let listener = TcpListener::bind((address, 0)).await.unwrap();
+        let server = listener.local_addr().unwrap();
+        INTERFACE.store(1, Ordering::SeqCst);
+        connect_past_tunnel(server)
+            .await
+            .expect_err("held to the transport's interface");
+        connect_as_control(vec![server]).await.expect("its own way");
     }
 
     /// On the loopback interface, because the interfaces are those of the whole

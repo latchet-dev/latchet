@@ -14,6 +14,7 @@
 //! resolvectl dns <device> <reserved address>
 //! resolvectl domain <device> ~<domain>... <search domain>...
 //! resolvectl dnssec <device> no
+//! resolvectl dnsovertls <device> no
 //! resolvectl revert <device>
 //! ```
 //!
@@ -161,9 +162,11 @@ impl ResolvedLink {
     /// once more without the mark so that a single label such as `db` is
     /// searched under them. The device is told not to validate DNSSEC: the
     /// private names carry no signatures, and a resolver that validates would
-    /// treat every answer for them as forged. All commands are idempotent; a
-    /// network map update calls this again with the new list, which replaces the
-    /// previous domains.
+    /// treat every answer for them as forged. DNS over TLS is turned off on the
+    /// device too, because the answerer speaks plain DNS only and the device
+    /// would otherwise inherit the global setting. All commands are idempotent;
+    /// a network map update calls this again with the new list, which replaces
+    /// the previous domains.
     pub fn write(&self, resolver: Ipv4Addr, domains: &Domains) -> io::Result<bool> {
         self.run(&[
             String::from("dns"),
@@ -197,6 +200,14 @@ impl ResolvedLink {
             self.device.clone(),
             String::from("no"),
         ])?;
+        // A systemd that does not know the verb must keep the rest.
+        if let Err(error) = self.run(&[
+            String::from("dnsovertls"),
+            self.device.clone(),
+            String::from("no"),
+        ]) {
+            tracing::debug!(%error, "DNS over TLS stays as the machine has it");
+        }
         Ok(true)
     }
 
@@ -1453,6 +1464,7 @@ mod tests {
         /// Output for one program, by file name, instead of `stdout`.
         stdout_for: Mutex<std::collections::HashMap<String, String>>,
         inputs: Mutex<Vec<String>>,
+        unknown_verb: Mutex<Option<&'static str>>,
     }
 
     impl RecordingRunner {
@@ -1492,7 +1504,9 @@ mod tests {
                 .cloned()
                 .unwrap_or_else(|| self.stdout.lock().expect("runner lock").clone());
             Ok(CommandOutput {
-                success: !*self.failing.lock().expect("runner lock"),
+                success: !*self.failing.lock().expect("runner lock")
+                    && *self.unknown_verb.lock().expect("runner lock")
+                        != args.first().map(String::as_str),
                 stdout,
                 stderr: String::from("resolvectl said no"),
             })
@@ -1750,7 +1764,7 @@ mod tests {
         )
         .expect("write");
         let calls = runner.calls();
-        assert_eq!(calls.len(), 3);
+        assert_eq!(calls.len(), 4);
         assert_eq!(calls[0].0, "/usr/bin/resolvectl");
         assert_eq!(calls[0].1, strings(&["dns", "latchet0", "100.127.255.53"]));
         // Routing domains first, then the search domain without the mark.
@@ -1766,6 +1780,20 @@ mod tests {
         );
         // The private names are not signed, so the link does not validate.
         assert_eq!(calls[2].1, strings(&["dnssec", "latchet0", "no"]));
+        // The answerer has no TLS, whatever the machine's global setting is.
+        assert_eq!(calls[3].1, strings(&["dnsovertls", "latchet0", "no"]));
+    }
+
+    #[test]
+    fn a_resolvectl_without_dns_over_tls_still_configures_the_link() {
+        let runner = Arc::new(RecordingRunner::default());
+        *runner.unknown_verb.lock().expect("runner lock") = Some("dnsovertls");
+        let link = ResolvedLink::new("resolvectl", "latchet0", runner as Arc<dyn CommandRunner>);
+        link.write(
+            Ipv4Addr::new(100, 127, 255, 53),
+            &domains(&[], &["latchet.internal"]),
+        )
+        .expect("write");
     }
 
     #[test]
@@ -1782,7 +1810,7 @@ mod tests {
         link.write(address, &domains(&[], &["b.internal"]))
             .expect("second map");
         let calls = runner.calls();
-        assert_eq!(calls[4].1, strings(&["domain", "latchet0", "~b.internal"]));
+        assert_eq!(calls[5].1, strings(&["domain", "latchet0", "~b.internal"]));
     }
 
     #[test]

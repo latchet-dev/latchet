@@ -39,6 +39,9 @@ const MAX_CLOUD_RESPONSE_BYTES: usize = 64 * 1024;
 /// Default renewal lead time (5 minutes) when a Secret only records expiry.
 pub const FALLBACK_RENEW_LEAD_SECS: u64 = 300;
 
+/// Delay before another try when a stored key stays in use after a failed call.
+const RETRY_SECS: u64 = 30;
+
 const MAX_TRACKED_REVOKED_KEYS: usize = 1024;
 static REVOKED_KEYS: OnceLock<Mutex<VecDeque<(String, String)>>> = OnceLock::new();
 
@@ -117,29 +120,23 @@ pub struct JoinSecretTarget<'a> {
     pub fallback_previous_path: Option<&'a str>,
 }
 
-/// Result of [`ensure_join_secret`].
+/// How a workload gets its join key. The options are `None` for the shared
+/// Secret of static join-key mode.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub enum EnsuredJoinSecret {
-    /// Static join-key mode: mount an existing pre-created Secret.
-    Shared {
-        /// Secret name in the proxy namespace.
-        secret_name: String,
-        /// Key inside the Secret holding the join token.
-        key: String,
-    },
-    /// Hosted Cloud mode: a minted Secret was reused or freshly written.
-    Minted {
-        /// Secret name in the target namespace.
-        secret_name: String,
-        /// Key inside the Secret holding the join token (`LATCHET_JOIN`).
-        key: String,
-        /// Cloud join key ID currently stored in the Secret, if any.
-        key_id: Option<String>,
-        /// Issuer scope identifier recorded on the Secret.
-        issuer: String,
-        /// Unix timestamp when this key should be renewed.
-        renew_at: Option<u64>,
-    },
+pub struct Join {
+    /// Secret name in the target namespace.
+    pub secret: String,
+    /// Key inside the Secret holding the join token.
+    pub key: String,
+    /// Cloud key ID in the Secret and the issuer scope it was minted in.
+    pub cloud: Option<(String, String)>,
+    /// What the minted key is for.
+    pub scope: Option<String>,
+    /// Unix timestamp when this key should be renewed.
+    pub renew_at: Option<u64>,
+    /// Why a renewal or revocation has to be retried. The stored key is still
+    /// good to use.
+    pub error: Option<String>,
 }
 
 /// Ensures a workload's join-key Secret exists and is up to date.
@@ -152,12 +149,18 @@ pub async fn ensure_join_secret(
     creds: &dyn CredentialProvider,
     req: &ProxyIdentityRequest,
     target: JoinSecretTarget<'_>,
-) -> Result<EnsuredJoinSecret, String> {
+) -> Result<Join, String> {
+    let shared = |secret, key| Join {
+        secret,
+        key,
+        cloud: None,
+        scope: None,
+        renew_at: None,
+        error: None,
+    };
     if creds.kind() == "static-join-secret" {
         return match creds.provision(req).await? {
-            ProxyJoinSource::SharedSecret { secret_name, key } => {
-                Ok(EnsuredJoinSecret::Shared { secret_name, key })
-            }
+            ProxyJoinSource::SharedSecret { secret_name, key } => Ok(shared(secret_name, key)),
             ProxyJoinSource::MintedKey { .. } => {
                 Err("static credential provider unexpectedly returned a minted key".to_owned())
             }
@@ -169,12 +172,32 @@ pub async fn ensure_join_secret(
     let secret_path = format!("{collection_path}/{}", target.secret_name);
     let mut previous = None;
     let mut existed = false;
+    // The stored key, while it can keep a workload running.
+    let mut stored = None;
+    let minted = |key_id: Option<String>, renew_at, error| Join {
+        secret: target.secret_name.to_owned(),
+        key: "LATCHET_JOIN".to_owned(),
+        cloud: key_id.map(|id| (id, issuer.clone())),
+        scope: Some(target.scope.to_owned()),
+        renew_at,
+        error,
+    };
+    // After a failure the stored key, if there is one to go on with, is kept.
+    let carry_on = |stored: Option<Option<String>>, error: String| -> Result<Join, String> {
+        let Some(key_id) = stored else {
+            return Err(error);
+        };
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_err(|e| e.to_string())?
+            .as_secs();
+        Ok(minted(key_id, Some(now + RETRY_SECS), Some(error)))
+    };
 
     let existing = api.request("GET", &secret_path, None, None).await?;
     if existing.status == 200 {
         existed = true;
         let annotations = &existing.body["metadata"]["annotations"];
-        revoke_previous_secret_key(api, creds, &secret_path, annotations).await?;
         let now = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map_err(|e| e.to_string())?
@@ -192,23 +215,24 @@ pub async fn ensure_join_secret(
                     .and_then(|bytes| String::from_utf8(bytes).ok())
                     .is_some_and(|s| !s.trim().is_empty()),
             });
-        if !key_revoked && token_valid {
-            let expiry = annotations["latchet.dev/join-expiry"]
-                .as_str()
-                .and_then(|s| s.parse::<u64>().ok());
-            let renew_at = secret_renew_at(annotations);
-            if expiry.is_some_and(|e| e > now)
-                && renew_at.is_some_and(|r| now < r)
-                && annotations["latchet.dev/join-scope"].as_str() == Some(target.scope)
-            {
-                return Ok(EnsuredJoinSecret::Minted {
-                    secret_name: target.secret_name.to_owned(),
-                    key: "LATCHET_JOIN".to_owned(),
-                    key_id: stored_key_id.map(str::to_owned),
-                    issuer,
-                    renew_at,
-                });
-            }
+        let expiry = annotations["latchet.dev/join-expiry"]
+            .as_str()
+            .and_then(|s| s.parse::<u64>().ok());
+        let usable = !key_revoked
+            && token_valid
+            && expiry.is_some_and(|e| e > now)
+            && annotations["latchet.dev/join-scope"].as_str() == Some(target.scope);
+        if usable {
+            stored = Some(stored_key_id.map(str::to_owned));
+        }
+        // A new Secret has room for one superseded key, so nothing is minted
+        // while an older one still waits for revocation.
+        if let Err(err) = revoke_previous_secret_key(api, creds, &secret_path, annotations).await {
+            return carry_on(stored, err);
+        }
+        let renew_at = secret_renew_at(annotations);
+        if usable && renew_at.is_some_and(|r| now < r) {
+            return Ok(minted(stored_key_id.map(str::to_owned), renew_at, None));
         }
         if !key_revoked {
             previous =
@@ -237,10 +261,12 @@ pub async fn ensure_join_secret(
         ));
     }
 
-    match creds.provision(req).await? {
-        ProxyJoinSource::SharedSecret { secret_name, key } => {
-            Ok(EnsuredJoinSecret::Shared { secret_name, key })
-        }
+    let source = match creds.provision(req).await {
+        Ok(source) => source,
+        Err(err) => return carry_on(stored, err),
+    };
+    match source {
+        ProxyJoinSource::SharedSecret { secret_name, key } => Ok(shared(secret_name, key)),
         ProxyJoinSource::MintedKey {
             token,
             key_id,
@@ -303,20 +329,17 @@ pub async fn ensure_join_secret(
             }
             // A replacement token may own the old key. Mint and write first so the
             // control plane can transfer the existing replica name before revocation.
-            revoke_previous_secret_key(
+            if let Err(err) = revoke_previous_secret_key(
                 api,
                 creds,
                 &secret_path,
                 &secret["metadata"]["annotations"],
             )
-            .await?;
-            Ok(EnsuredJoinSecret::Minted {
-                secret_name: target.secret_name.to_owned(),
-                key: "LATCHET_JOIN".to_owned(),
-                key_id,
-                issuer,
-                renew_at,
-            })
+            .await
+            {
+                return carry_on(Some(key_id), err);
+            }
+            Ok(minted(key_id, renew_at, None))
         }
     }
 }
@@ -430,12 +453,20 @@ async fn write_join_secret(
             ));
         }
     }
+    // A merge patch keeps what it does not name: remove the values that belong
+    // to the key being replaced.
+    let mut patch = body.clone();
+    if let Some(annotations) = patch["metadata"]["annotations"].as_object_mut() {
+        for name in ["latchet.dev/cloud-key-id", "latchet.dev/join-renew-at"] {
+            annotations.entry(name).or_insert(Value::Null);
+        }
+    }
     let resp = api
         .request(
             "PATCH",
             item_path,
             Some("application/merge-patch+json"),
-            Some(body),
+            Some(&patch),
         )
         .await?;
     if (200..300).contains(&resp.status) {
@@ -1648,5 +1679,136 @@ mod tests {
                 .contains(&"jk-repair-2".to_owned()),
             "superseded jk-repair-2 should also be revoked"
         );
+    }
+
+    /// A cloud API whose calls can be made to fail.
+    #[derive(Default)]
+    struct Outage {
+        /// Its own in each test: revoked keys are remembered by Secret path for
+        /// the whole process.
+        namespace: &'static str,
+        mint_down: std::sync::atomic::AtomicBool,
+        revoke_down: std::sync::atomic::AtomicBool,
+        no_expiry: std::sync::atomic::AtomicBool,
+        minted: std::sync::atomic::AtomicUsize,
+        revoked: std::sync::Mutex<Vec<String>>,
+    }
+
+    impl CredentialProvider for Outage {
+        fn kind(&self) -> &'static str {
+            "hosted-cloud-scoped-token"
+        }
+
+        fn provision<'a>(
+            &'a self,
+            _req: &'a ProxyIdentityRequest,
+        ) -> BoxFuture<'a, Result<ProxyJoinSource, String>> {
+            Box::pin(async move {
+                use std::sync::atomic::Ordering::Relaxed;
+                if self.mint_down.load(Relaxed) {
+                    return Err("cloud API connect failed".to_owned());
+                }
+                let n = self.minted.fetch_add(1, Relaxed) + 1;
+                let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap();
+                Ok(ProxyJoinSource::MintedKey {
+                    token: Zeroizing::new(format!("latchet1_token_{n}")),
+                    key_id: Some(format!("outage-{n}")),
+                    expires_at: (!self.no_expiry.load(Relaxed)).then(|| now.as_secs() + 3600),
+                    granted_tags: vec![],
+                })
+            })
+        }
+
+        fn revoke<'a>(&'a self, key_id: &'a str, _: bool) -> BoxFuture<'a, Result<(), String>> {
+            Box::pin(async move {
+                if self.revoke_down.load(std::sync::atomic::Ordering::Relaxed) {
+                    return Err("cloud API connect failed".to_owned());
+                }
+                self.revoked.lock().unwrap().push(key_id.to_owned());
+                Ok(())
+            })
+        }
+    }
+
+    async fn ensure(api: &SecretTestK8s, creds: &Outage, scope: &str) -> Result<Join, String> {
+        let req = ProxyIdentityRequest::for_sidecar("prod", "outage", vec![]);
+        let target = JoinSecretTarget {
+            namespace: creds.namespace,
+            secret_name: "join",
+            labels: json!({}),
+            scope,
+            validate_encoded_token: None,
+            ssa_field_manager: None,
+            fallback_previous_path: None,
+        };
+        ensure_join_secret(api, creds, &req, target).await
+    }
+
+    fn set_annotation(api: &SecretTestK8s, name: &str, value: &str) {
+        let mut secrets = api.secrets.lock().unwrap();
+        secrets.values_mut().next().unwrap()["metadata"]["annotations"][name] = json!(value);
+    }
+
+    #[tokio::test]
+    async fn a_cloud_outage_keeps_the_stored_key_in_use_until_it_expires() {
+        use std::sync::atomic::Ordering::Relaxed;
+        let api = SecretTestK8s::new();
+        let creds = Outage {
+            namespace: "outage",
+            ..Outage::default()
+        };
+        ensure(&api, &creds, "scope").await.unwrap();
+
+        // Due for renewal while nothing can be minted.
+        set_annotation(&api, "latchet.dev/join-renew-at", "1");
+        creds.mint_down.store(true, Relaxed);
+        ensure(&api, &creds, "scope").await.unwrap();
+        // A key for another identity, or an expired one, cannot stand in.
+        assert!(ensure(&api, &creds, "other").await.is_err());
+        set_annotation(&api, "latchet.dev/join-expiry", "1");
+        assert!(ensure(&api, &creds, "scope").await.is_err());
+        assert!(creds.revoked.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_failed_revocation_does_not_stop_a_renewed_key() {
+        use std::sync::atomic::Ordering::Relaxed;
+        let api = SecretTestK8s::new();
+        let creds = Outage {
+            namespace: "revocation",
+            ..Outage::default()
+        };
+        ensure(&api, &creds, "scope").await.unwrap();
+        set_annotation(&api, "latchet.dev/join-renew-at", "1");
+        creds.revoke_down.store(true, Relaxed);
+        ensure(&api, &creds, "scope").await.unwrap();
+
+        // The superseded key is still recorded, so nothing more is minted.
+        set_annotation(&api, "latchet.dev/join-renew-at", "1");
+        ensure(&api, &creds, "scope").await.unwrap();
+        assert_eq!(creds.minted.load(Relaxed), 2);
+        creds.revoke_down.store(false, Relaxed);
+        ensure(&api, &creds, "scope").await.unwrap();
+        assert_eq!(
+            creds.revoked.lock().unwrap().as_slice(),
+            &["outage-1", "outage-2"]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_key_without_expiry_drops_the_old_renewal_deadline() {
+        use std::sync::atomic::Ordering::Relaxed;
+        let api = SecretTestK8s::new();
+        let creds = Outage {
+            namespace: "no-expiry",
+            ..Outage::default()
+        };
+        ensure(&api, &creds, "scope").await.unwrap();
+        set_annotation(&api, "latchet.dev/join-renew-at", "1");
+        creds.no_expiry.store(true, Relaxed);
+        ensure(&api, &creds, "scope").await.unwrap();
+        ensure(&api, &creds, "scope").await.unwrap();
+        assert_eq!(creds.minted.load(Relaxed), 2);
+        assert_eq!(creds.revoked.lock().unwrap().as_slice(), &["outage-1"]);
     }
 }

@@ -5,10 +5,7 @@
 //! enforce isolation. Admission is limited to opted-in creates in one namespace.
 use crate::{
     config::{OperatorConfig, LABEL_MANAGED_BY, LABEL_ROLE, MANAGED_BY_VALUE},
-    credentials::{
-        ensure_join_secret, CredentialProvider, EnsuredJoinSecret, JoinSecretTarget,
-        ProxyIdentityRequest,
-    },
+    credentials::{ensure_join_secret, CredentialProvider, JoinSecretTarget, ProxyIdentityRequest},
     events::{timestamp, Reporter, Subject},
     k8s::{encode_query_value, K8sApi, K8sClient},
     workloads,
@@ -617,9 +614,12 @@ async fn maintain_sidecar_secret(
     loop {
         events.begin_pass();
         match sync_sidecar_secret(&*api, &cfg, creds.as_ref(), &ns, &tags).await {
-            Ok(wait) => {
+            Ok((wait, error)) => {
                 if let Ok(mut guard) = cred_error.lock() {
-                    *guard = None;
+                    (*guard).clone_from(&error);
+                }
+                if let Some(err) = error {
+                    report_sidecar_cred_error(&*api, &events, &ns, &err).await;
                 }
                 events.end_pass();
                 sleep(wait).await;
@@ -657,7 +657,7 @@ async fn sync_sidecar_secret(
     creds: &dyn CredentialProvider,
     ns: &str,
     tags: &[Tag],
-) -> Result<Duration, String> {
+) -> Result<(Duration, Option<String>), String> {
     let req = ProxyIdentityRequest::for_sidecar(&cfg.cluster_name, ns, tags.to_vec());
     let issuer = creds.scope_id()?;
     let scope = json!([
@@ -669,7 +669,14 @@ async fn sync_sidecar_secret(
         req.requested_tags
     ])
     .to_string();
-    match ensure_join_secret(
+    // The operator may not write other objects in the application namespace, so
+    // the record of the current key sits beside the operator.
+    let record = format!("latchet-sidecar-key-{ns}");
+    let record_path = format!(
+        "/api/v1/namespaces/{}/configmaps/{record}",
+        cfg.proxy_namespace
+    );
+    let join = ensure_join_secret(
         api,
         creds,
         &req,
@@ -683,23 +690,33 @@ async fn sync_sidecar_secret(
             scope: &scope,
             validate_encoded_token: Some(valid_join_key),
             ssa_field_manager: Some("latchet-sidecar"),
-            fallback_previous_path: None,
+            fallback_previous_path: Some(&record_path),
         },
     )
-    .await?
-    {
-        EnsuredJoinSecret::Shared { .. } => Ok(Duration::from_secs(60)),
-        EnsuredJoinSecret::Minted { renew_at, .. } => {
-            let now = SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .map_err(|e| e.to_string())?
-                .as_secs();
-            let wait = renew_at
-                .map(|r| r.saturating_sub(now).clamp(5, 60))
-                .unwrap_or(60);
-            Ok(Duration::from_secs(wait))
+    .await?;
+    if let Some((id, issuer)) = join.cloud {
+        let body = json!({"apiVersion":"v1","kind":"ConfigMap","metadata":{
+            "name": record,
+            "namespace": cfg.proxy_namespace,
+            "labels": {LABEL_MANAGED_BY: MANAGED_BY_VALUE, LABEL_ROLE: "sidecar-key"},
+            "annotations": {"latchet.dev/cloud-key-id": id, "latchet.dev/issuer": issuer},
+        }});
+        if !workloads::apply(api, &record_path, "latchet-sidecar", &body).await {
+            tracing::warn!(
+                namespace = %ns,
+                "Cannot record the sidecar key ID. Deleting the Secret would leave that key valid."
+            );
         }
     }
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_err(|e| e.to_string())?
+        .as_secs();
+    let wait = join
+        .renew_at
+        .map(|r| r.saturating_sub(now).clamp(5, 60))
+        .unwrap_or(60);
+    Ok((Duration::from_secs(wait), join.error))
 }
 
 async fn skip_reason(
@@ -1371,5 +1388,106 @@ mod tests {
         let ns_msg = recorded[1]["message"].as_str().unwrap();
         assert!(ns_msg.contains("apps/latchet-sidecar-join"), "{ns_msg}");
         assert!(ns_msg.contains("latchet-operator-cloud-token"), "{ns_msg}");
+    }
+
+    #[tokio::test]
+    async fn a_deleted_sidecar_join_secret_still_gets_its_key_revoked() {
+        use crate::credentials::{BoxFuture, ProxyJoinSource};
+        use crate::k8s::ApiResponse;
+        use std::collections::BTreeMap;
+
+        #[derive(Default)]
+        struct Objects(Mutex<BTreeMap<String, Value>>);
+
+        impl K8sApi for Objects {
+            fn request<'a>(
+                &'a self,
+                method: &'a str,
+                path: &'a str,
+                _content_type: Option<&'a str>,
+                body: Option<&'a Value>,
+            ) -> BoxFuture<'a, Result<ApiResponse, String>> {
+                Box::pin(async move {
+                    let path = path.split('?').next().unwrap_or(path);
+                    let mut objects = self.0.lock().unwrap();
+                    let (status, body) = match (method, body) {
+                        ("GET", _) => match objects.get(path) {
+                            Some(v) => (200, v.clone()),
+                            None => (404, json!({})),
+                        },
+                        ("POST", Some(body)) => {
+                            let name = body["metadata"]["name"].as_str().unwrap();
+                            objects.insert(format!("{path}/{name}"), body.clone());
+                            (201, json!({}))
+                        }
+                        ("PATCH", Some(body)) => {
+                            objects.insert(path.to_owned(), body.clone());
+                            (200, json!({}))
+                        }
+                        _ => (405, json!({})),
+                    };
+                    Ok(ApiResponse { status, body })
+                })
+            }
+        }
+
+        #[derive(Default)]
+        struct Cloud(Mutex<usize>, Mutex<Vec<String>>);
+
+        impl CredentialProvider for Cloud {
+            fn kind(&self) -> &'static str {
+                "hosted-cloud-scoped-token"
+            }
+
+            fn provision<'a>(
+                &'a self,
+                _req: &'a ProxyIdentityRequest,
+            ) -> BoxFuture<'a, Result<ProxyJoinSource, String>> {
+                Box::pin(async move {
+                    let mut n = self.0.lock().unwrap();
+                    *n += 1;
+                    Ok(ProxyJoinSource::MintedKey {
+                        token: Zeroizing::new(format!("key-{n}")),
+                        key_id: Some(format!("side-{n}")),
+                        expires_at: Some(4_000_000_000),
+                        granted_tags: vec![],
+                    })
+                })
+            }
+
+            fn revoke<'a>(&'a self, id: &'a str, _: bool) -> BoxFuture<'a, Result<(), String>> {
+                Box::pin(async move {
+                    self.1.lock().unwrap().push(id.to_owned());
+                    Ok(())
+                })
+            }
+        }
+
+        let cfg = OperatorConfig {
+            cluster_name: "prod".into(),
+            proxy_namespace: "latchet-system".into(),
+            watch_namespace: None,
+            proxy_image: "proxy".into(),
+            proxy_image_pull_policy: "IfNotPresent".into(),
+            proxy_cpu_request: "25m".into(),
+            proxy_memory_request: "32Mi".into(),
+            proxy_memory_limit: "256Mi".into(),
+            resync_seconds: 30,
+            manage_network_policies: true,
+        };
+        let api = Objects::default();
+        let cloud = Cloud::default();
+        sync_sidecar_secret(&api, &cfg, &cloud, "apps", &[])
+            .await
+            .unwrap();
+        api.0
+            .lock()
+            .unwrap()
+            .remove("/api/v1/namespaces/apps/secrets/latchet-sidecar-join")
+            .unwrap();
+        sync_sidecar_secret(&api, &cfg, &cloud, "apps", &[])
+            .await
+            .unwrap();
+        assert_eq!(cloud.1.lock().unwrap().as_slice(), &["side-1"]);
     }
 }

@@ -27,6 +27,12 @@ pub(crate) fn set_reuse_port(socket: &socket2::Socket) -> io::Result<()> {
     socket.set_reuse_port(true)
 }
 
+/// See [crate::cut::Carried::undelivered].
+pub(crate) fn undelivered(stream: &tokio::net::TcpStream) -> crate::cut::Undelivered {
+    use std::os::fd::AsRawFd;
+    crate::cut::Undelivered::Bytes(latchet_sys::unacknowledged(stream.as_raw_fd()))
+}
+
 /// Makes the kernel fail an oversized send instead of fragmenting it.
 ///
 /// The path socket carries QUIC, whose path MTU probes only mean something when

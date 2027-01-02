@@ -1,4 +1,4 @@
-<!-- source-sha256: 2928ae2fb7a752c7c921008b12438279e4b7d57492e07d971fe4058b64a76808 -->
+<!-- source-sha256: 1c9816f079362867457c769255cfea0473923afa8608b84dde0564d9265a8a82 -->
 # 更新记录
 
 每个版本对使用者有什么变化，新版本在前。升级可能改变哪些接口，见[哪些接口是稳定的](stability.md)。
@@ -22,9 +22,14 @@
 - `latchet login --name` 现在只是预先填好确认页上的名字，节点使用在那里确认的名字。以前 `--name` 会盖过它。
 - Kubernetes Operator 无法配置某个 Service 时，会在这个 Service 上写一条事件，说明原因和该检查什么，用 `kubectl describe service` 可以看到。
 - `latchet status` 在节点没有列出其他节点时会说明可能的原因。
+- Node.js 和 Python SDK：读取已经中断的连接时，现在报告 `peer_unreachable` 或 `policy_denied`，不再是 `io_error`。
 
 ### 修复
 
+- Windows：有些电脑打开出口节点后会整台断网。网卡开着 IP 转发或 weak host send 时会这样，虚拟机和网络共享软件常会打开它们。现在使用出口节点期间会关掉 weak host send，停用后恢复。开着 IP 转发时不使用出口节点，`latchet status` 会说明原因。如果在使用出口节点期间才打开转发，关掉之前什么都发不出去。没插网线的网卡也不会再被选中。
+- Linux：systemd-resolved 对整台机器开启 DNS over TLS（`DNSOverTLS=yes`）时，现在可以解析 Latchet 的名字了。
+- 经出口节点上网时，同时打开很多连接不再出现「connection reset」。以前出口节点对每台设备每秒只接受 16 条新连接、最多同时 64 条，现在是 512 条和 1,024 条。限制在出口节点上，所以要更新的是出口节点。
+- `latchet set exit-node on` 会检查 Latchet 还能不能连上自己的服务端。连不上就自动关掉出口节点，并给出错误。
 - 访问规则里还写着已移除的节点时，其他规则可以正常修改了。以前必须把这些名字一次全部去掉。规则写了从来没有过的节点，仍然会被拒绝。
 - 连接中途断开时，另一端现在也会收到错误。以前另一端看到的是正常结束，可能把传了一半的内容当成完整的。发布的端口、转发、代理、路由节点、出口节点和 TUN 都已改正，Go、Swift、Kotlin SDK 的连接也一样。C 程序在读到文件结束后调用 `latchet_stream_end()`。
 - Go、Swift、Kotlin SDK 和 C 库：对方还在发送时关闭连接，自己已经写入的内容不会再丢掉结尾。

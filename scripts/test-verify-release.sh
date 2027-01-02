@@ -148,6 +148,10 @@ case $url in
         body="$FAKE_SBOM_SHA  latchet-$FAKE_VER.cdx.json" ;;
     http://get.test/*/latchet-*.cdx.json)
         body="$FAKE_SBOM_BODY" ;;
+    https://github.com/latchet-dev/latchet-android/releases/download/v"$FAKE_VER"/SHA256SUMS)
+        body="$FAKE_SBOM_SHA  latchet-universal.apk" ;;
+    http://get.test/android/latchet.apk)
+        body="${FAKE_APK:-$FAKE_SBOM_BODY}" ;;
     http://get.test/get.sh)
         body='# SHA256SUMS' ;;
     http://get.test/*)
@@ -195,6 +199,20 @@ if out=$(env PATH="$work/stub:$PATH" \
     pass 'verify-release accepts valid 0.2.6 with SKIP_SITES=0'
 else
     fail "verify-release accepts valid 0.2.6 with SKIP_SITES=0: $out"
+fi
+
+# An Android app of an earlier release must fail.
+rc=0
+out=$(env PATH="$work/stub:$PATH" \
+    LATCHET_GET=http://get.test LATCHET_DOCS=http://docs.test LATCHET_APP=http://app.test \
+    FAKE_VER=0.2.6 FAKE_GOVER=0.2.6 FAKE_SBOM_SHA="$sbom_sha" FAKE_SBOM_BODY="$sbom_body" \
+    FAKE_APK=older DOCKER_ARGS_FILE="$work/docker-args" SKIP_SITES=0 \
+    bash "$here/verify-release.sh" 0.2.6 0.2.6 2>&1) || rc=$?
+if [ "$rc" -ne 0 ] && [ "$(printf '%s\n' "$out" | grep -c '^FAIL')" = 1 ] &&
+    printf '%s\n' "$out" | grep -Fq 'FAIL  http://get.test/android/latchet.apk is 0.2.6'; then
+    pass 'verify-release fails when the Android app is an earlier release'
+else
+    fail "verify-release did not fail on an older Android app: rc=$rc out=$out"
 fi
 
 # Confirm crates.io checks cover every crate in scripts/publish-crates.sh in order.

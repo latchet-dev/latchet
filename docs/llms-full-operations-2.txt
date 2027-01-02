@@ -43,9 +43,26 @@ What changed for users, newest release first. [What is stable](stability.md) say
 - When the Kubernetes operator cannot set up a Service, it writes an event on that
   Service with the reason and what to check: `kubectl describe service` shows it.
 - `latchet status` says why a node may list no peers.
+- Node.js and Python SDKs: a read on a broken connection now reports
+  `peer_unreachable` or `policy_denied` instead of `io_error`.
 
 ### Fixed
 
+- Linux: with DNS over TLS turned on for the whole machine in
+  systemd-resolved (`DNSOverTLS=yes`), Latchet names now resolve.
+- Internet access through an exit node no longer fails with "connection reset"
+  when a device opens many connections at once. An exit node took 16 new and 64
+  open connections from a device; it now takes 512 and 1,024. The limit is in the
+  exit node, so update that one.
+- Windows: with an exit node on, some computers had no network at all. This
+  happened when the network card forwards packets or allows weak host sends, as
+  virtual machine and internet sharing programs set it. Weak host sends are now
+  off while the exit node is in use and come back after it. With forwarding on,
+  the exit node is not used and `latchet status` says why. If forwarding is
+  switched on while the exit node is in use, nothing gets out until it is off
+  again. Network cards without a cable are no longer chosen either.
+- `latchet set exit-node on` checks that Latchet still reaches its server. If it
+  does not, the exit node is switched off again with an error.
 - Access rules that name a removed node no longer keep other rules from being
   changed. Before, such names had to go all at once. A rule for a node that was
   never there is still refused.
@@ -1429,7 +1446,8 @@ who can create Pods in it can use its join key.
   superseded keys; rotate the operator token itself in
   `latchet-operator-cloud-token` before it expires. If the key leaks, revoke it
   on the **Join keys** tab and then delete `latchet-sidecar-join`: the operator
-  makes a new one. Deleting the Secret alone leaves the old key valid.
+  makes a new one. Deleting the Secret also makes the operator revoke the old
+  key once it has the new one.
 * **With a join key:** create a separate key, made like the first one, with only
   the tags these Pods need, such as `k8s-sidecar`, and store it in
   `latchet-sidecar-join` before enabling `injection.namespace`:
@@ -1828,7 +1846,7 @@ command must print `OK`. To check the signature as well, see
 arch=$(uname -m | sed 's/x86_64/amd64/; s/aarch64/arm64/')
 curl -fsSLO "https://get.latchet.dev/latchet-gateway-linux-$arch.tar.gz"
 curl -fsSL https://get.latchet.dev/SHA256SUMS | grep "gateway-linux-$arch" | sha256sum -c
-sudo tar -xzf "latchet-gateway-linux-$arch.tar.gz" -C /usr/local/bin
+sudo tar --no-same-owner -xzf "latchet-gateway-linux-$arch.tar.gz" -C /usr/local/bin
 ```
 
 To upgrade later, run the same commands and restart the gateway.

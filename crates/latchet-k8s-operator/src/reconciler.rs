@@ -14,8 +14,8 @@ use crate::config::{
 
 const ANN_SPEC_HASH: &str = "latchet.dev/spec-hash";
 use crate::credentials::{
-    ensure_join_secret, revoke_previous_secret_key, CredentialProvider, EnsuredJoinSecret,
-    JoinSecretTarget, ProxyIdentityRequest,
+    ensure_join_secret, revoke_previous_secret_key, CredentialProvider, Join, JoinSecretTarget,
+    ProxyIdentityRequest,
 };
 use crate::events::{Reporter, Subject};
 use crate::k8s::{encode_query_value, K8sApi};
@@ -330,13 +330,7 @@ impl<A: K8sApi> Reconciler<A> {
                         if let Err(error) = result {
                             status_maps.remove(&replica.proxy_name);
                             warn!(service=%svc.name,proxy=%replica.proxy_name,%error,"failed reconciling proxy");
-                            let advice = if error.starts_with("cloud API returned HTTP 401")
-                                || error.starts_with("cloud API returned HTTP 403")
-                            {
-                                crate::events::CHECK_TOKEN
-                            } else {
-                                "Run kubectl logs on the operator for details."
-                            };
+                            let advice = credential_advice(&error);
                             let message = format!(
                                 "Service {}/{} could not be set up: {}. {advice}",
                                 svc.namespace,
@@ -422,8 +416,7 @@ impl<A: K8sApi> Reconciler<A> {
         let names = ProxyResourceNames::for_proxy(&plan.proxy_name);
         let ns = &self.cfg.proxy_namespace;
 
-        let (join_secret_name, join_secret_key, join_scope) =
-            self.ensure_join_secret(plan, &names, summary).await?;
+        let join = self.ensure_join_secret(plan, &names, summary).await?;
 
         self.apply_object(
             &format!("/api/v1/namespaces/{ns}/serviceaccounts"),
@@ -481,13 +474,18 @@ impl<A: K8sApi> Reconciler<A> {
             .await?;
         }
 
-        let mut dep = build_deployment(&self.cfg, plan, &join_secret_name, &join_secret_key);
+        let mut dep = build_deployment(&self.cfg, plan, &join.secret, &join.key);
         if let Some(group) = &plan.service_group {
             dep["spec"]["template"]["metadata"]["labels"]["latchet.dev/service-group"] =
                 json!(group.as_str());
         }
+        // Names the key to revoke if the Secret is deleted.
+        if let Some((key_id, issuer)) = join.cloud {
+            dep["metadata"]["annotations"]["latchet.dev/cloud-key-id"] = json!(key_id);
+            dep["metadata"]["annotations"]["latchet.dev/issuer"] = json!(issuer);
+        }
         // Secret changes alone do not restart pods that joined with older grants.
-        if let Some(scope) = join_scope {
+        if let Some(scope) = join.scope {
             dep["spec"]["template"]["metadata"]["annotations"]["latchet.dev/join-scope"] =
                 json!(scope);
         }
@@ -636,7 +634,7 @@ impl<A: K8sApi> Reconciler<A> {
         plan: &ServicePlan,
         names: &ProxyResourceNames,
         summary: &mut ReconcileSummary,
-    ) -> Result<(String, String, Option<String>), String> {
+    ) -> Result<Join, String> {
         let req = ProxyIdentityRequest::from_plan(&self.cfg.cluster_name, plan);
         let issuer = self.creds.scope_id()?;
         let scope = json!([
@@ -651,7 +649,7 @@ impl<A: K8sApi> Reconciler<A> {
             req.requested_tags
         ])
         .to_string();
-        match ensure_join_secret(
+        let join = ensure_join_secret(
             &*self.api,
             self.creds.as_ref(),
             &req,
@@ -662,24 +660,36 @@ impl<A: K8sApi> Reconciler<A> {
                 scope: &scope,
                 validate_encoded_token: None,
                 ssa_field_manager: None,
-                fallback_previous_path: None,
+                fallback_previous_path: Some(&format!(
+                    "/apis/apps/v1/namespaces/{}/deployments/{}",
+                    self.cfg.proxy_namespace, names.deployment
+                )),
             },
         )
-        .await?
-        {
-            EnsuredJoinSecret::Shared { secret_name, key } => Ok((secret_name, key, None)),
-            EnsuredJoinSecret::Minted {
-                secret_name,
-                key,
-                renew_at,
-                ..
-            } => {
-                if let Some(deadline) = renew_at {
-                    summary.schedule_renewal(deadline);
-                }
-                Ok((secret_name, key, Some(scope)))
-            }
+        .await?;
+        if let Some(deadline) = join.renew_at {
+            summary.schedule_renewal(deadline);
         }
+        if let Some(error) = &join.error {
+            let message = format!(
+                "Service {}/{}: could not renew its join key: {}. The current key stays in use. {}",
+                plan.namespace,
+                plan.name,
+                error.trim_end_matches('.'),
+                credential_advice(error)
+            );
+            let subject = Subject {
+                api_version: "v1",
+                kind: "Service",
+                namespace: &plan.namespace,
+                name: &plan.name,
+                uid: &plan.uid,
+            };
+            self.events
+                .warn(&*self.api, subject, "JoinKeyRenewalFailed", &message)
+                .await;
+        }
+        Ok(join)
     }
 
     /// Tears down one proxy Deployment and its child objects.
@@ -695,6 +705,10 @@ impl<A: K8sApi> Reconciler<A> {
     ) -> Result<bool, String> {
         let names = ProxyResourceNames::for_proxy(proxy_name);
         let ns = &self.cfg.proxy_namespace;
+
+        // With the join Secret gone, only the Deployment names its key, so that
+        // key is revoked while the Deployment still exists.
+        self.revoke_recorded_key(&names).await?;
 
         // Step 1: delete the Deployment first so kubelet sends SIGTERM to the proxy pod.
         self.delete_if_present(&format!(
@@ -806,6 +820,56 @@ impl<A: K8sApi> Reconciler<A> {
 
         info!(proxy = %proxy_name, "removed Latchet proxy resources");
         Ok(true)
+    }
+
+    async fn revoke_recorded_key(&self, names: &ProxyResourceNames) -> Result<(), String> {
+        if self.creds.kind() == "static-join-secret" {
+            return Ok(());
+        }
+        let ns = &self.cfg.proxy_namespace;
+        let secret = format!(
+            "/api/v1/namespaces/{ns}/secrets/{}",
+            names.minted_join_secret
+        );
+        let resp = self.api.request("GET", &secret, None, None).await?;
+        if resp.status != 404 {
+            return expect_ok(&resp, "GET", &secret);
+        }
+        let path = format!(
+            "/apis/apps/v1/namespaces/{ns}/deployments/{}",
+            names.deployment
+        );
+        let resp = self.api.request("GET", &path, None, None).await?;
+        if resp.status == 404 {
+            return Ok(());
+        }
+        expect_ok(&resp, "GET", &path)?;
+        let annotations = &resp.body["metadata"]["annotations"];
+        let Some(key_id) = annotations["latchet.dev/cloud-key-id"].as_str() else {
+            return Ok(());
+        };
+        let issuer = self.creds.scope_id()?;
+        let previous_account = annotations["latchet.dev/issuer"].as_str() != Some(issuer.as_str());
+        let Err(error) = self.creds.revoke(key_id, previous_account).await else {
+            return Ok(());
+        };
+        // The proxy stops although its record stays. Without the spec hash a
+        // Service that is published again gets its replica back.
+        let stop = json!({
+            "metadata": {"annotations": {ANN_SPEC_HASH: null}},
+            "spec": {"replicas": 0}
+        });
+        let resp = self
+            .api
+            .request(
+                "PATCH",
+                &path,
+                Some("application/merge-patch+json"),
+                Some(&stop),
+            )
+            .await?;
+        expect_ok(&resp, "PATCH", &path)?;
+        Err(error)
     }
 
     async fn add_finalizer(&self, svc: &K8sService) -> Result<(), String> {
@@ -1177,6 +1241,16 @@ fn stamp_spec_hash(value: &mut Value, hash: &str) {
         if let Some(map) = annotations.as_object_mut() {
             map.insert(ANN_SPEC_HASH.to_owned(), Value::String(hash.to_owned()));
         }
+    }
+}
+
+fn credential_advice(error: &str) -> &'static str {
+    if error.starts_with("cloud API returned HTTP 401")
+        || error.starts_with("cloud API returned HTTP 403")
+    {
+        crate::events::CHECK_TOKEN
+    } else {
+        "Run kubectl logs on the operator for details."
     }
 }
 
@@ -2219,5 +2293,166 @@ mod tests {
                 "{message}"
             );
         }
+    }
+
+    /// A cloud API that can stop answering.
+    #[derive(Default)]
+    struct Cloud {
+        down: std::sync::atomic::AtomicBool,
+        minted: std::sync::atomic::AtomicUsize,
+        revoked: Mutex<Vec<String>>,
+        revoke_down: std::sync::atomic::AtomicBool,
+    }
+
+    impl CredentialProvider for Cloud {
+        fn kind(&self) -> &'static str {
+            "hosted-cloud-token"
+        }
+
+        fn provision<'a>(
+            &'a self,
+            _req: &'a ProxyIdentityRequest,
+        ) -> BoxFuture<'a, Result<ProxyJoinSource, String>> {
+            Box::pin(async move {
+                use std::sync::atomic::Ordering::Relaxed;
+                if self.down.load(Relaxed) {
+                    return Err("cloud API connect failed".to_owned());
+                }
+                let n = self.minted.fetch_add(1, Relaxed) + 1;
+                Ok(ProxyJoinSource::MintedKey {
+                    key_id: Some(format!("svc-{n}")),
+                    token: zeroize::Zeroizing::new(format!("key-{n}")),
+                    granted_tags: vec![],
+                    expires_at: Some(4_000_000_000),
+                })
+            })
+        }
+
+        fn revoke<'a>(&'a self, id: &'a str, _: bool) -> BoxFuture<'a, Result<(), String>> {
+            Box::pin(async move {
+                if self.revoke_down.load(std::sync::atomic::Ordering::Relaxed) {
+                    return Err("cloud API connect failed".to_owned());
+                }
+                self.revoked.lock().unwrap().push(id.to_owned());
+                Ok(())
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn an_egress_service_keeps_its_endpoints_while_renewal_fails() {
+        let api = Arc::new(FakeK8s::default());
+        let cloud = Arc::new(Cloud::default());
+        let rec = Reconciler::new(api.clone(), cloud.clone(), test_cfg());
+        api.insert(
+            "/api/v1/namespaces/shop/services/db",
+            json!({
+                "metadata":{"namespace":"shop","name":"db","uid":"db-id",
+                    "annotations":{"latchet.dev/target":"database:5432"}},
+                "spec":{"type":"ClusterIP","ports":[{"port":5432,"protocol":"TCP"}]}
+            }),
+        );
+        rec.reconcile_all().await.unwrap();
+        let proxy = proxy_resource_name("shop", "db");
+        let deployment = api
+            .get(&format!(
+                "/apis/apps/v1/namespaces/latchet-system/deployments/{proxy}"
+            ))
+            .unwrap();
+        let mut metadata = deployment["spec"]["template"]["metadata"].clone();
+        metadata["name"] = json!("db-pod");
+        api.insert(
+            "/api/v1/namespaces/latchet-system/pods/db-pod",
+            json!({"metadata": metadata, "status": {"podIP": "10.1.0.7",
+                "conditions": [{"type": "Ready", "status": "True"}]}}),
+        );
+        let endpoints = "/api/v1/namespaces/shop/endpoints/db";
+        rec.reconcile_all().await.unwrap();
+        let serving = api.get(endpoints).unwrap()["subsets"].clone();
+        assert_eq!(serving[0]["addresses"][0]["ip"], "10.1.0.7");
+
+        let secret = format!("/api/v1/namespaces/latchet-system/secrets/{proxy}-join");
+        api.objects.lock().unwrap().get_mut(&secret).unwrap()["metadata"]["annotations"]
+            ["latchet.dev/join-renew-at"] = json!("1");
+        cloud.down.store(true, std::sync::atomic::Ordering::Relaxed);
+        rec.reconcile_all().await.unwrap();
+        assert_eq!(api.get(endpoints).unwrap()["subsets"], serving);
+        assert!(api
+            .objects
+            .lock()
+            .unwrap()
+            .values()
+            .any(|o| o["reason"] == "JoinKeyRenewalFailed"));
+    }
+
+    #[tokio::test]
+    async fn a_deleted_service_join_secret_still_gets_its_key_revoked() {
+        let api = Arc::new(FakeK8s::default());
+        let cloud = Arc::new(Cloud::default());
+        let rec = Reconciler::new(api.clone(), cloud.clone(), test_cfg());
+        api.insert(
+            "/api/v1/namespaces/shop/services/web",
+            json!({
+                "metadata":{"namespace":"shop","name":"web","uid":"web-id",
+                    "annotations":{"latchet.dev/expose":"true"}},
+                "spec":{"type":"ClusterIP","clusterIP":"10.43.0.22",
+                    "ports":[{"port":80,"protocol":"TCP"}]}
+            }),
+        );
+        rec.reconcile_all().await.unwrap();
+        let secret = format!(
+            "/api/v1/namespaces/latchet-system/secrets/{}-join",
+            proxy_resource_name("shop", "web")
+        );
+        api.objects.lock().unwrap().remove(&secret).unwrap();
+        rec.reconcile_all().await.unwrap();
+        assert_eq!(cloud.revoked.lock().unwrap().as_slice(), &["svc-1"]);
+        assert!(api.get(&secret).is_some());
+    }
+
+    #[tokio::test]
+    async fn a_removed_proxy_whose_join_secret_is_gone_still_gets_its_key_revoked() {
+        use std::sync::atomic::Ordering::Relaxed;
+        let api = Arc::new(FakeK8s::default());
+        let cloud = Arc::new(Cloud::default());
+        let rec = Reconciler::new(api.clone(), cloud.clone(), test_cfg());
+        let service = "/api/v1/namespaces/shop/services/blog";
+        api.insert(
+            service,
+            json!({
+                "metadata":{"namespace":"shop","name":"blog","uid":"blog-id",
+                    "annotations":{"latchet.dev/expose":"true"}},
+                "spec":{"type":"ClusterIP","clusterIP":"10.43.0.22",
+                    "ports":[{"port":80,"protocol":"TCP"}]}
+            }),
+        );
+        rec.reconcile_all().await.unwrap();
+        let proxy = proxy_resource_name("shop", "blog");
+        let secret = format!("/api/v1/namespaces/latchet-system/secrets/{proxy}-join");
+        let deployment = format!("/apis/apps/v1/namespaces/latchet-system/deployments/{proxy}");
+        api.objects.lock().unwrap().remove(&secret).unwrap();
+        let published = api.get(service).unwrap();
+        api.objects.lock().unwrap().get_mut(service).unwrap()["metadata"]["annotations"] =
+            json!({});
+
+        cloud.revoke_down.store(true, Relaxed);
+        rec.reconcile_all().await.unwrap();
+        assert_eq!(api.get(&deployment).unwrap()["spec"]["replicas"], 0);
+
+        // Published again meanwhile, the proxy runs again.
+        cloud.revoke_down.store(false, Relaxed);
+        api.insert(service, published);
+        rec.reconcile_all().await.unwrap();
+        assert_eq!(api.get(&deployment).unwrap()["spec"]["replicas"], 1);
+
+        api.objects.lock().unwrap().remove(&secret).unwrap();
+        api.objects.lock().unwrap().get_mut(service).unwrap()["metadata"]["annotations"] =
+            json!({});
+        rec.reconcile_all().await.unwrap();
+        assert_eq!(
+            cloud.revoked.lock().unwrap().as_slice(),
+            &["svc-1", "svc-2"]
+        );
+        assert!(api.get(&deployment).is_none());
     }
 }
