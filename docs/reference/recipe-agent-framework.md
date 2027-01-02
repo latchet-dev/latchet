@@ -20,7 +20,11 @@ are neither network members nor covered by a route.
 ## Python: OpenAI SDK and anything built on it
 
 LangChain, LlamaIndex, CrewAI and most tool-calling frameworks build on the
-`openai` package, so configuring that package is enough.
+`openai` package, so configuring that package is enough. A SOCKS5 proxy in `httpx` needs an extra package:
+
+```sh
+pip install "httpx[socks]"
+```
 
 ```python
 import asyncio
@@ -88,8 +92,8 @@ A client that needs the proxy (for example, to reach multiple services or an
 off-network route by name) can pass a per-request `undici` `ProxyAgent` to
 `undici`'s own `fetch`. Import both `fetch` and `ProxyAgent` from your own
 `undici` dependency rather than calling `setGlobalDispatcher`, so global
-`fetch` keeps reaching public APIs unchanged, and keep `connections` well below
-the local proxy's 64-tunnel limit:
+`fetch` keeps reaching public APIs unchanged. The proxy carries up to 1,024
+tunnels at once:
 
 ```js
 import { up } from 'latchet'
@@ -100,7 +104,7 @@ const node = await up({ name: 'agent', stateDir: './latchet-state' })
 const proxyUrl = await node.proxy()
 
 // proxyTunnel: the proxy takes CONNECT, not a forwarded plain request.
-// connections: keep pooled sockets well below the local proxy's 64-tunnel limit.
+// connections: a pool this size is plenty for one agent.
 const dispatcher = new ProxyAgent({
   uri: proxyUrl,
   proxyTunnel: true,

@@ -1,4 +1,4 @@
-<!-- source-sha256: 3bd6fa0749baceddffd63fb4f114f835ec0663d674118c2c19d50f4546f87134 -->
+<!-- source-sha256: 9c5070457de0d4d750b2a39286ddc703500889d23b47247e738de7207da7bcff -->
 # Kubernetes operator
 
 `latchet-k8s-operator` 把标准的 Kubernetes `Service` 映射为相互隔离的 Latchet 代理节点。每个副本对应一个非 root 的代理 `Deployment`，各自拥有独立的内存 Ed25519 身份、节点名和 Latchet IP。
@@ -18,9 +18,11 @@ Operator 用你在 <https://app.latchet.dev> 的网络凭据接入节点，两�
 
 创建加入密钥时，展开**高级：节点有效期与选项**，打开**仅限临时节点**，**使用次数**选**不限次数**，**密钥有效期**选 **90 天**，**标签**填 `k8s-svc`。规则里按 `node:<名字>` 区分不同服务。
 
-创建 Operator 令牌时，点**新建令牌**，预设选 **Kubernetes Operator**，再填 Service（以及注入 sidecar 的 Pod）所在的命名空间、可以申请的标签和多个副本共用的名称。创建后，面板会给出填好令牌的安装命令。用 API 创建时，它是只有 `keys:create` 权限、只限一个网络的令牌，要设置 `key_ephemeral_only: true`、`operator_namespace`、`key_allowed_tags` 和 `operator_services`。要让同一个 Operator 令牌同时用于 Connector 或 Pod sidecar，创建或轮换令牌时需显式设置 `operator_connectors: ["cluster-router"]`（列出允许的 Connector 名称）或 `operator_allow_sidecars: true`；仅用于 Service 的令牌默认拒绝为 Connector 和 sidecar 签发密钥。Operator 令牌本身也会过期：请在过期前轮换令牌并更新 `latchet-operator-cloud-token`。Operator 每次请求都会重新读取挂载的令牌文件，更新 Secret 无需重启 Operator。在面板或 API 中轮换令牌会转移其有效密钥，正在运行的 Service、Connector 和应用 Pod 会保持连接；如果旧令牌是被撤销或直接替换而非轮换（或 sidecar 加入密钥被撤销），请在 `latchet-sidecar-join` 更新后重建正在运行的应用 Pod，让它们拿到新密钥。
+创建 Operator 令牌时，点**新建令牌**，预设选 **Kubernetes Operator**，再填 Service（以及注入 sidecar 的 Pod）所在的命名空间、可以申请的标签和多个副本共用的名称。创建后，面板会给出填好令牌的安装命令。用 API 创建时，它是只有 `keys:create` 权限、只限一个网络的令牌，要设置 `key_ephemeral_only: true`、`operator_namespace`、`key_allowed_tags` 和 `operator_services`。要让同一个 Operator 令牌同时用于 Connector 或 Pod sidecar，创建或轮换令牌时需显式设置 `operator_connectors: ["cluster-router"]`（列出允许的 Connector 名称）或 `operator_allow_sidecars: true`；仅用于 Service 的令牌默认拒绝为 Connector 和 sidecar 签发密钥。Operator 令牌本身也会过期：请在过期前轮换令牌并更新 `latchet-operator-cloud-token`。Operator 每次请求都会重新读取挂载的令牌文件，更新 Secret 无需重启 Operator。在面板或 API 中轮换令牌会转移其有效密钥，正在运行的应用 Pod 会保持连接。随后 Operator 用新密钥重启代理和路由节点：同一名称下的多个副本逐个重启；只有一个代理的 Service 和 Connector，在新 Pod 加入前无法访问。更换代理镜像时同样处理。如果旧令牌是被撤销或直接替换而非轮换（或 sidecar 加入密钥被撤销），请在 `latchet-sidecar-join` 更新后重建正在运行的应用 Pod，让它们拿到新密钥。
 
 ## 用 Helm 安装
+
+`clusterName` 要填同一网络内其他集群没有用过的名字，用加入密钥和用 Operator 令牌都一样。两个同名集群发布同名的 Service 或 Connector 时，会不断把对方的节点移除。
 
 ### 用加入密钥
 

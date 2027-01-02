@@ -65,6 +65,11 @@ the service does not need the caller's identity. Add `latchet-state/` to
 Keep uvicorn bound to `127.0.0.1:8000` (not `0.0.0.0`) and omit `--reload` in
 production so the reloader does not create a second node.
 
+Keep `--no-proxy-headers` in the command. Every request from the network reaches
+uvicorn from `127.0.0.1`, which it trusts by default, so a peer sending
+`X-Forwarded-For` would replace the address the caller is identified by. A
+caller of `None` means unknown: never treat it as local or trusted.
+
 ## 3. Run it
 
 Create a join key under **Join keys** in the panel (https://app.latchet.dev),
@@ -72,7 +77,7 @@ set it as `LATCHET_JOIN` for the service process, and start uvicorn from the
 project root:
 
 ```sh
-python3 -m uvicorn app.main:app --host 127.0.0.1 --port 8000
+python3 -m uvicorn app.main:app --host 127.0.0.1 --port 8000 --no-proxy-headers
 ```
 
 Run this example with one worker. For multiple workers, give each its own

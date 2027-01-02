@@ -1,4 +1,4 @@
-<!-- source-sha256: 6f864212a615dc28b30bc5434507c63d1e5fdd404fed50cccd2eff33e1957c78 -->
+<!-- source-sha256: 5f069940975a86025be378416e14294618dabc1f37834bc55be2031d3d14ff13 -->
 # 快速开始
 
 把两个 Python 进程接入你的网络，并让一个进程访问另一个进程提供的 HTTP 服务。需要 Python 3.9 或更新版本，以及一个邮箱地址。
@@ -34,10 +34,16 @@ pip install latchet
 
 ```python
 import asyncio, threading
-from http.server import HTTPServer, SimpleHTTPRequestHandler
+from http.server import BaseHTTPRequestHandler, HTTPServer
 import latchet
 
-threading.Thread(target=HTTPServer(("127.0.0.1", 8080), SimpleHTTPRequestHandler).serve_forever, daemon=True).start()
+class Hello(BaseHTTPRequestHandler):
+    def do_GET(self):
+        self.send_response(200)
+        self.end_headers()
+        self.wfile.write(b"hello\n")
+
+threading.Thread(target=HTTPServer(("127.0.0.1", 8080), Hello).serve_forever, daemon=True).start()
 
 async def main():
     node = await latchet.up(name="web", state_dir="./web-state")  # reads LATCHET_JOIN

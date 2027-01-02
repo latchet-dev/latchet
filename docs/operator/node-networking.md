@@ -40,8 +40,8 @@ scheduled task run it.
 The adapter, its address and its routes exist only while the daemon runs: the
 address and routes are set for the running system only, and Windows removes
 the adapter when the daemon exits, even when it is killed. Windows TUN mode
-always uses the userspace packet stack; `--dns-listen`, `--dns=resolv-conf` and
-the exit node are not available.
+always uses the userspace packet stack; `--dns-listen` and `--dns=resolv-conf` are
+not available.
 
 To send all other traffic through an exit node, run `latchet set exit-node on`
 (or `latchet set exit-node <peer>` to pin a specific router from

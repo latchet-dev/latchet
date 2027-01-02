@@ -150,7 +150,7 @@ latchet routes
 
 ## Exit routes
 
-A route whose targets contain `0.0.0.0/0` (or `::/0`) is an **exit route**: every
+A route whose targets contain `0.0.0.0/0` is an **exit route**: every
 node the `src` names can reach any public address through the router. It is a
 separate decision from reaching one customer network, and it deserves its own
 warning<!-- agent-only --> in the report<!-- /agent-only -->:

@@ -200,7 +200,14 @@ The control plane in a locked network:
 * refuses a policy whose route names more than one router in `via` ([Policy](policy.md)
   section 7.1): every node evaluates the signed policy itself, and a node of a
   release without standby routers cannot read such a route;
-* includes `peers[].lock` and `lock_policy` in every node's map.
+* includes `peers[].lock` and `lock_policy` in every node's map;
+* does not give a node name that the policy uses to a new node, unless its
+  grant fixes that name or the same ephemeral workload held it before.
+
+A server restored from a backup holds an older signed policy than the nodes do.
+The operator's tooling then signs the next policy above the newest version it
+signed before, keeping every revocation, and the server accepts revocation lists
+that hold more than its own.
 
 See [threat model section 10](../threat-model.md#10-when-the-network-lock-is-enabled)
 for the security model of network lock.

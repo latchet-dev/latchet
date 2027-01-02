@@ -39,6 +39,23 @@ latchet-server --data /srv/latchet-standby restore --from /backups/latchet-backu
 
 Use an empty directory or `--force` so stale files do not remain.
 
+## What a restore brings back
+
+A restore returns the network to the moment the backup was made. Use the newest
+backup, or the newest copy of the data directory, that you can get, and do this
+before you start the server.
+
+- A node that joined after the backup is not known to the server. The `latchet`
+  command on that node removes its own identity when it reaches the server, and
+  has to join again with a new key. Restoring a newer backup later does not bring
+  the identity back.
+- Nodes you removed after the backup are members again. Join keys you revoked,
+  and single-use keys used after the backup, admit nodes again. Policy changes
+  are undone.
+
+Write down the removals, revocations and policy changes made after the backup.
+Repeat them as soon as the server runs.
+
 ## Starting the standby after the primary fails
 
 1. **Confirm the primary is stopped.** Stop its service and verify nothing

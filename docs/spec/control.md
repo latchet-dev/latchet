@@ -16,7 +16,9 @@ batches, and access requests.
   server selected none and reports `version_unsupported`
   ([Protocol version](compat.md)).
 * The server enforces a 10-second TLS handshake timeout. After a successful
-  `register`, the server closes any older control connection for the same NodeId.
+  `register`, the server keeps at most two control connections for the same
+  NodeId. A third one takes the place of one that has been silent for more than
+  45 seconds; if both are alive, the new one is refused with `rate_limited`.
 
 ## 2. Framing
 
@@ -152,7 +154,8 @@ uniform jitter, capped at 60 s. Backoff resets after a successful `register`.
   `false` and clears published endpoints in subsequent maps.
 * Ephemeral nodes are deleted 60 seconds after disconnect unless they
   disconnected via `pause` (which preserves membership) or `logout` (which
-  deletes immediately).
+  deletes immediately). After a server restart the grace is 120 seconds, so
+  that a node waiting out its reconnect backoff is not deleted.
 * Removed or expired nodes disappear from every peer's map, and their relay
   tickets stop renewing.
 

@@ -10,12 +10,13 @@ says which of these interfaces are stable.
 | Feature | Rust | Python | Node.js | Go and C ABI | Kotlin | Swift | CLI |
 | --- | --- | --- | --- | --- | --- | --- | --- |
 | Publish or reach a member over TCP | Yes | Yes | Yes | Yes | Yes | Yes | Yes, through local port helpers |
-| UDP to a member | Yes | Yes | Yes | Yes | Yes | Yes | Publish a UDP port |
+| UDP to a member | Yes | Yes | Yes | Yes | Yes | Yes | Yes, through local port helpers |
 | TCP through a router | Yes | Yes | Yes | Yes | Yes | Yes | Yes |
 | UDP through a router | Yes | Yes | Yes | Yes | Yes | Yes | Through the SOCKS5 proxy |
 | Serve as a router | Yes | Yes | Yes | No | No | No | Yes |
 | Switch the router role while running | Yes, `set_router` | Yes, `set_router` | Yes, `setRouter` | No | No | No | Yes, `latchet set router` |
 | Foreground, background and silent power modes | Yes | No | No | Yes | Yes | Yes | No |
+| Report a host network change | Yes | No | No | C ABI only | Yes | No | No |
 | Mint and revoke a child join key within a delegated scope | Yes | Yes | Yes | Yes | Yes | Yes | No |
 | Stream connection events | Yes | Yes | Yes | Yes | Yes | Yes | Yes |
 | Several ports in one command | No | No | No | No | No | No | Yes |
@@ -54,6 +55,7 @@ its own style, so `dial_via` is `dialVia` in Node.js, Kotlin and Swift and `Dial
 | Mint a child join key (token only) | `mint_join_token` | `mint_join_token` | `mintJoinToken` | `MintJoinToken` | `mintJoinToken` | `mintJoinToken` | `latchet_mint_join_token` |
 | Revoke an unused child join key | `revoke_child_key` | `revoke_child_key` | `revokeChildKey` | `RevokeChildKey` | `revokeChildKey` | `revokeChildKey` | `latchet_revoke_child_key` |
 | Set power mode | `set_power_mode` | not available | not available | `SetPowerMode` | `setPowerMode` | `setPowerMode` | `latchet_set_power_mode` |
+| Report a network change | `network_changed` | not available | not available | not available | `networkChanged` | not available | `latchet_network_changed` |
 | Check that a member answers | `ping` | `ping` | `ping` | `Ping` | `ping` | `ping` | `latchet_ping` |
 | Ports a member published | `PeerStatus::services` | `PeerStatus.services` | `PeerStatus.services` | `PeerStatus.Services` | `PeerStatus.services` | `PeerStatus.services` | in `latchet_status_json` |
 | Event stream | `events` | `events` | `events` | `Events` | `events`, `nativeEvents` | `events`, `nativeEvents` | `latchet_events_subscribe`, `latchet_events_next`, `latchet_events_close` |

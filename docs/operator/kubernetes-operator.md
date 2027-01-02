@@ -41,12 +41,18 @@ token itself expires: rotate it and update
 `latchet-operator-cloud-token` before it expires. The operator re-reads the
 mounted token file on each request, so updating the Secret does not require
 restarting the operator. Rotating the token in the panel or API transfers its
-active keys, so already-running Services, Connectors, and app Pods stay
-connected. If the old token was revoked or replaced instead of rotated (or a
+active keys, so running app Pods stay connected. The operator then restarts its
+proxies and routers on new keys: replicas behind one name restart one at a
+time, while a Service with a single proxy, or a Connector, is unreachable until
+its new Pod has joined. A new proxy image rolls out the same way. If the old token was revoked or replaced instead of rotated (or a
 sidecar join key was revoked), recreate running app Pods after
 `latchet-sidecar-join` is updated so they pick up the new key.
 
 ## Install with Helm
+
+Set `clusterName` to a name that no other cluster on the same network uses, with
+a join key or an operator token. Two clusters with the same name that publish a
+Service or Connector of the same name keep removing each other's node.
 
 ### With a join key
 

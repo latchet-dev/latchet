@@ -134,13 +134,17 @@ individually:
    that `authorization_id` are discarded; at the watermark, only an identical
    signed body is accepted. Revocation lists require `list_version` strictly
    greater than the publisher's watermark and matching `network_id`.
-5. **Time:** `not_before <= now < not_after` on the connector's local clock.
+5. **Time:** `not_before <= now < not_after` on the connector's local clock. An
+   authorization that has not started yet does not move the version watermark or
+   replace the accepted version.
 6. **Revocation state:** any authorization matching a kind-1 entry or subject
    matching a kind-2 entry grants no access.
 
 ## 5. Revocation and expiry semantics
 
 * Expiry is enforced on the connector's local clock with no grace window.
+* Deleting an authorization file ends that authorization on the connector. The
+  version watermark is kept.
 * Without a newer revocation list, a connector keeps enforcing its last accepted
   list until `not_after`.
 * Revocations only narrow access; renewing or widening access requires two fresh

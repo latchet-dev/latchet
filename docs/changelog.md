@@ -19,6 +19,12 @@ What changed for users, newest release first. [What is stable](stability.md) say
   makes and renews the join keys of Connectors and Pod sidecars when you install
   it with an operator token.
 - `latchet exit-node list` covers every network this machine is in.
+- With an exit node on, the exit node looks up names, so the local network no
+  longer sees which sites you open, and a network that answers with wrong
+  addresses no longer breaks them. This works on Linux with systemd-resolved and
+  in the apps for Android and iOS, once the exit node is updated too. `latchet
+  status` says on the new `names` line who looks names up. See
+  [names](reference/recipe-full-tunnel-linux.md#names-dns).
 
 ### Changed
 
@@ -42,17 +48,73 @@ What changed for users, newest release first. [What is stable](stability.md) say
   `peer_unreachable` or `policy_denied` instead of `io_error`.
 - While a self-hosted network has many access requests waiting, each node can
   have only one of them.
+- Limits that normal use could reach are higher. A proxy carries 1,024
+  connections at once (it was 64 for the SDK's proxy and 256 for the local one),
+  a forwarded port 1,024 (256 from one address of the local network), and a
+  public web address 1,024 with 200 new ones a second (256 and 50). A node takes
+  64 `latchet` commands at once (16).
+- UDP: a forwarded or published port now keeps 1,024 senders (it was 128), and
+  one connection between two nodes 1,024 UDP flows (256). When a port is full,
+  the sender that has been quiet longest makes room, so a DNS client no longer
+  stops getting answers. The higher flow limit needs both nodes updated.
+- A node accepts 1,024 new connections a second from another node (256).
+- A router or exit node now says in its log which device ran into which of its
+  limits, and a full proxy or forward says so too.
 - A self-hosted server refuses new access requests once its log of them reaches
   64 MiB, and says when it could not write to that log.
 
 ### Fixed
 
-- Linux: with DNS over TLS turned on for the whole machine in
-  systemd-resolved (`DNSOverTLS=yes`), Latchet names now resolve.
+#### Connections between nodes
+
+- A connection that breaks off now ends with an error on the other side too.
+  Before, the other side saw a normal end and could take half a transfer for
+  the whole. This covers published ports, forwards, the proxy, router and exit
+  nodes, Latchet as a system network, and connections of the Go, Swift and
+  Kotlin SDKs. A C program calls `latchet_stream_end()` after reading end of
+  file.
+- When a direct route breaks, traffic under load moves to a relay in about two
+  seconds instead of five or more, and open connections go on at the speed of
+  the new route. A peer that only answers slowly is not moved back and forth.
+- Another network address on the same machine, such as a container network, no
+  longer ends working direct connections. Nor does a router that uses another
+  port for each destination.
+- A paused or cancelled download is less likely to hold up other transfers
+  between the same two nodes.
+- Short bursts of UDP, as in video calls and HTTP/3, are no longer dropped on a
+  fast connection.
+- On a network that blocks UDP, a node reconnects when its connection to the
+  relay dies silently, and keeps that connection when its relay session
+  is renewed.
+- A node in a network with more than 1,024 others can reach all of them.
+- On a machine in several networks, one network no longer learns the addresses
+  the machine has in the others.
+
+#### Joining and staying connected
+
+- A node restarted with the join key it first used connects again after the
+  server got a new key or address, also in a locked network.
+- A Wi-Fi that inspects connections, or another server at the same address for a
+  while, no longer stops a joined node for good.
+- A key file left empty by an interrupted first start no longer blocks the next
+  start.
+- A node started right after Windows boots keeps its relay and direct routes
+  working.
+- A device that reconnects after an outage is less often reported as a duplicate
+  node key.
+- `latchet logout` of a stopped node works after the server got a new key, and
+  goes through the outbound proxy set in the environment.
+
+#### Exit node and the virtual network interface
+
 - Internet access through an exit node no longer fails with "connection reset"
   when a device opens many connections at once. An exit node took 16 new and 64
   open connections from a device; it now takes 512 and 1,024. The limit is in the
   exit node, so update that one.
+- One address that does not answer no longer cuts all other traffic through the
+  exit node after five seconds.
+- The virtual network interface of a computer handles thousands of connections
+  at a time, and a mobile device far more than before.
 - Windows: with an exit node on, some computers had no network at all. This
   happened when the network card forwards packets or allows weak host sends, as
   virtual machine and internet sharing programs set it. Weak host sends are now
@@ -62,35 +124,104 @@ What changed for users, newest release first. [What is stable](stability.md) say
   again. Network cards without a cable are no longer chosen either.
 - `latchet set exit-node on` checks that Latchet still reaches its server. If it
   does not, the exit node is switched off again with an error.
+- Linux: with DNS over TLS turned on for the whole machine in
+  systemd-resolved (`DNSOverTLS=yes`), Latchet names now resolve.
+- Connections that stay silent for more than 10 minutes, such as an idle SSH
+  session, are no longer reset.
+- A program that reads slowly no longer loses the end of a download.
+- Name lookups no longer push other UDP traffic out when there are many, and a
+  repeated lookup no longer returns an address that is about to expire.
+- Connecting through the exit node keeps working after you pick another one on
+  Windows.
+- Another VPN or proxy that splits the default route no longer makes Latchet
+  drop its subnet routes, and on macOS an exit route that it removed comes back.
+- A subnet route that contains the address of your outbound proxy no longer
+  takes the node offline.
+- A full disk no longer empties the hosts file, and a hosts file in another text
+  encoding keeps its contents.
+- TUN mode starts also when the address of `--dns-listen` is not there yet, for
+  example before a container network is up.
+
+#### Command line
+
+- A published port or forward that could not start is tried again, and
+  `latchet status` says why it is down.
+- `latchet status`, `latchet forward list` and `latchet expose list` show what is
+  saved for a network that is not connected, and say when a network removed this
+  device or sent a network map that this version refuses.
+- `status` and `down` work while the node is still connecting. A signal stops the
+  node cleanly at any time.
+- A change that needs a restart of the node is refused while the server cannot be
+  reached. Before, the node stopped.
+- The system proxy is set after you log in to a Linux desktop. Proxy settings of
+  your company or of another node are left alone, and the node no longer leaves
+  the system proxy pointing at nothing.
+- `latchet doctor` judges proxies, expired signatures, lost packets and join keys
+  more accurately, and checks connections during a server outage too.
+  `--report` also hides proxy passwords and Windows user names.
+- Outbound proxies: user names and passwords with escaped characters work, and
+  `NO_PROXY` takes IPv6 addresses.
+
+#### Installing, updating and uninstalling
+
+- A failed upgrade starts the node again. Running the installer again on macOS
+  works, and a Windows node that keeps failing to start can be upgraded.
+- `/usr/local/bin`, where the installer has to create it, can be used by all
+  users. On Windows, other entries of `PATH` stay as they are.
+- On a host with containers, updating or uninstalling leaves the nodes inside
+  them alone.
+- `latchet uninstall` finishes when you are connected through the node itself,
+  and removes what a killed node left in the DNS settings and routes.
+
+#### Self-hosted server
+
+- An older policy proposal can no longer undo changes applied after it was made.
+  Proposals that wait during this upgrade have to be made again.
+- Reviewing a policy shows what it allows for the nodes you have now. It counts as
+  widening when it opens a private address through an exit route, or names nodes
+  that have not joined yet.
 - Access rules that name a removed node no longer keep other rules from being
   changed. Before, such names had to go all at once. A rule for a node that was
   never there is still refused.
-- A connection that breaks off now ends with an error on the other side too.
-  Before, the other side saw a normal end and could take half a transfer for
-  the whole. This covers published ports, forwards, the proxy, router and exit
-  nodes, Latchet as a system network, and connections of the Go, Swift and
-  Kotlin SDKs. A C program calls `latchet_stream_end()` after reading end of
-  file.
+- Restarting the server keeps paused temporary nodes and does not cut routes
+  through other nodes. Many nodes behind one address can reconnect at once.
+- After a restore, running nodes accept new network maps, and a new server key
+  that was announced is kept.
+- Access requests can be approved after a temporary public address has expired.
+- A full disk at start is no longer reported as damaged data, and a failed write
+  to the approval log is repaired before the next entry.
+- `init --lock` refuses public ports below 1,024, which a locked network cannot
+  serve.
+
+#### Relay, gateway and Kubernetes operator
+
+- Relay: idle or flooding clients no longer keep others off, and a relay that
+  runs out of file descriptors no longer uses a whole processor core. It stops
+  promptly on `docker stop`.
+- Gateway: uploads are no longer cut short when the device closes abruptly.
+- Operator: one failed API call no longer cuts Services off, replicas restart one
+  at a time, and a Service that cannot be removed says why in its events.
+- Narrowing who may reach a public web address also closes connections that are
+  already open.
+- Connections to another organization: an early renewal no longer cuts access,
+  and deleting a grant file ends the access within five seconds.
+
+#### SDKs
+
 - Go, Swift and Kotlin SDKs, and the C library: a program that closes a
   connection while the other side is still sending no longer loses the end of
   what it wrote.
-- When a direct route breaks and a relay takes over, or the other way round,
-  open connections continue as soon as the route has changed and get up to the
-  speed of the new one. Before, they could wait several seconds more and stay
-  slow when the new route was longer.
-- With an exit node on and an outbound proxy set, `latchet doctor` reaches the
-  proxy past the exit node, as the node does (macOS and Windows).
-- `latchet logout` of a stopped node goes through the outbound proxy set in the
-  environment. Behind such a proxy the node stayed listed on the server.
-- A device that reconnects after an outage is less often reported as a duplicate
-  node key.
-- With several networks, `latchet forward list` and `latchet expose list` show
-  what is saved for a network that is not connected, and `latchet status` says
-  when a network removed this device.
-- A self-hosted server repairs its approval log after a failed write before it
-  adds a tag or cross-organization entry. Before, it might not start again.
-- A self-hosted server no longer holds up other nodes when a persistent child
-  joins while the approval log is being written.
+- Node.js: exposed ports, forwards and the proxy keep running when the program
+  keeps no reference to the node.
+- Python: a read that times out no longer loses data, writes larger than 1 MiB
+  work, and `httpx_client` applies your TLS and connection settings. Behind
+  `PeerMiddleware`, run uvicorn with `--no-proxy-headers`.
+- Kotlin and Swift: the node key is kept out of device backups. Swift does this by
+  itself; an Android app keeps the state in `noBackupFilesDir`.
+- Rust, C and Kotlin: an app can tell its node that the network changed
+  (`networkChanged`), so it reconnects at once.
+- Go: working direct connections are no longer dropped when the node learns a new
+  address of its own.
 
 ## 0.2.8 (2026-12-31)
 

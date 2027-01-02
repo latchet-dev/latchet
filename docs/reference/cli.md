@@ -427,7 +427,10 @@ names this node; `not_working` otherwise. `reason` says why for the last three.
 `exit_node.mode` is `"off"`, `"auto"`, or `"pinned"`, and when pinned,
 `exit_node.pinned_key` carries the pinned router's node ID while `exit_node.router`
 names it. With `off`, `router` names the exit node this machine could use, if
-there is one.
+there is one. While the exit node's routing is in place, `exit_node.dns` says
+who looks up names: `state` is `exit`, `partial`, `local` or `failing`, and
+`reason` explains all but `exit`. See
+[names](recipe-full-tunnel-linux.md#names-dns).
 
 `ready` is `true` once the node is registered and has the network's list of
 peers, which is when it can reach them. Check it instead of the state word.
@@ -488,14 +491,16 @@ On a client node:
 
 ```sh
 latchet forward add 18000 api:8000 --json
-latchet forward add --unix /tmp/latchet-api.sock api:8000 --json
+latchet forward add --unix /run/latchet/api.sock api:8000 --json
 latchet forward add 15432 --via connector1 10.20.0.5:5432
 latchet routes --json
 latchet proxy --json
 ```
 
 `--unix <path>` creates a mode-`0600` Unix stream socket (single target, no
-`--via`, not supported on Windows). Treat the URLs from `latchet proxy` as
+`--via`, not supported on Windows). The installed Linux system service has a
+private `/tmp`, so put the socket in `/run/latchet/`; a node you run yourself
+takes any directory it can write. Treat the URLs from `latchet proxy` as
 credentials; see [The proxy address](#the-proxy-address).
 
 When `api` names several replicas, each TCP connection picks an online,
@@ -579,7 +584,7 @@ it:
 
 ```sh
 latchet expose del 8000            # also: latchet expose del 9000 --udp, 47998-48000
-latchet forward del 18000          # also: --udp, a list or range, --unix /tmp/latchet-api.sock
+latchet forward del 18000          # also: --udp, a list or range, --unix /run/latchet/api.sock
 latchet expose                     # list the ports this node publishes
 latchet forward                    # list the forwards of this node
 ```
@@ -604,9 +609,10 @@ an error that names it and does not pick one. Remove the entry from the
 declaration, or start without it and run `expose del` or `forward del`.
 
 `latchet status` prints one `saved` line for each saved entry, and `status --json`
-has the same entries under `saved`. A saved forward whose peer is not visible
-yet is retried until it starts; a saved port or forward that cannot
-start for another reason is logged and kept.
+has the same entries under `saved`. A saved port or forward that cannot start,
+for example because its peer is not visible yet, is tried again until it does.
+Meanwhile `status` says `not running` with the reason, and `status --json` has it
+in `not_running`.
 
 ### Every TCP port at once
 
@@ -618,8 +624,9 @@ latchet expose del all
 `expose add all` publishes every TCP port of the machine, each forwarded to the
 same port of `127.0.0.1`. That includes services started later and services that
 listen only on `127.0.0.1` because they trust local users, such as a database
-without a password. The network policy still decides who may connect, and a new
-network's policy allows every node, so check the policy first.
+without a password. The network policy still decides who may connect, and a network
+made with `latchet-server init` starts with a policy that allows every node, so
+check the policy first.
 
 - Nothing is published until you run it. It is saved like any other port and
   comes back at the next start; `expose del all` ends it.
