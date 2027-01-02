@@ -44,6 +44,11 @@ trap {
 }
 $releaseSigners = '@LATCHET_ALLOWED_SIGNERS@'
 
+# Started from a program that runs under PowerShell 7 ("latchet update"),
+# Windows PowerShell inherits a module path that finds the modules of 7 first
+# and cannot load them.
+if ($PSVersionTable.PSEdition -eq 'Desktop') { $env:PSModulePath = "$PSHOME\Modules;$env:PSModulePath" }
+
 if ([Environment]::OSVersion.Platform -ne [PlatformID]::Win32NT) {
     throw 'This installer needs Windows. On Linux or macOS use @LATCHET_DOWNLOAD_BASE@.'
 }
@@ -1380,8 +1385,10 @@ try {
                     continue
                 }
                 $reported = Get-LatchetDaemonError $daemonLog
-                if ($reported) { throw $reported }
-                throw $waitError
+                if (-not $reported) { throw $waitError }
+                # Nothing starts this node again by itself.
+                if ($registered) { $reported += "`r`n`r`nLatchet is installed, but the node is not running. Run the installer again to start it." }
+                throw $reported
             }
         }
         Write-LatchetResult $status
@@ -1525,6 +1532,10 @@ try {
             Write-LatchetParagraph 'The node starts at boot. To stop it:'
             Write-LatchetCommand (Get-LatchetCommandText 'down')
         } else {
+            # The launcher starts a node that joined before until it connects.
+            if ($registered -and (Get-ScheduledTask -TaskName $taskName -TaskPath '\' -ErrorAction SilentlyContinue).State -eq 'Running') {
+                throw "Latchet is installed and running, but has not connected yet. It keeps trying. To check on it, run: $(Get-LatchetCommandText 'status')"
+            }
             $reported = Get-LatchetDaemonError (Join-Path $installDir 'daemon.log')
             if ($reported) { throw $reported }
             throw 'Timed out after 60s waiting to connect. Check the join key and network, then retry.'

@@ -1492,9 +1492,9 @@ pub fn remove_service(
                 }
                 #[cfg(target_os = "macos")]
                 {
-                    // The copy the service ran can outlive its file.
-                    return layout.scope == InstallScope::System
-                        && remove_macos_daemon_copy(layout, removed, skipped, warnings);
+                    // launchd keeps a loaded job, and the copy it ran stays,
+                    // after somebody deleted the service file.
+                    return remove_macos_launchd_service(layout, removed, skipped, warnings);
                 }
                 #[cfg(not(any(target_os = "linux", target_os = "macos")))]
                 {

@@ -177,6 +177,10 @@ What changed for users, newest release first. [What is stable](stability.md) say
   them alone.
 - `latchet uninstall` finishes when you are connected through the node itself,
   and removes what a killed node left in the DNS settings and routes.
+- On Windows, `latchet update` typed in PowerShell 7 works. An upgrade while the
+  server is unreachable says whether the node is still running.
+- On macOS, `latchet uninstall` also unloads the system service when its file
+  was deleted by hand.
 
 #### Self-hosted server
 
