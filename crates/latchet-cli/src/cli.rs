@@ -2177,24 +2177,15 @@ async fn run(cli: Cli) -> Result<ExitCode, ErrorObject> {
             action: None | Some(ExposeAction::List),
             network,
         } => {
-            let services: Asked<ServicesView> =
-                network_report::ask(&state_dir, Method::Services, network.network.as_deref())
-                    .await?;
-            print_service_lists(json, services, expose_list, print_expose_list)
+            let named = network.network.as_deref();
+            list_services(&state_dir, named, json, expose_list, print_expose_list).await
         }
         Command::Forward {
             action: None | Some(ForwardAction::List),
             network,
         } => {
-            let services: Asked<ServicesView> =
-                network_report::ask(&state_dir, Method::Services, network.network.as_deref())
-                    .await?;
-            print_service_lists(
-                json,
-                services,
-                |services| services.forward.iter().map(|view| json!(view)).collect(),
-                print_forward_list,
-            )
+            let named = network.network.as_deref();
+            list_services(&state_dir, named, json, forward_list, print_forward_list).await
         }
         Command::Expose {
             action:
@@ -4875,6 +4866,7 @@ fn failure_snapshot(state_dir: &Path, error: &ErrorObject) -> DoctorSnapshot {
             peer_relay: None,
             exit_node: None,
             inactive: Vec::new(),
+            removed: Vec::new(),
         },
         self_node: None,
         relays: Vec::new(),
@@ -5984,20 +5976,117 @@ fn set_saved(
     Ok(ExitCode::SUCCESS)
 }
 
-/// Prints a list from the services of every network. For a program it is one
-/// list, whose entries say their network when the device is in several.
+/// `latchet expose list` and `latchet forward list`.
+async fn list_services(
+    state_dir: &Path,
+    named: Option<&str>,
+    json: bool,
+    entries: fn(&ServicesView) -> Vec<Value>,
+    print: fn(&ServicesView),
+) -> Result<ExitCode, ErrorObject> {
+    let services = match network_report::ask(state_dir, Method::Services, named).await {
+        Ok(services) => services,
+        Err(error) => {
+            if !json && error.code == ErrorCode::ControlUnavailable {
+                if let Some(saved) = saved_services(state_dir, named).await {
+                    if !entries(&saved).is_empty() {
+                        println!("saved, starts again once the network connects:");
+                        print(&saved);
+                    }
+                }
+            }
+            return Err(error);
+        }
+    };
+    let away = away_services(state_dir, &services).await;
+    print_service_lists(json, services, away, entries, print)
+}
+
+/// What is saved for a network that is not connected. A list without it reads
+/// as if it were gone.
+async fn saved_services(state_dir: &Path, network: Option<&str>) -> Option<ServicesView> {
+    #[derive(serde::Deserialize)]
+    struct Status {
+        #[serde(default)]
+        saved: crate::daemon::saved::SavedPublications,
+    }
+    let params = for_network(json!({}), network);
+    let status: Status = protocol::call_typed_once(state_dir, Method::Status, params)
+        .await
+        .ok()?;
+    let mut saved = status.saved;
+    for forward in &mut saved.forward {
+        forward.not_running = Some(String::from("the network is not connected"));
+    }
+    (!saved.is_empty()).then(|| ServicesView {
+        expose: saved.expose,
+        all_tcp: saved.all_tcp,
+        forward: saved.forward,
+        ..ServicesView::default()
+    })
+}
+
+/// [saved_services] of each of several networks that could not answer.
+async fn away_services(
+    state_dir: &Path,
+    services: &Asked<ServicesView>,
+) -> Vec<(crate::daemon::view::NetworkView, ServicesView)> {
+    let mut away = Vec::new();
+    if let Asked::Several(answers) = services {
+        for one in answers.iter().filter(|one| one.answer.is_err()) {
+            if let Some(saved) = saved_services(state_dir, Some(&one.network.id)).await {
+                away.push((one.network.clone(), saved));
+            }
+        }
+    }
+    away
+}
+
 fn print_service_lists(
     json: bool,
     services: Asked<ServicesView>,
-    entries: impl Fn(&ServicesView) -> Vec<Value>,
-    print: impl Fn(&ServicesView),
+    away: Vec<(crate::daemon::view::NetworkView, ServicesView)>,
+    entries: fn(&ServicesView) -> Vec<Value>,
+    print: fn(&ServicesView),
 ) -> Result<ExitCode, ErrorObject> {
     match services {
         Asked::One(services) if json => print_json(&entries(&services)),
-        Asked::Several(answers) if json => print_json(&merged_entries(answers, entries)),
-        services => network_report::print(services, false, |_| Value::Null, print),
+        Asked::Several(answers) if json => {
+            let mut all = merged_entries(answers, entries);
+            all.extend(away_entries(&away, entries));
+            print_json(&all)
+        }
+        services => {
+            network_report::print(services, false, |_| Value::Null, print);
+            for (network, saved) in away.iter().filter(|(_, saved)| !entries(saved).is_empty()) {
+                println!();
+                println!(
+                    "network {}, saved, starts again once it connects",
+                    network.suffix
+                );
+                print(saved);
+            }
+        }
     }
     Ok(ExitCode::SUCCESS)
+}
+
+fn away_entries(
+    away: &[(crate::daemon::view::NetworkView, ServicesView)],
+    entries: fn(&ServicesView) -> Vec<Value>,
+) -> Vec<Value> {
+    let mut all = Vec::new();
+    for (network, saved) in away {
+        for mut entry in entries(saved) {
+            entry["network"] = json!(network);
+            all.push(entry);
+        }
+    }
+    all
+}
+
+fn forward_list(services: &ServicesView) -> Vec<Value> {
+    services.forward.iter().map(|view| json!(view)).collect()
 }
 
 /// One list made of the lists of several networks.
@@ -6229,6 +6318,9 @@ fn status_lines_with_style(
                 view.port
             )),
         }
+    }
+    for removed in &status.removed {
+        lines.push(format!("{}{}", label("removed"), style.warn(removed)));
     }
     for inactive in &status.inactive {
         lines.push(format!(
@@ -12492,6 +12584,66 @@ mod tests {
         std::fs::write(dir.join(naming::STATE_FILE), "{}").unwrap();
         assert_eq!(set("on"), (None, true));
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn status_names_a_network_the_device_was_removed_from() {
+        let mut status = minimal_status_view(
+            serde_json::from_value(json!({ "state": "registered" })).expect("control"),
+        );
+        status.removed = vec![String::from("This device is no longer in b.latchet.")];
+        let lines = status_lines(&status);
+        assert!(
+            lines.iter().any(
+                |line| line.starts_with("removed") && line.ends_with("no longer in b.latchet.")
+            ),
+            "{lines:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn the_forwards_of_a_network_that_is_away_are_still_listed() {
+        use crate::daemon::server::{serve, Handler, HandlerFuture};
+        use crate::sys::socket::Listener;
+
+        struct OneAway;
+        impl Handler for OneAway {
+            fn handle(&self, method: Method, params: Value) -> HandlerFuture {
+                let away = params["network"] == "net-a";
+                let result = match method {
+                    Method::Networks => Ok(json!([
+                        { "id": "net-a", "suffix": "away-owl", "running": false },
+                        { "id": "net-b", "suffix": "home-cat", "running": true }
+                    ])),
+                    Method::Services if !away => Ok(json!(ServicesView::default())),
+                    Method::Status if away => Ok(json!({ "saved": { "forward": [
+                        { "local": "127.0.0.1:5432", "node": "db", "port": 5432 }
+                    ] } })),
+                    _ => Err(ErrorObject::from_code(ErrorCode::ControlUnavailable)),
+                };
+                Box::pin(async move { result })
+            }
+        }
+
+        let dir = std::env::temp_dir().join(format!("l-away-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("create temp socket dir");
+        let listener = Listener::bind(&dir).expect("bind socket");
+        let (shutdown, rx) = tokio::sync::watch::channel(false);
+        let server = tokio::spawn(serve(listener, std::sync::Arc::new(OneAway), rx));
+
+        let services: Asked<ServicesView> = network_report::ask(&dir, Method::Services, None)
+            .await
+            .expect("ask");
+        let away = away_services(&dir, &services).await;
+        let listed = away_entries(&away, forward_list);
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0]["local"], "127.0.0.1:5432");
+        assert_eq!(listed[0]["network"]["suffix"], "away-owl");
+        assert_eq!(listed[0]["not_running"], "the network is not connected");
+
+        let _ = shutdown.send(true);
+        let _ = server.await;
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

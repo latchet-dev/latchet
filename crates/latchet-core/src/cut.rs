@@ -175,8 +175,6 @@ impl Way {
         }
     }
 
-    /// Reads only when everything before is written, so an error of the source
-    /// never overtakes its data.
     /// The write that failed took the error of the connection with it, so the
     /// other direction would read an ordinary end.
     fn took_error(&self) -> bool {
@@ -184,6 +182,8 @@ impl Way {
             .is_some_and(|kind| kind != ErrorKind::BrokenPipe)
     }
 
+    /// Reads only when everything before is written, so an error of the source
+    /// never overtakes its data.
     fn poll(
         &mut self,
         from: &mut dyn Carried,

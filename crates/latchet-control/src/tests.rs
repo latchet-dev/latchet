@@ -2202,6 +2202,44 @@ fn the_push_window_shares_a_build_round_among_the_build_workers() {
     );
 }
 
+/// A machine that comes back after an outage, from another address or under
+/// another name, finds the session it left behind still open.
+#[tokio::test]
+async fn a_reconnect_after_a_silent_session_gets_no_duplicate_notice() {
+    let server = TestServer::start(Config::default()).await;
+    let seed = [0x6eu8; 32];
+    let register = || serde_json::to_value(Client::register_params()).unwrap();
+    let mut first = Client::connect_with(
+        server.addr,
+        server.server_key,
+        Identity::from_seed(&seed).unwrap(),
+    )
+    .await;
+    first.send(1, Method::Register, register()).await;
+    first.next().await;
+    for sessions in server.control.connections.lock().unwrap().values_mut() {
+        for session in sessions {
+            session.hostname = String::from("before-the-outage");
+            session.last_activity = std::time::Instant::now()
+                .checked_sub(Duration::from_secs(60))
+                .unwrap();
+        }
+    }
+    let mut second = Client::connect_with(
+        server.addr,
+        server.server_key,
+        Identity::from_seed(&seed).unwrap(),
+    )
+    .await;
+    second.send(1, Method::Register, register()).await;
+    match second.next().await {
+        Message::Response(Response::Ok { result, .. }) => {
+            assert!(result.get("notice").is_none(), "{result}");
+        }
+        other => panic!("expected register Ok, got {}", describe(other)),
+    }
+}
+
 #[tokio::test]
 async fn duplicate_key_concurrent_sessions_warn_without_revoking_and_third_connection_hints_duplicate(
 ) {

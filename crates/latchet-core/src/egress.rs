@@ -266,7 +266,8 @@ fn bind_to_way(socket: &TcpSocket, relay: SocketAddr) -> io::Result<()> {
     if !crate::sys::BINDS_TO_INTERFACE || crate::routes::is_own_address(relay.ip()) {
         return Ok(());
     }
-    if crate::routes::enters_own_tunnel(relay) {
+    let told = INTERFACE.load(Ordering::SeqCst) != 0 || INTERFACE6.load(Ordering::SeqCst) != 0;
+    if crate::routes::enters_own_tunnel(relay) || beside_tunnel(relay.ip(), told) {
         return bind_transport(socket);
     }
     let Some(source) = route_source(relay) else {
@@ -279,6 +280,13 @@ fn bind_to_way(socket: &TcpSocket, relay: SocketAddr) -> io::Result<()> {
     index.map_or(Ok(()), |index| {
         crate::sys::bind_to_interface(socket, relay.is_ipv6(), index)
     })
+}
+
+/// A process that has no tunnel of its own and was told which interface to use is
+/// probing beside the tunnel of another one, which the routing table leads into.
+#[cfg(feature = "daemon")]
+fn beside_tunnel(destination: IpAddr, told: bool) -> bool {
+    told && !destination.is_loopback() && !crate::routes::has_own_block()
 }
 
 /// [route_source] as the paths and relays send: on their interface, when one
@@ -1534,11 +1542,23 @@ mod tests {
             .ip();
         let listener = TcpListener::bind((address, 0)).await.unwrap();
         let server = listener.local_addr().unwrap();
+        // As in a daemon with an exit node, which has its own device.
+        let block = latchet_proto::ip::Ipv4Cidr::new(Ipv4Addr::new(198, 19, 0, 0), 16);
+        crate::routes::set_own_block(Some(block));
         INTERFACE.store(1, Ordering::SeqCst);
         connect_past_tunnel(server)
             .await
             .expect_err("held to the transport's interface");
         connect_as_control(vec![server]).await.expect("its own way");
+    }
+
+    #[cfg(feature = "daemon")]
+    #[test]
+    fn a_probe_beside_another_tunnel_stays_on_the_interface_it_was_given() {
+        let far = IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1));
+        assert!(beside_tunnel(far, true));
+        assert!(!beside_tunnel(far, false));
+        assert!(!beside_tunnel(IpAddr::V4(Ipv4Addr::LOCALHOST), true));
     }
 
     /// On the loopback interface, because the interfaces are those of the whole

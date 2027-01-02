@@ -1255,8 +1255,11 @@ fn locked_name_from_hostname(hostname: &str) -> NodeName {
 }
 
 /// The outbound proxy the configuration and the environment name, if any.
-fn proxy_settings(config: &NodeConfig) -> Result<Option<ProxySettings>, ErrorObject> {
-    ProxySettings::from_environment(config.outbound_proxy.as_deref(), config.no_proxy.as_deref())
+pub(crate) fn proxy_settings(
+    proxy: Option<&str>,
+    no_proxy: Option<&str>,
+) -> Result<Option<ProxySettings>, ErrorObject> {
+    ProxySettings::from_environment(proxy, no_proxy)
         .map_err(|error| {
             ErrorObject::new(
                 ErrorCode::InvalidArgument,
@@ -1282,7 +1285,7 @@ async fn resolve_short_key(
             return Ok(None);
         }
     }
-    let proxy = proxy_settings(config)?;
+    let proxy = proxy_settings(config.outbound_proxy.as_deref(), config.no_proxy.as_deref())?;
     if let Some(proxy) = &proxy {
         proxy.reserve(&[]);
     }
@@ -1508,7 +1511,8 @@ impl Node {
         // Resolved once, here, so every connection the node makes uses the
         // same proxy and a malformed setting fails the start instead of one
         // reconnect attempt.
-        let proxy = proxy_settings(&config)?.map(Arc::new);
+        let proxy = proxy_settings(config.outbound_proxy.as_deref(), config.no_proxy.as_deref())?
+            .map(Arc::new);
         if let Some(proxy) = &proxy {
             proxy.reserve(&lock(&join.endpoints));
         }
@@ -3328,8 +3332,7 @@ impl Node {
         match self.stop(true).await {
             Ok(()) => state::clear_registration(&self.inner.location),
             Err(error)
-                if error.code == ErrorCode::NodeRemoved
-                    || error.code == ErrorCode::NodeExpired =>
+                if error.code == ErrorCode::NodeRemoved || error.code == ErrorCode::NodeExpired =>
             {
                 state::clear_registration(&self.inner.location)?;
                 Err(ErrorObject::new(
@@ -3342,7 +3345,8 @@ impl Node {
             // the server then reports the identity as removed and the local
             // registration can be cleared instead of staying stuck.
             Err(error) if error.code == ErrorCode::ControlUnavailable => {
-                match crate::control::logout_saved(&self.inner.location).await {
+                let proxy = self.inner.proxy.as_deref().cloned();
+                match crate::control::logout_saved_through(&self.inner.location, proxy).await {
                     Ok(crate::control::SavedLogout::Removed) => Err(ErrorObject::new(
                         ErrorCode::NotFound,
                         "This node was already removed on the server. The local registration has been cleared.",

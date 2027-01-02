@@ -472,8 +472,9 @@ Behaviour:
   hours per node. Deduplicated calls count toward the rate limit. Excess calls
   return `rate_limited` and keep the connection open.
 * **Resource caps**: At most 16 active `pending` requests per node, 256 active
-  `pending` requests per network, and 1000 stored requests per network. When
-  the per-node or per-network pending cap is reached, new (non-deduplicated)
+  `pending` requests per network, and 1000 stored requests per network. While
+  the network has 128 or more active `pending` requests, a node that already has
+  one cannot add another. When a pending cap is reached, new (non-deduplicated)
   requests fail with `resource_limit` and keep the connection open. Decided or
   expired records beyond the per-network storage cap are pruned oldest-first.
 * **Expiry**: Undecided `pending` requests expire after 7 days (604800 seconds)
@@ -785,7 +786,7 @@ deterministic behaviour in both mixed-version directions:
 | `netmap_part` count / slice / total / timeout | 64 parts / 700000 bytes (933334 b64url chars) / 32 MiB / 30 s |
 | `request_access` target / reason / id / note max length | 253 / 512 / 64 / 256 bytes |
 | `request_access` rate limit | 5 per 10 minutes and 20 per 24 hours per node |
-| `request_access` caps | 16 pending per node / 256 pending per network / 1000 stored per network |
+| `request_access` caps | 16 pending per node / 256 pending per network (1 per node from 128) / 1000 stored per network |
 | `request_access` default expiry | 7 days (604800 s) |
 | `mint_child_key` rate limit | burst 256, then 1 per second |
 | `revoke_child_key` rate limit | burst 256, then 1 per second |

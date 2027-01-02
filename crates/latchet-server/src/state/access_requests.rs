@@ -8,8 +8,8 @@
 //! deduplication, audit logging, and proposal generation on approval.
 
 use std::collections::{HashMap, VecDeque};
-use std::fs::OpenOptions;
-use std::io::Write;
+use std::fs::{self, OpenOptions};
+use std::io::{self, Write};
 use std::os::unix::fs::OpenOptionsExt;
 
 use latchet_proto::control::{
@@ -36,6 +36,10 @@ use super::{
 
 /// File in the data directory where access request audit records are appended.
 pub const ACCESS_REQUEST_AUDIT_FILE: &str = "access-requests-audit.jsonl";
+
+/// Size of that file from which new requests are refused, the same ceiling as
+/// the approval log. Decisions on requests already pending are still recorded.
+const MAX_AUDIT_BYTES: u64 = latchet_audit::MAX_EXPORT_BYTES as u64;
 
 /// Short sliding window for per-node `request_access` rate limiting (10 minutes).
 const SHORT_WINDOW_SECS: u64 = 10 * 60;
@@ -438,7 +442,10 @@ impl Server {
         }
     }
 
-    fn append_access_request_audit(&self, record: &AccessRequestAuditRecord) {
+    fn append_access_request_audit(
+        &self,
+        record: &AccessRequestAuditRecord,
+    ) -> Result<(), ErrorObject> {
         tracing::info!(
             target: "audit",
             action = %record.action,
@@ -452,17 +459,49 @@ impl Server {
             operator_uid = ?record.operator_uid,
             "access request audit"
         );
-        let path = self.data_dir.join(ACCESS_REQUEST_AUDIT_FILE);
-        if let Ok(line) = serde_json::to_string(record) {
-            if let Ok(mut file) = OpenOptions::new()
+        let append = || -> io::Result<()> {
+            let mut line = serde_json::to_vec(record)?;
+            line.push(b'\n');
+            let _appending = self
+                .access_request_log
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let mut file = OpenOptions::new()
                 .create(true)
                 .append(true)
                 .mode(0o600)
-                .open(&path)
-            {
-                let _ = writeln!(file, "{line}");
-            }
+                .open(self.data_dir.join(ACCESS_REQUEST_AUDIT_FILE))?;
+            let length_before = file.metadata()?.len();
+            file.write_all(&line)
+                .and_then(|()| file.sync_data())
+                .inspect_err(|_| {
+                    let _ = file.set_len(length_before);
+                })
+        };
+        append().map_err(|error| {
+            tracing::error!(%error, "the access request log misses an entry");
+            ErrorObject::new(
+                ErrorCode::IoError,
+                format!("The change is in effect, but the access request log does not record it: {error}."),
+            )
+            .with_hint("Ask an administrator to check the disk that holds the server's data directory.")
+        })
+    }
+
+    fn check_access_request_audit_room(&self) -> Result<(), ErrorObject> {
+        // A file that cannot be asked for its size fails at the append instead.
+        if fs::metadata(self.data_dir.join(ACCESS_REQUEST_AUDIT_FILE))
+            .is_ok_and(|file| file.len() >= MAX_AUDIT_BYTES)
+        {
+            return Err(ErrorObject::new(
+                ErrorCode::ResourceLimit,
+                "The server's log of access requests is full.",
+            )
+            .with_hint(format!(
+                "Ask an administrator to move {ACCESS_REQUEST_AUDIT_FILE} out of the server's data directory."
+            )));
         }
+        Ok(())
     }
 
     /// Handles a node's `request_access` control method.
@@ -513,6 +552,8 @@ impl Server {
                 .with_hint("Wait before submitting another access request."));
             }
         }
+
+        self.check_access_request_audit_room()?;
 
         let mut expired_to_notify = Vec::new();
         let mut audit_to_append: Option<AccessRequestAuditRecord> = None;
@@ -575,6 +616,17 @@ impl Server {
                 )
                 .with_hint("Ask an administrator to clear pending access requests."));
             }
+            // The second half of the places goes one to a node, so a few nodes
+            // with many requests cannot keep all the others from asking.
+            if node_pending > 0 && network_pending >= MAX_PENDING_ACCESS_REQUESTS_PER_NETWORK / 2 {
+                return Err(ErrorObject::new(
+                    ErrorCode::ResourceLimit,
+                    "This network has many pending access requests, so each node can have only one waiting.",
+                )
+                .with_hint(
+                    "Wait for an administrator to decide your existing request before submitting another.",
+                ));
+            }
 
             let seq = state.next_access_request_id.max(1);
             state.next_access_request_id = seq.saturating_add(1);
@@ -611,10 +663,9 @@ impl Server {
         for (node_id, update) in expired_to_notify {
             self.notify_access_request_update(node_id, update);
         }
-        if let Some(record) = audit_to_append {
-            self.append_access_request_audit(&record);
-        }
+        let recorded = audit_to_append.map(|record| self.append_access_request_audit(&record));
         synced?;
+        recorded.transpose()?;
         Ok(result)
     }
 
@@ -783,10 +834,9 @@ impl Server {
         if let Some((node_id, update)) = decided_notify {
             self.notify_access_request_update(node_id, update);
         }
-        if let Some(record) = audit_record {
-            self.append_access_request_audit(&record);
-        }
+        let recorded = audit_record.map(|record| self.append_access_request_audit(&record));
         synced?;
+        recorded.transpose()?;
         Ok(result)
     }
 
@@ -1271,6 +1321,98 @@ mod tests {
             .unwrap_err();
         assert_eq!(err.code, ErrorCode::ResourceLimit);
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_full_access_request_log_takes_decisions_but_no_new_requests() {
+        let (dir, server, secret) = test_server("audit-full");
+        let app_key = [0x31u8; 32];
+        register_node(&server, app_key, "app", &secret);
+        register_node(&server, [0x32u8; 32], "db", &secret);
+        let request = |port| RequestAccessParams {
+            target: "db".into(),
+            proto: Proto::Tcp,
+            port,
+            reason: "check".into(),
+        };
+        let pending = server
+            .request_access_at(app_key, request(5432), 1000)
+            .expect("room");
+        let path = dir.join(ACCESS_REQUEST_AUDIT_FILE);
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&path)
+            .expect("audit file")
+            .set_len(MAX_AUDIT_BYTES)
+            .expect("fill");
+
+        let error = server
+            .request_access_at(app_key, request(5433), 1001)
+            .unwrap_err();
+        assert_eq!(error.code, ErrorCode::ResourceLimit);
+        server
+            .admin_deny_access_request_at(&pending.id, None, 1000, 1002)
+            .expect("deny");
+        assert!(std::fs::metadata(&path).expect("audit file").len() > MAX_AUDIT_BYTES);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn an_access_request_that_cannot_be_logged_reports_it() {
+        let (dir, server, secret) = test_server("audit-unwritable");
+        let app_key = [0x33u8; 32];
+        register_node(&server, app_key, "app", &secret);
+        std::fs::create_dir(dir.join(ACCESS_REQUEST_AUDIT_FILE)).expect("block the file");
+        let error = server
+            .request_access_at(
+                app_key,
+                RequestAccessParams {
+                    target: "db".into(),
+                    proto: Proto::Tcp,
+                    port: 5432,
+                    reason: "check".into(),
+                },
+                1000,
+            )
+            .unwrap_err();
+        assert_eq!(error.code, ErrorCode::IoError);
+        assert_eq!(server.admin_list_access_requests(None).len(), 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_few_nodes_cannot_take_all_pending_places() {
+        let (dir, server, secret) = test_server("pending-share");
+        let busy = [0x41u8; 32];
+        let late = [0x42u8; 32];
+        register_node(&server, busy, "busy", &secret);
+        register_node(&server, late, "late", &secret);
+        let request = |port| RequestAccessParams {
+            target: "db".into(),
+            proto: Proto::Tcp,
+            port,
+            reason: "check".into(),
+        };
+        server
+            .request_access_at(busy, request(1), 1000)
+            .expect("first of the busy node");
+        {
+            let mut state = server.lock();
+            let mut other = state.access_requests[0].clone();
+            other.requester_id = NodeId::from_bytes([0x43; 32]);
+            while state.access_requests.len() < MAX_PENDING_ACCESS_REQUESTS_PER_NETWORK / 2 {
+                state.access_requests.push(other.clone());
+            }
+        }
+
+        let error = server
+            .request_access_at(busy, request(2), 1001)
+            .unwrap_err();
+        assert_eq!(error.code, ErrorCode::ResourceLimit);
+        server
+            .request_access_at(late, request(1), 1002)
+            .expect("a node with nothing waiting can still ask");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

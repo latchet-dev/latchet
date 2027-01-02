@@ -296,6 +296,10 @@ pub struct StatusView {
     /// that it does not work here.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub inactive: Vec<InactiveView>,
+    /// What to tell about the networks this device was removed from while the
+    /// daemon ran.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub removed: Vec<String>,
     /// Whether this machine's traffic goes through an exit node, once the node
     /// runs.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1428,6 +1432,7 @@ pub fn status_view(
         peer_relay: None,
         exit_node: None,
         inactive: Vec::new(),
+        removed: Vec::new(),
     }
 }
 
