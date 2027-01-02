@@ -62,6 +62,11 @@ impl Recv {
                 debug!(end, final_offset, "final size error");
                 return Err(TransportError::FINAL_SIZE_ERROR(""));
             }
+        } else if frame.fin && end < self.end {
+            debug!(end, received = self.end, "final size error");
+            return Err(TransportError::FINAL_SIZE_ERROR(
+                "lower than high water mark",
+            ));
         }
 
         let new_bytes = self.credit_consumed_by(end, received, max_data)?;
@@ -93,13 +98,26 @@ impl Recv {
 
         self.stopped = true;
         self.assembler.clear();
-        // Issue flow control credit for unread data
-        let read_credits = self.end - self.assembler.bytes_read();
+        // Issue flow control credit for unread data, unless a reset already did
+        let read_credits = match self.state {
+            RecvState::ResetRecvd { .. } => 0,
+            _ => self.end - self.assembler.bytes_read(),
+        };
         // This may send a spurious STOP_SENDING if we've already received all data, but it's a bit
         // fiddly to distinguish that from the case where we've received a FIN but are missing some
         // data that the peer might still be trying to retransmit, in which case a STOP_SENDING is
         // still useful.
         Ok((read_credits, ShouldTransmit(self.is_receiving())))
+    }
+
+    /// The window of this stream once it is being read
+    ///
+    /// Half of what the unread data of the other streams leaves of the connection's window, so
+    /// that some room remains when several streams stop being read one after another. `unread`
+    /// is that of all streams.
+    pub(super) fn read_window(&self, start: u64, connection: u64, unread: u64) -> u64 {
+        let others = unread.saturating_sub(self.end - self.assembler.bytes_read());
+        start.max(connection.saturating_sub(others) / 2)
     }
 
     /// Returns the window that should be advertised in a `MAX_STREAM_DATA` frame
@@ -185,11 +203,11 @@ impl Recv {
                 "lower than high water mark",
             ));
         }
-        self.credit_consumed_by(final_offset.into(), received, max_data)?;
-
         if matches!(self.state, RecvState::ResetRecvd { .. }) {
             return Ok(false);
         }
+        self.credit_consumed_by(final_offset.into(), received, max_data)?;
+
         self.state = RecvState::ResetRecvd {
             size: final_offset.into(),
             error_code,
@@ -362,9 +380,20 @@ impl<'a> Chunks<'a> {
         // recorded by `stream_freed` calls in `next`.
         let mut should_transmit = self.streams.queue_max_stream_id(self.pending);
 
+        // Issue connection-level flow control credit for any data we read regardless of state.
+        // First, so that what was just read no longer counts as unread below.
+        let max_data = self.streams.add_read_credits(self.read);
+        self.pending.max_data |= max_data.0;
+        should_transmit |= max_data.0;
+
         // If the stream hasn't finished, we may need to issue stream-level flow control credit
         if let ChunksState::Readable(mut rs) = state {
-            let (_, max_stream_data) = rs.max_stream_data(self.streams.read_stream_receive_window);
+            let window = rs.read_window(
+                self.streams.stream_receive_window,
+                self.streams.widening_window,
+                self.streams.unread_data(),
+            );
+            let (_, max_stream_data) = rs.max_stream_data(window);
             should_transmit |= max_stream_data.0;
             if max_stream_data.0 {
                 self.pending.max_stream_data.insert(self.id);
@@ -375,10 +404,6 @@ impl<'a> Chunks<'a> {
                 .insert(self.id, Some(StreamRecv::Open(rs)));
         }
 
-        // Issue connection-level flow control credit for any data we read regardless of state
-        let max_data = self.streams.add_read_credits(self.read);
-        self.pending.max_data |= max_data.0;
-        should_transmit |= max_data.0;
         ShouldTransmit(should_transmit)
     }
 }
