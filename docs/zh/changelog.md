@@ -86,6 +86,8 @@
 - 安装脚本新建的 `/usr/local/bin` 所有用户都能使用。Windows 上 `PATH` 里的其他内容保持原样。
 - 在跑着容器的主机上更新或卸载，不会动到容器里的节点。
 - 通过节点自己的连接远程执行 `latchet uninstall` 也能完成，并会清掉异常退出的节点留在 DNS 设置和路由里的内容。
+- Windows：在 PowerShell 7 里运行 `latchet update` 可以成功。服务端连不上时升级，会说明节点是否还在运行。
+- macOS：即使系统服务的配置文件已被手动删除，`latchet uninstall` 也会卸载该服务。
 
 #### 自托管服务端
 

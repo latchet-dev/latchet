@@ -1,10 +1,21 @@
 # Install, upgrade and uninstall on real macOS and Windows machines, with the
-# installers pointed at a release built in the run.
+# installers pointed at a release built in the run. The scripts change the
+# system they run on, so they run on hosted machines only. Also here: what no
+# other workflow runs on a push, clippy and the Swift package tests on macOS.
+# Kept apart from platform-integration, which it would make much longer.
 name: installer-real
 
 on:
   push:
-    branches: [installer-real-machines]
+    branches: [main]
+    paths:
+      - packaging/**
+      - scripts/get.sh
+      - scripts/get.ps1
+      - scripts/install*
+      - crates/latchet-cli/**
+      - .github/workflows/installer-real.yml
+  workflow_dispatch:
 
 permissions:
   contents: read
@@ -13,12 +24,6 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
-  temporary:
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
-      - run: pwsh -NoProfile -File scripts/test-get-ps1.ps1
-
   server-linux:
     name: Static Linux control server for WSL
     runs-on: ubuntu-latest
@@ -162,7 +167,7 @@ jobs:
         timeout-minutes: 8
 
   macos-cli:
-    name: macOS clippy and tests of the CLI
+    name: macOS clippy of the CLI
     runs-on: macos-15
     timeout-minutes: 30
     steps:
@@ -175,9 +180,6 @@ jobs:
           cache-on-failure: true
       - name: "g1. cargo clippy -p latchet-cli"
         run: cargo clippy --locked -p latchet-cli --all-targets -- -D warnings
-      - name: "g2. cargo test -p latchet-cli"
-        if: ${{ !cancelled() }}
-        run: cargo test --locked --no-fail-fast -p latchet-cli
 
   macos-swift:
     name: macOS Swift package tests
