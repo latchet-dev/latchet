@@ -62,8 +62,8 @@
 //
 // Without cgo, and on platforms the native library does not support, the package
 // compiles a node written in Go and needs nothing else. The build tag
-// latchet_purego selects it while cgo is enabled. It refuses a locked network and
-// packet mode with the error code "unsupported".
+// latchet_purego selects it while cgo is enabled. It refuses packet mode with
+// the error code "unsupported".
 //
 // With cgo the package links the native library. A released module carries it; in
 // a checkout, the static library and the header come from the build script:

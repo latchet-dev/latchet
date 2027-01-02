@@ -180,6 +180,14 @@ func ValidJoinSecret(text string) bool {
 	return err == nil
 }
 
+// JoinLock carries the decoded network lock material from a locked join key.
+type JoinLock struct {
+	NetworkKey     NodeID
+	Grant          LockGrant
+	GrantSignature [ed25519.SignatureSize]byte
+	AdmissionKey   []byte
+}
+
 // JoinToken is a parsed join key. It has no String method on purpose: the
 // secret must never reach a log through a format verb.
 type JoinToken struct {
@@ -189,6 +197,8 @@ type JoinToken struct {
 	// Locked is set when the key belongs to a network that uses a network
 	// lock.
 	Locked bool
+	// Lock holds the decoded network key, grant, and admission key when Locked is true.
+	Lock *JoinLock
 }
 
 // GoString keeps the secret out of %#v.
@@ -238,11 +248,21 @@ func ParseJoinToken(text string) (JoinToken, error) {
 	}
 	if !f.null("n") || !f.null("g") || !f.null("a") {
 		token.Locked = true
-		_, keyErr := ParseNodeID(f.str("n"))
-		grant, grantErr := DecodeBase64(f.str("g"), MaxLockGrant)
-		_, admissionErr := DecodeBase64(f.str("a"), MaxLockAdmissionKey)
-		if f.err != nil || keyErr != nil || grantErr != nil || admissionErr != nil || checkLockGrant(grant) != nil {
+		networkKey, keyErr := ParseNodeID(f.str("n"))
+		grantBytes, grantErr := DecodeBase64(f.str("g"), MaxLockGrant)
+		admissionKey, admissionErr := DecodeBase64(f.str("a"), MaxLockAdmissionKey)
+		if f.err != nil || keyErr != nil || grantErr != nil || admissionErr != nil {
 			return JoinToken{}, errToken
+		}
+		grant, grantSig, err := DecodeSignedGrant(grantBytes)
+		if err != nil {
+			return JoinToken{}, errToken
+		}
+		token.Lock = &JoinLock{
+			NetworkKey:     networkKey,
+			Grant:          grant,
+			GrantSignature: grantSig,
+			AdmissionKey:   admissionKey,
 		}
 	}
 	return token, nil
@@ -375,71 +395,4 @@ func tagged(tag string, payload []byte) []byte {
 	out = append(out, tag...)
 	out = append(out, 0)
 	return append(out, payload...)
-}
-
-// checkLockGrant checks the layout of a signed network lock grant. A node of
-// this package never enforces the lock, but a map or key that carries a
-// malformed proof comes from a broken or hostile sender and is rejected.
-func checkLockGrant(data []byte) error {
-	r := reader{rest: data}
-	const prefix = "latchet-lock-grant-3"
-	if string(r.take(len(prefix))) != prefix {
-		return errValue
-	}
-	r.take(16)
-	count := int(r.u8())
-	if count > MaxTags {
-		return errLimit
-	}
-	previous := ""
-	for i := 0; i < count; i++ {
-		tag := string(r.take(int(r.u8())))
-		if r.err != nil || !ValidLabel(tag) || i > 0 && previous >= tag {
-			return errValue
-		}
-		previous = tag
-	}
-	if r.u8() > 1 || !r.deadline() || r.u16() == 0 {
-		return errValue
-	}
-	r.take(32)
-	if r.u64() == 0 {
-		return errValue
-	}
-	if length := int(r.u8()); length != 0 && !ValidLabel(string(r.take(length))) {
-		return errValue
-	}
-	r.take(ed25519.SignatureSize)
-	return r.finish()
-}
-
-// checkLockMember checks the layout of a signed member declaration.
-func checkLockMember(data []byte) error {
-	r := reader{rest: data}
-	const prefix = "latchet-lock-member-2"
-	if string(r.take(len(prefix))) != prefix {
-		return errValue
-	}
-	r.take(32 + 16)
-	if !ValidLabel(string(r.take(int(r.u8())))) {
-		return errValue
-	}
-	r.u64()
-	if !r.deadline() {
-		return errValue
-	}
-	r.take(ed25519.SignatureSize)
-	return r.finish()
-}
-
-// deadline skips an optional time and reports whether its marker was valid.
-func (r *reader) deadline() bool {
-	switch r.u8() {
-	case 0:
-		return true
-	case 1:
-		r.u64()
-		return true
-	}
-	return false
 }

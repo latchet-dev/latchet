@@ -53,9 +53,9 @@ cross-org-state.json                 the connector's accepted-version watermarks
 ```
 
 The offline tooling that creates and signs the objects is `latchet cross-org
-keygen` and `latchet cross-org sign`; the control planes record approvals with
-`latchet-server admin cross-org record`. The connector watches the directory
-and every change takes effect within the specification's five second budget.
+keygen` and `latchet cross-org sign`. The connector watches the directory:
+a new, replaced or deleted grant file and a new revocation list take effect
+within five seconds. The two pinned keys are read only when it starts.
 
 ## The route
 
@@ -73,10 +73,10 @@ marked `widening`: someone has to approve it before it can be used.
 
 ## Both gates
 
-The route has to exist in the policy *and* the connector node has to be started
-with `latchet up --router`. A connector without that flag answers every routed
-request with status 2, so an accidental restart without the flag closes the
-customer network instead of silently leaving it reachable.
+The route has to exist in the policy *and* the connector node has to have the
+router role. The node keeps the role across restarts; `latchet set router off`
+takes it away. A node that has run as a connector refuses to route when it is
+started without `--cross-org-dir`.
 
 The connector also refuses targets the route does not name, addresses in the
 loopback, link-local, multicast, unspecified and shared-address (`100.64.0.0/10`) ranges, and private

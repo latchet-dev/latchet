@@ -34,7 +34,7 @@ use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::fmt;
 use std::future::Future;
 use std::io;
-use std::net::Ipv4Addr;
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, RwLock, Weak};
@@ -44,12 +44,14 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use latchet_proto::control::EventDirection;
 use latchet_proto::errors::ErrorCode;
 use latchet_proto::identity::{NodeId, NodeName, Tag};
-use latchet_proto::limits::MAX_UDP_PAYLOAD;
+use latchet_proto::limits::{
+    DIAL_STATUS_REUSED_TIMEOUT_SECS, DIAL_STATUS_TIMEOUT_SECS, MAX_UDP_PAYLOAD,
+};
 use latchet_proto::netmap::{Netmap, NetmapError, PathInfo, PathKind, Peer, Service};
 use latchet_proto::policy::Proto;
-#[cfg(feature = "router")]
-use latchet_proto::routes::RouteIn;
-use latchet_proto::routes::{RouteOut, ViaTarget};
+use latchet_proto::routes::{
+    check_host_dial, check_ip_dial, RouteIn, RouteOut, RouteRefusal, ViaTarget,
+};
 use latchet_proto::session::{
     StreamHeader, StreamStatus, UdpAssocReply, UdpDatagram, UdpFragment,
     CLOSE_DUPLICATE_CONNECTION, CLOSE_NO_ERROR, CLOSE_PEER_UNKNOWN, CLOSE_TOO_MANY_STREAMS,
@@ -66,6 +68,14 @@ use tokio::task::JoinHandle;
 use tokio::time::Instant;
 use tracing::debug;
 
+#[cfg(feature = "routed-icmp")]
+mod lookup;
+#[cfg(feature = "routed-icmp")]
+pub use lookup::AnsweredOn;
+
+#[cfg(feature = "router")]
+use crate::cut::{carry, LocalStream};
+use crate::cut::{Carried, Undelivered};
 use crate::foreign::ForeignPeers;
 use crate::node::UdpDropReason;
 #[cfg(feature = "router")]
@@ -73,7 +83,7 @@ use crate::routes::{self as router, RoutePlan, SourceLimiter};
 use crate::runtime::boxed;
 use crate::tls::{Identity, NodeKey, PeerFilter};
 use crate::transport::udp::PeerSocket;
-use crate::transport::{PeerConn, Transport, TransportError};
+use crate::transport::{PeerConn, Transport, TransportError, DATAGRAM_SEND_BUFFER};
 use crate::udp_reassembly::{Flow as RxFlow, Outcome, Reassembler, MAX_FRAGMENTS};
 
 /// Deadline for one call to [SessionLayer::dial_tcp] or
@@ -116,9 +126,9 @@ const LISTENER_QUEUE: usize = 256;
 const UDP_QUEUE: usize = 256;
 /// Stream opens allowed per second on one connection, with a burst of the same
 /// size. The protocol says the excess waits instead of being dropped.
-const STREAM_RATE: f64 = 256.0;
+const STREAM_RATE: f64 = 1024.0;
 /// Burst of the stream open limiter.
-const STREAM_BURST: f64 = 256.0;
+const STREAM_BURST: f64 = 1024.0;
 /// Most streams of one node that are being opened: whose header is still on the
 /// way, or that wait for their answer. The next ones stay with QUIC, which
 /// holds them to the window of their connection.
@@ -134,8 +144,13 @@ const STREAM_OPEN_TIMEOUT: Duration = Duration::from_secs(10);
 #[cfg(feature = "daemon")]
 const MAX_ICMP_ECHOES: usize = 32;
 /// Most datagrams a connection may have queued for one association.
-const MAX_QUEUED_DATAGRAMS: usize = 64;
-const MAX_QUEUED_UDP_BYTES: usize = 256 * 1024;
+const MAX_QUEUED_DATAGRAMS: usize = 512;
+/// Most bytes queued for all associations of one connection together. An exit
+/// node has all HTTP/3 of a device on one, which arrives in bursts.
+const MAX_QUEUED_UDP_BYTES: usize = 1024 * 1024;
+/// A queued datagram counts at least this much against those bytes, so that
+/// tiny ones cannot be queued by the hundred thousand.
+const MIN_QUEUED_CHARGE: usize = 256;
 /// Connection events buffered for the control client before the oldest ones are
 /// dropped. The data plane never blocks on this channel.
 const EVENT_QUEUE: usize = 256;
@@ -171,6 +186,9 @@ const DEPARTED_PEER_GRACE: Duration = Duration::from_millis(1500);
 /// connection to the target, so it is longer than a session round trip; the
 /// last router of the list keeps the full dial deadlines.
 const VIA_ATTEMPT_TIMEOUT: Duration = Duration::from_secs(2);
+/// Two connections of one pair this close together come from both nodes dialling
+/// at once; a dial takes no longer than this.
+const SIMULTANEOUS_DIALS: Duration = Duration::from_secs(15);
 /// How often a router that failed is checked again while it stays failed.
 /// The check is a ping started by a routed request, so an idle node sends
 /// nothing.
@@ -353,6 +371,7 @@ fn router_failure(error: &SessionError) -> bool {
             | SessionError::NotPublished
             | SessionError::PeerPaused(_)
             | SessionError::PeerUnknown(_)
+            | SessionError::GrantExpired(_)
             | SessionError::Unsupported
             | SessionError::Transport(_)
             | SessionError::Io(_)
@@ -743,8 +762,9 @@ pub struct StreamShared {
     proto: Proto,
     port: u16,
     direction: Direction,
-    /// The external target of a routed stream; None for an ordinary stream.
-    via_target: Option<ViaTarget>,
+    /// The external target of a routed stream, and on the router the address
+    /// it reached; None for an ordinary stream.
+    via: Option<(ViaTarget, Option<IpAddr>)>,
     failure: AtomicU8Value,
     reset_code: AtomicU32Value,
     cancel: watch::Sender<bool>,
@@ -778,6 +798,15 @@ impl StreamShared {
 
     pub(crate) fn failure(&self) -> Option<StreamFailure> {
         StreamFailure::from_u8(self.failure.load(Ordering::SeqCst))
+    }
+
+    /// A peer that stopped reading leaves the stream readable, so it is not
+    /// marked failed; the code is still reported.
+    fn error_code(&self) -> Option<ErrorCode> {
+        let refused = self.send_end() == SendEnd::Stopped;
+        self.failure()
+            .or(refused.then_some(StreamFailure::Unreachable))
+            .map(|failure| failure.error().code())
     }
 
     fn reset_code(&self) -> u32 {
@@ -960,7 +989,7 @@ impl StreamRegistry {
         proto: Proto,
         port: u16,
         direction: Direction,
-        via_target: Option<ViaTarget>,
+        via: Option<(ViaTarget, Option<IpAddr>)>,
         connection: Arc<ConnectionState>,
     ) -> Arc<StreamShared> {
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
@@ -972,7 +1001,7 @@ impl StreamRegistry {
             proto,
             port,
             direction,
-            via_target,
+            via,
             failure: AtomicU8Value::new(0),
             reset_code: AtomicU32Value::new(0),
             cancel,
@@ -1004,7 +1033,7 @@ impl StreamRegistry {
         proto: Proto,
         port: u16,
         direction: Direction,
-        target: ViaTarget,
+        target: (ViaTarget, Option<IpAddr>),
         connection: Arc<ConnectionState>,
     ) -> Arc<StreamShared> {
         self.register_with(peer, proto, port, direction, Some(target), connection)
@@ -1276,7 +1305,7 @@ impl ConnectionState {
                 match self
                     .udp_receive_budget
                     .clone()
-                    .try_acquire_many_owned(payload.len().max(1) as u32)
+                    .try_acquire_many_owned(payload.len().max(MIN_QUEUED_CHARGE) as u32)
                 {
                     Ok(budget) => flow
                         .sender
@@ -1339,6 +1368,7 @@ struct ConnEntry {
     /// Earlier connections of the peer that still count, see [Receiver].
     held: usize,
     direction: Direction,
+    since: Instant,
     state: Arc<ConnectionState>,
     task: JoinHandle<()>,
     keepalive: JoinHandle<()>,
@@ -1461,9 +1491,16 @@ async fn forward_events(sink: Arc<EventSink>, tx: mpsc::Sender<ConnectionEvent>)
     }
 }
 
-/// Pausing admission leaves the last applied map available to existing sessions.
+/// Pausing admission leaves the last applied map and verified deadlines
+/// available to existing sessions.
 #[derive(Debug, Default)]
-pub(crate) struct SessionAdmission(RwLock<Option<VerifiedSessionMap>>);
+struct AdmissionState {
+    paused: bool,
+    verified: Option<VerifiedSessionMap>,
+}
+
+#[derive(Debug, Default)]
+pub(crate) struct SessionAdmission(RwLock<AdmissionState>);
 
 #[derive(Debug)]
 struct VerifiedSessionMap {
@@ -1475,11 +1512,19 @@ struct VerifiedSessionMap {
 
 impl SessionAdmission {
     pub(crate) fn pause(&self) {
-        *write(&self.0) = None;
+        write(&self.0).paused = true;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn is_paused(&self) -> bool {
+        let s = read(&self.0);
+        s.paused || s.verified.is_none()
     }
 
     pub(crate) fn resume_after(&self, version: u64, lock: &crate::lock::NetworkLock) {
-        *write(&self.0) = Some(VerifiedSessionMap {
+        let mut state = write(&self.0);
+        state.paused = false;
+        state.verified = Some(VerifiedSessionMap {
             version,
             own_not_after: lock.own_not_after(),
             policy_not_after: lock.policy_not_after(),
@@ -1488,13 +1533,36 @@ impl SessionAdmission {
     }
 
     fn check(&self, applied: &Netmap, peer: NodeId, now: u64) -> Result<(), SessionError> {
-        let verified = read(&self.0);
+        let state = read(&self.0);
+        if state.paused {
+            return Err(SessionError::LockPaused);
+        }
         // The session layer receives maps asynchronously. It must not use the
         // deadlines from a different map, even when admission was already open.
-        let verified = verified
+        let verified = state
+            .verified
             .as_ref()
             .filter(|verified| verified.version == applied.version)
             .ok_or(SessionError::LockPaused)?;
+        Self::check_deadlines(verified, applied.self_node.key, peer, now)
+    }
+
+    /// Checks only the last verified deadlines for a new stream on an existing
+    /// connection, ignoring the pause state and map version transitions.
+    fn check_stream(&self, self_key: NodeId, peer: NodeId, now: u64) -> Result<(), SessionError> {
+        let state = read(&self.0);
+        let Some(verified) = state.verified.as_ref() else {
+            return Ok(());
+        };
+        Self::check_deadlines(verified, self_key, peer, now)
+    }
+
+    fn check_deadlines(
+        verified: &VerifiedSessionMap,
+        self_key: NodeId,
+        peer: NodeId,
+        now: u64,
+    ) -> Result<(), SessionError> {
         if verified.policy_not_after.is_some_and(|until| now >= until) {
             return Err(SessionError::PolicyExpired);
         }
@@ -1502,7 +1570,7 @@ impl SessionAdmission {
             .own_not_after
             .is_some_and(|deadline| now >= deadline)
         {
-            return Err(SessionError::GrantExpired(applied.self_node.key));
+            return Err(SessionError::GrantExpired(self_key));
         }
         if verified
             .peer_not_after
@@ -1558,6 +1626,22 @@ impl NetmapView {
             if !applied.peers.iter().any(|entry| entry.key == peer) {
                 return Err(SessionError::PeerUnknown(peer));
             }
+        }
+        Ok(())
+    }
+
+    fn check_new_stream(
+        &self,
+        self_key: &NodeKey,
+        peer: &NodeKey,
+        now: u64,
+    ) -> Result<(), SessionError> {
+        if let Some(admission) = &self.admission {
+            admission.check_stream(
+                NodeId::from_bytes(*self_key),
+                NodeId::from_bytes(*peer),
+                now,
+            )?;
         }
         Ok(())
     }
@@ -1694,6 +1778,9 @@ struct Inner {
     /// See [MAX_ICMP_ECHOES].
     #[cfg(feature = "daemon")]
     icmp_echoes: Arc<Semaphore>,
+    /// The name lookups of other nodes in progress here.
+    #[cfg(feature = "daemon")]
+    lookups: lookup::Served,
     events: Arc<EventSink>,
     udp_drop_reporter: Arc<OnceLock<UdpDropReporter>>,
     opened_connections: AtomicU64,
@@ -1956,6 +2043,8 @@ impl SessionLayer {
                 opening_streams: Arc::new(Semaphore::new(MAX_OPENING_STREAMS)),
                 #[cfg(feature = "daemon")]
                 icmp_echoes: Arc::new(Semaphore::new(MAX_ICMP_ECHOES)),
+                #[cfg(feature = "daemon")]
+                lookups: lookup::Served::default(),
                 streams: Arc::new(StreamRegistry::default()),
                 events,
                 udp_drop_reporter: Arc::default(),
@@ -2340,16 +2429,41 @@ impl SessionLayer {
             .is_some_and(|(_, state)| state.is_active())
     }
 
-    /// Current QUIC RTT, lost packet total, and received ACK count for a peer connection.
-    pub fn peer_quic_stats(&self, peer: &NodeKey) -> Option<(Duration, u64, u64, u64)> {
+    /// Current QUIC round trip and packet counts of the connection to a peer.
+    pub fn peer_quic_stats(&self, peer: &NodeKey) -> Option<crate::path::multihop::PeerQuicStats> {
         let (conn, _state) = self.inner.live_connection(peer)?;
-        let stats = conn.connection().stats();
-        Some((
-            stats.path.rtt,
-            stats.path.sent_packets,
-            stats.path.lost_packets,
-            stats.frame_rx.acks,
-        ))
+        let quic = conn.connection();
+        let stats = quic.stats();
+        let (delivered, measured) = quic
+            .congestion_state()
+            .into_any()
+            .downcast::<crate::transport::bbr::Bbr>()
+            .map_or((stats.frame_rx.acks, true), |bbr| bbr.progress());
+        let rtt = if measured {
+            stats.path.rtt
+        } else {
+            std::time::Duration::ZERO
+        };
+        Some(crate::path::multihop::PeerQuicStats {
+            rtt_us: u64::try_from(rtt.as_micros()).unwrap_or(u64::MAX),
+            delivered,
+            data_frames: stats.frame_tx.stream
+                + stats.frame_tx.datagram
+                + stats.frame_tx.max_data
+                + stats.frame_tx.max_stream_data,
+            sent_packets: stats.path.sent_packets,
+            lost_packets: stats.path.lost_packets,
+            acks_rx: stats.frame_rx.acks,
+            received_packets: stats.udp_rx.datagrams,
+            datagrams: stats.frame_tx.datagram,
+        })
+    }
+
+    /// Makes the connection to a peer measure its route again.
+    pub(crate) fn route_changed(&self, peer: &NodeKey, change: crate::path::RouteChange) {
+        if let Some((conn, _state)) = self.inner.live_connection(peer) {
+            crate::transport::bbr::route_changed(conn.connection(), change);
+        }
     }
 
     /// Detailed QUIC path statistics for on-demand probe reads.
@@ -2423,7 +2537,7 @@ impl SessionLayer {
         }
         let entries: Vec<ConnEntry> = {
             let mut connections = lock(&self.inner.connections);
-            let drained: Vec<ConnEntry> = connections.drain().map(|(_, entry)| entry).collect();
+            let drained = connections.drain_live();
             crate::shrink_map_if_sparse(&mut connections, 16);
             drained
         };
@@ -2558,90 +2672,86 @@ impl Inner {
     /// merely no longer published refuses new streams but leaves the open ones
     /// alone, and a peer that left the map drains for a moment first.
     fn enforce(&self, netmap: &Netmap) {
-        let peers = |key: &NodeKey| netmap.peers.iter().find(|peer| peer.key.as_bytes() == key);
+        let mut peers: HashMap<NodeKey, &Peer> = HashMap::with_capacity(netmap.peers.len());
+        for peer in &netmap.peers {
+            peers.insert(*peer.key.as_bytes(), peer);
+        }
+
+        // Classify departed and paused connections in one lock pass so dials
+        // and accepts do not stall behind repeated scans of `self.connections`.
+        let mut departed: HashMap<NodeKey, (ConnEntry, Vec<Arc<StreamShared>>)> = HashMap::new();
+        let mut paused_peers: Vec<NodeKey> = Vec::new();
+        {
+            let mut connections = lock(&self.connections);
+            let mut departed_keys: Vec<NodeKey> = Vec::new();
+            for key in connections.keys() {
+                match peers.get(key) {
+                    None => departed_keys.push(*key),
+                    Some(peer) if peer.paused => paused_peers.push(*key),
+                    Some(_) => {}
+                }
+            }
+            if !departed_keys.is_empty() {
+                departed.reserve(departed_keys.len());
+                let mut needs_settle = false;
+                for key in departed_keys {
+                    if let Some((entry, had_receive_window)) = connections.end_deferred(&key) {
+                        needs_settle |= had_receive_window;
+                        departed.insert(key, (entry, Vec::new()));
+                    }
+                }
+                if needs_settle {
+                    connections.settle();
+                }
+                crate::shrink_map_if_sparse(&mut connections, 16);
+            }
+        }
 
         // A peer that left the map first stops accepting new streams and
         // datagrams; its connection and streams are closed after a short grace
         // so the application can read data and a FIN that already arrived.
-        let gone: Vec<NodeKey> = {
-            let connections = lock(&self.connections);
-            connections
-                .keys()
-                .filter(|key| peers(key).is_none())
-                .copied()
-                .collect()
-        };
-        for key in gone {
-            let departed = lock(&self.connections).end(&key);
-            let Some(entry) = departed else {
-                // No connection: still make sure a stream of that peer cannot
-                // outlive the map change.
-                for stream in self.streams.snapshot() {
-                    if stream.peer == key {
-                        stream.revoke(StreamFailure::Unreachable);
-                    }
-                }
-                continue;
-            };
+        // Mark every departing connection closed before taking the stream
+        // snapshot so no newly accepted stream can miss the grace timer.
+        for (key, (entry, _)) in &departed {
             debug!(
-                peer = %ShortPeer(&key),
+                peer = %ShortPeer(key),
                 version = netmap.version,
                 "a peer left the network map; draining its streams for a moment"
             );
-            // No new stream or datagram is accepted on this connection from now
-            // on; only the data already received is still delivered.
             entry.state.closed.store(true, Ordering::Release);
-            let conn = entry.conn.clone();
-            // Only the streams of the connection this map change removed: a peer
-            // that registers again during the grace builds a new connection and
-            // must not lose its streams to this timer.
-            let streams: Vec<Arc<StreamShared>> = self
-                .streams
-                .snapshot()
-                .into_iter()
-                .filter(|stream| Arc::ptr_eq(&stream.connection, &entry.state))
-                .collect();
-            drop(self.spawn_on_plane(boxed(async move {
-                tokio::time::sleep(DEPARTED_PEER_GRACE).await;
-                for stream in streams {
-                    stream.revoke(StreamFailure::Unreachable);
-                }
-                conn.close(CLOSE_PEER_UNKNOWN, b"");
-            })));
         }
 
         // Drop cached connections to peers that paused so later dials fail
         // locally with `peer_paused` rather than writing to a closing session.
-        let paused_peers: Vec<NodeKey> = {
-            let connections = lock(&self.connections);
-            connections
-                .keys()
-                .filter(|key| peers(key).is_some_and(|peer| peer.paused))
-                .copied()
-                .collect()
-        };
         for key in paused_peers {
-            self.forget_connection(key);
+            self.forget_connection(key, None);
         }
 
         for stream in self.streams.snapshot() {
-            let Some(peer) = peers(&stream.peer) else {
-                // Handled by the departure grace above.
+            let Some(&peer) = peers.get(&stream.peer) else {
+                // Only the streams of the connection this map change removed: a
+                // peer that registers again during the grace builds a new
+                // connection and must not lose its streams to this timer.
+                if let Some((entry, streams)) = departed.get_mut(&stream.peer) {
+                    if Arc::ptr_eq(&stream.connection, &entry.state) {
+                        streams.push(stream);
+                    }
+                }
                 continue;
             };
             // A routed stream is governed by the routes, not by the pair allow
             // lists: a router grants no port itself, and a source needs no
             // allow_out for the router.
-            if let Some(target) = stream.via_target.as_ref() {
+            if let Some((target, reached)) = stream.via.as_ref() {
                 let still_allowed = match stream.direction {
                     Direction::Accepted => route_allowed_in(
-                        netmap,
+                        netmap.self_node.routes_in.as_deref().unwrap_or_default(),
                         stream.peer_id(),
                         stream.proto,
                         stream.port,
                         target,
-                    )
-                    .unwrap_or_default(),
+                        *reached,
+                    ),
                     Direction::Dialed => {
                         route_allowed_out(netmap, stream.peer, stream.proto, stream.port, target)
                             .unwrap_or_default()
@@ -2703,6 +2813,17 @@ impl Inner {
                     }
                 }
             }
+        }
+
+        for (_, (entry, streams)) in departed {
+            let conn = entry.conn;
+            drop(self.spawn_on_plane(boxed(async move {
+                tokio::time::sleep(DEPARTED_PEER_GRACE).await;
+                for stream in streams {
+                    stream.revoke(StreamFailure::Unreachable);
+                }
+                conn.close(CLOSE_PEER_UNKNOWN, b"");
+            })));
         }
     }
 
@@ -2916,19 +3037,13 @@ impl Inner {
             return Err(error);
         }
         if let Some(existing) = connections.get(&peer) {
-            let keep_new = if existing.state.closed.load(Ordering::Acquire) {
-                true
-            } else {
-                match (existing.direction, direction) {
-                    (Direction::Dialed, Direction::Accepted) => peer < self.self_key,
-                    (Direction::Accepted, Direction::Dialed) => self.self_key < peer,
-                    // A newer mutually-authenticated inbound connection means the peer
-                    // discarded or restarted its earlier accepted session while ours was
-                    // still open; replacing the stale entry prevents lockouts on resume.
-                    (Direction::Accepted, Direction::Accepted) => true,
-                    (Direction::Dialed, Direction::Dialed) => false,
-                }
-            };
+            let keep_new = existing.state.closed.load(Ordering::Acquire)
+                || newer_stays(
+                    existing.direction,
+                    direction,
+                    peer < self.self_key,
+                    existing.since.elapsed(),
+                );
             if !keep_new {
                 drop(connections);
                 conn.close(CLOSE_DUPLICATE_CONNECTION, b"");
@@ -2973,6 +3088,7 @@ impl Inner {
                 send_window: None,
                 held: 0,
                 direction,
+                since: Instant::now(),
                 state,
                 task,
                 keepalive,
@@ -3042,7 +3158,8 @@ impl Inner {
         // The stream accepted last, until there is a place for it.
         let mut waiting: Option<(NewStream, StreamPlaceWait)> = None;
         loop {
-            if self.refuses_new_work() || state.closed.load(Ordering::Acquire) {
+            // A graceful shutdown still waits for the peer to take the last data.
+            if self.is_closed() || state.closed.load(Ordering::Acquire) {
                 break;
             }
             tokio::select! {
@@ -3149,7 +3266,7 @@ impl Inner {
         state: Arc<ConnectionState>,
     ) -> Option<StreamPlace> {
         let place = async {
-            // A peer may open at most 256 streams per second on one connection;
+            // A peer may open only so many streams per second on one connection;
             // the excess waits instead of being dropped.
             StreamLimiter::acquire(&state.limiter).await;
             let own = Arc::clone(&state.opening_streams).acquire_owned().await;
@@ -3171,13 +3288,7 @@ impl Inner {
         }
         let Some(peer) = state.peer else { return };
         let mut connections = lock(&self.connections);
-        // A connection that was replaced meanwhile is about to close.
-        if connections
-            .get(peer.as_bytes())
-            .is_some_and(|entry| Arc::ptr_eq(&entry.state, state))
-        {
-            connections.share_windows();
-        }
+        connections.widen_peer(*peer.as_bytes(), state);
     }
 
     /// Keeps an active connection alive with the session PING the protocol
@@ -3225,8 +3336,8 @@ impl Inner {
                     failures = 0;
                     continue;
                 }
-                lock(&inner.connections).share_windows();
-                let received_before = conn.connection().stats().udp_rx.datagrams;
+                lock(&inner.connections).share_windows_if_due();
+                let received_before = datagrams_received(&conn);
                 let failed = match tokio::time::timeout(KEEPALIVE_TIMEOUT, ping(&conn)).await {
                     Ok(Ok(())) => None,
                     Ok(Err(error)) => Some(error.to_string()),
@@ -3239,7 +3350,7 @@ impl Inner {
                 // A congested path can delay the echo past the timeout while the
                 // peer is perfectly alive. Only a peer that also stopped sending
                 // datagrams counts as a failed attempt.
-                let received_after = conn.connection().stats().udp_rx.datagrams;
+                let received_after = datagrams_received(&conn);
                 if received_after != received_before {
                     debug!(
                         peer = %ShortPeer(&peer),
@@ -3412,6 +3523,8 @@ impl Inner {
         }
         let called = Instant::now();
         if let Some(found) = self.live_connection_for_dial(&peer) {
+            self.netmap
+                .check_new_stream(&self.self_key, &peer, unix_now())?;
             return Ok(found);
         }
         self.netmap.check_new_session(&peer, unix_now())?;
@@ -3568,41 +3681,62 @@ impl Inner {
     /// The status has a deadline: a peer that restarted leaves a cached
     /// session that looks idle but can never answer, and without a deadline
     /// every dial would wait on it instead of failing over to a new session.
+    /// A reused session gets a shorter one, unless it still serves others: then
+    /// only this request is slow, for example because a router waits for a
+    /// target that does not answer.
     async fn open_dial_stream(
         conn: &PeerConn,
         header: &[u8],
-        status_timeout: Duration,
+        reused: bool,
+        serves_others: impl Fn() -> bool,
     ) -> Result<(SendStream, RecvStream, StreamStatus), SessionError> {
-        let (mut send, mut recv) = conn
-            .open_bi()
-            .await
-            .map_err(|_| SessionError::Unreachable)?;
-        if let Err(error) = send.write_all(header).await {
-            let _ = send.reset(VarInt::from_u32(0));
-            if matches!(error, quinn::WriteError::Stopped(code) if code.into_inner()==u64::from(STREAM_ERROR_NOT_ALLOWED))
-            {
-                return Err(SessionError::Denied);
+        let mut opened = None;
+        let result = {
+            let request = async {
+                let stream = conn.open_bi().await;
+                let (send, recv) = opened.insert(stream.map_err(|_| SessionError::Unreachable)?);
+                send.write_all(header).await.map_err(|error| match error {
+                    quinn::WriteError::Stopped(code)
+                        if code.into_inner() == u64::from(STREAM_ERROR_NOT_ALLOWED) =>
+                    {
+                        SessionError::Denied
+                    }
+                    _ => SessionError::Unreachable,
+                })?;
+                read_status(recv).await
+            };
+            tokio::pin!(request);
+            let quick = Duration::from_secs(DIAL_STATUS_REUSED_TIMEOUT_SECS);
+            let whole = Duration::from_secs(DIAL_STATUS_TIMEOUT_SECS);
+            match tokio::time::timeout(if reused { quick } else { whole }, &mut request).await {
+                Err(_) if reused && serves_others() => {
+                    tokio::time::timeout(whole - quick, request).await
+                }
+                result => result,
             }
-            return Err(SessionError::Unreachable);
-        }
-        match tokio::time::timeout(status_timeout, read_status(&mut recv)).await {
-            Ok(Ok(status)) => Ok((send, recv, status)),
-            Ok(Err(error)) => {
-                let _ = send.reset(VarInt::from_u32(0));
-                Err(error)
+        };
+        let error = match (result, opened.take()) {
+            (Ok(Ok(status)), Some((send, recv))) => return Ok((send, recv, status)),
+            (result, stream) => {
+                if let Some((mut send, _)) = stream {
+                    let _ = send.reset(VarInt::from_u32(0));
+                }
+                result.unwrap_or(Err(SessionError::Timeout)).err()
             }
-            Err(_) => {
-                let _ = send.reset(VarInt::from_u32(0));
-                Err(SessionError::Timeout)
-            }
-        }
+        };
+        Err(error.unwrap_or(SessionError::Unreachable))
     }
 
-    /// Drops a cached peer session so the next dial opens a new one.
-    fn forget_connection(&self, peer: NodeKey) {
+    /// Drops a cached peer session so the next dial opens a new one. With
+    /// `failed`, only when it is still that one: another may have taken its
+    /// place and carry streams.
+    fn forget_connection(&self, peer: NodeKey, failed: Option<&Arc<ConnectionState>>) {
         let removed = {
             let mut connections = lock(&self.connections);
-            let removed = connections.end(&peer);
+            let current = connections
+                .get(&peer)
+                .is_some_and(|entry| failed.is_none_or(|state| Arc::ptr_eq(state, &entry.state)));
+            let removed = current.then(|| connections.end(&peer)).flatten();
             if removed.is_some() {
                 crate::shrink_map_if_sparse(&mut connections, 16);
             }
@@ -3638,38 +3772,43 @@ impl Inner {
         ),
         SessionError,
     > {
-        let mut last = SessionError::Unreachable;
-        for attempt in 0..=u8::from(retry_session) {
-            let reused = self.live_connection(&peer).is_some();
-            if attempt > 0 {
-                self.forget_connection(peer);
+        let mut failed = None;
+        for _ in 0..=u8::from(retry_session) {
+            if let Some((_, state)) = &failed {
+                self.forget_connection(peer, Some(state));
             }
+            let reused = self.live_connection(&peer).is_some();
             let (conn, state, mut dial_guard) = self.connection(peer).await?;
             dial_guard.opening_replica = !retry_session;
-            // A reused session gets a shorter deadline: if it cannot answer a
-            // fresh request it is most likely the leftover of a peer restart.
-            let status_timeout = if reused {
-                Duration::from_secs(latchet_proto::limits::DIAL_STATUS_REUSED_TIMEOUT_SECS)
-            } else {
-                Duration::from_secs(latchet_proto::limits::DIAL_STATUS_TIMEOUT_SECS)
+            let received = datagrams_received(&conn);
+            // After one request without an answer, others that only wait for one
+            // as well are no reason to keep the session.
+            let serves_others = || {
+                datagrams_received(&conn) != received
+                    && (state.active_streams.load(Ordering::Acquire) > 0
+                        || state.pending_dials.load(Ordering::Acquire) > 1
+                            && !state.stale.load(Ordering::Acquire))
             };
-            let (send, recv, status) =
-                match Self::open_dial_stream(&conn, &header, status_timeout).await {
-                    Ok(found) => found,
-                    Err(SessionError::Denied) => {
-                        dial_guard.opening_replica = false;
-                        return Err(SessionError::Denied);
+            let opened = Self::open_dial_stream(&conn, &header, reused, serves_others).await;
+            let (send, recv, status) = match opened {
+                Ok(found) => found,
+                Err(error) => {
+                    let denied = matches!(error, SessionError::Denied);
+                    if denied || (matches!(error, SessionError::Timeout) && serves_others()) {
+                        // One without an answer still makes way for a new
+                        // session once the others are done.
+                        dial_guard.opening_replica = !denied;
+                        return Err(error);
                     }
-                    Err(error) => {
-                        last = error;
-                        continue;
-                    }
-                };
+                    failed = Some((error, state));
+                    continue;
+                }
+            };
             dial_guard.opening_replica = false;
             state.stale.store(false, Ordering::Release);
             return Ok((conn, send, recv, status, state, dial_guard));
         }
-        Err(last)
+        Err(failed.map_or(SessionError::Unreachable, |(error, _)| error))
     }
 
     // ---------------------------------------------------------------- routes
@@ -3861,21 +4000,12 @@ impl Inner {
     /// The local fast-fail check before a routed stream is opened.
     fn check_dial_route(
         &self,
-        routes: &[RouteOut],
         via: NodeId,
         target: &ViaTarget,
         proto: Proto,
         port: u16,
     ) -> Result<(), SessionError> {
-        let checked = match target {
-            ViaTarget::Ip(ip) => {
-                latchet_proto::routes::check_ip_dial(routes, via, *ip, proto, port)
-            }
-            ViaTarget::Host(host) => {
-                latchet_proto::routes::check_host_dial(routes, via, host, proto, port).map(|_| ())
-            }
-        };
-        if let Err(reason) = checked {
+        if let Err(reason) = dial_route(&self.routes_out(), via, target, proto, port) {
             debug!(
                 route = reason.as_str(),
                 target = %target,
@@ -3890,11 +4020,31 @@ impl Inner {
 
     /// True while the map in force lets the peer route to the target.
     #[cfg(feature = "router")]
-    fn still_routed(&self, peer: NodeId, proto: Proto, port: u16, target: &ViaTarget) -> bool {
+    fn still_routed(
+        &self,
+        peer: NodeId,
+        proto: Proto,
+        port: u16,
+        target: &ViaTarget,
+        reached: Option<IpAddr>,
+    ) -> bool {
+        let routes = self.routes_in();
         self.netmap
             .peer(peer.as_bytes())
             .is_some_and(|entry| !entry.paused)
-            && router::decide(&self.routes_in(), peer, proto, port, target).is_ok()
+            && router::decide(&routes, peer, proto, port, target).is_ok()
+            && route_allowed_in(&routes, peer, proto, port, target, reached)
+    }
+
+    /// One line for whoever runs a router: which node ran into which limit.
+    #[cfg(feature = "router")]
+    fn warn_route_limit(&self, source: NodeId, limit: &'static str) {
+        if !router::limit_warning_due(source, limit) {
+            return;
+        }
+        let node = self.netmap.peer_with_info(source.as_bytes());
+        let node = node.map_or_else(|| source.short(), |(_, info)| info.name.to_string());
+        tracing::warn!(%node, limit, "refused a routed request: this node is at a limit");
     }
 
     /// The addresses the router may contact for one request, after the route
@@ -3918,8 +4068,15 @@ impl Inner {
                         "a routed host name could not be resolved"
                     );
                     match reason {
-                        router::ResolveError::Busy => StreamStatus::TargetUnreachable,
-                        _ => StreamStatus::PolicyDenied,
+                        router::ResolveError::Busy => {
+                            self.warn_route_limit(
+                                src,
+                                "too many host names are being looked up at once (64 for one node)",
+                            );
+                            StreamStatus::TargetUnreachable
+                        }
+                        router::ResolveError::Timeout => StreamStatus::TargetUnreachable,
+                        router::ResolveError::Failed => StreamStatus::PolicyDenied,
                     }
                 })?;
                 Ok(router::filter_addresses(
@@ -3973,7 +4130,7 @@ impl Inner {
         let Some(entry) = self.netmap.peer(&via) else {
             return Err(SessionError::PeerUnknown(router_node));
         };
-        self.check_dial_route(&self.routes_out(), router_node, &target, Proto::Tcp, port)?;
+        self.check_dial_route(router_node, &target, Proto::Tcp, port)?;
         if entry.paused {
             return Err(SessionError::PeerPaused(router_node));
         }
@@ -3982,18 +4139,23 @@ impl Inner {
             target: target.clone(),
         }
         .encode();
-        let (_conn, send, recv, status, state, _dial_guard) =
+        let (conn, send, recv, status, state, _dial_guard) =
             self.open_dial(via, header, true).await?;
         if !status.is_success() {
             reset_dial_stream(send, 0);
             self.record(&via, Proto::Tcp, port, status_kind(status));
             return Err(SessionError::from(status));
         }
-        let shared =
-            self.streams
-                .register_via(via, Proto::Tcp, port, Direction::Dialed, target, state);
+        let shared = self.streams.register_via(
+            via,
+            Proto::Tcp,
+            port,
+            Direction::Dialed,
+            (target, None),
+            state,
+        );
         self.widen(&shared.connection);
-        Ok(TcpStream::new(shared, send, recv, self.spawner()))
+        Ok(TcpStream::new(shared, send, recv, &conn, self.spawner()))
     }
 
     async fn dial_tcp_via_any(
@@ -4009,29 +4171,30 @@ impl Inner {
             let via = router_for_ip(&routes, *ip, Proto::Tcp, port)?.ok_or(SessionError::Denied)?;
             return self.dial_tcp_via(via, target, port).await;
         }
-        let mut last = SessionError::Denied;
-        for route in &routes {
-            if self.netmap.peer(route.via.as_bytes()).is_none() {
-                continue;
-            }
-            if self
-                .check_dial_route(
-                    std::slice::from_ref(route),
-                    route.via,
-                    &target,
-                    Proto::Tcp,
-                    port,
-                )
-                .is_err()
-            {
+        let mut known = routes
+            .iter()
+            .filter(|route| self.netmap.peer(route.via.as_bytes()).is_some());
+        let first = known.clone().next().map(|route| route.via);
+        let mut last = None;
+        for route in known.by_ref() {
+            let own = std::slice::from_ref(route);
+            if dial_route(own, route.via, &target, Proto::Tcp, port).is_err() {
                 continue;
             }
             match self.dial_tcp_via(route.via, target.clone(), port).await {
                 Ok(stream) => return Ok(stream),
-                Err(error) => last = error,
+                Err(error) => last = Some(error),
             }
         }
-        Err(last)
+        // Denied only when none of the routers may carry it.
+        Err(match (last, first) {
+            (Some(error), _) => error,
+            (None, Some(via)) => self
+                .check_dial_route(via, &target, Proto::Tcp, port)
+                .err()
+                .unwrap_or(SessionError::Denied),
+            (None, None) => SessionError::Denied,
+        })
     }
 
     async fn associate_udp_via(
@@ -4076,7 +4239,7 @@ impl Inner {
         let Some(entry) = self.netmap.peer(&via) else {
             return Err(SessionError::PeerUnknown(router_node));
         };
-        self.check_dial_route(&self.routes_out(), router_node, &target, Proto::Udp, port)?;
+        self.check_dial_route(router_node, &target, Proto::Udp, port)?;
         if entry.paused {
             return Err(SessionError::PeerPaused(router_node));
         }
@@ -4103,7 +4266,7 @@ impl Inner {
             Proto::Udp,
             port,
             Direction::Dialed,
-            target,
+            (target, None),
             state.clone(),
         );
         self.widen(&shared.connection);
@@ -4147,7 +4310,7 @@ impl Inner {
         let key = *peer.as_bytes();
         self.dial_target(key, Proto::Tcp, port)?;
         let header = StreamHeader::TcpConnect { port }.encode();
-        let (_conn, send, recv, status, state, _dial_guard) =
+        let (conn, send, recv, status, state, _dial_guard) =
             match self.open_dial(key, header, retry_session).await {
                 Ok(found) => found,
                 Err(error) => {
@@ -4169,7 +4332,7 @@ impl Inner {
             .streams
             .register(key, Proto::Tcp, port, Direction::Dialed, state);
         self.widen(&shared.connection);
-        Ok(TcpStream::new(shared, send, recv, self.spawner()))
+        Ok(TcpStream::new(shared, send, recv, &conn, self.spawner()))
     }
 
     async fn associate_udp(
@@ -4402,6 +4565,19 @@ impl Inner {
                 return;
             }
         };
+        if !matches!(header, StreamHeader::Ping { .. } | StreamHeader::ReservedL3)
+            && self
+                .netmap
+                .check_new_stream(&self.self_key, &conn.peer(), unix_now())
+                .is_err()
+        {
+            let _ = send.reset(VarInt::from_u32(STREAM_ERROR_NOT_ALLOWED));
+            return;
+        }
+        if self.is_stopping() && !matches!(header, StreamHeader::Ping { .. }) {
+            answer_status(&mut send, StreamStatus::PortNotPublished).await;
+            return;
+        }
         match header {
             StreamHeader::TcpConnect { port } => {
                 self.accept_tcp(conn, state, port, (send, recv, place))
@@ -4427,6 +4603,16 @@ impl Inner {
                     answer_status(&mut send, StreamStatus::PortNotPublished).await;
                 }
             }
+            #[cfg(feature = "daemon")]
+            StreamHeader::Lookup { record, name } => {
+                // A lookup can wait for the resolver, and the places for opening
+                // streams are the ones connections need. It has bounds of its own.
+                drop(place);
+                self.accept_lookup(conn.peer(), record, name, send).await;
+            }
+            // Only a daemon reads this header, see read_header.
+            #[cfg(all(feature = "routed-icmp", not(feature = "daemon")))]
+            StreamHeader::Lookup { .. } => {}
             StreamHeader::Ping { nonce } => {
                 // A PING header is exactly nine bytes. Trailing bytes would be a
                 // malformed header; they are detected without waiting for more.
@@ -4553,7 +4739,7 @@ impl Inner {
         permit.send(IncomingTcp {
             port,
             backend,
-            stream: TcpStream::new(shared, send, recv, self.spawner()),
+            stream: TcpStream::new(shared, send, recv, &conn, self.spawner()),
             peer: peer_info,
         });
     }
@@ -4759,12 +4945,27 @@ impl Inner {
         let limiter = self
             .router_limiter
             .get_or_init(|| Arc::new(SourceLimiter::default()));
-        let permit = limiter.try_acquire(peer_id).zip(self.local_socket());
-        let Some(permit) = permit else {
-            self.record_inbound(&peer, proto, port, ConnectionEventKind::Denied);
-            debug!(peer = %ShortPeer(&peer), port, "a routed request exceeded the limit of its source or of this node");
-            answer_status(&mut send, StreamStatus::TargetUnreachable).await;
-            return;
+        let admitted = match proto {
+            Proto::Udp => limiter.try_acquire_udp(peer_id),
+            _ => limiter.try_acquire(peer_id),
+        };
+        let permit = match admitted {
+            None => {
+                Err("it may have 1024 connections open through this node and open 512 a second")
+            }
+            Some(source) => self
+                .local_socket()
+                .map(|socket| (source, socket))
+                .ok_or("this node has no room for another connection"),
+        };
+        let permit = match permit {
+            Ok(permit) => permit,
+            Err(limit) => {
+                self.record_inbound(&peer, proto, port, ConnectionEventKind::Denied);
+                self.warn_route_limit(peer_id, limit);
+                answer_status(&mut send, StreamStatus::TargetUnreachable).await;
+                return;
+            }
         };
         // It counts as a routed request from here on.
         drop(place);
@@ -4801,6 +5002,7 @@ impl Inner {
             return;
         }
         let _permit = permit;
+        let answer_by = Instant::now() + router::VIA_ANSWER_TIMEOUT;
         let routes = self.routes_in();
         let plan = match router::decide(&routes, peer_id, Proto::Tcp, port, &target) {
             Ok(plan) => plan,
@@ -4829,7 +5031,7 @@ impl Inner {
                 return;
             }
         };
-        let Some(stream) = router::connect_any(&addresses).await else {
+        let Some(stream) = router::connect_any(&addresses, answer_by).await else {
             self.record_inbound(
                 &peer,
                 Proto::Tcp,
@@ -4839,12 +5041,13 @@ impl Inner {
             answer_status(&mut send, StreamStatus::TargetUnreachable).await;
             return;
         };
+        let reached = stream.peer_addr().ok().map(|addr| addr.ip());
         let shared = self.streams.register_via(
             peer,
             Proto::Tcp,
             port,
             Direction::Accepted,
-            target.clone(),
+            (target.clone(), reached),
             state,
         );
         self.widen(&shared.connection);
@@ -4857,7 +5060,7 @@ impl Inner {
         // Resolving and connecting took time, and the answer may have to wait
         // for the peer. A map change since the check above either denies the
         // open here or finds the registered stream in its enforcement pass.
-        if !self.still_routed(peer_id, Proto::Tcp, port, &target) {
+        if !self.still_routed(peer_id, Proto::Tcp, port, &target, reached) {
             self.record_inbound(&peer, Proto::Tcp, port, ConnectionEventKind::Denied);
             answer_status(&mut send, StreamStatus::PolicyDenied).await;
             return;
@@ -4865,9 +5068,9 @@ impl Inner {
         if !answer_status(&mut send, StreamStatus::Success).await {
             return;
         }
-        let mut app = TcpStream::new(shared, send, recv, self.spawner());
-        let mut stream = stream;
-        let _ = tokio::io::copy_bidirectional(&mut app, &mut stream).await;
+        let app = TcpStream::new(shared, send, recv, &conn, self.spawner());
+        let mut app = app.reset_unless_finished();
+        let _ = carry(&mut LocalStream::new(stream), &mut app).await;
     }
 
     /// Serves one routed unprivileged ICMP echo request on a router node.
@@ -4911,7 +5114,10 @@ impl Inner {
             .zip(Arc::clone(&self.icmp_echoes).try_acquire_owned().ok())
             .zip(self.local_socket());
         let Some(permit) = permit else {
-            debug!(peer = %ShortPeer(&peer), "a routed ICMP echo exceeded the limit of its source or of this node");
+            self.warn_route_limit(
+                peer_id,
+                "too many pings at once or a second (20 for one node, 32 at once for all)",
+            );
             answer_status(&mut send, StreamStatus::TargetUnreachable).await;
             return;
         };
@@ -5047,6 +5253,7 @@ impl Inner {
         };
         // A UDP association has one destination; the first allowed address is
         // the one the datagrams go to.
+        let reached = Some(addresses[0].ip());
         if socket.connect(addresses[0]).await.is_err()
             || router::reaches_inside(Proto::Udp, socket.local_addr(), socket.peer_addr())
         {
@@ -5059,6 +5266,10 @@ impl Inner {
         };
         let (to_local, incoming) = mpsc::channel(MAX_QUEUED_DATAGRAMS);
         if !state.insert_flow(false, flow_id, to_local) {
+            self.warn_route_limit(
+                peer_id,
+                "it has 1024 UDP associations open through this node",
+            );
             answer_status(&mut send, StreamStatus::TargetUnreachable).await;
             return;
         }
@@ -5067,12 +5278,12 @@ impl Inner {
             Proto::Udp,
             port,
             Direction::Accepted,
-            target.clone(),
+            (target.clone(), reached),
             state.clone(),
         );
         self.widen(&shared.connection);
         // As for a routed TCP stream: registered first, then checked again.
-        if !self.still_routed(peer_id, Proto::Udp, port, &target) {
+        if !self.still_routed(peer_id, Proto::Udp, port, &target, reached) {
             state.remove_flow(false, flow_id);
             self.record_inbound(&peer, Proto::Udp, port, ConnectionEventKind::Denied);
             answer_status(&mut send, StreamStatus::PolicyDenied).await;
@@ -5114,7 +5325,7 @@ impl Inner {
         }
         let entries: Vec<ConnEntry> = {
             let mut connections = lock(&self.connections);
-            connections.drain().map(|(_, entry)| entry).collect()
+            connections.drain_live()
         };
         for entry in entries {
             entry.conn.close(CLOSE_NO_ERROR, b"");
@@ -5140,25 +5351,73 @@ pub struct TcpListener {
     registration: ListenerRegistration,
 }
 
+/// Local addresses in use by the connections to published services.
+///
+/// The system can give connections to two services the same local address, and
+/// a service asks by that address who is connected. It therefore stands for one
+/// connection only, among all nodes of the process.
+static SOURCES: Mutex<Vec<SocketAddr>> = Mutex::new(Vec::new());
+
+/// How often a connection is made anew to get a local address of its own.
+const SOURCE_ATTEMPTS: usize = 8;
+
+/// Holds a local address in [`SOURCES`]. Drop it after the socket.
+struct Source(SocketAddr);
+
+impl Source {
+    fn claim(address: SocketAddr) -> Option<Self> {
+        let mut sources = lock(&SOURCES);
+        if sources.contains(&address) {
+            return None;
+        }
+        sources.push(address);
+        Some(Self(address))
+    }
+}
+
+impl Drop for Source {
+    fn drop(&mut self) {
+        lock(&SOURCES).retain(|address| *address != self.0);
+    }
+}
+
 async fn connect_backend(
     target: crate::services::LocalTarget,
     permits: Arc<Semaphore>,
     node: Option<LocalSocket>,
 ) -> Option<(tokio::net::TcpStream, BackendPermit)> {
-    let capacity = BackendPermit {
-        _port: permits.try_acquire_owned().ok()?,
-        _node: node?,
-    };
+    let port = permits.try_acquire_owned().ok()?;
+    let node = node?;
     // Reply before a reused 0.2.x session times out (5s) and drops other streams.
-    let socket = tokio::time::timeout(Duration::from_secs(1), target.connect())
-        .await
-        .ok()?
-        .ok()?;
+    let deadline = Instant::now() + Duration::from_secs(1);
+    // Open until the next one is, or the system could give the same address.
+    let mut taken = None;
+    let mut attempts = 0;
+    let (socket, source) = loop {
+        let socket = tokio::time::timeout_at(deadline, target.connect())
+            .await
+            .ok()?
+            .ok()?;
+        if let Some(source) = Source::claim(socket.local_addr().ok()?) {
+            break (socket, source);
+        }
+        attempts += 1;
+        if attempts == SOURCE_ATTEMPTS {
+            return None;
+        }
+        taken = Some(socket);
+    };
+    drop(taken);
     // A loopback connection to a free port can pick that port as its own source
     // and reach itself, which looks like a service that echoes.
-    if socket.local_addr().ok()? == socket.peer_addr().ok()? {
+    if source.0 == socket.peer_addr().ok()? {
         return None;
     }
+    let capacity = BackendPermit {
+        _source: source,
+        _port: port,
+        _node: node,
+    };
     Some((socket, capacity))
 }
 
@@ -5192,9 +5451,10 @@ pub fn limit_connections(count: usize) {
 #[derive(Debug)]
 pub struct LocalSocket(#[allow(dead_code)] OwnedSemaphorePermit);
 
-/// What a connection to a published port holds: a place of the port and one of
-/// the node.
+/// What a connection to a published port holds: its local address, a place of
+/// the port and one of the node.
 pub(crate) struct BackendPermit {
+    _source: Source,
     _port: OwnedSemaphorePermit,
     _node: LocalSocket,
 }
@@ -5320,16 +5580,46 @@ pub struct TcpStream {
     shared: Arc<StreamShared>,
     class: StreamClass,
     spawn: Spawn,
+    reset_unless_finished: bool,
+    connection: quinn::Connection,
+    /// See [Carried::undelivered]: how much was written when it was last asked,
+    /// and how much the connection will have sent once that has left.
+    waiting: (u64, u64),
 }
 
 impl TcpStream {
-    fn new(shared: Arc<StreamShared>, send: SendStream, recv: RecvStream, spawn: Spawn) -> Self {
+    fn new(
+        shared: Arc<StreamShared>,
+        send: SendStream,
+        recv: RecvStream,
+        conn: &PeerConn,
+        spawn: Spawn,
+    ) -> Self {
         shared.attach_tcp(send, recv);
         Self {
             shared,
             class: StreamClass::new(Instant::now()),
             spawn,
+            reset_unless_finished: false,
+            connection: conn.connection().clone(),
+            waiting: (0, 0),
         }
+    }
+
+    /// Makes a drop reset the stream unless its write side was closed before.
+    ///
+    /// For a stream that is copied from another connection: whatever ends the
+    /// copy early, the peer must not take what it has for the whole.
+    #[must_use]
+    pub fn reset_unless_finished(mut self) -> Self {
+        self.set_reset_unless_finished();
+        self
+    }
+
+    /// [Self::reset_unless_finished] for a stream inside a type that cannot be
+    /// taken apart.
+    pub fn set_reset_unless_finished(&mut self) {
+        self.reset_unless_finished = true;
     }
 
     /// The peer behind this stream.
@@ -5372,7 +5662,7 @@ impl TcpStream {
 
     /// The error code of a stream that was revoked locally, when there is one.
     pub fn error_code(&self) -> Option<ErrorCode> {
-        self.shared.failure().map(|failure| failure.error().code())
+        self.shared.error_code()
     }
 
     /// Resets both directions of the stream instead of sending a clean FIN.
@@ -5387,6 +5677,9 @@ impl TcpStream {
 
 impl Drop for TcpStream {
     fn drop(&mut self) {
+        if self.reset_unless_finished && !self.shared.write_closed() {
+            self.reset();
+        }
         // A dropped handle closes the write direction like an explicit half
         // close so graceful shutdown waits for the tail to be acknowledged.
         self.shared.finish_send(&self.spawn);
@@ -5412,6 +5705,11 @@ impl SendAck {
             _ => Err(SessionError::Closed),
         }
     }
+
+    /// Why the stream broke off, as [TcpStream::error_code] reports it.
+    pub fn error_code(&self) -> Option<ErrorCode> {
+        self.shared.error_code()
+    }
 }
 
 impl fmt::Debug for TcpStream {
@@ -5420,6 +5718,36 @@ impl fmt::Debug for TcpStream {
             .field("peer", &self.shared.peer_id().short())
             .field("port", &self.shared.port)
             .finish()
+    }
+}
+
+impl Carried for TcpStream {
+    /// The transport does not tell what one stream still has to deliver. Its
+    /// connection sends stream data while there is any, and the peer raises a
+    /// limit as it reads. With other streams on the connection that never ends,
+    /// so it counts until all of them have had their turn with what this one
+    /// can have waiting.
+    fn undelivered(&mut self) -> Undelivered {
+        let written = self.shared.bytes_out.load(Ordering::Relaxed);
+        if written == 0 || self.shared.failure().is_some() || lock(&self.shared.send).is_none() {
+            return Undelivered::Bytes(0);
+        }
+        let stats = self.connection.stats();
+        let streams = self
+            .shared
+            .connection
+            .active_streams
+            .load(Ordering::Relaxed) as u64;
+        let sent = stats.udp_tx.bytes;
+        if self.waiting.0 != written {
+            let most = written.min(crate::transport::CONNECTION_SEND_WINDOW);
+            self.waiting = (written, sent + streams * (most + most / 4));
+        }
+        if streams > 1 && sent > self.waiting.1 {
+            return Undelivered::Moving(0);
+        }
+        let read = stats.frame_rx.max_stream_data + stats.frame_rx.max_data;
+        Undelivered::Moving(stats.frame_tx.stream + read)
     }
 }
 
@@ -5533,13 +5861,14 @@ impl AsyncWrite for TcpStream {
                 let withdrawn = u64::from(STREAM_ERROR_NOT_ALLOWED);
                 let stopped = this.shared.failure().is_none()
                     && matches!(error, quinn::WriteError::Stopped(code) if code.into_inner() != withdrawn);
-                this.shared.fail(StreamFailure::Unreachable);
                 if stopped {
+                    // What the peer still sends, such as the reason, stays readable.
                     return Poll::Ready(Err(io::Error::new(
                         io::ErrorKind::BrokenPipe,
                         StreamFailure::Unreachable.error(),
                     )));
                 }
+                this.shared.fail(StreamFailure::Unreachable);
                 Poll::Ready(Err(io_error(
                     this.shared
                         .failure()
@@ -5602,7 +5931,7 @@ impl UdpAssociation {
 
     /// The error code of an association that was revoked, when there is one.
     pub fn error_code(&self) -> Option<ErrorCode> {
-        self.shared.failure().map(|failure| failure.error().code())
+        self.shared.error_code()
     }
 
     /// Sends one UDP packet, fragmenting it when the path requires it.
@@ -5639,6 +5968,25 @@ impl UdpAssociation {
     pub fn close(&self) {
         self.shared.fail(StreamFailure::Closed);
         self.state.remove_flow(self.dialed, self.flow_id);
+    }
+}
+
+/// Datagrams that may always wait on a connection.
+const DATAGRAM_QUEUE_MIN: usize = 256 * 1024;
+
+/// Whether the connection takes that many more bytes of datagrams. A burst may
+/// fill the buffer of a fast path, while a slow one drops early: a call would
+/// otherwise wait behind a second of somebody else's upload.
+fn may_queue_datagram(conn: &quinn::Connection, bytes: usize) -> bool {
+    let space = conn.datagram_send_buffer_space();
+    if space < bytes {
+        return false;
+    }
+    let queued = DATAGRAM_SEND_BUFFER - space + bytes;
+    queued <= DATAGRAM_QUEUE_MIN || {
+        let path = conn.stats().path;
+        // What the path carries in 50 ms.
+        queued as u128 * path.rtt.as_micros() <= u128::from(path.cwnd) * 50_000
     }
 }
 
@@ -5691,7 +6039,7 @@ impl UdpTx {
         // Quinn evicts old DATAGRAMs on a full queue. Reserve space for the
         // whole packet against concurrent writers so a new send cannot evict it.
         let guard = lock(&state.udp_tx);
-        if conn.connection().datagram_send_buffer_space() < queue_bytes {
+        if !may_queue_datagram(conn.connection(), queue_bytes) {
             drop(guard);
             drop_packet();
             return Ok(());
@@ -5836,7 +6184,8 @@ fn read_failure(error: &quinn::ReadError) -> StreamFailure {
     match error {
         quinn::ReadError::Reset(code) => match code.into_inner() {
             code if code == u64::from(STREAM_ERROR_NOT_ALLOWED) => StreamFailure::PolicyDenied,
-            code if code <= 0x02 => StreamFailure::Protocol,
+            // A node resets with 0 what it cannot finish.
+            0x01 | 0x02 => StreamFailure::Protocol,
             _ => StreamFailure::Unreachable,
         },
         _ => StreamFailure::Unreachable,
@@ -5915,6 +6264,14 @@ fn spawn_udp_via(
         let tx = UdpTx::default();
         let mut buffer = vec![0u8; MAX_UDP_PAYLOAD + 1];
         let mut discard = [0u8; 64];
+        let place = permit.0.udp();
+        let evicted = async {
+            match &place {
+                Some(place) => place.evicted().await,
+                None => std::future::pending().await,
+            }
+        };
+        tokio::pin!(evicted);
         loop {
             tokio::select! {
                 biased;
@@ -5923,9 +6280,14 @@ fn spawn_udp_via(
                     let _ = recv.stop(VarInt::from_u32(STREAM_ERROR_NOT_ALLOWED));
                     break;
                 }
+                // The source's next datagram opens an association again.
+                _ = &mut evicted => break,
                 // A datagram from the source node goes to the target.
                 payload = incoming.recv() => match payload {
                     Some(payload) => {
+                        if let Some(place) = &place {
+                            place.touch();
+                        }
                         if !still_outside(&socket, &mut routes_version) {
                             break;
                         }
@@ -5936,6 +6298,9 @@ fn spawn_udp_via(
                 // A datagram from the target goes to the source node.
                 read = socket.recv(&mut buffer) => match read {
                     Ok(read) => {
+                        if let Some(place) = &place {
+                            place.touch();
+                        }
                         if tx.send(&conn, flow_id, true, &buffer[..read], &shared).is_err() {
                             break;
                         }
@@ -6007,6 +6372,11 @@ async fn cancelled(rx: &mut watch::Receiver<bool>) -> bool {
 /// Resets a dial stream the destination refused.
 fn reset_dial_stream(mut send: SendStream, code: u32) {
     let _ = send.reset(VarInt::from_u32(code));
+}
+
+/// How much the peer has sent: a peer that is gone sends nothing more.
+fn datagrams_received(conn: &PeerConn) -> u64 {
+    conn.connection().stats().udp_rx.datagrams
 }
 
 async fn read_status(recv: &mut RecvStream) -> Result<StreamStatus, SessionError> {
@@ -6094,6 +6464,17 @@ async fn read_header(recv: &mut RecvStream) -> Result<StreamHeader, Option<u32>>
             }
             2 + length
         }
+        #[cfg(feature = "daemon")]
+        latchet_proto::session::STREAM_LOOKUP => {
+            if recv.read_exact(&mut header[1..4]).await.is_err() {
+                return Err(Some(STREAM_ERROR_MALFORMED_HEADER));
+            }
+            let length = header[3] as usize;
+            if recv.read_exact(&mut header[4..4 + length]).await.is_err() {
+                return Err(Some(STREAM_ERROR_MALFORMED_HEADER));
+            }
+            4 + length
+        }
         PING_TYPE => {
             if recv
                 .read_exact(&mut header[1..PING_HEADER_LEN])
@@ -6150,6 +6531,17 @@ struct Connections {
     live: HashMap<NodeKey, ConnEntry>,
     /// The peers with a receive window, in the order they got one.
     receivers: Vec<Receiver>,
+    /// Maps each peer in `receivers` to its slot index for O(1) lookup.
+    receiver_index: HashMap<NodeKey, usize>,
+    /// Number of live connections currently counted as wide senders.
+    live_senders: usize,
+    /// Number of receivers with non-empty `ended` whose live connection (if any)
+    /// is not currently counted as a wide sender.
+    ended_only_senders: usize,
+    /// Power-of-two sender bucket last applied to live wide connections' send windows.
+    applied_send_bucket: u64,
+    /// When `share_windows` last ran via `share_windows_if_due`.
+    last_shared: Option<Instant>,
 }
 
 /// A peer that can have sent data nobody has read yet.
@@ -6174,7 +6566,117 @@ impl std::ops::DerefMut for Connections {
     }
 }
 
+fn sender_bucket(senders: usize) -> u64 {
+    (senders.max(1) as u64).next_power_of_two()
+}
+
+fn prune_ended(ended: &mut Vec<Weak<ConnectionState>>) {
+    ended.retain(|state| {
+        state.upgrade().is_some_and(|state| {
+            // An open that is under way becomes a stream.
+            state.pending_dials.load(Ordering::SeqCst) > 0
+                || state.active_streams.load(Ordering::SeqCst) > 0
+        })
+    });
+}
+
 impl Connections {
+    /// Rebalances windows unless a pass already ran within half a keepalive
+    /// interval. Returns `true` when a pass ran.
+    fn share_windows_if_due(&mut self) -> bool {
+        self.share_windows_if_due_at(Instant::now())
+    }
+
+    fn share_windows_if_due_at(&mut self, now: Instant) -> bool {
+        if self
+            .last_shared
+            .is_some_and(|last| now.saturating_duration_since(last) < KEEPALIVE_INTERVAL / 2)
+        {
+            return false;
+        }
+        self.last_shared = Some(now);
+        self.share_windows();
+        true
+    }
+
+    /// Drains all live connections and settles receiver accounting.
+    fn drain_live(&mut self) -> Vec<ConnEntry> {
+        self.live_senders = 0;
+        self.applied_send_bucket = 0;
+        let drained = self.live.drain().map(|(_, entry)| entry).collect();
+        if !self.receivers.is_empty() {
+            self.settle();
+        }
+        drained
+    }
+
+    /// Registers a newly widened peer in O(1), and only rescans all live send
+    /// windows when the total sender count crosses a power-of-two boundary.
+    fn widen_peer(&mut self, peer: NodeKey, state: &Arc<ConnectionState>) {
+        let Some(entry) = self.live.get_mut(&peer) else {
+            return;
+        };
+        // A connection that was replaced meanwhile is about to close.
+        if !Arc::ptr_eq(&entry.state, state) {
+            return;
+        }
+        // Periodic `share_windows` may have already withdrawn `wide` after all
+        // streams closed, or already widened this connection before we locked.
+        if !entry.state.wide.load(Ordering::SeqCst) || entry.send_window.is_some() {
+            return;
+        }
+
+        let idx = if let Some(&idx) = self.receiver_index.get(&peer) {
+            let known = &mut self.receivers[idx];
+            let was_ended_only = !known.ended.is_empty();
+            prune_ended(&mut known.ended);
+            if was_ended_only {
+                self.ended_only_senders = self.ended_only_senders.saturating_sub(1);
+            }
+            entry.held = known.ended.len();
+            idx
+        } else {
+            let idx = self.receivers.len();
+            self.receivers.push(Receiver {
+                peer,
+                ended: Vec::new(),
+            });
+            self.receiver_index.insert(peer, idx);
+            entry.held = 0;
+            idx
+        };
+
+        let receive_window = crate::transport::shared_window(idx + 1, entry.held);
+        if entry
+            .receive_window
+            .is_none_or(|given| given < receive_window)
+        {
+            entry.receive_window = Some(receive_window);
+            entry.conn.set_receive_window(receive_window);
+        }
+
+        self.live_senders += 1;
+        let senders = self.live_senders + self.ended_only_senders;
+        let new_bucket = sender_bucket(senders);
+        let send = Some(crate::transport::shared_window(senders, entry.held));
+        entry.send_window = send;
+        entry.conn.set_send_window(send);
+
+        if self.applied_send_bucket != new_bucket && self.live_senders > 1 {
+            for entry in self.live.values_mut() {
+                if entry.send_window.is_none() {
+                    continue;
+                }
+                let send = Some(crate::transport::shared_window(senders, entry.held));
+                if entry.send_window != send {
+                    entry.send_window = send;
+                    entry.conn.set_send_window(send);
+                }
+            }
+        }
+        self.applied_send_bucket = new_bucket;
+    }
+
     /// Divides the windows of a node between its connections.
     ///
     /// What a stream sends and the application does not read stays in memory up
@@ -6188,69 +6690,88 @@ impl Connections {
     /// how many peers came before, keeps it until it ends, and only gets more
     /// when something before it ends.
     fn share_windows(&mut self) {
-        let mut senders = 0;
+        let mut live_senders = 0;
         for (peer, entry) in &mut self.live {
             if !entry.state.wide.load(Ordering::SeqCst) {
+                if entry.send_window.take().is_some() {
+                    entry.conn.set_send_window(None);
+                }
                 continue;
             }
             // Withdrawn before looking: a stream that is registered meanwhile
             // either shows here or finds the share gone and asks again.
             entry.state.wide.store(false, Ordering::SeqCst);
             if entry.state.active_streams.load(Ordering::SeqCst) == 0 {
+                if entry.send_window.take().is_some() {
+                    entry.conn.set_send_window(None);
+                }
                 continue;
             }
             entry.state.wide.store(true, Ordering::SeqCst);
-            senders += 1;
+            live_senders += 1;
+            entry.send_window.get_or_insert(0);
             if entry.receive_window.is_none() {
                 entry.receive_window = Some(0);
-                if !self.receivers.iter().any(|known| known.peer == *peer) {
+                if !self.receiver_index.contains_key(peer) {
+                    let idx = self.receivers.len();
                     self.receivers.push(Receiver {
                         peer: *peer,
                         ended: Vec::new(),
                     });
+                    self.receiver_index.insert(*peer, idx);
                 }
             }
         }
         self.settle();
-        // What an ended connection had not sent yet is still there as well.
-        let live = &self.live;
-        senders += self
-            .receivers
-            .iter()
-            .filter(|known| {
-                let sends = |entry: &ConnEntry| entry.state.wide.load(Ordering::SeqCst);
-                !known.ended.is_empty() && !live.get(&known.peer).is_some_and(sends)
-            })
-            .count();
+        let senders = live_senders + self.ended_only_senders;
         for entry in self.live.values_mut() {
-            let wide = entry.state.wide.load(Ordering::SeqCst);
-            let send = wide.then(|| crate::transport::shared_window(senders, entry.held));
+            if entry.send_window.is_none() {
+                continue;
+            }
+            let send = Some(crate::transport::shared_window(senders, entry.held));
             if entry.send_window != send {
                 entry.send_window = send;
                 entry.conn.set_send_window(send);
             }
         }
+        self.live_senders = live_senders;
+        self.applied_send_bucket = if live_senders > 0 {
+            sender_bucket(senders)
+        } else {
+            0
+        };
     }
 
     /// Forgets the peers that hold nothing any more, and gives the others the
     /// receive window of their place.
     fn settle(&mut self) {
         let live = &mut self.live;
+        let receiver_index = &mut self.receiver_index;
+        let mut compacted = false;
         self.receivers.retain_mut(|known| {
-            known.ended.retain(|state| {
-                state.upgrade().is_some_and(|state| {
-                    // An open that is under way becomes a stream.
-                    state.pending_dials.load(Ordering::SeqCst) > 0
-                        || state.active_streams.load(Ordering::SeqCst) > 0
-                })
-            });
+            prune_ended(&mut known.ended);
             let receives = |entry: &ConnEntry| entry.receive_window.is_some();
-            !known.ended.is_empty() || live.get(&known.peer).is_some_and(receives)
+            let keep = !known.ended.is_empty() || live.get(&known.peer).is_some_and(receives);
+            if !keep {
+                receiver_index.remove(&known.peer);
+                compacted = true;
+            }
+            keep
         });
+        let mut ended_only_senders = 0;
         for (before, known) in self.receivers.iter().enumerate() {
+            if compacted {
+                receiver_index.insert(known.peer, before);
+            }
             let Some(entry) = live.get_mut(&known.peer) else {
+                if !known.ended.is_empty() {
+                    ended_only_senders += 1;
+                }
                 continue;
             };
+            if !known.ended.is_empty() && entry.send_window.is_none() {
+                ended_only_senders += 1;
+            }
             entry.held = known.ended.len();
             let window = crate::transport::shared_window(before + 1, entry.held);
             if entry.receive_window.is_some_and(|given| given < window) {
@@ -6258,15 +6779,36 @@ impl Connections {
                 entry.conn.set_receive_window(window);
             }
         }
+        self.ended_only_senders = ended_only_senders;
+        if compacted {
+            crate::shrink_map_if_sparse(receiver_index, 16);
+        }
+    }
+
+    /// Takes out a connection that ends without running `settle`.
+    /// Returns the removed entry and whether it held a receive window, so
+    /// batch callers can defer `settle` until after removing all departed peers.
+    fn end_deferred(&mut self, peer: &NodeKey) -> Option<(ConnEntry, bool)> {
+        let entry = self.live.remove(peer)?;
+        if entry.send_window.is_some() {
+            self.live_senders = self.live_senders.saturating_sub(1);
+            if self.live_senders == 0 {
+                self.applied_send_bucket = 0;
+            }
+        }
+        let had_receive_window = entry.receive_window.is_some();
+        if had_receive_window {
+            if let Some(&idx) = self.receiver_index.get(peer) {
+                self.receivers[idx].ended.push(Arc::downgrade(&entry.state));
+            }
+        }
+        Some((entry, had_receive_window))
     }
 
     /// Takes out a connection that ends.
     fn end(&mut self, peer: &NodeKey) -> Option<ConnEntry> {
-        let entry = self.live.remove(peer)?;
-        if entry.receive_window.is_some() {
-            if let Some(known) = self.receivers.iter_mut().find(|known| known.peer == *peer) {
-                known.ended.push(Arc::downgrade(&entry.state));
-            }
+        let (entry, had_receive_window) = self.end_deferred(peer)?;
+        if had_receive_window {
             self.settle();
         }
         Some(entry)
@@ -6328,25 +6870,42 @@ fn status_kind(status: StreamStatus) -> ConnectionEventKind {
     }
 }
 
-/// True when the routes of this router still admit the source and target, None
-/// when no route applies at all.
+/// True when a second connection of one pair takes the place of the first,
+/// which is `age` old.
+fn newer_stays(first: Direction, second: Direction, peer_is_smaller: bool, age: Duration) -> bool {
+    match (first, second) {
+        // After that long it is no simultaneous dial: the peer lost the first.
+        (Direction::Dialed, Direction::Accepted) => peer_is_smaller || age > SIMULTANEOUS_DIALS,
+        (Direction::Accepted, Direction::Dialed) => !peer_is_smaller,
+        // A newer mutually-authenticated inbound connection means the peer
+        // discarded or restarted its earlier accepted session while ours was
+        // still open; replacing the stale entry prevents lockouts on resume.
+        (Direction::Accepted, Direction::Accepted) => true,
+        (Direction::Dialed, Direction::Dialed) => false,
+    }
+}
+
+/// True when the routes of this router still admit the source and target, and
+/// the address the target's name led to.
 fn route_allowed_in(
-    netmap: &Netmap,
+    routes: &[RouteIn],
     src: NodeId,
     proto: Proto,
     port: u16,
     target: &ViaTarget,
-) -> Option<bool> {
-    let routes = netmap.self_node.routes_in.as_deref()?;
-    let allowed = match target {
-        ViaTarget::Ip(ip) => {
-            latchet_proto::routes::check_ip_target(routes, src, *ip, proto, port).is_ok()
-        }
-        ViaTarget::Host(host) => {
-            latchet_proto::routes::check_host_target(routes, src, host, proto, port).is_ok()
-        }
-    };
-    Some(allowed)
+    reached: Option<IpAddr>,
+) -> bool {
+    use latchet_proto::routes::{check_host_target, check_ip_target, HostMatch};
+    match target {
+        ViaTarget::Ip(ip) => check_ip_target(routes, src, *ip, proto, port).is_ok(),
+        ViaTarget::Host(host) => match check_host_target(routes, src, host, proto, port) {
+            Ok(HostMatch::Pattern) => true,
+            // Only the ranges admit this name, so they decide about the address.
+            Ok(HostMatch::Resolution) => matches!(reached, Some(IpAddr::V4(ip))
+                if check_ip_target(routes, src, ip, proto, port).is_ok()),
+            Err(_) => false,
+        },
+    }
 }
 
 /// True when this node's routes still let it reach the target through a peer.
@@ -6358,16 +6917,21 @@ fn route_allowed_out(
     target: &ViaTarget,
 ) -> Option<bool> {
     let routes = netmap.self_node.routes_out.as_deref()?;
-    let via = NodeId::from_bytes(via);
-    let allowed = match target {
-        ViaTarget::Ip(ip) => {
-            latchet_proto::routes::check_ip_dial(routes, via, *ip, proto, port).is_ok()
-        }
-        ViaTarget::Host(host) => {
-            latchet_proto::routes::check_host_dial(routes, via, host, proto, port).is_ok()
-        }
-    };
-    Some(allowed)
+    Some(dial_route(routes, NodeId::from_bytes(via), target, proto, port).is_ok())
+}
+
+/// Checks a target against the routes this node may use through `via`.
+fn dial_route(
+    routes: &[RouteOut],
+    via: NodeId,
+    target: &ViaTarget,
+    proto: Proto,
+    port: u16,
+) -> Result<(), RouteRefusal> {
+    match target {
+        ViaTarget::Ip(ip) => check_ip_dial(routes, via, *ip, proto, port),
+        ViaTarget::Host(host) => check_host_dial(routes, via, host, proto, port).map(|_| ()),
+    }
 }
 
 fn publishes(peer: &Peer, proto: Proto, port: u16) -> bool {
@@ -6402,7 +6966,55 @@ fn write<T>(lock: &RwLock<T>) -> std::sync::RwLockWriteGuard<'_, T> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_peer_that_lost_its_connection_gets_a_new_one_whatever_its_key() {
+        use super::{newer_stays, Direction::*};
+        use std::time::Duration;
+        let now = Duration::from_secs(1);
+        // Both sides of a simultaneous dial keep the one of the smaller key.
+        for smaller in [true, false] {
+            assert_eq!(newer_stays(Dialed, Accepted, smaller, now), smaller);
+            assert_eq!(newer_stays(Accepted, Dialed, smaller, now), !smaller);
+        }
+        let later = Duration::from_secs(60);
+        assert!(newer_stays(Dialed, Accepted, false, later));
+    }
+
     use super::*;
+
+    #[tokio::test]
+    async fn a_local_address_in_use_is_not_given_to_a_second_connection() {
+        let service = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+            .await
+            .expect("bind the local service");
+        let target = crate::services::LocalTarget::Addr(service.local_addr().expect("address"));
+        // Other services have a quarter of the addresses the system chooses from.
+        let others: Vec<Source> = (32768..=u16::MAX)
+            .filter(|port| port % 8 < 2)
+            .filter_map(|port| Source::claim((Ipv4Addr::LOCALHOST, port).into()))
+            .collect();
+        let permits = Arc::new(Semaphore::new(64));
+        let places = Arc::new(Semaphore::new(64));
+        let mut open = Vec::new();
+        for _ in 0..32 {
+            let place = places.clone().try_acquire_owned().ok().map(LocalSocket);
+            // Eight taken addresses in a row are unlikely, but not impossible.
+            open.extend(connect_backend(target.clone(), permits.clone(), place).await);
+        }
+        assert!(open.len() > 24);
+        for (socket, _) in &open {
+            assert!(socket.local_addr().expect("address").port() % 8 >= 2);
+        }
+
+        // An address is free again once its connection is gone.
+        let (socket, permit) = open.pop().expect("a connection");
+        let address = socket.local_addr().expect("address");
+        assert!(Source::claim(address).is_none());
+        drop(socket);
+        drop(permit);
+        assert!(Source::claim(address).is_some());
+        drop(others);
+    }
 
     #[test]
     fn schedule_constants_are_fixed() {
@@ -6589,6 +7201,9 @@ mod tests {
         assert!(router_failure(&SessionError::Unreachable));
         assert!(router_failure(&SessionError::Timeout));
         assert!(router_failure(&SessionError::NotPublished));
+        let router = NodeId::from_bytes([7; 32]);
+        assert!(router_failure(&SessionError::GrantExpired(router)));
+        assert!(!router_failure(&SessionError::PolicyExpired));
         assert!(!router_failure(&SessionError::Denied));
         assert!(!router_failure(&SessionError::Closed));
         assert!(!router_failure(&SessionError::InvalidPort));
@@ -6643,7 +7258,7 @@ mod tests {
 
     /// A transport that never connects: enough to run the map watcher.
     #[derive(Debug)]
-    struct IdleTransport;
+    pub(super) struct IdleTransport;
 
     impl PeerTransport for IdleTransport {
         fn connect(&self, _peer: NodeKey) -> TransportFuture<'_, Result<PeerConn, TransportError>> {
@@ -6663,7 +7278,7 @@ mod tests {
     }
 
     /// A map that passes validation, which the layer runs before applying.
-    fn valid_map(version: u64) -> Arc<Netmap> {
+    pub(super) fn valid_map(version: u64) -> Arc<Netmap> {
         use latchet_proto::netmap::{RelayTicket, RelayTicketPayload};
         let mut map = Netmap::clone(&test_map(version));
         let payload = RelayTicketPayload::new(map.self_node.key, map.network.id, 1_760_003_600);
@@ -6711,7 +7326,8 @@ mod tests {
     #[test]
     fn rejected_map_pauses_tls_admission_until_the_verified_replacement_is_applied() {
         use crate::lock::tests::locked_session_fixture;
-        use crate::node::verify_locked_netmap;
+        use crate::lock::PrepareOutcome;
+        use crate::node::prepare_locked_netmap;
 
         let (mut lock, map, key) = locked_session_fixture(None, None, None);
         let admission = Arc::new(SessionAdmission::default());
@@ -6720,7 +7336,12 @@ mod tests {
             ..NetmapView::default()
         };
         let mut verified = map.clone();
-        verify_locked_netmap(&mut lock, &admission, &mut verified).unwrap();
+        let Ok(PrepareOutcome::Apply(prepared)) =
+            prepare_locked_netmap(&mut lock, &admission, &mut verified)
+        else {
+            panic!("expected verified map to prepare for apply");
+        };
+        lock.commit_prepared(prepared);
         view.store(Arc::new(verified));
         admission.resume_after(map.version, &lock);
         assert!(PeerFilter::allows(&view, key.as_bytes()));
@@ -6728,7 +7349,9 @@ mod tests {
         let mut rejected = map.clone();
         rejected.version += 1;
         rejected.lock_policy = None;
-        let error = verify_locked_netmap(&mut lock, &admission, &mut rejected).unwrap_err();
+        let Err(error) = prepare_locked_netmap(&mut lock, &admission, &mut rejected) else {
+            panic!("expected map without lock policy to be rejected");
+        };
         assert_eq!(error.code, ErrorCode::NetmapInvalid);
         assert!(!PeerFilter::allows(&view, key.as_bytes()));
         let retained = view.peer(key.as_bytes()).unwrap();
@@ -6738,13 +7361,20 @@ mod tests {
         let mut foreign = map.clone();
         foreign.version += 1;
         foreign.peers[0].shared = true;
-        let error = verify_locked_netmap(&mut lock, &admission, &mut foreign).unwrap_err();
+        let Err(error) = prepare_locked_netmap(&mut lock, &admission, &mut foreign) else {
+            panic!("expected foreign peer in locked map to be rejected");
+        };
         assert_eq!(error.code, ErrorCode::NetmapInvalid);
         assert!(!PeerFilter::allows(&view, key.as_bytes()));
 
         let mut replacement = map;
         replacement.version += 2;
-        verify_locked_netmap(&mut lock, &admission, &mut replacement).unwrap();
+        let Ok(PrepareOutcome::Apply(prepared)) =
+            prepare_locked_netmap(&mut lock, &admission, &mut replacement)
+        else {
+            panic!("expected replacement map to prepare for apply");
+        };
+        lock.commit_prepared(prepared);
         admission.resume_after(replacement.version, &lock);
         assert!(!PeerFilter::allows(&view, key.as_bytes()));
         view.store(Arc::new(replacement));
@@ -6887,6 +7517,49 @@ mod tests {
         assert!(dialed_rx.try_recv().is_err());
         assert_eq!(drops.try_recv().unwrap(), UdpDropReason::ReassemblyTimeout);
         assert!(drops.try_recv().is_err());
+    }
+
+    #[test]
+    fn a_burst_waits_for_a_late_receiver_but_not_without_bound() {
+        let state = ConnectionState::new();
+        let (sender, mut receiver) = mpsc::channel(MAX_QUEUED_DATAGRAMS);
+        assert!(state.insert_flow(false, 0, sender));
+        let deliver = |payload: &[u8]| {
+            let frame = UdpDatagram::new(0, false, None, payload)
+                .unwrap()
+                .encode()
+                .unwrap();
+            state.route_datagram(&frame, &mut None);
+        };
+        // 10 ms of a 300 Mbit/s flow.
+        for _ in 0..313 {
+            deliver(&[0; 1200]);
+        }
+        let mut queued = Vec::new();
+        while let Ok(datagram) = receiver.try_recv() {
+            queued.push(datagram);
+        }
+        assert_eq!(queued.len(), 313);
+        queued.clear();
+        // Tiny datagrams use up the share of the connection before the queues.
+        let share = MAX_QUEUED_UDP_BYTES / MIN_QUEUED_CHARGE;
+        let mut receivers = vec![receiver];
+        for flow in 1..=(share / MAX_QUEUED_DATAGRAMS) as u64 {
+            let (sender, receiver) = mpsc::channel(MAX_QUEUED_DATAGRAMS);
+            assert!(state.insert_flow(false, flow, sender));
+            receivers.push(receiver);
+        }
+        for flow in 0..receivers.len() as u64 {
+            let frame = UdpDatagram::new(flow, false, None, b"x")
+                .unwrap()
+                .encode()
+                .unwrap();
+            for _ in 0..MAX_QUEUED_DATAGRAMS {
+                state.route_datagram(&frame, &mut None);
+            }
+        }
+        let waiting: usize = receivers.iter().map(mpsc::Receiver::len).sum();
+        assert_eq!(waiting, share);
     }
 
     /// Only one receiver exists; a second caller gets a closed channel.
@@ -7302,3 +7975,7 @@ mod tests {
         assert_eq!(transport.dials.load(Ordering::Relaxed), 0);
     }
 }
+
+#[cfg(test)]
+#[path = "tests/session_enforce.rs"]
+mod enforce_tests;

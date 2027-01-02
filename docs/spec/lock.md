@@ -176,9 +176,15 @@ A node in a locked network MUST:
    selectors, routes, and ingress.
 
 For new inbound and outbound peer sessions, the node MUST enforce `now <
-not_after` (policy) and `now < member_until` (both peers). When a new map update
-fails verification, the node keeps the last verified map and policy (allowing
-established sessions to continue), refuses all new inbound and outbound peer
+not_after` (policy) and `now < member_until` (both peers). For new inbound and
+outbound streams on an existing session, the node MUST enforce those last
+verified deadlines (ignoring map-update pause state and version transitions),
+resetting disallowed inbound streams with `not_allowed`; keepalive `PING`
+streams are still answered, and already-open streams continue until a newer map
+removes the peer or its access (which closes the connection). When a new map
+update fails verification, the node keeps the last verified map, policy, and
+deadlines (allowing established sessions and their streams to continue until
+their verified deadlines expire), refuses all new inbound and outbound peer
 sessions until a valid higher-version map arrives, and surfaces a rejection
 event.
 
@@ -194,7 +200,14 @@ The control plane in a locked network:
 * refuses a policy whose route names more than one router in `via` ([Policy](policy.md)
   section 7.1): every node evaluates the signed policy itself, and a node of a
   release without standby routers cannot read such a route;
-* includes `peers[].lock` and `lock_policy` in every node's map.
+* includes `peers[].lock` and `lock_policy` in every node's map;
+* does not give a node name that the policy uses to a new node, unless its
+  grant fixes that name or the same ephemeral workload held it before.
+
+A server restored from a backup holds an older signed policy than the nodes do.
+The operator's tooling then signs the next policy above the newest version it
+signed before, keeping every revocation, and the server accepts revocation lists
+that hold more than its own.
 
 See [threat model section 10](../threat-model.md#10-when-the-network-lock-is-enabled)
 for the security model of network lock.

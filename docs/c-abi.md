@@ -37,8 +37,14 @@ except the static strings from `latchet_version()` and `latchet_commit()`.
 
 - a file descriptor for reading, writing, deadlines, half-close, and close;
 - an optional `latchet_stream` handle (pass null if unused) for
-  `latchet_stream_wait_closed()`, released with `latchet_stream_free()` without
-  closing the descriptor.
+  `latchet_stream_wait_closed()` and `latchet_stream_end()`, released with
+  `latchet_stream_free()` without closing the descriptor.
+
+A socket pair cannot carry a reset, so a connection that broke off reads as end
+of file too. After reading end of file, call `latchet_stream_end()`: it returns
+`LATCHET_OK` when the peer ended the stream in order, and otherwise an error with
+the code `peer_unreachable`, or `policy_denied` when the permission was
+withdrawn. It never blocks.
 
 ## Shutdown
 
@@ -119,7 +125,8 @@ from a fresh call.
 
 The `packet-extension` build is for a system extension with little memory. It
 takes a network map of up to 1 MiB, which is about 2,000 devices with three
-addresses and three published ports each. A node whose map is larger fails with
+addresses and three published ports each. Several networks share that room
+equally. A node whose map is larger fails with
 `netmap_too_large`; other networks on the interface go on.
 
 Each peer name keeps its address across restarts when the node has a state
@@ -191,6 +198,7 @@ Every build exports these symbols for a given `LATCHET_ABI_VERSION`:
 - `latchet_dial`
 - `latchet_dial_via`
 - `latchet_stream_wait_closed`
+- `latchet_stream_end`
 - `latchet_stream_close`
 - `latchet_stream_free`
 - `latchet_expose`
@@ -217,6 +225,8 @@ Every build exports these symbols for a given `LATCHET_ABI_VERSION`:
 - `latchet_events_close`
 - `latchet_events_free`
 - `latchet_set_power_mode`
+- `latchet_network_changed`
+- `latchet_ping`
 - `latchet_mint_child_key`
 - `latchet_revoke_child_key`
 - `latchet_mint_join_token`
@@ -235,6 +245,8 @@ Every build exports these symbols for a given `LATCHET_ABI_VERSION`:
 - `latchet_packet_choose_exit`
 - `latchet_packet_input`
 - `latchet_packet_detach`
+- `latchet_packet_reset_routes`
+- `latchet_packet_reset_all`
 - `latchet_packet_wait`
 - `latchet_packet_can_forward`
 - `latchet_packet_set_exit`

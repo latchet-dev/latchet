@@ -34,6 +34,8 @@ struct HostInner {
     single: bool,
     /// In the order they were joined.
     entries: Mutex<Vec<Entry>>,
+    /// The networks the server ended the membership in, and what status says.
+    removed: Mutex<Vec<(NetworkId, String)>>,
     /// Held while the set of networks or the node of one changes.
     changing: tokio::sync::Mutex<()>,
     ended: mpsc::Sender<Ended>,
@@ -119,13 +121,32 @@ pub(super) struct Found {
     pub(super) exit: Option<NetworkId>,
     /// The exit node of a further network is in use.
     pub(super) exit_on: bool,
+    /// Pinned exit router key when a specific exit node is chosen on a further network.
+    pub(super) exit_peer: Option<latchet_proto::identity::NodeId>,
 }
 
 /// Most things of one network a status names as not working here. A server can
 /// ask for thousands, and one answer has a largest size.
 const MAX_INACTIVE: usize = 100;
 
+/// Most removed networks a status remembers.
+const MAX_REMOVED: usize = 16;
+
 impl Found {
+    #[cfg(test)]
+    pub(super) fn for_exit_test(
+        exit: Option<NetworkId>,
+        exit_on: bool,
+        exit_peer: Option<latchet_proto::identity::NodeId>,
+    ) -> Self {
+        Self {
+            places: Vec::new(),
+            exit,
+            exit_on,
+            exit_peer,
+        }
+    }
+
     /// Reads them, or none when the device is in at most one network.
     ///
     /// A listed network without a registration was being left when the daemon
@@ -167,6 +188,7 @@ impl Found {
             let chosen = latchet_core::state::load_preferences(&root)?.exit_node;
             if chosen {
                 list.exit = None;
+                list.exit_peer = None;
                 list.save(state_dir)?;
             }
         }
@@ -182,6 +204,7 @@ impl Found {
             }
             save_exit_off(state_dir)?;
             list.exit = Some(NO_EXIT);
+            list.exit_peer = None;
         }
         if list.networks.len() != count {
             list.save(state_dir)?;
@@ -221,6 +244,7 @@ impl Found {
             places,
             exit: list.exit,
             exit_on,
+            exit_peer: if exit_on { list.exit_peer } else { None },
         }))
     }
 
@@ -265,6 +289,7 @@ impl Host {
                 first: setup.first,
                 single: setup.single,
                 entries: Mutex::new(entries),
+                removed: Mutex::default(),
                 changing: tokio::sync::Mutex::default(),
                 ended: setup.ended,
                 shutdown: setup.shutdown,
@@ -358,6 +383,15 @@ impl Host {
                 first.static_config.clone(),
                 first.file_hash,
                 first.desired.clone(),
+                {
+                    let host = Arc::downgrade(&self.inner);
+                    move |on| {
+                        let Some(inner) = host.upgrade() else { return };
+                        for unit in (Host { inner }).units() {
+                            unit.set_relay(on);
+                        }
+                    }
+                },
                 shutdown.clone(),
             ));
         }
@@ -454,13 +488,21 @@ impl Host {
             true => self.inner.first.desired.clone(),
             false => DeclarativeConfig::default(),
         };
-        let relay = self.inner.first.desired.relay.unwrap_or_else(|| {
-            machine
-                .saved_preferences()
-                .is_ok_and(|saved| saved.relay_enabled())
-        });
+        // As the running ones do: the file or a command may have changed it.
+        let running = self.first_running_relay();
+        let relay = running
+            .or(self.inner.first.desired.relay)
+            .unwrap_or_else(|| {
+                machine
+                    .saved_preferences()
+                    .is_ok_and(|saved| saved.relay_enabled())
+            });
         let networks = Arc::clone(&self.inner.networks);
         networks.add(place.member(Some(node.clone()), true));
+        let pinned_exit = (networks.current().exit_network() == Some(place.id))
+            .then(|| machine.exit.mode().watch_value())
+            .flatten();
+        node.set_pinned_exit(pinned_exit);
         let state = DaemonState::new(
             node,
             place.id,
@@ -718,6 +760,9 @@ impl Host {
         // pick that one.
         if self.inner.networks.current().exit_network() == Some(place.id) && machine.exit.wanted() {
             machine.switch_exit_off().await;
+            for unit in self.units() {
+                unit.inner.node.set_pinned_exit(None);
+            }
             // The routes can take longer than that waits. Whoever moves up in
             // the order is not the exit network until then either.
             self.inner.networks.set_exit(Some(NO_EXIT));
@@ -791,6 +836,7 @@ impl Host {
             self.label(place)
         );
         tracing::warn!("{message}");
+        self.note_removed(place.id, &message);
         self.inner.machine.bus.push(EventView {
             seq: 0,
             ts: unix_now(),
@@ -811,6 +857,32 @@ impl Host {
             tracing::warn!(network = %place.id, error = %error.message, "the files of a network this device was removed from could not be removed");
         }
         false
+    }
+
+    fn note_removed(&self, network: NetworkId, message: &str) {
+        let mut removed = self.inner.removed.lock().expect("removed networks");
+        removed.retain(|(id, _)| *id != network);
+        if removed.len() >= MAX_REMOVED {
+            removed.remove(0);
+        }
+        let message = format!("{message} To join it again, use a new join key.");
+        removed.push((network, message));
+    }
+
+    /// The networks noted as removed that have not been joined again. They are
+    /// about the device, so only the status of its first network has them.
+    fn removed(&self, named: Option<&str>) -> Result<Vec<String>, ErrorObject> {
+        let places = self.places();
+        let id = named.map(|text| self.find(text)).transpose()?;
+        if id.is_some_and(|id| places.first().is_some_and(|first| first.id != id)) {
+            return Ok(Vec::new());
+        }
+        let removed = self.inner.removed.lock().expect("removed networks");
+        Ok(removed
+            .iter()
+            .filter(|(id, _)| places.iter().all(|place| place.id != *id))
+            .map(|(_, message)| message.clone())
+            .collect())
     }
 
     /// Clears the identity of the last network, whose membership is over. The
@@ -1013,6 +1085,13 @@ impl Host {
             .map(|unit| unit.state.clone())
     }
 
+    /// Whether the running networks relay for other nodes.
+    fn first_running_relay(&self) -> Option<bool> {
+        let units = self.units();
+        let first = units.first()?;
+        Some(first.inner.node.peer_relay_offer_host())
+    }
+
     fn units(&self) -> Vec<DaemonState> {
         self.entries()
             .iter()
@@ -1090,6 +1169,7 @@ impl Host {
                 let target = match method {
                     Method::Ping
                     | Method::DialCheck
+                    | Method::Dial
                     | Method::Forward
                     | Method::ForwardPorts
                     | Method::ForwardVia => params["node"].as_str(),
@@ -1102,6 +1182,7 @@ impl Host {
                     // One network keeps the wording it had for every name.
                     _ if self.entries().len() == 1 => first,
                     Method::Unforward => self.network_of_forward(params).or(first),
+                    Method::PolicyExplain => self.network_of_policy_explain(params).or(first),
                     _ => target
                         .and_then(|target| self.network_of_target(target))
                         .or(first),
@@ -1129,17 +1210,25 @@ impl Host {
         })
     }
 
+    /// The network named by a qualified `src` or `dst` in `policy_explain`.
+    fn network_of_policy_explain(&self, params: &Value) -> Option<NetworkId> {
+        params["src"]
+            .as_str()
+            .and_then(|src| self.network_of_target(src))
+            .or_else(|| {
+                params["dst"]
+                    .as_str()
+                    .and_then(|dst| self.network_of_target(dst))
+            })
+    }
+
     /// The network whose forward uses the local port or socket of a request.
     fn network_of_forward(&self, params: &Value) -> Option<NetworkId> {
         let params: UnforwardParams = decode(params.clone()).ok()?;
         let bind = self.inner.machine.forward_bind;
         let locals: Vec<String> = match &params.unix {
             Some(path) => vec![path.clone()],
-            None => params
-                .ports
-                .iter()
-                .map(|port| std::net::SocketAddr::new(bind, *port).to_string())
-                .collect(),
+            None => params.locals(bind),
         };
         self.units()
             .into_iter()
@@ -1180,12 +1269,7 @@ impl Host {
         };
         let whole_device = matches!(
             method,
-            Method::Networks
-                | Method::Join
-                | Method::Events
-                | Method::Settings
-                | Method::LocalProxy
-                | Method::Down
+            Method::Networks | Method::Join | Method::Settings | Method::LocalProxy | Method::Down
         );
         if let (true, Some(_)) = (whole_device, &named) {
             return Err(ErrorObject::new(
@@ -1199,7 +1283,14 @@ impl Host {
             Method::Join => self.join(decode(params)?).await,
             Method::Events => {
                 let params: EventsParams = decode(params)?;
-                let mut events = machine.bus.query(params.after, params.limit as usize);
+                let filter = named
+                    .as_deref()
+                    .map(|text| self.find(text).map(|id| id.to_string()))
+                    .transpose()?;
+                let mut events =
+                    machine
+                        .bus
+                        .query(params.after, params.limit as usize, filter.as_deref());
                 if self.entries().len() == 1 {
                     for event in &mut events.events {
                         event.network = None;
@@ -1212,6 +1303,24 @@ impl Host {
             }
             Method::LocalProxy => value(machine.access.local_proxy()),
             Method::Down => self.down(decode(params)?).await,
+            Method::ExitNodes => {
+                let unit = self.choose(method, named.as_deref(), &params)?;
+                let is_exit_network =
+                    self.inner.networks.current().exit_network() == Some(unit.inner.network);
+                let (mode, outcome) = if is_exit_network {
+                    (machine.exit.mode(), machine.exit.outcome())
+                } else {
+                    (
+                        tun_bridge::exit::ExitMode::Off,
+                        tun_bridge::exit::ExitOutcome::default(),
+                    )
+                };
+                let mut list = view::exit_node_list_view(&unit.inner.node, &mode, &outcome);
+                if outcome.installed {
+                    list.ipv6_leak = machine.ipv6_leak().await;
+                }
+                value(list)
+            }
             Method::Set => self.set(&decode(params)?, named.as_deref()).await,
             Method::Status => {
                 let mut status = match self.away(named.as_deref())? {
@@ -1246,7 +1355,10 @@ impl Host {
             _ => {
                 let unit = self.choose(method, named.as_deref(), &params)?;
                 let mut answer = unit.execute(method, params).await?;
-                if changes_ports(method) && self.entries().len() > 1 {
+                if (changes_ports(method)
+                    || matches!(method, Method::PolicyExplain | Method::PolicyDraftCheck))
+                    && self.entries().len() > 1
+                {
                     self.name_network(&unit, &mut answer);
                 }
                 Ok(answer)
@@ -1312,6 +1424,7 @@ impl Host {
         named: Option<&str>,
     ) -> Result<(), ErrorObject> {
         status.inactive = self.inactive(named)?;
+        status.removed = self.removed(named)?;
         let Some(place) = self.away(named)? else {
             // The device was given its view when it started. The networks may
             // have changed since, and each has a prefix of its own.
@@ -1441,7 +1554,7 @@ impl Host {
     ) -> Result<Value, ErrorObject> {
         let machine = &self.inner.machine;
         let change = settings::Change::parse(params)?;
-        let settings::Change::ExitNode(on) = change else {
+        let settings::Change::ExitNode(target) = change else {
             if named.is_some() {
                 return Err(ErrorObject::new(
                     ErrorCode::InvalidArgument,
@@ -1451,9 +1564,21 @@ impl Host {
             }
             return machine.set_setting(change, self.root_unit().as_ref(), &self.units());
         };
-        if !on {
+        if !target.is_enabled() {
             // Refused, the exit node stays on, and so does the choice of it.
-            let off = machine.set_exit_node(false, false).await?;
+            let off = machine
+                .set_exit_node(
+                    target,
+                    tun_bridge::exit::ExitMode::Off,
+                    latchet_core::state::ExitNodePreference::Off,
+                    false,
+                    Vec::new(),
+                    None,
+                )
+                .await?;
+            for unit in self.units() {
+                unit.inner.node.set_pinned_exit(None);
+            }
             self.follow_exit();
             if !self.inner.single {
                 let _changing = self.inner.changing.lock().await;
@@ -1473,6 +1598,47 @@ impl Host {
             Some(text) => Some(self.find(text)?),
             None => places.first().map(|place| place.id),
         };
+        let (mode, pref, pinned_key) = match &target {
+            settings::ExitNodeArg::Off => unreachable!("handled above"),
+            settings::ExitNodeArg::Auto => (
+                tun_bridge::exit::ExitMode::Auto,
+                latchet_core::state::ExitNodePreference::Auto,
+                None,
+            ),
+            settings::ExitNodeArg::Peer(raw) => {
+                let unit = match id {
+                    Some(net_id) => match self.unit_of(net_id) {
+                        Some(unit) => Some(unit),
+                        None => {
+                            let label = places
+                                .iter()
+                                .find(|place| place.id == net_id)
+                                .map(|place| self.label(place))
+                                .unwrap_or_else(|| net_id.to_string());
+                            return Err(ErrorObject::new(
+                                ErrorCode::ControlUnavailable,
+                                format!("The network {label} is not connected."),
+                            )
+                            .with_hint("It connects on its own as soon as its server answers. latchet status shows every network."));
+                        }
+                    },
+                    None => self.first_unit(),
+                };
+                let Some(map) = unit.and_then(|u| u.inner.node.netmap()) else {
+                    return Err(ErrorObject::new(
+                        ErrorCode::ControlUnavailable,
+                        "The node has not received a network map yet, so peer names cannot be resolved.",
+                    )
+                    .with_hint("Wait until latchet status shows registered, then try again."));
+                };
+                let (key, _name) = tun_bridge::exit::resolve_exit_router(&map, raw)?;
+                (
+                    tun_bridge::exit::ExitMode::Pinned(key),
+                    latchet_core::state::ExitNodePreference::Pinned(key),
+                    Some(key),
+                )
+            }
+        };
         // All that can refuse, before anything of the choice is kept.
         machine.prepare_exit_node()?;
         let through = places
@@ -1480,12 +1646,14 @@ impl Host {
             .find(|place| Some(place.id) == id)
             .filter(|place| !place.root)
             .map(|place| place.id);
+        let through_peer = through.and(pinned_key);
         let mut before = None;
         if !self.inner.single {
             let mut list = Joined::load(&machine.state_dir)?;
-            if list.exit != through {
+            if list.exit != through || list.exit_peer != through_peer {
                 before = Some(list.clone());
                 list.exit = through;
+                list.exit_peer = through_peer;
             }
             // Written in the order in which a crash in between leaves one of
             // the two exit nodes on, never none.
@@ -1494,21 +1662,57 @@ impl Host {
             }
         }
         let exit_before = self.inner.networks.current().exit_network();
+        let controls = self.open_controls();
         self.inner.networks.set_exit(id);
-        let on = machine.set_exit_node(true, through.is_some()).await;
+        let unit = id.map_or_else(|| self.first_unit(), |id| self.unit_of(id));
+        let node = unit.map(|unit| unit.inner.node.clone());
+        let on = machine
+            .set_exit_node(target, mode, pref, through.is_some(), controls, node)
+            .await;
         if on.is_err() {
             self.inner.networks.set_exit(exit_before.or(Some(NO_EXIT)));
+        } else {
+            for unit in self.units() {
+                if id.is_none() || Some(unit.inner.network) == id {
+                    unit.inner.node.set_pinned_exit(pinned_key);
+                } else {
+                    unit.inner.node.set_pinned_exit(None);
+                }
+            }
         }
         self.follow_exit();
         if let Some(mut list) = before {
             if through.is_none() && on.is_ok() {
                 list.exit = None;
+                list.exit_peer = None;
                 list.save(&machine.state_dir)?;
             } else if through.is_some() && on.is_err() {
                 list.save(&machine.state_dir)?;
             }
         }
+        if on.is_err() && !self.inner.single && !machine.exit.wanted() {
+            Joined::forget_exit(&machine.state_dir)?;
+        }
         on
+    }
+
+    /// The servers the networks are connected to without a proxy or another
+    /// network.
+    fn open_controls(&self) -> Vec<SocketAddr> {
+        use latchet_core::egress;
+        let units = self.units();
+        let open = units.iter().filter_map(|unit| {
+            let node = &unit.inner.node;
+            let location = StateLocation::directory(node.state_dir()?.to_path_buf());
+            let saved = latchet_core::state::load(&location).ok()??;
+            let at = egress::connected_control(saved.node_id)?;
+            let endpoint = saved.control_reached.unwrap_or(saved.control);
+            let endpoint = latchet_proto::identity::ControlEndpoint::parse(&endpoint).ok()?;
+            let address = SocketAddr::new(at, endpoint.port());
+            (!egress::is_proxied(endpoint.host()) && !egress::is_carried(address))
+                .then_some(address)
+        });
+        open.collect()
     }
 
     fn follow_exit(&self) {
@@ -1518,7 +1722,7 @@ impl Host {
         // device no exit node carries anything, however the switch is.
         let used = !self.inner.machine.access.has_no_device();
         let on = used && exit.wanted() && (!outcome.wanted || outcome.installed);
-        self.inner.networks.set_exit_on(on);
+        self.inner.networks.set_exit_use(exit.exit_use(on));
     }
 
     pub(super) fn print_started(&self, json_output: bool) {
@@ -1548,10 +1752,51 @@ impl Host {
     }
 }
 
+impl Host {
+    async fn execute_stream(
+        &self,
+        method: Method,
+        mut params: Value,
+    ) -> Result<(Value, BoxedStream), ErrorObject> {
+        let named = match params
+            .as_object_mut()
+            .and_then(|params| params.remove("network"))
+        {
+            None | Some(Value::Null) => None,
+            Some(Value::String(text)) => Some(text),
+            Some(_) => {
+                return Err(ErrorObject::new(
+                    ErrorCode::InvalidParams,
+                    "The network must be an id or a suffix.",
+                ))
+            }
+        };
+        match method {
+            Method::Dial => {
+                let state = self.choose(method, named.as_deref(), &params)?;
+                let params: DialParams = decode(params)?;
+                state.dial_stream(params).await
+            }
+            other => Err(ErrorObject::new(
+                ErrorCode::Unsupported,
+                format!(
+                    "The daemon does not support streaming for {}.",
+                    other.as_str()
+                ),
+            )),
+        }
+    }
+}
+
 impl Handler for Host {
     fn handle(&self, method: Method, params: Value) -> HandlerFuture {
         let host = self.clone();
         Box::pin(async move { host.execute(method, params).await })
+    }
+
+    fn handle_stream(&self, method: Method, params: Value) -> StreamHandlerFuture {
+        let host = self.clone();
+        Box::pin(async move { host.execute_stream(method, params).await })
     }
 }
 
@@ -1703,6 +1948,7 @@ pub(crate) fn forget_offline(state_dir: &Path, network: &str) -> Result<bool, Er
         if list.exit.is_none() {
             save_exit_off(state_dir)?;
             list.exit = Some(NO_EXIT);
+            list.exit_peer = None;
             list.save(state_dir)?;
         }
     }
@@ -1729,6 +1975,7 @@ fn unlist(state_dir: &Path, place: &Place) -> Result<(), ErrorObject> {
     if list.exit == Some(place.id) {
         save_exit_off(state_dir)?;
         list.exit = Some(NO_EXIT);
+        list.exit_peer = None;
     }
     list.save(state_dir)?;
     if list.networks.is_empty() && !state_dir.join(naming::STATE_FILE).is_file() {
@@ -1742,10 +1989,11 @@ fn unlist(state_dir: &Path, place: &Place) -> Result<(), ErrorObject> {
 fn save_exit_off(state_dir: &Path) -> Result<(), ErrorObject> {
     let location = StateLocation::directory(state_dir.to_path_buf());
     let mut saved = latchet_core::state::load_preferences(&location)?;
-    if !saved.exit_node {
+    if !saved.exit_node && saved.exit_node_peer.is_none() {
         return Ok(());
     }
     saved.exit_node = false;
+    saved.exit_node_peer = None;
     latchet_core::state::save_preferences(&location, &saved)
 }
 
@@ -1936,17 +2184,24 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join(naming::STATE_FILE), "{}").unwrap();
         let mut list = Joined::default();
+        let peer_key = latchet_proto::identity::NodeId::from_bytes([0x55; 32]);
         list.exit = Some(further.id);
+        list.exit_peer = Some(peer_key);
         list.networks.push(further);
         list.save(&root).unwrap();
         let found = Found::load(&root).unwrap().unwrap();
-        assert!(found.exit_on && found.exit == Some(NetworkId::from_bytes([2; 16])));
+        assert!(
+            found.exit_on
+                && found.exit == Some(NetworkId::from_bytes([2; 16]))
+                && found.exit_peer == Some(peer_key)
+        );
         let location = StateLocation::directory(root.clone());
         let saved = latchet_core::state::load_preferences(&location).unwrap();
-        assert!(!saved.exit_node);
+        assert!(!saved.exit_node && saved.exit_node_peer.is_none());
 
         Joined::forget_exit(&root).unwrap();
-        assert!(!Found::load(&root).unwrap().unwrap().exit_on);
+        let cleared = Found::load(&root).unwrap().unwrap();
+        assert!(!cleared.exit_on && cleared.exit_peer.is_none());
 
         // Once that network is left, no start option makes another one's exit
         // node take its place.
@@ -1958,6 +2213,7 @@ mod tests {
         std::fs::create_dir_all(other.path(&root)).unwrap();
         std::fs::write(other.path(&root).join(naming::STATE_FILE), "{}").unwrap();
         list.exit = Some(NetworkId::from_bytes([2; 16]));
+        list.exit_peer = Some(peer_key);
         list.networks.push(other);
         list.save(&root).unwrap();
         let place = Place {
@@ -1968,9 +2224,11 @@ mod tests {
         unlist(&root, &place).unwrap();
         for _ in 0..2 {
             let found = Found::load(&root).unwrap().unwrap();
-            assert!(!found.exit_on && found.exit == Some(NO_EXIT));
+            assert!(!found.exit_on && found.exit == Some(NO_EXIT) && found.exit_peer.is_none());
         }
-        assert_eq!(Joined::load(&root).unwrap().exit, Some(NO_EXIT));
+        let after_unlist = Joined::load(&root).unwrap();
+        assert_eq!(after_unlist.exit, Some(NO_EXIT));
+        assert_eq!(after_unlist.exit_peer, None);
 
         // An earlier release switches on the exit node of the first network
         // and leaves the list alone.
@@ -2070,5 +2328,42 @@ mod tests {
         assert_eq!(Joined::load(&root).unwrap().networks.len(), 1);
         assert_eq!(cut_short(&root).unwrap(), [root.join("networks/2")]);
         std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn find_place_resolves_network_by_id_or_suffix() {
+        let first_id = NetworkId::from_bytes([1; 16]);
+        let second_id = NetworkId::from_bytes([2; 16]);
+        let places = vec![
+            Place {
+                id: first_id,
+                path: PathBuf::from("/tmp/n1"),
+                root: true,
+            },
+            Place {
+                id: second_id,
+                path: PathBuf::from("/tmp/n2"),
+                root: false,
+            },
+        ];
+        let suffix_of = |place: &Place| {
+            if place.id == first_id {
+                Some(String::from("prod"))
+            } else {
+                Some(String::from("staging"))
+            }
+        };
+        assert_eq!(
+            find_place(&places, "staging", suffix_of).unwrap(),
+            second_id
+        );
+        assert_eq!(
+            find_place(&places, &second_id.to_string(), suffix_of).unwrap(),
+            second_id
+        );
+        assert_eq!(
+            find_place(&places, "unknown", suffix_of).unwrap_err().code,
+            ErrorCode::NotFound
+        );
     }
 }

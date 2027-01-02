@@ -65,6 +65,44 @@ pub fn is_private(ip: Ipv4Addr) -> bool {
     PRIVATE_RANGES.iter().any(|range| range.contains(ip))
 }
 
+/// True when the targets lead to the private address, as in
+/// [check_ip_target]: an exit route does not, unless it names the address or a
+/// private range with it.
+#[cfg(feature = "daemon")]
+pub fn is_private_target(targets: &[RouteTarget], ip: Ipv4Addr) -> bool {
+    explicitly_names(targets, ip, PRIVATE_RANGES)
+        || (!is_exit_route(targets) && targets.iter().any(|target| target.contains_ip(ip)))
+}
+
+/// The addresses of a public name that may cross between an exit node and the
+/// node that asked it, each once.
+///
+/// Both sides drop the others. An exit node would tell what its own network,
+/// its hosts file and its Latchet names hold, and a dishonest one could point
+/// a web site at the local network or the private services of the node that
+/// asked. `198.18.0.0/15` stays: a proxy on the exit node can hand out
+/// addresses in it, and they work through that exit node only. So do private
+/// addresses that are `routed`: approved subnet routes lead there through that
+/// exit node. `own` is the range of the TUN device on the side that calls this.
+#[cfg(feature = "daemon")]
+pub fn public_addresses(
+    found: &[Ipv4Addr],
+    own: Option<Ipv4Cidr>,
+    routed: impl Fn(Ipv4Addr) -> bool,
+) -> Vec<Ipv4Addr> {
+    let mut kept: Vec<Ipv4Addr> = Vec::new();
+    for address in found {
+        if !is_special(*address)
+            && (!is_private(*address) || routed(*address))
+            && !own.is_some_and(|block| block.contains(*address))
+            && !kept.contains(address)
+        {
+            kept.push(*address);
+        }
+    }
+    kept
+}
+
 /// True when the address is inside `100.64.0.0/10`, the shared address space
 /// that route targets may not claim.
 pub fn is_shared_address_space(ip: Ipv4Addr) -> bool {
@@ -1095,421 +1133,178 @@ pub fn targets_cover(existing: &[RouteTarget], wanted: &[RouteTarget]) -> bool {
         .all(|wanted| existing.iter().any(|known| known.covers(wanted)))
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::policy::PortSpec;
+/// True when `wanted` opens a private or special address that `existing`
+/// refused.
+///
+/// A catch-all covers these ranges as a set but does not open them, so
+/// [targets_cover] alone would call naming one of them no change.
+pub fn opens_more_addresses(existing: &[RouteTarget], wanted: &[RouteTarget]) -> bool {
+    let known = opened_ranges(existing);
+    opened_ranges(wanted)
+        .iter()
+        .any(|wanted| !known.iter().any(|known| range_covers(known, wanted)))
+}
 
-    fn key(byte: u8) -> NodeId {
-        NodeId::from_slice(&[byte; 32]).unwrap()
-    }
-
-    fn parse_targets(items: &[&str]) -> Vec<RouteTarget> {
-        items
+/// The private and special parts of the address space a target list opens.
+fn opened_ranges(targets: &[RouteTarget]) -> Vec<Ipv4Cidr> {
+    let exit = is_exit_route(targets);
+    let mut opened = Vec::new();
+    for target in targets {
+        let cidr = match target {
+            RouteTarget::Ip(ip) => Ipv4Cidr::new(*ip, 32),
+            RouteTarget::Cidr(cidr) => *cidr,
+            RouteTarget::Host(_) => continue,
+        };
+        // Special addresses open only when named from inside their range.
+        if SPECIAL_RANGES
             .iter()
-            .map(|text| RouteTarget::parse(text).unwrap())
-            .collect()
+            .any(|range| range_covers(range, &cidr))
+        {
+            opened.push(cidr);
+            continue;
+        }
+        for range in PRIVATE_RANGES {
+            if range_covers(range, &cidr) {
+                opened.push(cidr);
+            } else if !exit && range_covers(&cidr, range) && !SPECIAL_RANGES.contains(range) {
+                opened.push(*range);
+            }
+        }
     }
+    opened
+}
 
-    fn route_in(name: &str, src: u8, targets: &[&str], ports: &[&str]) -> RouteIn {
-        RouteIn {
-            name: name.to_owned(),
-            src: vec![key(src)],
-            targets: parse_targets(targets),
-            ports: AllowList::canonicalise(
-                ports
-                    .iter()
-                    .map(|text| PortSpec::parse(text).unwrap())
-                    .collect(),
-            ),
+/// Transport kind of an outside IPv4 flow.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FlowKind {
+    /// TCP connection to `port`.
+    Tcp(u16),
+    /// UDP association to `port`.
+    Udp(u16),
+    /// ICMP echo request.
+    Icmp,
+}
+
+/// How an outside IPv4 destination is routed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum OutsideRoute {
+    /// Covered by a narrower (non-default) route. Carries only that route's
+    /// own routers, stays open across exit changes, and does not fall back to
+    /// the default route's routers.
+    Specific(Vec<NodeId>),
+    /// Default-route (`0.0.0.0/0`) traffic, which closes when the exit choice
+    /// changes: the chosen router alone, or every exit router in turn when
+    /// none is chosen.
+    Exit(Vec<NodeId>),
+}
+
+impl OutsideRoute {
+    /// Ordered router candidates for this flow.
+    pub fn routers(&self) -> &[NodeId] {
+        match self {
+            Self::Specific(routers) | Self::Exit(routers) => routers,
         }
     }
 
-    #[test]
-    fn targets_parse_and_match_their_forms() {
-        let ip = RouteTarget::parse("10.20.0.5").unwrap();
-        assert_eq!(ip, RouteTarget::Ip(Ipv4Addr::new(10, 20, 0, 5)));
-        assert!(ip.contains_ip(Ipv4Addr::new(10, 20, 0, 5)));
-        assert!(!ip.contains_ip(Ipv4Addr::new(10, 20, 0, 6)));
-
-        let cidr = RouteTarget::parse("10.20.0.0/24").unwrap();
-        assert!(cidr.contains_ip(Ipv4Addr::new(10, 20, 0, 200)));
-        assert!(!cidr.contains_ip(Ipv4Addr::new(10, 20, 1, 1)));
-
-        let host = RouteTarget::parse("*.corp.internal").unwrap();
-        assert_eq!(host.to_string(), "*.corp.internal");
-        assert!(host.covers(&RouteTarget::parse("*.db.corp.internal").unwrap()));
-        assert!(host.covers(&RouteTarget::parse("db.corp.internal").unwrap()));
-        assert!(!host.covers(&RouteTarget::parse("corp.internal").unwrap()));
-        assert!(!host.covers(&RouteTarget::parse("*.other.internal").unwrap()));
-    }
-
-    #[test]
-    fn target_parsing_rejects_ambiguous_and_invalid_forms() {
-        for bad in [
-            "",
-            "10.0.0.999",
-            "10.0.0.0/33",
-            "10.0.0.5/24",
-            "a..b",
-            "-a.b",
-            "a.b-",
-            "*.a.*.b",
-            "a.*.b",
-            "*",
-            "*.corp/internal",
-        ] {
-            assert!(RouteTarget::parse(bad).is_err(), "{bad} must be rejected");
-        }
-        // Text made only of digits and dots is an address typo, not a name.
-        assert_eq!(
-            RouteTarget::parse("10.0.0").unwrap_err(),
-            RouteTargetError::Address
-        );
-    }
-
-    #[test]
-    fn host_patterns_normalise_case_and_match_below_the_suffix() {
-        let pattern = HostPattern::parse("Corp.Internal").unwrap();
-        assert_eq!(pattern.as_str(), "corp.internal");
-        assert!(pattern.matches("CORP.internal"));
-        assert!(!pattern.matches("x.corp.internal"));
-        let wildcard = HostPattern::parse("*.Corp.Internal").unwrap();
-        assert!(wildcard.matches("db.corp.internal"));
-        assert!(wildcard.matches("a.b.corp.internal"));
-        assert!(!wildcard.matches("corp.internal"));
-        assert!(!wildcard.matches("notcorp.internal"));
-    }
-
-    #[test]
-    fn via_targets_carry_addresses_and_names_only() {
-        assert_eq!(
-            ViaTarget::parse_text("10.0.0.1").unwrap(),
-            ViaTarget::Ip(Ipv4Addr::new(10, 0, 0, 1))
-        );
-        assert_eq!(
-            ViaTarget::parse_text("db.corp.internal")
-                .unwrap()
-                .to_string(),
-            "db.corp.internal"
-        );
-        assert!(ViaTarget::parse_text("*.corp.internal").is_err());
-        assert!(ViaTarget::parse_text("10.0.0.0/24").is_err());
-        assert!(ViaTarget::parse_wire(&[0xff, 0xfe]).is_err());
-        assert!(ViaTarget::parse_wire(&[b'a', 0x00]).is_err());
-        assert!(ViaTarget::parse_wire(&[]).is_err());
-        let long = vec![b'a'; MAX_VIA_TARGET_LEN + 1];
-        assert!(ViaTarget::parse_wire(&long).is_err());
-        assert_eq!(
-            ViaTarget::parse_wire(b"10.0.0.1").unwrap(),
-            ViaTarget::Ip(Ipv4Addr::new(10, 0, 0, 1))
-        );
-    }
-
-    #[test]
-    fn address_classes_cover_the_documented_ranges() {
-        for ip in [
-            Ipv4Addr::new(127, 0, 0, 1),
-            Ipv4Addr::new(169, 254, 169, 254),
-            Ipv4Addr::new(224, 0, 0, 1),
-            Ipv4Addr::new(0, 0, 0, 0),
-            Ipv4Addr::new(100, 64, 1, 1),
-            Ipv4Addr::new(240, 0, 0, 1),
-        ] {
-            assert!(is_special(ip), "{ip} must be special");
-        }
-        for ip in [
-            Ipv4Addr::new(10, 0, 0, 1),
-            Ipv4Addr::new(172, 16, 0, 1),
-            Ipv4Addr::new(192, 168, 1, 1),
-            Ipv4Addr::new(100, 64, 0, 1),
-        ] {
-            assert!(is_private(ip), "{ip} must be private");
-        }
-        assert!(!is_private(Ipv4Addr::new(203, 0, 113, 9)));
-        assert!(!is_special(Ipv4Addr::new(203, 0, 113, 9)));
-        assert!(is_shared_address_space(Ipv4Addr::new(100, 64, 0, 7)));
-    }
-
-    #[test]
-    fn ip_checks_follow_targets_special_addresses_and_exit_routes() {
-        let src = key(1);
-        let route = route_in("crm", 1, &["10.20.0.0/24", "10.30.0.5"], &["tcp:5432"]);
-        let routes = vec![route];
-        assert_eq!(
-            check_ip_target(&routes, src, Ipv4Addr::new(10, 20, 0, 5), Proto::Tcp, 5432),
-            Ok(())
-        );
-        assert_eq!(
-            check_ip_target(&routes, src, Ipv4Addr::new(10, 21, 0, 5), Proto::Tcp, 5432),
-            Err(RouteRefusal::NotInTargets)
-        );
-        // Port and source are the first check.
-        assert_eq!(
-            check_ip_target(&routes, src, Ipv4Addr::new(10, 20, 0, 5), Proto::Tcp, 22),
-            Err(RouteRefusal::NoRoute)
-        );
-        assert_eq!(
-            check_ip_target(
-                &routes,
-                key(2),
-                Ipv4Addr::new(10, 20, 0, 5),
-                Proto::Tcp,
-                5432
-            ),
-            Err(RouteRefusal::NoRoute)
-        );
-        // A wide target never makes a special address reachable.
-        let exit = vec![route_in("exit", 1, &["0.0.0.0/0"], &["*"])];
-        assert_eq!(
-            check_ip_target(&exit, src, Ipv4Addr::new(127, 0, 0, 1), Proto::Tcp, 80),
-            Err(RouteRefusal::SpecialAddress)
-        );
-        assert_eq!(
-            check_ip_target(
-                &exit,
-                src,
-                Ipv4Addr::new(169, 254, 169, 254),
-                Proto::Tcp,
-                80
-            ),
-            Err(RouteRefusal::SpecialAddress)
-        );
-        // An explicit range inside the special range is allowed.
-        let loopback = vec![route_in("local", 1, &["127.0.0.0/8"], &["*"])];
-        assert_eq!(
-            check_ip_target(&loopback, src, Ipv4Addr::new(127, 0, 0, 1), Proto::Tcp, 80),
-            Ok(())
-        );
-        // Private targets: fine through a specific route, refused under exit.
-        assert_eq!(
-            check_ip_target(&exit, src, Ipv4Addr::new(10, 20, 0, 5), Proto::Tcp, 80),
-            Err(RouteRefusal::PrivateUnderExit)
-        );
-        assert_eq!(
-            check_ip_target(&exit, src, Ipv4Addr::new(203, 0, 113, 9), Proto::Tcp, 80),
-            Ok(())
-        );
-        // Another route that names the private range lifts the exit refusal.
-        let both = vec![
-            route_in("exit", 1, &["0.0.0.0/0"], &["*"]),
-            route_in("crm", 1, &["10.20.0.0/16"], &["tcp:5432"]),
-        ];
-        assert_eq!(
-            check_ip_target(&both, src, Ipv4Addr::new(10, 20, 0, 5), Proto::Tcp, 5432),
-            Ok(())
-        );
-        assert_eq!(
-            check_ip_target(&both, src, Ipv4Addr::new(10, 21, 0, 5), Proto::Tcp, 5432),
-            Err(RouteRefusal::PrivateUnderExit)
-        );
-    }
-
-    #[test]
-    fn host_checks_match_patterns_and_leave_ranges_to_resolution() {
-        let src = key(1);
-        let routes = vec![route_in("crm", 1, &["*.corp.internal"], &["tcp:5432"])];
-        let name = HostPattern::parse("db.corp.internal").unwrap();
-        assert_eq!(
-            check_host_target(&routes, src, &name, Proto::Tcp, 5432),
-            Ok(HostMatch::Pattern)
-        );
-        let other = HostPattern::parse("db.example").unwrap();
-        assert_eq!(
-            check_host_target(&routes, src, &other, Proto::Tcp, 5432),
-            Err(RouteRefusal::NotInTargets)
-        );
-        let by_range = vec![route_in("crm", 1, &["10.20.0.0/24"], &["tcp:5432"])];
-        assert_eq!(
-            check_host_target(&by_range, src, &other, Proto::Tcp, 5432),
-            Ok(HostMatch::Resolution)
-        );
-        // A matched name that resolves to a special address is refused; one that
-        // resolves to the customer's private address is fine.
-        assert_eq!(
-            check_resolved_address(
-                &routes,
-                src,
-                Ipv4Addr::new(169, 254, 169, 254),
-                Proto::Tcp,
-                5432,
-                HostMatch::Pattern
-            ),
-            Err(RouteRefusal::SpecialAddress)
-        );
-        assert_eq!(
-            check_resolved_address(
-                &routes,
-                src,
-                Ipv4Addr::new(10, 20, 0, 5),
-                Proto::Tcp,
-                5432,
-                HostMatch::Pattern
-            ),
-            Ok(())
-        );
-        let exit = vec![route_in("exit", 1, &["0.0.0.0/0"], &["*"])];
-        assert_eq!(
-            check_resolved_address(
-                &exit,
-                src,
-                Ipv4Addr::new(10, 20, 0, 5),
-                Proto::Tcp,
-                80,
-                HostMatch::Resolution
-            ),
-            Err(RouteRefusal::PrivateUnderExit)
-        );
-        // A second route for the same port that has nothing to do with the
-        // address does not lift the refusal; one that covers it does.
-        for (second, answer) in [
-            ("203.0.113.0/24", Err(RouteRefusal::PrivateUnderExit)),
-            ("10.20.0.0/24", Ok(())),
-        ] {
-            let both = vec![
-                route_in("exit", 1, &["0.0.0.0/0"], &["*"]),
-                route_in("other", 1, &[second], &["tcp:80"]),
-            ];
-            let ip = Ipv4Addr::new(10, 20, 0, 5);
-            assert_eq!(
-                check_resolved_address(&both, src, ip, Proto::Tcp, 80, HostMatch::Resolution),
-                answer,
-                "{second}"
-            );
-            assert_eq!(
-                check_ip_target(&both, src, ip, Proto::Tcp, 80),
-                answer,
-                "{second}"
-            );
-        }
-        assert!(resolved_in_range(
-            &exit,
-            src,
-            Ipv4Addr::new(10, 20, 0, 5),
-            Proto::Tcp,
-            80
-        ));
-    }
-
-    #[test]
-    fn compiled_routes_validate_and_reject_unknown_via_and_bad_order() {
-        let peer = key(2);
-        let route = RouteOut {
-            name: "crm".to_owned(),
-            via: peer,
-            targets: parse_targets(&["10.20.0.0/24", "*.corp.internal"]),
-            ports: AllowList::canonicalise(vec![PortSpec::tcp(5432)]),
-            standby: Vec::new(),
-        };
-        route.validate_against(&[peer]).unwrap();
-        // Standby routers must be visible, distinct and few.
-        let standby = key(3);
-        let mut backed = route.clone();
-        backed.standby = vec![standby];
-        backed.validate_against(&[peer, standby]).unwrap();
-        assert_eq!(
-            backed.routers().collect::<Vec<_>>(),
-            vec![peer, standby],
-            "the preferred router comes first"
-        );
-        assert!(backed.served_by(standby) && !route.served_by(standby));
-        assert!(matches!(
-            backed.validate_against(&[peer]),
-            Err(RouteError::UnknownVia { .. })
-        ));
-        backed.standby = vec![peer];
-        assert!(matches!(
-            backed.validate_against(&[peer]),
-            Err(RouteError::Standby { .. })
-        ));
-        backed.standby = (10..18).map(key).collect();
-        let mut visible: Vec<NodeId> = backed.standby.clone();
-        visible.push(peer);
-        assert!(matches!(
-            backed.validate_against(&visible),
-            Err(RouteError::Standby { .. })
-        ));
-        // A map without the member parses as before, and the member is left
-        // out again when it is empty.
-        let text = serde_json::to_string(&route).unwrap();
-        assert!(!text.contains("standby"));
-        let mut one = route.clone();
-        one.standby = vec![standby];
-        let text = serde_json::to_string(&one).unwrap();
-        assert_eq!(serde_json::from_str::<RouteOut>(&text).unwrap(), one);
-        let mut bad = route.clone();
-        bad.name = "Bad".to_owned();
-        assert_eq!(bad.validate_against(&[peer]), Err(RouteError::Name));
-        let mut bad = route.clone();
-        bad.via = key(3);
-        assert_eq!(
-            bad.validate_against(&[peer]),
-            Err(RouteError::UnknownVia {
-                name: "crm".to_owned()
-            })
-        );
-        let mut bad = route.clone();
-        bad.targets.reverse();
-        assert_eq!(
-            bad.validate_against(&[peer]),
-            Err(RouteError::TargetsNotSorted)
-        );
-        let mut bad = route.clone();
-        bad.ports = AllowList::empty();
-        assert_eq!(
-            bad.validate_against(&[peer]),
-            Err(RouteError::EmptyPorts {
-                name: "crm".to_owned()
-            })
-        );
-        let route_in = RouteIn {
-            name: "crm".to_owned(),
-            src: vec![key(1), key(2)],
-            targets: route.targets.clone(),
-            ports: route.ports.clone(),
-        };
-        route_in.validate().unwrap();
-        let mut bad = route_in.clone();
-        bad.src = vec![key(2), key(1)];
-        assert_eq!(bad.validate(), Err(RouteError::SourcesNotSorted));
-        let list = vec![
-            route.clone(),
-            RouteOut {
-                name: "aaa".to_owned(),
-                ..route
-            },
-        ];
-        assert_eq!(
-            validate_route_list(&list, 8),
-            Err(RouteError::RoutesNotSorted)
-        );
-    }
-
-    #[test]
-    fn half_space_routes_count_as_exit_routes() {
-        let src = key(1);
-        // Two /1 prefixes together cover the whole IPv4 space; a lone /1 already
-        // contains every RFC1918 range. Both are exit routes, so a private
-        // address under them must be refused even though no target is 0.0.0.0/0.
-        let split = vec![
-            route_in("half-a", 1, &["0.0.0.0/1"], &["*"]),
-            route_in("half-b", 1, &["128.0.0.0/1"], &["*"]),
-        ];
-        assert!(is_exit_route(&split[0].targets));
-        assert!(is_exit_route(&split[1].targets));
-        assert_eq!(
-            check_ip_target(&split, src, Ipv4Addr::new(10, 20, 0, 5), Proto::Tcp, 80),
-            Err(RouteRefusal::PrivateUnderExit)
-        );
-        let one = [route_in("half", 1, &["0.0.0.0/1"], &["*"])];
-        assert!(is_exit_route(&one[0].targets));
-        assert_eq!(
-            check_ip_target(&one, src, Ipv4Addr::new(10, 20, 0, 5), Proto::Tcp, 80),
-            Err(RouteRefusal::PrivateUnderExit)
-        );
-        // A route below half the space is not an exit route: one /2 prefix
-        // covers a quarter of the addresses.
-        let narrow = [route_in("narrow", 1, &["0.0.0.0/2"], &["*"])];
-        assert!(!is_exit_route(&narrow[0].targets));
+    /// True when this flow uses the default exit route.
+    pub fn is_exit(&self) -> bool {
+        matches!(self, Self::Exit(_))
     }
 }
+
+/// True when `route` advertises the default `0.0.0.0/0` target.
+pub fn is_default_route(route: &RouteOut) -> bool {
+    route
+        .targets
+        .iter()
+        .any(|target| matches!(target, RouteTarget::Cidr(cidr) if cidr.prefix() == 0))
+}
+
+fn narrowed_route(route: &RouteOut) -> Option<RouteOut> {
+    let targets: Vec<RouteTarget> = route
+        .targets
+        .iter()
+        .filter(|target| !matches!(target, RouteTarget::Cidr(cidr) if cidr.prefix() == 0))
+        .cloned()
+        .collect();
+    if targets.is_empty() {
+        return None;
+    }
+    let mut narrowed = route.clone();
+    narrowed.targets = targets;
+    Some(narrowed)
+}
+
+fn route_allows_outside(
+    route: &RouteOut,
+    router: NodeId,
+    address: Ipv4Addr,
+    kind: FlowKind,
+) -> bool {
+    let one = std::slice::from_ref(route);
+    match kind {
+        FlowKind::Tcp(port) => check_ip_dial(one, router, address, Proto::Tcp, port).is_ok(),
+        FlowKind::Udp(port) => check_ip_dial(one, router, address, Proto::Udp, port).is_ok(),
+        FlowKind::Icmp => check_ip_icmp_dial(one, router, address).is_ok(),
+    }
+}
+
+/// Decides once per flow how an outside IPv4 destination is routed.
+///
+/// A narrower (non-default) route takes precedence when it allows the flow's
+/// protocol and port, and carries only its own routers so it never fails over
+/// to a default route's routers. Two such routes through different routers may
+/// lead to different private networks that use the same addresses, so the flow
+/// is refused instead of guessing. Every exit router reaches the same
+/// internet, so with no exit chosen the default routes' routers are tried in
+/// the order the network lists them. With an exit chosen, the flow uses only
+/// that router (failing closed if unavailable or disallowed).
+pub fn decide_outside_route(
+    map: Option<&crate::netmap::Netmap>,
+    routes: &[RouteOut],
+    address: Ipv4Addr,
+    kind: FlowKind,
+    pinned: Option<NodeId>,
+) -> Option<OutsideRoute> {
+    let mut specific_primary: Option<NodeId> = None;
+    let mut specific_routers: Vec<NodeId> = Vec::new();
+    for route in routes {
+        let Some(narrowed) = narrowed_route(route) else {
+            continue;
+        };
+        if !route_allows_outside(&narrowed, narrowed.via, address, kind) {
+            continue;
+        }
+        if specific_primary.is_some_and(|via| via != narrowed.via) {
+            return None;
+        }
+        specific_primary = Some(narrowed.via);
+        for router in narrowed.routers() {
+            if !specific_routers.contains(&router) {
+                specific_routers.push(router);
+            }
+        }
+    }
+    if specific_primary.is_some() {
+        return Some(OutsideRoute::Specific(specific_routers));
+    }
+
+    let mut exits: Vec<NodeId> = Vec::new();
+    for route in routes.iter().filter(|route| is_default_route(route)) {
+        for router in route.routers() {
+            if !exits.contains(&router) && route_allows_outside(route, router, address, kind) {
+                exits.push(router);
+            }
+        }
+    }
+    if let Some(key) = pinned {
+        let online = map
+            .and_then(|map| map.peers.iter().find(|peer| peer.key == key))
+            .is_some_and(|peer| peer.online && !peer.paused);
+        exits.retain(|router| online && *router == key);
+    }
+    (!exits.is_empty()).then_some(OutsideRoute::Exit(exits))
+}
+
+#[cfg(test)]
+mod tests;

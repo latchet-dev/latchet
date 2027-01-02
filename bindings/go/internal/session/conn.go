@@ -17,6 +17,7 @@ type conn struct {
 	qc      *quic.Conn
 	peer    wire.NodeID
 	dialed  bool
+	since   time.Time
 	tracker *tracker
 	unpath  func()
 	closed  atomic.Bool
@@ -25,6 +26,8 @@ type conn struct {
 	gone bool
 	// flows and dials keep the connection from being taken for idle.
 	flows, dials int
+	// unanswered is set when the last request got no answer in time.
+	unanswered   bool
 	streams      map[*Stream]bool
 	lastDatagram atomic.Int64
 	idleSince    time.Time
@@ -84,6 +87,7 @@ func (s *Session) adopt(qc *quic.Conn, peer wire.NodeID, dialed bool) *wire.Erro
 		qc:        qc,
 		peer:      peer,
 		dialed:    dialed,
+		since:     time.Now(),
 		tracker:   trackerOf(qc.Context()),
 		idleSince: time.Now(),
 		streams:   map[*Stream]bool{},
@@ -102,12 +106,18 @@ func (s *Session) adopt(qc *quic.Conn, peer wire.NodeID, dialed bool) *wire.Erro
 		_ = qc.CloseWithError(wire.ClosePeerUnknown, "")
 		return wire.NewError(wire.CodePeerUnreachable)
 	}
+	if err := s.admitPeer(peer); err != nil {
+		s.mu.Unlock()
+		_ = qc.CloseWithError(wire.ClosePeerUnknown, "")
+		return err
+	}
 	existing := s.conns[peer]
 	if existing != nil && !existing.closed.Load() {
 		var keep bool
 		switch {
 		case existing.dialed && !dialed:
-			keep = peer.Compare(s.identity.ID) < 0
+			// Older than a dial takes: the peer lost it and dials again.
+			keep = peer.Compare(s.identity.ID) < 0 || time.Since(existing.since) > simultaneousDials
 		case !existing.dialed && dialed:
 			keep = s.identity.ID.Compare(peer) < 0
 		default:
@@ -128,6 +138,7 @@ func (s *Session) adopt(qc *quic.Conn, peer wire.NodeID, dialed bool) *wire.Erro
 	s.run(c.serve)
 	s.mu.Unlock()
 	if existing != nil {
+		existing.salvage()
 		existing.close(wire.CloseDuplicate)
 	}
 	return nil
@@ -212,6 +223,8 @@ func (c *conn) ping() {
 	}
 	s.mu.Unlock()
 	if lost {
+		// What arrived before the peer went silent is still the application's.
+		c.salvage()
 		c.close(wire.CloseNoError)
 	}
 }

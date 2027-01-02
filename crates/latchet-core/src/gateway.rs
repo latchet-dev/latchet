@@ -19,7 +19,7 @@ use std::future::Future;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, RwLock, RwLockReadGuard, RwLockWriteGuard, Weak};
+use std::sync::{Arc, Mutex, MutexGuard, Weak};
 use std::time::{Duration, Instant};
 
 use latchet_proto::control::{ConnectionEvent, EventDirection, EventResult};
@@ -28,12 +28,12 @@ use latchet_proto::identity::NodeId;
 use latchet_proto::limits::MAX_INGRESS_PER_GATEWAY;
 use latchet_proto::netmap::{IngressEndpoint, Netmap};
 use latchet_proto::policy::{PortSpec, Proto};
-use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{watch, Notify, OwnedSemaphorePermit, Semaphore};
 use tokio::task::JoinHandle;
 use tracing::{debug, info, warn};
 
+use crate::cut::{carry, Carried, LocalStream};
 use crate::node::{unix_now, NetmapSink, NodeEvent, WeakNode};
 use crate::own_ports::OwnPort;
 
@@ -42,13 +42,13 @@ use crate::own_ports::OwnPort;
 /// A connection beyond the limit is closed immediately, before any byte is
 /// forwarded, so the memory a public peer can pin is bounded no matter how many
 /// connections it opens.
-pub const INGRESS_CONNECTIONS: usize = 256;
+pub const INGRESS_CONNECTIONS: usize = 1024;
 
 /// Most public connections one ingress accepts per second.
 ///
 /// A connection beyond the rate is closed immediately; the bucket holds one
 /// second worth of connections, so a short burst is still accepted.
-pub const INGRESS_ACCEPTS_PER_SECOND: u32 = 50;
+pub const INGRESS_ACCEPTS_PER_SECOND: u32 = 200;
 
 /// How often the gateway re-checks the map against its open listeners.
 ///
@@ -135,16 +135,8 @@ pub struct IngressConnection {
     pub ts: u64,
 }
 
-/// A byte stream a public connection can be spliced with.
-///
-/// The session stream and a loopback test stream are different types, so the
-/// gateway sees both behind this one interface.
-pub(crate) trait BridgeIo: AsyncRead + AsyncWrite + Unpin + Send {}
-
-impl<T: AsyncRead + AsyncWrite + Unpin + Send> BridgeIo for T {}
-
 type DialFuture =
-    Pin<Box<dyn Future<Output = Result<Box<dyn BridgeIo>, ErrorObject>> + Send + 'static>>;
+    Pin<Box<dyn Future<Output = Result<Box<dyn Carried>, ErrorObject>> + Send + 'static>>;
 
 /// What the ingress loops need from the node they belong to.
 ///
@@ -188,7 +180,7 @@ impl IngressHost for NodeHost {
             if !listed {
                 return Err(ErrorObject::from_code(ErrorCode::PortNotPublished));
             }
-            Ok(Box::new(stream) as Box<dyn BridgeIo>)
+            Ok(Box::new(stream.reset_unless_finished()) as Box<dyn Carried>)
         })
     }
 
@@ -285,7 +277,7 @@ impl Gateway {
             host,
             connections,
             accepts_per_second,
-            desired: RwLock::new(Vec::new()),
+            desired: watch::Sender::new(Vec::new()),
             active: Mutex::new(BTreeMap::new()),
             notify: Notify::new(),
             stopped: AtomicBool::new(false),
@@ -357,7 +349,7 @@ struct GatewayInner {
     /// Accepted connections per second and ingress.
     accepts_per_second: u32,
     /// The ingress list of the last applied map.
-    desired: RwLock<Vec<IngressEndpoint>>,
+    desired: watch::Sender<Vec<IngressEndpoint>>,
     active: Mutex<BTreeMap<u16, ActiveIngress>>,
     notify: Notify,
     stopped: AtomicBool,
@@ -365,7 +357,7 @@ struct GatewayInner {
 
 impl GatewayInner {
     fn set_desired(&self, endpoints: Vec<IngressEndpoint>) {
-        *write(&self.desired) = endpoints;
+        self.desired.send_replace(endpoints);
         // A map is rare; reconciling at once keeps the five second deadline far
         // away and makes the lab timing checks stable.
         self.notify.notify_one();
@@ -400,7 +392,7 @@ async fn supervise(inner: Arc<GatewayInner>) {
 /// Brings the open listeners in line with the current ingress list.
 fn reconcile(inner: &Arc<GatewayInner>) {
     let now = unix_now();
-    let wanted = desired_listeners(&read(&inner.desired), now);
+    let wanted = desired_listeners(&inner.desired.borrow(), now);
     let mut active = lock(&inner.active);
     let mut to_close = Vec::new();
     for (port, ingress) in active.iter() {
@@ -624,7 +616,7 @@ async fn bridge(
     inner: Arc<GatewayInner>,
     entry: IngressEndpoint,
     source: SocketAddr,
-    mut public: TcpStream,
+    public: TcpStream,
     permit: (OwnedSemaphorePermit, Box<dyn Send>),
 ) {
     // Holding the permit here, not in the accept loop, is what makes the
@@ -657,10 +649,29 @@ async fn bridge(
     // The event exists before the first byte moves, so a transfer that is cut
     // short still left a record that it was allowed.
     record(&inner, &entry, source, IngressResult::Allowed);
+    // A map that no longer lets this source reach this target ends the
+    // connection, not only the listener.
+    let mut desired = inner.desired.subscribe();
+    let revoked = async {
+        let open = |list: &Vec<IngressEndpoint>| {
+            list.iter().any(|now| {
+                (now.listen, now.target, now.port) == (entry.listen, entry.target, entry.port)
+                    && source_allowed(now, source.ip())
+            })
+        };
+        // The sender lives in `inner`, so the wait cannot fail.
+        let _ = desired.wait_for(|list| !open(list)).await;
+    };
     // The two directions are copied with half-close support and small fixed
     // buffers, so one public peer cannot pin memory beyond the connection limit.
-    if let Err(error) = tokio::io::copy_bidirectional(&mut public, &mut remote).await {
-        debug!(ingress = %entry.name, source = %source, %error, "public ingress bridge ended with an error");
+    let mut public = LocalStream::new(public);
+    tokio::select! {
+        () = revoked => {}
+        carried = carry(&mut remote, &mut public) => {
+            if let Err(error) = carried {
+                debug!(ingress = %entry.name, source = %source, %error, "public ingress bridge ended with an error");
+            }
+        }
     }
 }
 
@@ -679,14 +690,6 @@ fn record(
         result,
         ts: unix_now(),
     });
-}
-
-fn read<T>(lock: &RwLock<T>) -> RwLockReadGuard<'_, T> {
-    lock.read().unwrap_or_else(|error| error.into_inner())
-}
-
-fn write<T>(lock: &RwLock<T>) -> RwLockWriteGuard<'_, T> {
-    lock.write().unwrap_or_else(|error| error.into_inner())
 }
 
 fn lock<T>(lock: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -776,7 +779,7 @@ mod tests {
                 let stream = TcpStream::connect(address)
                     .await
                     .map_err(|_| ErrorObject::from_code(ErrorCode::PeerUnreachable))?;
-                Ok(Box::new(stream) as Box<dyn BridgeIo>)
+                Ok(Box::new(stream) as Box<dyn Carried>)
             })
         }
 
@@ -997,6 +1000,30 @@ mod tests {
         gateway.set_ingress(Vec::new());
         assert!(wait_refused(port).await, "the listener did not close");
         assert!(gateway.listening_ports().is_empty());
+        gateway.shutdown();
+    }
+
+    #[tokio::test]
+    async fn narrowing_the_allowed_sources_ends_open_connections() {
+        let host = TestHost::new(Some(spawn_echo()), None);
+        let gateway = Gateway::start_with_host(host.clone());
+        let port = free_port();
+        gateway.set_ingress(vec![entry("web", port, 8000, &["127.0.0.1/32"], None)]);
+        let mut public = wait_connect(port).await.expect("the listener opened");
+        let mut reply = [0u8; 5];
+        public.write_all(b"hello").await.expect("write");
+        public.read_exact(&mut reply).await.expect("read");
+
+        // A change that still allows the source leaves the connection alone.
+        gateway.set_ingress(vec![entry("web", port, 8000, &["127.0.0.0/8"], None)]);
+        public.write_all(b"again").await.expect("write");
+        public.read_exact(&mut reply).await.expect("read");
+
+        gateway.set_ingress(vec![entry("web", port, 8000, &["10.0.0.0/8"], None)]);
+        let end = tokio::time::timeout(Duration::from_secs(5), public.read(&mut reply))
+            .await
+            .expect("the connection stayed open");
+        assert!(matches!(end, Ok(0) | Err(_)), "{end:?}");
         gateway.shutdown();
     }
 

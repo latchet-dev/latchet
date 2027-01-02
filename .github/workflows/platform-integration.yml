@@ -11,6 +11,7 @@
 # through the daemon's named pipe and the node key access list is checked; on
 # macOS the node key must be mode 0600. Unit tests of the join-side crates run
 # too; a failure there fails the job but does not hide the integration result.
+# Install, upgrade and uninstall on real machines are in installer-real.yml.
 #
 name: platform-integration
 
@@ -18,6 +19,7 @@ on:
   push:
     branches: [main]
   pull_request:
+    types: [opened, synchronize, reopened, labeled]
   workflow_dispatch:
 
 concurrency:
@@ -31,7 +33,12 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
+  scope:
+    uses: ./.github/workflows/scope.yml
+
   pick-mac:
+    needs: scope
+    if: needs.scope.outputs.mac == 'true'
     uses: ./.github/workflows/pick-mac.yml
     permissions:
       contents: read
@@ -40,6 +47,8 @@ jobs:
       hosted: macos-latest
 
   server-linux:
+    needs: scope
+    if: needs.scope.outputs.full == 'true'
     name: Static Linux control server for WSL
     runs-on: ubuntu-latest
     timeout-minutes: 20
@@ -64,7 +73,8 @@ jobs:
 
   windows:
     name: Windows CLI, daemon, named pipe, SDK tests
-    needs: server-linux
+    needs: [scope, server-linux]
+    if: needs.scope.outputs.full == 'true'
     # WSL 1 is enabled on this image; the loopback-shared network stack of
     # WSL 1 is what lets Windows processes reach the server over UDP.
     runs-on: windows-2022
@@ -96,7 +106,7 @@ jobs:
       - name: Unit tests of the join-side crates
         id: tests
         continue-on-error: true
-        run: cargo test --locked --no-fail-fast -p latchet-proto -p latchet-core -p latchet -p latchet-cli
+        run: cargo test --locked --no-fail-fast -p latchet-proto -p latchet-sys -p latchet-core -p latchet -p latchet-cli
 
       - name: Two daemons, a published service, the node key access list
         run: |
@@ -166,7 +176,8 @@ jobs:
         run: exit 1
 
   macos:
-    needs: pick-mac
+    needs: [scope, pick-mac]
+    if: needs.scope.outputs.mac == 'true'
     name: macOS CLI, daemon, SDK tests
     runs-on: ${{ github.run_attempt == 1 && needs.pick-mac.outputs.first || needs.pick-mac.outputs.retry }}
     timeout-minutes: 20
@@ -183,7 +194,7 @@ jobs:
       - name: Unit tests of the join-side crates
         id: tests
         continue-on-error: true
-        run: cargo test --locked --no-fail-fast -p latchet-proto -p latchet-core -p latchet -p latchet-cli
+        run: cargo test --locked --no-fail-fast -p latchet-proto -p latchet-sys -p latchet-core -p latchet -p latchet-cli
 
       - name: Two daemons, a published service, the node key mode
         run: |
@@ -241,11 +252,13 @@ jobs:
         run: exit 1
 
   macos-tun:
+    needs: scope
+    if: needs.scope.outputs.mac == 'true'
     name: macOS TUN mode, single-label node names
     # Needs sudo without a password, so only hosted machines; the Intel ones
     # are not short of capacity as the arm64 ones are.
     runs-on: macos-15-intel
-    timeout-minutes: 20
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
       - uses: dtolnay/rust-toolchain@62b06d8e4ae0728df1020d4e7e75e9a881fca394 # 1.91.0
@@ -448,9 +461,21 @@ jobs:
             sudo "$BIN/latchet" routes --state-dir "$D/client" | grep -q '0\.0\.0\.0/0' && break
             sleep 1
           done
+          # GitHub cancels a run whose machine it cannot reach for a while, so
+          # everything but the ranges of the addresses checked here (1.0.0.0/8
+          # and 9.0.0.0/8) and private ranges keeps a direct way.
+          GATEWAY="$(route -n get -inet default | awk '/gateway:/ {print $2}')"
+          sudo bash -c '
+            for n in $(seq 2 223); do
+              case $n in 9|10|100|127|169|172|192) ;; *) route -qn add -net "$n.0.0.0/8" "$1" ;; esac
+            done
+            route -qn add -net 172.128.0.0/9 "$1"
+            route -qn add -net 192.30.252.0/22 "$1"
+          ' _ "$GATEWAY" > /dev/null
           sudo "$BIN/latchet" set exit-node on --state-dir "$D/client"
           TUNNEL="$(leaves_by 9.9.9.9)"
           case "$TUNNEL" in utun*) ;; *) echo "::error::the exit node is not in use: 9.9.9.9 leaves by $TUNNEL"; exit 1 ;; esac
+          curl -fsS -o /dev/null --max-time 10 --retry 2 https://github.com/robots.txt || { echo "::error::this machine lost GitHub with the exit node on"; exit 1; }
           sudo tcpdump -ni "$TUNNEL" -w "$D/inside.pcap" "udp and dst host $FAR and dst port 7301" 2>> "$D/tcpdump.log" &
           sleep 3
           # The relay is listed only now, so every packet to it was sent with
@@ -473,6 +498,98 @@ jobs:
           if sudo tcpdump -nr "$D/inside.pcap" 2>/dev/null | grep "\.$PORT > $FAR"; then
             echo "::error::the transport entered its own tunnel"; exit 1
           fi
+
+          # Public IPv6 goes into the tunnel as well, where it is refused, and
+          # the daemon's own IPv6 stays outside. The machine has no IPv6, so it
+          # gets a default route again; the two gateways need no answer.
+          HALVES='^(::|8000::)/1 '
+          FAR6=2606:4700:4700::1111
+          HIGH6=a000::1
+          leaves_by6() { route -n get -inet6 "$1" 2>/dev/null | awk '/interface:/ {print $2}'; }
+          halves() { netstat -rn -f inet6 | grep -E "$HALVES" || true; }
+          fail6() { echo "::error::$1"; netstat -rn -f inet6 | head -40; sudo "$BIN/latchet" status --state-dir "$D/client" || true; exit 1; }
+          eventually() { # WHAT_FAILED COMMAND...
+            local what="$1"; shift
+            for _ in $(seq 1 45); do "$@" && return; sleep 1; done
+            fail6 "$what"
+          }
+          inside6() { [ "$(leaves_by6 "$FAR6")" = "$TUNNEL" ] && [ "$(leaves_by6 "$HIGH6")" = "$TUNNEL" ]; }
+          own_way_by() { [ "$(halves | grep -F "$1" | grep -c "$PHYSICAL")" = 2 ]; }
+          nothing_left() { [ -z "$(halves)" ]; }
+          nothing_left || fail6 "IPv6 exit routes are left from before"
+          sudo ifconfig "$PHYSICAL" inet6 fd4c:7461:7465::2/64 alias
+          sudo ndp -s fd4c:7461:7465::1 02:00:00:00:00:01
+          sudo ndp -s fd4c:7461:7465::3 02:00:00:00:00:03
+          sudo route -n add -inet6 default fd4c:7461:7465::1
+          outside6() { [ "$(leaves_by6 "$FAR6")" = "$PHYSICAL" ]; }
+          eventually "the test route is not in use" outside6
+
+          sudo "$BIN/latchet" set exit-node on --state-dir "$D/client"
+          TUNNEL="$(leaves_by 9.9.9.9)"
+          eventually "public IPv6 goes around the exit node" inside6
+          eventually "the daemon has no IPv6 way of its own" own_way_by fd4c:7461:7465::1
+          halves
+
+          # The transport reaches a relay on an IPv6 address outside the tunnel.
+          sudo tcpdump -ni "$PHYSICAL" -w "$D/outside6.pcap" "ip6 and udp and dst host $FAR6" 2>> "$D/tcpdump.log" &
+          sudo tcpdump -ni "$TUNNEL" -w "$D/inside6.pcap" "ip6 and udp and dst host $FAR6 and dst port 7302" 2>> "$D/tcpdump.log" &
+          sleep 3
+          admin relay add far6 3d4017c3e843895a92b70aa74d1b7ebc9c982ccf2ec4968cc0cd55f12af4660c --udp "[$FAR6]:7302" --region far6
+          sleep 20
+          # Another program's IPv6 does not get out.
+          python3 -c 'import socket,sys; s=socket.socket(socket.AF_INET6,socket.SOCK_DGRAM); s.sendto(b"plain-program",(sys.argv[1],7399))' "$FAR6" || true
+          sleep 2
+          sudo pkill -INT tcpdump || true
+          sleep 1
+          sudo tcpdump -nr "$D/outside6.pcap" | head -5
+          sudo tcpdump -nr "$D/outside6.pcap" 2>/dev/null | grep -q "> $FAR6\.7302" || fail6 "the transport did not reach the IPv6 relay outside"
+          if sudo tcpdump -nr "$D/outside6.pcap" 2>/dev/null | grep "> $FAR6\.7399"; then fail6 "a program's IPv6 left outside the exit node"; fi
+          CLIENT_PORT="$(sudo tcpdump -nr "$D/outside6.pcap" 2>/dev/null | awk -v to="> $FAR6.7302" 'index($0,to) {n=split($3,a,"."); print a[n]; exit}')"
+          if sudo tcpdump -nr "$D/inside6.pcap" 2>/dev/null | grep "\.$CLIENT_PORT > "; then fail6 "the transport's IPv6 entered its own tunnel"; fi
+          expect 'hello from db' -6 "http://db.$SUFFIX:18080/"
+
+          # The daemon follows a new gateway, puts back what somebody removed,
+          # and goes on without IPv6 when the network has none.
+          sudo route -n change -inet6 default fd4c:7461:7465::3
+          eventually "the daemon did not follow the new IPv6 gateway" own_way_by fd4c:7461:7465::3
+          sudo route -n delete -inet6 -net ::/1 -interface "$TUNNEL"
+          eventually "a removed IPv6 route did not come back" inside6
+          sudo route -n delete -inet6 default
+          no_own_way() { ! halves | grep -q "$PHYSICAL"; }
+          eventually "the routes of a gone IPv6 gateway are left" no_own_way
+          inside6 || fail6 "public IPv6 left the tunnel with the gateway"
+          sudo route -n add -inet6 default fd4c:7461:7465::1
+          eventually "the daemon did not follow the IPv6 gateway that came back" own_way_by fd4c:7461:7465::1
+          expect 'hello from db' "http://db.$SUFFIX:18080/"
+
+          # A killed daemon leaves nothing for good.
+          sudo pkill -9 -f 'latchet up --tun'
+          sleep 2
+          halves
+          sudo env -u LATCHET_JOIN "$BIN/latchet" up --tun --dns --state-dir "$D/client" >> "$D/client.log" 2>&1 &
+          exit_is_on() { TUNNEL="$(leaves_by 9.9.9.9)"; case "$TUNNEL" in utun*) inside6 ;; *) false ;; esac; }
+          eventually "the exit node did not come back after a crash" exit_is_on
+          eventually "the daemon has no IPv6 way of its own after a crash" own_way_by fd4c:7461:7465::1
+          [ "$(halves | wc -l | tr -d ' ')" = 4 ] || fail6 "routes of the killed daemon are left"
+          sudo "$BIN/latchet" set exit-node off --state-dir "$D/client"
+          eventually "IPv6 exit routes are left" nothing_left
+          outside6 || fail6 "public IPv6 does not leave directly again"
+
+          # Another VPN that holds a half keeps it. IPv4 goes through the exit
+          # node meanwhile, and IPv6 follows when the other one lets go.
+          sudo route -n add -inet6 -net ::/1 -interface lo0
+          sudo "$BIN/latchet" set exit-node on --state-dir "$D/client"
+          TUNNEL="$(leaves_by 9.9.9.9)"
+          case "$TUNNEL" in utun*) ;; *) fail6 "the IPv4 exit is off because of another IPv6 route" ;; esac
+          sleep 12
+          [ "$(leaves_by6 "$FAR6")" = lo0 ] || fail6 "the route of another VPN was replaced"
+          sudo route -n delete -inet6 -net ::/1 -interface lo0
+          eventually "IPv6 did not follow after the other VPN let go" inside6
+          sudo "$BIN/latchet" set exit-node off --state-dir "$D/client"
+          eventually "IPv6 exit routes are left at the end" nothing_left
+          sudo route -n delete -inet6 default
+          sudo ifconfig "$PHYSICAL" inet6 fd4c:7461:7465::2 -alias
+          expect 'hello from db' "http://db.$SUFFIX:18080/"
 
           # Stopping removes everything.
           sudo "$BIN/latchet" down --state-dir "$D/client"
@@ -502,6 +619,8 @@ jobs:
           echo "resolver configuration is clean"
 
   linux-docker-tun:
+    needs: scope
+    if: needs.scope.outputs.full == 'true'
     name: Linux release Docker image TUN (host & service:latchet)
     runs-on: ubuntu-latest
     timeout-minutes: 20

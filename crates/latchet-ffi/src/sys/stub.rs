@@ -6,12 +6,23 @@
 
 use std::io;
 use std::pin::Pin;
+use std::sync::Arc;
 use std::task::{Context, Poll};
 
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 
+use super::Ending;
+
 /// The library's end of one bridged stream.
-pub(crate) struct RustEnd;
+pub(crate) struct RustEnd(Arc<Ending>);
+
+impl RustEnd {
+    pub(crate) fn ending(&self) -> Arc<Ending> {
+        self.0.clone()
+    }
+}
+
+impl latchet_core::cut::Carried for RustEnd {}
 
 impl AsyncRead for RustEnd {
     fn poll_read(

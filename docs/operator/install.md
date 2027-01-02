@@ -28,7 +28,7 @@ curl -fsSL https://get.latchet.dev | sh
 
 The installer prints a link and a code, and opens the link if there is a
 browser. Confirm in the browser that this machine may join. The installer then
-finishes by itself. A self-hosted server has no sign-in page; use a join key.
+finishes by itself.
 
 The installer puts `latchet` in `/usr/local/bin`, keeps state in
 `/var/lib/latchet`, and starts the service at boot (systemd on Linux, launchd
@@ -37,6 +37,11 @@ on macOS). Check it with `sudo`:
 ```sh
 sudo latchet status
 ```
+
+A new hosted network has no access rule, so machines you connect cannot reach
+each other yet. For your own computer, select **Can reach every node** when you
+confirm it in the browser. For anything else, add a rule on the network's
+**Access** page; see the [policy guide](../reference/policy-guide.md).
 
 Because the installer manages the background service, you do not run
 `latchet up` afterwards. When `--state-dir` is omitted, `latchet up` refuses to
@@ -67,7 +72,7 @@ There, write `sudo /usr/local/bin/latchet` where this page says `sudo latchet`.
 | `--gateway` | Let this node serve public ingress on ports below 1024. |
 | `--ephemeral` | Keep the node identity in memory only. Use it with an ephemeral join key. |
 | `--network <network>` | Preselect the network on the confirmation page. The panel's install command includes it. |
-| `--version <version>` | Install that release, such as `0.2.7` or `v0.2.7`, instead of the latest. |
+| `--version <version>` | Install that release, such as `0.2.9` or `v0.2.9`, instead of the latest. |
 | `-h`, `--help` | List the options. |
 
 With `--user`, the node starts when you log in: a systemd user service on
@@ -157,7 +162,7 @@ from the declaration at every start instead; see
 A node gives the programs on its machine access to the network in one of three ways:
 
 - **HTTP proxy** (`--local-proxy`): no root and no change to system DNS. Browsers open private DNS names directly, and other traffic goes out as before. `curl` and `git` can opt in with `latchet local-proxy --env`. See [Use private DNS names from a browser, curl and git](local-proxy.md).
-- **Port forwarding**: no root and no change to system settings. `latchet forward add 18000 api:8000` makes one service available on a local port.
+- **Port forwarding and `nc`**: no change to system settings, and no root with a `--user` service. `latchet forward add 18000 api:8000` makes one service available on a local port. For on-demand TCP piping such as SSH without opening a local port, use `latchet nc`: `ssh -o ProxyCommand='latchet nc %h %p' api` (with a system service, use `sudo latchet nc` because the control socket belongs to root).
 - **TUN** (`--tun`): needs root, or Administrator on Windows. The node adds a network device, routes and DNS, so every program reaches other nodes by name, `ping` and `ssh` included, also programs that ignore proxy settings. Linux, macOS and Windows. See [TUN DNS integration](node-networking.md#tun-dns-integration).
 
 Programs that use the SDK need none of these.
@@ -230,7 +235,7 @@ Unless you use `-Ephemeral`, the installer adds the installation folder to `PATH
 | `-LocalProxy` | Turn on the local HTTP proxy. |
 | `-Tun` | Turn on TUN, so every program reaches other nodes by name, for example `ping <node-name>`. Needs Administrator rights, so it installs for the whole computer and cannot be combined with `-User` or `-Ephemeral`. |
 | `-NoTun` | Skip TUN on first install. To turn it off later, run `latchet set tun off`. |
-| `-Version <version>` | Install that release, such as `0.2.7` or `v0.2.7`, instead of the latest. Falls back to `LATCHET_VERSION` when omitted. |
+| `-Version <version>` | Install that release, such as `0.2.9` or `v0.2.9`, instead of the latest. Falls back to `LATCHET_VERSION` when omitted. |
 
 With `-LocalProxy` and `-User` (without `-Ephemeral`), Latchet sets the current
 user's automatic proxy URL (PAC) when no other system proxy is active. Browsers
@@ -450,7 +455,7 @@ See [Run a Latchet node in Kubernetes](kubernetes.md).
 ## Install only the command-line tool
 
 To get the `latchet` program without a background service or a browser login,
-for example to join a network on your own server, download the archive yourself:
+download the archive yourself:
 
 ~~~sh
 curl -fsSLO https://get.latchet.dev/<version>/latchet-linux-amd64.tar.gz
@@ -527,8 +532,7 @@ latchet uninstall --purge --yes --json
   `%LOCALAPPDATA%\Latchet\state`) and `/etc/latchet`.
 * **Always kept:** application code and data, other services, any non-Latchet
   files, and the node's entry on the server (remove it on the **Nodes** tab of
-  the panel at <https://app.latchet.dev>, or on a self-hosted server with
-  `latchet-server --data /var/lib/latchet admin node remove <node-name>`).
+  the panel at <https://app.latchet.dev>).
 
 ### Manual uninstall (fallback)
 
@@ -541,3 +545,14 @@ remove the installed files by hand:
 * **macOS (`--user`):** `launchctl bootout "gui/$(id -u)/com.latchet.agent" 2>/dev/null || true`, then remove `~/Library/LaunchAgents/com.latchet.agent.plist`, `~/.local/bin/latchet`, and (if purging) `~/.latchet`.
 * **Windows (system, elevated PowerShell):** `Stop-ScheduledTask -TaskName Latchet -ErrorAction SilentlyContinue; Unregister-ScheduledTask -TaskName Latchet -Confirm:$false -ErrorAction SilentlyContinue`, stop any running `latchet` process, remove any NRPT rules matching `latchet*: managed rule*` and the `# latchet*: managed host names` block from `%SystemRoot%\System32\drivers\etc\hosts`, and remove `%ProgramFiles%\Latchet` and (if purging) `%ProgramData%\Latchet`.
 * **Windows (`-User`):** stop any running `%LOCALAPPDATA%\Latchet\latchet.exe` process, restore your browser proxy settings if they still point to `http://127.0.0.1:7378/latchet/proxy.pac`, and remove `%LOCALAPPDATA%\Latchet` (keep its `state` subfolder if you want to preserve node identity).
+
+## Self-hosted
+
+Your own server has no sign-in page. Create a join key on it and use the
+[unattended install](#unattended-installs-with-a-join-key). After you uninstall
+a node, remove its entry on the server:
+
+```sh
+latchet-server --data /var/lib/latchet admin key create
+latchet-server --data /var/lib/latchet admin node remove <node-name>
+```

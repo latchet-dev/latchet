@@ -28,6 +28,7 @@
 mod min_max;
 
 use std::any::Any;
+use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -35,6 +36,8 @@ use quinn::congestion::{Controller, ControllerFactory};
 use quinn_proto::RttEstimator;
 
 use min_max::MinMax;
+
+use crate::path::RouteChange;
 
 /// Builds a [`Bbr`] controller for every new connection.
 #[derive(Debug, Default)]
@@ -105,11 +108,68 @@ pub(crate) struct Bbr {
     /// xorshift64 state for the gain cycle's start, seeded once per
     /// connection; never zero.
     cycle_rng: u64,
+    /// [`THERE`] and [`BACK`], set by [`route_changed`]. Shared by the copies
+    /// of one controller.
+    rerouted: Arc<AtomicU8>,
+    /// When the controller last started over. Packets sent before took another
+    /// route.
+    restarted_at: Option<Instant>,
+    /// Packets acknowledged so far that went over the route in use then.
+    delivered: u64,
     #[cfg(feature = "transport-probe")]
     probe: ProbeMetrics,
 }
 
+/// The packets sent take another route: start over.
+const THERE: u8 = 1;
+/// Only the acknowledgements do: the minimum round trip no longer holds.
+const BACK: u8 = 2;
+
+/// Tells a connection that its route changed, so that it measures the new one.
+///
+/// When the packets it sends take another route, it starts from the beginning.
+/// The patched quinn-proto asks the controller for it (see `build.rs`), starts
+/// its own estimates over as well and probes the new route at once. With the
+/// stock one only the controller starts over, with the next packet it sends.
+pub(crate) fn route_changed(connection: &quinn::Connection, change: RouteChange) {
+    if let Ok(bbr) = connection.congestion_state().into_any().downcast::<Bbr>() {
+        if change == RouteChange::Back {
+            bbr.rerouted.fetch_or(BACK, Ordering::AcqRel);
+            return;
+        }
+        bbr.rerouted.fetch_or(THERE, Ordering::AcqRel);
+        // The same limit as before; the call wakes the connection.
+        connection.set_max_concurrent_uni_streams(0u32.into());
+    }
+}
+
 impl Bbr {
+    /// See `delivered`; and whether the round trip of this route is known.
+    pub(crate) fn progress(&self) -> (u64, bool) {
+        (self.delivered, !self.min_rtt.is_zero())
+    }
+
+    fn take_change(&self, change: u8) -> bool {
+        self.rerouted.load(Ordering::Acquire) & change != 0
+            && self.rerouted.fetch_and(!change, Ordering::AcqRel) & change != 0
+    }
+
+    /// Starts over if the packets sent take another route.
+    fn restart_on_new_route(&mut self, now: Instant) -> bool {
+        let changed = self.take_change(THERE);
+        if changed {
+            *self = Self {
+                rerouted: Arc::clone(&self.rerouted),
+                restarted_at: Some(now),
+                delivered: self.delivered,
+                max_sent_packet_number: self.max_sent_packet_number,
+                current_round_trip_end_packet_number: self.max_sent_packet_number,
+                ..Self::new(self.current_mtu as u16)
+            };
+        }
+        changed
+    }
+
     fn new(current_mtu: u16) -> Self {
         let current_mtu = u64::from(current_mtu);
         let mut seed = [0u8; 8];
@@ -149,6 +209,9 @@ impl Bbr {
             total_lost: 0,
             policer: Policer::default(),
             cycle_rng: u64::from_le_bytes(seed) | 1,
+            rerouted: Arc::default(),
+            restarted_at: None,
+            delivered: 0,
             #[cfg(feature = "transport-probe")]
             probe: ProbeMetrics::default(),
         }
@@ -529,7 +592,8 @@ impl Bbr {
     }
 
     fn probe_rtt_cwnd(&self) -> u64 {
-        self.target_cwnd(PROBE_RTT_GAIN)
+        let shortest = self.bw() as u128 * PROBE_RTT_MIN_WINDOW.as_micros() / 1_000_000;
+        self.target_cwnd(PROBE_RTT_GAIN).max(shortest as u64)
     }
 
     fn calculate_cwnd(&mut self, bytes_acked: u64, excess_acked: u64) {
@@ -608,24 +672,29 @@ impl Bbr {
         sent: Instant,
         bytes: u64,
         app_limited: bool,
-        min_rtt: Duration,
         smoothed_rtt: Duration,
     ) {
+        if self.restarted_at.is_some_and(|at| sent < at) {
+            return;
+        }
+        self.delivered += 1;
+        if self.take_change(BACK) {
+            self.min_rtt = Duration::ZERO;
+        }
+        let wait = now.saturating_duration_since(sent);
         self.max_bandwidth.on_ack(bytes, app_limited);
         self.acked_bytes += bytes;
         self.smoothed_rtt = smoothed_rtt;
-        self.round_wait_ns += now.saturating_duration_since(sent).as_nanos() * u128::from(bytes);
+        self.round_wait_ns += wait.as_nanos() * u128::from(bytes);
         self.round_wait_bytes += bytes;
-        // Anchor the 10-second min-RTT expiry on the first sample (and whenever
-        // a strictly lower min_rtt arrives) instead of probing immediately on
-        // the first non-app-limited ACK. Refreshing on expiry leaves
-        // `probe_rtt_last_started_at` untouched until `maybe_enter_or_exit_probe_rtt`
-        // consumes it.
-        if self.min_rtt.is_zero() || min_rtt < self.min_rtt {
-            self.min_rtt = min_rtt;
+        // The minimum only rises when the route changes: other connections'
+        // queues look just like a longer route from here. quinn's own minimum
+        // begins at the configured initial round trip, too low for a long one.
+        // The 10 seconds until ProbeRtt count from the first sample and from
+        // every lower one.
+        if self.min_rtt.is_zero() || wait < self.min_rtt {
+            self.min_rtt = wait;
             self.probe_rtt_last_started_at = Some(now);
-        } else if self.is_min_rtt_expired(now, app_limited) {
-            self.min_rtt = min_rtt;
         } else if self.probe_rtt_last_started_at.is_none() {
             self.probe_rtt_last_started_at = Some(now);
         }
@@ -633,7 +702,11 @@ impl Bbr {
 }
 
 impl Controller for Bbr {
-    fn on_sent(&mut self, _now: Instant, _bytes: u64, last_packet_number: u64) {
+    fn on_sent(&mut self, now: Instant, _bytes: u64, last_packet_number: u64) {
+        // The first packet on the new route counts for it.
+        if !cfg!(patched_quinn_proto) {
+            self.restart_on_new_route(now);
+        }
         self.max_sent_packet_number = last_packet_number;
     }
 
@@ -645,7 +718,7 @@ impl Controller for Bbr {
         app_limited: bool,
         rtt: &RttEstimator,
     ) {
-        self.on_packet_acked(now, sent, bytes, app_limited, rtt.min(), rtt.get());
+        self.on_packet_acked(now, sent, bytes, app_limited, rtt.get());
         #[cfg(feature = "transport-probe")]
         self.record_probe_rtt(rtt);
     }
@@ -732,10 +805,13 @@ impl Controller for Bbr {
     fn on_congestion_event(
         &mut self,
         _now: Instant,
-        _sent: Instant,
+        sent: Instant,
         is_persistent_congestion: bool,
         lost_bytes: u64,
     ) {
+        if self.restarted_at.is_some_and(|at| sent < at) {
+            return;
+        }
         self.lost_bytes += lost_bytes;
         self.total_lost += lost_bytes;
         // Nothing got through for several round trips: an outage, not a rate.
@@ -749,6 +825,11 @@ impl Controller for Bbr {
         self.min_cwnd = min_window(self.current_mtu);
         self.init_cwnd = INITIAL_WINDOW.max(self.min_cwnd);
         self.cwnd = self.cwnd.max(self.min_cwnd);
+    }
+
+    #[cfg(patched_quinn_proto)]
+    fn take_path_change(&mut self, now: Instant) -> bool {
+        self.restart_on_new_route(now)
     }
 
     fn window(&self) -> u64 {
@@ -981,6 +1062,12 @@ const STARTUP_GROWTH_TARGET: f32 = 1.25;
 const STARTUP_ROUNDS_WITHOUT_GROWTH: u64 = 3;
 const MIN_RTT_EXPIRY: Duration = Duration::from_secs(10);
 const PROBE_RTT_TIME: Duration = Duration::from_millis(200);
+/// What the path carries in this time stays in flight during ProbeRtt. In a
+/// local network the hosts take longer to answer than the packets travel: a
+/// window of 0.2 ms with answers after 1 ms sends at a fraction of the rate for
+/// the whole probe, and datagrams in real time are lost. The queue this may
+/// leave is as short.
+const PROBE_RTT_MIN_WINDOW: Duration = Duration::from_millis(2);
 /// Shortest policer sampling interval in rounds; the longest is four times
 /// this.
 const INTERVAL_MIN_ROUNDS: u32 = 4;

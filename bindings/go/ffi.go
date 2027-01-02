@@ -169,6 +169,17 @@ func ffiStreamWaitClosed(stream uint64, timeoutMS int32) *Error {
 	return nil
 }
 
+// ffiStreamEnd says how a stream ended: the descriptor reads end of file also
+// when the connection broke off.
+func ffiStreamEnd(stream uint64) *Error {
+	var object *C.char
+	status := C.latchet_stream_end(C.latchet_stream(stream), &object)
+	if status != C.LATCHET_OK {
+		return takeError(status, object)
+	}
+	return nil
+}
+
 // ffiStreamClose releases a stream handle and reports any internal failure.
 func ffiStreamClose(stream uint64) *Error {
 	var object *C.char
@@ -523,7 +534,8 @@ func ffiServiceFree(service uint64) {
 	C.latchet_service_free(C.latchet_service(service))
 }
 
-// ffiWhois maps a local address of an exposed connection to its peer.
+// ffiWhois maps a local address of an exposed connection to its peer. The
+// address may be followed by a space and the address it was accepted on.
 func ffiWhois(node uint64, address string) (string, *Error) {
 	text, free := cText(address)
 	defer free()
@@ -636,6 +648,18 @@ func ffiRevokeChildKey(node uint64, keyID string, timeoutMS int32) *Error {
 	defer free()
 	var object *C.char
 	status := C.latchet_revoke_child_key(C.latchet_node(node), text, C.int32_t(timeoutMS), &object)
+	if status != C.LATCHET_OK {
+		return takeError(status, object)
+	}
+	return nil
+}
+
+// ffiPing round trips a small encrypted message to another member.
+func ffiPing(node uint64, target string, timeoutMS int32) *Error {
+	text, free := cText(target)
+	defer free()
+	var object *C.char
+	status := C.latchet_ping(C.latchet_node(node), text, C.int32_t(timeoutMS), &object)
 	if status != C.LATCHET_OK {
 		return takeError(status, object)
 	}

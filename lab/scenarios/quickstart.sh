@@ -1,9 +1,9 @@
 #!/usr/bin/env bash
-# Run the published quick start in a fresh container.
+# Run the published one-machine example in a fresh container.
 #
 # The scenario does not keep its own copy of the commands: it extracts the shell
-# blocks from the "Run the server yourself" section of docs/quickstart.md and runs them in a new
-# container with the repository mounted, so a guide that stops working fails
+# blocks from the "Try it on one machine" section of docs/operator/server.md and
+# runs them in a new container with the repository mounted, so a guide that stops working fails
 # this scenario and the test uses the commands readers see.
 #
 # What it proves: a new user with latchet and latchet-server built from source
@@ -18,7 +18,6 @@ source "$(dirname "$0")/../lib.sh"
 
 SCENARIO="quickstart"
 SCRIPT="$LAB_WORK_DIR/quickstart.sh"
-SCRIPT_ZH="$LAB_WORK_DIR/quickstart-zh.sh"
 LOG="$LAB_WORK_DIR/quickstart.log"
 
 if [ "${LAB_LOCK_HELD:-0}" != "1" ]; then
@@ -40,17 +39,9 @@ extract_shell() {
         END { if (!seen) exit 1 }
     ' "$1"
 }
-if ! extract_shell "$ROOT_DIR/docs/quickstart.md" 'Run the server yourself' >"$SCRIPT"; then
-    lab_result "$SCENARIO" false 'the published quick-start section has no shell example'
+if ! extract_shell "$ROOT_DIR/docs/operator/server.md" 'Try it on one machine' >"$SCRIPT"; then
+    lab_result "$SCENARIO" false 'the published section has no shell example'
     exit 1
-fi
-if [ -f "$ROOT_DIR/docs/zh/quickstart.md" ]; then
-    # The translated page has the same sections in the same order.
-    SECTION=$(grep '^## ' "$ROOT_DIR/docs/quickstart.md" | grep -nx '## Run the server yourself' | cut -d: -f1)
-    if ! extract_shell "$ROOT_DIR/docs/zh/quickstart.md" "$SECTION" >"$SCRIPT_ZH" || ! cmp -s "$SCRIPT" "$SCRIPT_ZH"; then
-        lab_result "$SCENARIO" false 'docs/zh/quickstart.md shell example is missing or out of sync'
-        exit 1
-    fi
 fi
 
 start=$SECONDS

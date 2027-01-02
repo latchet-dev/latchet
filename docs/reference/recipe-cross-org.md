@@ -77,12 +77,15 @@ latchet cross-org sign --key /secure/vak.pem \
 The draft is JSON with `authorization_id` (32 hex), `version` (raise it for
 every change), the two network ids, the connector's public key,
 `not_before`/`not_after` (at most 30 days apart; plan shorter), the subject
-public keys in sorted order, one `services` entry per exact address or
+public keys (each once, in any order), one `services` entry per exact address or
 exact host name plus a single TCP port, and the two stream limits.
 
 Place the finished `auth.final.coa` file in the connector's watched directory
-(`/etc/latchet/cross-org/`). On a self-hosted server, both sides can also record
-it in their approval logs (see [Self-hosted](#self-hosted)).
+(`/etc/latchet/cross-org/`).
+
+A renewal may be placed early: the version in force stays until the new
+`not_before`. Keep the old file in the directory until then, or write the new one
+over it. Deleting a grant file ends that grant within five seconds.
 
 ## 4. Run the connector
 

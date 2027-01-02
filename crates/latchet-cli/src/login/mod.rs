@@ -421,7 +421,7 @@ pub fn parse_network_hint(raw: &str) -> Result<String, String> {
 }
 
 /// The request body of the authorize call.
-pub fn authorize_body(kind: Option<&str>, network: Option<&str>) -> String {
+pub fn authorize_body(kind: Option<&str>, network: Option<&str>, name: Option<&str>) -> String {
     let hostname = clip(&latchet_core::control::hostname(), 100);
     let mut body = json!({
         "hostname": if hostname.is_empty() { "unknown".to_owned() } else { hostname },
@@ -435,6 +435,12 @@ pub fn authorize_body(kind: Option<&str>, network: Option<&str>) -> String {
     if let Some(network) = network {
         body["network"] = json!(network);
     }
+    if let Some(name) = name
+        .map(|raw| clip(raw.trim(), 63))
+        .filter(|value| !value.is_empty())
+    {
+        body["name"] = json!(name);
+    }
     body.to_string()
 }
 
@@ -442,9 +448,10 @@ async fn authorize(
     server: &Server,
     kind: Option<&str>,
     network: Option<&str>,
+    name: Option<&str>,
 ) -> Result<Authorization, ErrorObject> {
     let response = match server
-        .post_json(AUTHORIZE_PATH, &authorize_body(kind, network))
+        .post_json(AUTHORIZE_PATH, &authorize_body(kind, network, name))
         .await
     {
         Ok(response) => response,
@@ -613,7 +620,16 @@ pub async fn login_command(
         args.tun = true;
     }
     crate::cli::check_up_args(&args)?;
-    if args.exit_node && !args.tun {
+    let exit_node_arg = args
+        .exit_node
+        .as_ref()
+        .map(|opt| crate::daemon::settings::ExitNodeStart::parse_flag(opt.as_deref()))
+        .transpose()?;
+    if exit_node_arg
+        .as_ref()
+        .is_some_and(crate::daemon::settings::ExitNodeStart::is_enabled)
+        && !args.tun
+    {
         let saved = if args.ephemeral {
             state::NodePreferences::default()
         } else {
@@ -646,26 +662,31 @@ pub async fn login_command(
         ensure_state_dir_writable(&state_dir)?;
     }
 
-    let authorization = authorize(&server, kind.map(sys::node_kind::NodeKind::as_str), network)
-        .await
-        .map_err(|error| {
-            if error.code != ErrorCode::Unsupported {
-                return error;
-            }
-            // With --env-file the installer is calling, and it is what takes
-            // the key.
-            let scope = if env_file.is_none() {
-                sys::state_dir::install_scope(&state_dir)
-            } else if sys::state_dir::user_installer_state_dir().as_deref() == Some(&state_dir) {
-                Some(InstalledScope::User)
-            } else {
-                Some(InstalledScope::System)
-            };
-            error.with_hint(format!(
-                "This server uses join keys; get one from its administrator and run: {}",
-                sys::state_dir::join_key_command(scope, &state_dir)
-            ))
-        })?;
+    let authorization = authorize(
+        &server,
+        kind.map(sys::node_kind::NodeKind::as_str),
+        network,
+        args.name.as_deref(),
+    )
+    .await
+    .map_err(|error| {
+        if error.code != ErrorCode::Unsupported {
+            return error;
+        }
+        // With --env-file the installer is calling, and it is what takes
+        // the key.
+        let scope = if env_file.is_none() {
+            sys::state_dir::install_scope(&state_dir)
+        } else if sys::state_dir::user_installer_state_dir().as_deref() == Some(&state_dir) {
+            Some(InstalledScope::User)
+        } else {
+            Some(InstalledScope::System)
+        };
+        error.with_hint(format!(
+            "This server uses join keys; get one from its administrator and run: {}",
+            sys::state_dir::join_key_command(scope, &state_dir)
+        ))
+    })?;
     if json_output {
         println!("{}", pending_json(&authorization));
     } else {
@@ -695,7 +716,8 @@ pub async fn login_command(
             grant.network, grant.node_name
         );
     }
-    let name = args.name.take().unwrap_or_else(|| grant.node_name.clone());
+    // The browser approval decides the final node name; --name was only a hint.
+    let name = grant.node_name.clone();
     if let Some(path) = env_file {
         let text = format!(
             "{}={}\n{}={name}\nLATCHET_NETWORK={}\n",
@@ -851,7 +873,7 @@ fn only_name_given(args: &UpArgs) -> Result<(), ErrorObject> {
         || relay.is_some()
         || cross_org_dir.is_some()
         || bypass_mark.is_some()
-        || *exit_node
+        || exit_node.is_some()
         || join_file.is_some()
         || config.is_some()
         || !expose.is_empty()
@@ -992,9 +1014,10 @@ async fn register_for_installed_service(
         }
     })?;
     let location = StateLocation::directory(state_dir.clone());
+    let mut unresolved_exit_name: Option<String> = None;
     if args.router
         || args.tun
-        || args.exit_node
+        || args.exit_node.is_some()
         || args.gateway
         || args.local_proxy.is_some()
         || args.relay.is_some()
@@ -1006,8 +1029,34 @@ async fn register_for_installed_service(
         if args.tun {
             preferences.tun = true;
         }
-        if args.exit_node {
-            preferences.exit_node = true;
+        if let Some(opt) = args.exit_node.as_ref() {
+            match crate::daemon::settings::ExitNodeStart::parse_flag(opt.as_deref())? {
+                crate::daemon::settings::ExitNodeStart::Keep => {
+                    if preferences.exit_node_preference().is_off() {
+                        preferences.set_exit_node_preference(state::ExitNodePreference::Auto);
+                    }
+                }
+                crate::daemon::settings::ExitNodeStart::Explicit(
+                    crate::daemon::settings::ExitNodeArg::Off,
+                ) => {
+                    preferences.set_exit_node_preference(state::ExitNodePreference::Off);
+                }
+                crate::daemon::settings::ExitNodeStart::Explicit(
+                    crate::daemon::settings::ExitNodeArg::Auto,
+                ) => {
+                    preferences.set_exit_node_preference(state::ExitNodePreference::Auto);
+                }
+                crate::daemon::settings::ExitNodeStart::Explicit(
+                    crate::daemon::settings::ExitNodeArg::Peer(peer),
+                ) => {
+                    if let Ok(key) = latchet_proto::identity::NodeId::from_hex(&peer) {
+                        preferences
+                            .set_exit_node_preference(state::ExitNodePreference::Pinned(key));
+                    } else {
+                        unresolved_exit_name = Some(peer);
+                    }
+                }
+            }
         }
         if args.gateway {
             preferences.gateway = true;
@@ -1021,7 +1070,7 @@ async fn register_for_installed_service(
         state::save_preferences(&location, &preferences)?;
         let given = [
             ("router", args.router),
-            ("exit-node", args.exit_node),
+            ("exit-node", args.exit_node.is_some()),
             ("gateway", args.gateway),
             ("relay", args.relay.is_some()),
         ];
@@ -1041,6 +1090,39 @@ async fn register_for_installed_service(
         .name()
         .map(|value| value.as_str().to_owned())
         .unwrap_or(name);
+    let resolve_exit_result = if let Some(peer_name) = unresolved_exit_name.as_deref() {
+        let mut events = node.events();
+        let map = if let Some(map) = node.netmap() {
+            Some(map)
+        } else {
+            let _ = tokio::time::timeout(Duration::from_secs(5), async {
+                while let Some(event) = events.recv().await {
+                    if matches!(event, latchet_core::node::NodeEvent::NetmapApplied { .. }) {
+                        break;
+                    }
+                }
+            })
+            .await;
+            node.netmap()
+        };
+        match map {
+            Some(map) => crate::sys::tun_bridge::exit::resolve_exit_router(&map, peer_name)
+                .and_then(|(key, _)| {
+                    let mut preferences = state::load_preferences(&location)?;
+                    preferences.set_exit_node_preference(state::ExitNodePreference::Pinned(key));
+                    state::save_preferences(&location, &preferences)
+                }),
+            None => Err(ErrorObject::new(
+                ErrorCode::ControlUnavailable,
+                format!(
+                    "Joined the network, but no network map arrived in time to resolve exit node {peer_name:?}."
+                ),
+            )
+            .with_hint("Run latchet set exit-node <peer> once the service is running.")),
+        }
+    } else {
+        Ok(())
+    };
     let _ = node.shutdown().await;
 
     if !sys::state_dir::has_registration(&state_dir) {
@@ -1056,19 +1138,28 @@ async fn register_for_installed_service(
     crate::daemon::settle_former_network(&state_dir)?;
 
     let service_started = tokio::task::spawn_blocking(move || {
-        sys::state_dir::try_start_installed_service(scope).is_ok()
+        sys::service::try_start_installed_service(scope).is_ok()
     })
     .await
     .unwrap_or(false);
 
+    // The node is registered: an exit node that could not be found must not
+    // leave it offline.
+    let exit_error = resolve_exit_result.err();
     if json_output {
-        println!(
-            "{}",
-            service_saved_json(&grant, &assigned_name, &state_dir, scope, service_started)
-        );
+        let mut saved =
+            service_saved_json(&grant, &assigned_name, &state_dir, scope, service_started);
+        if let Some(error) = &exit_error {
+            saved["exit_node_error"] = json!(error);
+        }
+        println!("{saved}");
     } else {
         for line in service_login_lines(&assigned_name, &state_dir, scope, service_started) {
             println!("{line}");
+        }
+        if let Some(error) = &exit_error {
+            println!("The exit node is not set: {}", error.message);
+            println!("Once the service runs, set it with: latchet set exit-node <peer>");
         }
     }
     Ok(ExitCode::SUCCESS)
@@ -1516,7 +1607,7 @@ mod tests {
 
     #[test]
     fn the_authorize_body_fits_the_server_limits() {
-        let body: Value = serde_json::from_str(&authorize_body(None, None)).expect("json");
+        let body: Value = serde_json::from_str(&authorize_body(None, None, None)).expect("json");
         for (name, limit) in [("hostname", 100), ("os", 32), ("arch", 32), ("version", 64)] {
             let text = body[name].as_str().expect(name);
             assert!(!text.is_empty() && text.len() <= limit, "{name}");
@@ -1525,13 +1616,13 @@ mod tests {
 
     #[test]
     fn the_authorize_body_carries_a_kind_only_when_given() {
-        let plain: Value = serde_json::from_str(&authorize_body(None, None)).expect("json");
+        let plain: Value = serde_json::from_str(&authorize_body(None, None, None)).expect("json");
         assert!(plain.get("kind").is_none());
         let computer: Value =
-            serde_json::from_str(&authorize_body(Some("computer"), None)).expect("json");
+            serde_json::from_str(&authorize_body(Some("computer"), None, None)).expect("json");
         assert_eq!(computer["kind"], "computer");
         let server: Value =
-            serde_json::from_str(&authorize_body(Some("server"), None)).expect("json");
+            serde_json::from_str(&authorize_body(Some("server"), None, None)).expect("json");
         assert_eq!(server["kind"], "server");
     }
 
@@ -1551,7 +1642,7 @@ mod tests {
             router_cidrs: None,
             cross_org_dir: None,
             bypass_mark: None,
-            exit_node: false,
+            exit_node: None,
             join_file: None,
             config: None,
             expose: Vec::new(),
@@ -1589,11 +1680,29 @@ mod tests {
 
     #[test]
     fn the_authorize_body_carries_a_network_only_when_given() {
-        let plain: Value = serde_json::from_str(&authorize_body(None, None)).expect("json");
+        let plain: Value = serde_json::from_str(&authorize_body(None, None, None)).expect("json");
         assert!(plain.get("network").is_none());
         let hinted: Value =
-            serde_json::from_str(&authorize_body(None, Some("0b6f-AB_9"))).expect("json");
+            serde_json::from_str(&authorize_body(None, Some("0b6f-AB_9"), None)).expect("json");
         assert_eq!(hinted["network"], "0b6f-AB_9");
+    }
+
+    #[test]
+    fn the_authorize_body_carries_a_name_only_when_given_and_keeps_hostname() {
+        let plain: Value = serde_json::from_str(&authorize_body(None, None, None)).expect("json");
+        assert!(plain.get("name").is_none());
+        let blank: Value =
+            serde_json::from_str(&authorize_body(None, None, Some("   \n\t  "))).expect("json");
+        assert!(blank.get("name").is_none());
+        let hinted: Value =
+            serde_json::from_str(&authorize_body(None, None, Some("prod-db"))).expect("json");
+        assert_eq!(hinted["name"], "prod-db");
+        assert_eq!(hinted["hostname"], plain["hostname"]);
+        let long_raw = format!("  {}\x07  ", "a".repeat(80));
+        let clipped: Value =
+            serde_json::from_str(&authorize_body(None, None, Some(&long_raw))).expect("json");
+        assert_eq!(clipped["name"].as_str().unwrap().len(), 63);
+        assert!(!clipped["name"].as_str().unwrap().contains('\x07'));
     }
 
     #[test]
@@ -1632,7 +1741,7 @@ mod tests {
         });
 
         let server = Server::parse(&format!("http://127.0.0.1:{}", addr.port())).expect("server");
-        let err = authorize(&server, Some("server"), None)
+        let err = authorize(&server, Some("server"), None, None)
             .await
             .expect_err("self-hosted server must fail login");
         assert_eq!(
@@ -1647,7 +1756,7 @@ mod tests {
 
         let https_server =
             Server::parse(&format!("https://127.0.0.1:{}", addr.port())).expect("https server");
-        let https_err = authorize(&https_server, Some("server"), None)
+        let https_err = authorize(&https_server, Some("server"), None, None)
             .await
             .expect_err("self-hosted https server must fail login");
         assert_eq!(
@@ -1691,7 +1800,7 @@ mod tests {
 
         let https_server =
             Server::parse(&format!("https://127.0.0.1:{}", addr.port())).expect("https server");
-        let err = authorize(&https_server, Some("server"), None)
+        let err = authorize(&https_server, Some("server"), None, None)
             .await
             .expect_err("untrusted plain TLS server must fail");
         assert_eq!(

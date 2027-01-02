@@ -499,8 +499,8 @@ async fn unproven_hellos_do_not_starve_a_real_client() {
     // challenge. Before the cookie check the relay must not charge the
     // per-source buckets, or a spoofer could silence the real client.
     let limits = RelayLimits {
-        hellos_per_sec: 1,
-        hellos_burst: 1,
+        preauth_packets_per_sec: 1,
+        preauth_packets_burst: 1,
         ..RelayLimits::default()
     };
     let cluster = Cluster::start_with(limits).await;
@@ -513,9 +513,13 @@ async fn unproven_hellos_do_not_starve_a_real_client() {
         node.send_message(cluster.udp(), &hello).await;
         let _ = node.recv_raw().await;
     }
-    // A real HELLO from the same address must still be answered.
+    // A real HELLO from the same address must still be answered, and the
+    // per-source pre-auth bucket must remain uncharged so AUTH succeeds.
     let challenge = node.challenge(cluster.udp()).await;
     let _ = challenge;
+    node.authenticate(&cluster, 3600)
+        .await
+        .expect("the real client must still authenticate");
 }
 
 #[tokio::test]

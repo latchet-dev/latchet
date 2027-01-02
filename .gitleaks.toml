@@ -21,9 +21,9 @@ regexTarget = "secret"
 regexes = ['^6bffa5b9e5b0c957f982e52486d500c1a50a0027ad4aafbfeb8e54a1be0382b3$']
 
 [[rules.allowlists]]
-description = "The installer smoke test joins with the published example key of a domain that does not resolve."
+description = "The installer tests join with the published example key of a domain that does not resolve."
 condition = "AND"
-paths = ['^\.github/workflows/ci\.yml$']
+paths = ['^(\.github/workflows/ci\.yml|scripts/installer-check-(macos\.sh|windows\.ps1))$']
 regexTarget = "secret"
 regexes = ['^latchet1_aebagbafaydqqcikbmga2dqpca\.lropxugvofkmpwcqqufmu5pmde\.join\.invalid$']
 
@@ -42,8 +42,37 @@ regexTarget = "secret"
 regexes = ['^0123456789abcdef0123456789abcdef$']
 
 [[rules.allowlists]]
-description = "The cross-org revocation unit test uses a synthetic authorization ID."
+description = "The cross-org revocation unit tests use synthetic authorization IDs."
 condition = "AND"
 paths = ['^crates/latchet-cli/src/cross_org\.rs$']
 regexTarget = "secret"
-regexes = ['^0a1b2c3d4e5f6a7b8c9d0e1f2a3b4c5d$']
+regexes = [
+  '^0a1b2c3d4e5f6a7b8c9d0e1f2a3b4c5d$',
+  '^ff1b2c3d4e5f6a7b8c9d0e1f2a3b4c5d$',
+]
+
+[[rules.allowlists]]
+description = "The Go lock and restart tests construct synthetic join token secrets."
+condition = "AND"
+paths = ['^bindings/go/internal/engine/(lock|restart)_test\.go$']
+regexTarget = "secret"
+regexes = [
+  '^1234567890abcdef$',
+  '^fedcba0987654321$',
+]
+
+[[rules.allowlists]]
+description = "The shared Rust/Go lock test vectors hold fixed-seed test keys."
+condition = "AND"
+paths = [
+  '^bindings/go/internal/lock/testdata/lock_vectors\.json$',
+  '^bindings/go/internal/wire/testdata/lock_vectors\.json$',
+]
+regexTarget = "secret"
+regexes = [
+  '^MFECAQEwBQYDK2VwBCIEIAIDBAUGBwgJCgsMDQ4PEBESExQVFhcYGRobHB0eHyAhgSEAQ83AI9ItX54QfRoGk0V9NdHRDrfSHHIRkvVvXeQGZdM$',
+  '^43cdc023d22d5f9e107d1a0693457d35d1d10eb7d21c721192f56f5de40665d3$',
+  '^79b5562e8fe654f94078b112e8a98ba7901f853ae695bed7e0e3910bad049664$',
+  '^ed54a59fb1ac3a51239351362941b868e85a60e3d7b2485d828821dc7a69c279$',
+  '^af4927db60a3b8ab01a0d15ad475699935982c49a3d19c13779574fa94bec985$',
+]

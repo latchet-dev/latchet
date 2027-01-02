@@ -149,8 +149,8 @@ A gateway receiving an active `endpoints[]` entry ([Network map](netmap.md) sect
 * accept connections only from source IPv4 addresses matching `allow_cidrs`
   (closing unauthorized sources immediately before reading application data);
 * forward accepted connections as `TCP_CONNECT` streams to `target` on `port`
-  without terminating TLS or modifying application bytes (capped at 256
-  concurrent connections and 50 accepts/s per entry).
+  without terminating TLS or modifying application bytes (capped at 1024
+  concurrent connections and 200 accepts/s per entry).
 
 When `expires_at` passes, the entry is omitted from compiled maps and closed by
 the gateway without rewriting the stored policy document.

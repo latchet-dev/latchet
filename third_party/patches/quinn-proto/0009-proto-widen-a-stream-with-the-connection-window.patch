@@ -7,12 +7,31 @@ License: MIT OR Apache-2.0, as quinn-proto.
 The receive window of a connection can change while it runs, that of a stream
 cannot. Once the connection has no more room than one stream may take, a stream
 that nobody reads blocks all others. The configured window is now what a new
-stream starts with, and a stream that is being read gets half the window of the
-connection when that is more.
+stream starts with, and a stream that is being read gets half of what the
+unread data of the other streams leaves of the connection's window, when that
+is more.
 
---- a/src/connection/streams/recv.rs	2026-12-28 17:39:51
-+++ b/src/connection/streams/recv.rs	2026-12-28 18:10:24
-@@ -110,7 +110,9 @@
+diff -ru a/src/connection/streams/recv.rs b/src/connection/streams/recv.rs
+--- a/src/connection/streams/recv.rs	2027-01-01 00:00:00
++++ b/src/connection/streams/recv.rs	2027-01-01 00:00:00
+@@ -102,6 +102,16 @@
+         Ok((read_credits, ShouldTransmit(self.is_receiving())))
+     }
+ 
++    /// The window of this stream once it is being read
++    ///
++    /// Half of what the unread data of the other streams leaves of the connection's window, so
++    /// that some room remains when several streams stop being read one after another. `unread`
++    /// is that of all streams.
++    pub(super) fn read_window(&self, start: u64, connection: u64, unread: u64) -> u64 {
++        let others = unread.saturating_sub(self.end - self.assembler.bytes_read());
++        start.max(connection.saturating_sub(others) / 2)
++    }
++
+     /// Returns the window that should be advertised in a `MAX_STREAM_DATA` frame
+     ///
+     /// The method returns a tuple which consists of the window that should be
+@@ -110,7 +120,9 @@
      /// `false` the new window should only be transmitted if a previous transmission
      /// had failed.
      pub(super) fn max_stream_data(&mut self, stream_receive_window: u64) -> (u64, ShouldTransmit) {
@@ -23,70 +42,123 @@ connection when that is more.
  
          // Only announce a window update if it's significant enough
          // to make it worthwhile sending a MAX_STREAM_DATA frame.
-@@ -362,7 +364,7 @@
+@@ -360,9 +372,20 @@
+         // recorded by `stream_freed` calls in `next`.
+         let mut should_transmit = self.streams.queue_max_stream_id(self.pending);
  
++        // Issue connection-level flow control credit for any data we read regardless of state.
++        // First, so that what was just read no longer counts as unread below.
++        let max_data = self.streams.add_read_credits(self.read);
++        self.pending.max_data |= max_data.0;
++        should_transmit |= max_data.0;
++
          // If the stream hasn't finished, we may need to issue stream-level flow control credit
          if let ChunksState::Readable(mut rs) = state {
 -            let (_, max_stream_data) = rs.max_stream_data(self.streams.stream_receive_window);
-+            let (_, max_stream_data) = rs.max_stream_data(self.streams.read_stream_receive_window);
++            let window = rs.read_window(
++                self.streams.stream_receive_window,
++                self.streams.widening_window,
++                self.streams.unread_data(),
++            );
++            let (_, max_stream_data) = rs.max_stream_data(window);
              should_transmit |= max_stream_data.0;
              if max_stream_data.0 {
                  self.pending.max_stream_data.insert(self.id);
---- a/src/connection/streams/state.rs	2026-12-28 17:39:51
-+++ b/src/connection/streams/state.rs	2026-12-28 18:10:24
-@@ -133,8 +133,12 @@
+@@ -373,10 +396,6 @@
+                 .insert(self.id, Some(StreamRecv::Open(rs)));
+         }
+ 
+-        // Issue connection-level flow control credit for any data we read regardless of state
+-        let max_data = self.streams.add_read_credits(self.read);
+-        self.pending.max_data |= max_data.0;
+-        should_transmit |= max_data.0;
+         ShouldTransmit(should_transmit)
+     }
+ }
+diff -ru a/src/connection/streams/state.rs b/src/connection/streams/state.rs
+--- a/src/connection/streams/state.rs	2027-01-01 00:00:00
++++ b/src/connection/streams/state.rs	2027-01-01 00:00:00
+@@ -133,8 +133,11 @@
      ///
      /// Note this may be less than `buffered_data` if the user has set a new value.
      pub(super) send_window: u64,
 -    /// Configured upper bound for how much unacked data the peer can send us per stream
 +    /// Configured upper bound for how much unacked data the peer can send us on a new stream
      pub(super) stream_receive_window: u64,
-+    /// The same for a stream that is being read
-+    ///
-+    /// Follows `receive_window`, see [`set_receive_window`](Self::set_receive_window).
-+    pub(super) read_stream_receive_window: u64,
++    /// The connection window that a stream being read is widened by, zero until
++    /// [`set_receive_window`](Self::set_receive_window) is called
++    pub(super) widening_window: u64,
  
      // Pertinent state from the TransportParameters supplied by the peer
      initial_max_stream_data_uni: VarInt,
-@@ -189,6 +193,7 @@
+@@ -189,6 +192,7 @@
              buffered_data: 0,
              send_window,
              stream_receive_window: stream_receive_window.into(),
-+            read_stream_receive_window: stream_receive_window.into(),
++            widening_window: 0,
              initial_max_stream_data_uni: 0u32.into(),
              initial_max_stream_data_bidi_local: 0u32.into(),
              initial_max_stream_data_bidi_remote: 0u32.into(),
-@@ -588,7 +593,7 @@
+@@ -568,6 +572,7 @@
+         }
+ 
+         // MAX_STREAM_DATA
++        let unread = self.unread_data();
+         while buf.len() + 17 < max_size {
+             let id = match pending.max_stream_data.iter().next() {
+                 Some(x) => *x,
+@@ -588,7 +593,8 @@
              }
              retransmits.get_or_create().max_stream_data.insert(id);
  
 -            let (max, _) = rs.max_stream_data(self.stream_receive_window);
-+            let (max, _) = rs.max_stream_data(self.read_stream_receive_window);
++            let window = rs.read_window(self.stream_receive_window, self.widening_window, unread);
++            let (max, _) = rs.max_stream_data(window);
              rs.record_sent_max_stream_data(max);
  
              trace!(stream = %id, max = max, "MAX_STREAM_DATA");
-@@ -995,6 +1000,9 @@
+@@ -995,6 +1001,9 @@
  
      /// Set the receive_window and returns whether the receive_window has been
      /// expanded or shrunk: true if expanded, false if shrunk.
 +    ///
-+    /// A stream that is being read gets up to half of it from then on, so that one stream which
-+    /// is not read leaves room for the others.
++    /// A stream that is being read gets up to half of what the other streams leave of it, see
++    /// [`Recv::read_window`].
      pub(crate) fn set_receive_window(&mut self, receive_window: VarInt) -> bool {
          let receive_window = receive_window.into();
          let mut expanded = false;
-@@ -1017,6 +1025,7 @@
+@@ -1017,6 +1026,7 @@
              self.receive_window_shrink_debt = self.receive_window_shrink_debt.saturating_add(diff);
          }
          self.receive_window = receive_window;
-+        self.read_stream_receive_window = self.stream_receive_window.max(receive_window / 2);
++        self.widening_window = receive_window;
          expanded
      }
  
-@@ -2282,6 +2291,46 @@
+@@ -1033,6 +1043,16 @@
+         }
      }
  
-     #[test]
++    /// Data received on all streams that has not been read
++    ///
++    /// The peer was granted the window and any shrink debt beyond what has been read.
++    pub(super) fn unread_data(&self) -> u64 {
++        self.data_recvd
++            .saturating_add(self.receive_window)
++            .saturating_add(self.receive_window_shrink_debt)
++            .saturating_sub(self.local_max_data)
++    }
++
+     /// Adds credits to the connection flow control window
+     ///
+     /// Returns whether a `MAX_DATA` frame should be enqueued as soon as possible.
+@@ -2279,6 +2299,97 @@
+             let _ = receive(&mut server, index % 8, index / 8 * 40, 40).unwrap();
+         }
+         assert!(retained(&server) <= limit * 2);
++    }
++
++    #[test]
 +    fn a_read_stream_gets_half_the_receive_window() {
 +        let mut server = make(Side::Server);
 +        let initial = server.stream_receive_window;
@@ -110,7 +182,13 @@ connection when that is more.
 +            let update = pending.max_stream_data.contains(&id);
 +            let recv = server.recv.get_mut(&id).unwrap().as_mut().unwrap();
 +            let recv = recv.as_open_recv_mut().unwrap();
-+            let (max, _) = recv.max_stream_data(server.read_stream_receive_window);
++            let window = recv.read_window(
++                server.stream_receive_window,
++                server.widening_window,
++                server.data_recvd + server.receive_window + server.receive_window_shrink_debt
++                    - server.local_max_data,
++            );
++            let (max, _) = recv.max_stream_data(window);
 +            recv.record_sent_max_stream_data(max);
 +            (update, max)
 +        };
@@ -127,6 +205,48 @@ connection when that is more.
 +    }
 +
 +    #[test]
-     fn shrink_then_expand_receive_window() {
-         let mut server = make(Side::Server);
-         let initial_window = server.receive_window;
++    fn streams_paused_in_turn_leave_room_for_another() {
++        let mut server = make(Side::Server);
++        let initial = server.stream_receive_window;
++        server.set_receive_window(((initial * 8) as u32).into());
++        let frame = |index, offset, len: u64| frame::Stream {
++            id: StreamId::new(Side::Client, Dir::Uni, index),
++            offset,
++            fin: false,
++            data: Bytes::from(vec![0; len as usize]),
++        };
++        for index in 0..2 {
++            let _ = server.received(frame(index, 0, 1), 1).unwrap();
++            let mut pending = Retransmits::default();
++            let id = StreamId::new(Side::Client, Dir::Uni, index);
++            let mut recv = RecvStream {
++                id,
++                state: &mut server,
++                pending: &mut pending,
++            };
++            let mut chunks = recv.read(true).unwrap();
++            while let Ok(Some(_)) = chunks.next(usize::MAX) {}
++            let _ = chunks.finalize();
++
++            // Write the announcement, then use all of it without reading
++            let mut buf = Vec::with_capacity(1200);
++            server.write_control_frames(
++                &mut buf,
++                &mut pending,
++                &mut ThinRetransmits::default(),
++                &mut FrameStats::default(),
++                1200,
++            );
++            let recv = server.recv.get_mut(&id).unwrap().as_mut().unwrap();
++            let recv = recv.as_open_recv_mut().unwrap();
++            let granted = recv.max_stream_data(initial).0;
++            let _ = server
++                .received(frame(index, 1, granted - 1), (granted - 1) as usize)
++                .unwrap();
++        }
++        let _ = server
++            .received(frame(2, 0, initial), initial as usize)
++            .unwrap();
+     }
+ 
+     #[test]

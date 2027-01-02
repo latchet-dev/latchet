@@ -520,7 +520,7 @@ mod tests {
         }
         assert_eq!(keys[0], keys[1]);
 
-        std::fs::write(directory.join(RELAY_KEY_FILE), "").expect("damage the key");
+        std::fs::write(directory.join(RELAY_KEY_FILE), "half a key").expect("damage the key");
         let error = EmbeddedRelay::bind(&config, &directory, vec![server_key])
             .await
             .expect_err("a damaged key must not be replaced silently");

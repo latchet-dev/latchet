@@ -26,7 +26,7 @@ use crate::udp::{UdpListener, UdpSocket};
 /// keeps it across runs, `ephemeral=True` keeps it in memory and gives the node
 /// a new identity on every run. Passing neither is an error.
 #[pyfunction]
-#[pyo3(signature = (join=None, name=None, ephemeral=None, state_dir=None, shutdown_timeout=None))]
+#[pyo3(signature = (join=None, name=None, ephemeral=None, state_dir=None, shutdown_timeout=None, router=None))]
 pub fn up(
     py: Python<'_>,
     join: Option<String>,
@@ -34,6 +34,7 @@ pub fn up(
     ephemeral: Option<bool>,
     state_dir: Option<PathBuf>,
     shutdown_timeout: Option<f64>,
+    router: Option<bool>,
 ) -> PyResult<Bound<'_, PyAny>> {
     validate_location(ephemeral, &state_dir)?;
     let shutdown_duration = match shutdown_timeout {
@@ -71,6 +72,9 @@ pub fn up(
         };
         if let Some(duration) = shutdown_duration {
             builder = builder.shutdown_timeout(duration);
+        }
+        if router == Some(true) {
+            builder = builder.router(true);
         }
         let node = builder.build().await.map_err(from_error)?;
         Ok(Node::new(node))
@@ -404,6 +408,19 @@ impl Node {
         Ok(list.unbind())
     }
 
+    /// True when this node currently has the router role enabled.
+    pub fn is_router(&self) -> bool {
+        self.inner.is_router()
+    }
+
+    /// Switches the router role on or off while the node runs.
+    ///
+    /// This is this node's own opt-in; an administrator-approved route through
+    /// this node is still required before any traffic is forwarded.
+    pub fn set_router(&self, enabled: bool) -> PyResult<()> {
+        self.inner.set_router(enabled).map_err(from_error)
+    }
+
     /// Mint a narrower, shorter lived join key for a child node and return its
     /// token, optional `key_id`, and optional `expires_at`.
     ///
@@ -471,10 +488,21 @@ impl Node {
     /// Find out which peer is behind a local address of an exposed connection.
     ///
     /// `address` is the source address the local service saw, either as an
-    /// (ip, port) tuple or as "IP:PORT".
-    pub fn whois(&self, address: &Bound<'_, PyAny>) -> PyResult<PeerInfo> {
+    /// (ip, port) tuple or as "IP:PORT". `local`, in the same form, is the
+    /// address the service accepted the connection on; with both addresses the
+    /// answer is for exactly this connection.
+    #[pyo3(signature = (address, local=None))]
+    pub fn whois(
+        &self,
+        address: &Bound<'_, PyAny>,
+        local: Option<&Bound<'_, PyAny>>,
+    ) -> PyResult<PeerInfo> {
         let address = parse_address(address)?;
-        let peer = self.inner.whois(address).map_err(from_error)?;
+        let peer = match local {
+            Some(local) => self.inner.whois_on(address, parse_address(local)?),
+            None => self.inner.whois(address),
+        }
+        .map_err(from_error)?;
         Ok(PeerInfo::from_peer(&peer))
     }
 
@@ -486,6 +514,25 @@ impl Node {
     /// A snapshot of the node, including the path and round trip time per peer.
     pub fn status(&self) -> Status {
         Status::from_status(&self.inner.status())
+    }
+
+    /// Round trip a small encrypted message to another member.
+    ///
+    /// Opens the session to the peer if there is none, checking the path, the
+    /// peer identity, and that the peer answers without requiring a published
+    /// port. `target` may be a member name, a suffixed name, or a NodeId.
+    pub fn ping<'py>(&self, py: Python<'py>, target: String) -> PyResult<Bound<'py, PyAny>> {
+        if target.trim().is_empty() {
+            return Err(local_error(
+                "invalid_argument",
+                "target must not be empty.",
+                "Pass a member name, a suffixed name or a node id.",
+            ));
+        }
+        let node = self.inner.clone();
+        py_future(py, async move {
+            node.ping(Target::from(target)).await.map_err(from_error)
+        })
     }
 
     /// A snapshot of UDP drops since the node started.
@@ -586,7 +633,9 @@ fn invalid_address() -> PyErr {
 #[pyclass(module = "latchet._latchet")]
 pub struct Listener {
     inner: Arc<tokio::sync::Mutex<Option<latchet::TcpListener>>>,
-    cancel: Arc<tokio::sync::Notify>,
+    // A flag, not a notification: every accept has to see it, including the
+    // ones still waiting their turn for the listener.
+    closed: tokio::sync::watch::Sender<bool>,
     port: u16,
 }
 
@@ -594,18 +643,9 @@ impl Listener {
     fn new(listener: latchet::TcpListener, port: u16) -> Self {
         Self {
             inner: Arc::new(tokio::sync::Mutex::new(Some(listener))),
-            cancel: Arc::new(tokio::sync::Notify::new()),
+            closed: tokio::sync::watch::Sender::new(false),
             port,
         }
-    }
-}
-
-impl Drop for Listener {
-    fn drop(&mut self) {
-        // A pending accept holds the only other reference to the listener. Waking
-        // it lets the last reference go, which withdraws the published port.
-        self.cancel.notify_waiters();
-        self.cancel.notify_one();
     }
 }
 
@@ -620,7 +660,9 @@ impl Listener {
     /// Wait for the next connection from the network.
     pub fn accept<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
         let inner = self.inner.clone();
-        let cancel = self.cancel.clone();
+        // Dropping the listener drops the sender, which also ends the wait. That
+        // lets the last reference go and withdraws the published port.
+        let mut closed = self.closed.subscribe();
         let port = self.port;
         py_future(py, async move {
             let (stream, peer) = {
@@ -629,8 +671,9 @@ impl Listener {
                     return Err(listener_closed());
                 };
                 tokio::select! {
+                    biased;
+                    _ = closed.wait_for(|closed| *closed) => return Err(listener_closed()),
                     accepted = listener.accept() => accepted.map_err(from_error)?,
-                    _ = cancel.notified() => return Err(listener_closed()),
                 }
             };
             let info = PeerInfo::from_peer(&peer);
@@ -641,12 +684,8 @@ impl Listener {
     /// Stop listening and unpublish the port.
     pub fn close<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
         let inner = self.inner.clone();
-        let cancel = self.cancel.clone();
+        self.closed.send_replace(true);
         py_future(py, async move {
-            // Wake every accept that is already pending, and leave one permit for
-            // an accept that starts after the listener has been taken away.
-            cancel.notify_waiters();
-            cancel.notify_one();
             let mut guard = inner.lock().await;
             guard.take();
             Ok(())

@@ -48,8 +48,10 @@
  * half-closes the stream in the same direction. No bytes cross the ABI per
  * message, and one connection costs one descriptor and one copy task until the
  * descriptor is closed. The same calls can return a latchet_stream handle,
- * which names the stream for latchet_stream_wait_closed(): the operating system
- * reuses a descriptor number as soon as it is closed, a handle is never reused.
+ * which names the stream for latchet_stream_wait_closed() and
+ * latchet_stream_end(): the operating system reuses a descriptor number as soon
+ * as it is closed, a handle is never reused. A connection that broke off reads
+ * as end of file; latchet_stream_end() says whether the peer finished.
  * Pass null for out_stream when the handle is not needed; then there is nothing
  * to release. The data plane calls report LATCHET_UNSUPPORTED on platforms that
  * have no descriptor passing.
@@ -577,9 +579,11 @@ int32_t latchet_udp_recv(latchet_udp_socket socket, uint8_t * buffer, size_t cap
 /*
  * Finds out which member is behind a local address of an exposed connection.
  *
- * addr is the peer address the local service saw, written as IP:PORT. The
- * answer is only available while the connection is open. Returns the same peer
- * object as latchet_accept.
+ * addr is the peer address the local service saw, written as IP:PORT. It
+ * may be followed by one space and the local address the service accepted the
+ * connection on; with both addresses the answer is for exactly this
+ * connection. The answer is only available while the connection is open.
+ * Returns the same peer object as latchet_accept.
  *
  * Safety:
  *
@@ -698,6 +702,35 @@ void latchet_events_free(latchet_event_stream stream);
 int32_t latchet_set_power_mode(latchet_node node, int32_t mode, char ** out_error);
 
 /*
+ * Tells the node that the host's network changed, for example from a mobile
+ * operating system's connectivity callback.
+ *
+ * The node connects to its relays again and probes its peers at once. Hosts
+ * whose kernel reports network changes do not need this. The call returns
+ * immediately.
+ *
+ * Safety:
+ *
+ * The handle must be a value returned by latchet_up or zero.
+ */
+int32_t latchet_network_changed(latchet_node node, char ** out_error);
+
+/*
+ * Round trips a small encrypted message to another member.
+ *
+ * This opens the session to the peer if there is none, checking the path, the
+ * peer identity and that the peer answers without requiring a published port.
+ * target may be a member name, a suffixed name or a node id. A timeout_ms
+ * of zero uses the default deadline of 30 seconds.
+ *
+ * Safety:
+ *
+ * target must be NUL terminated UTF-8, and out_error must be null or
+ * writable for one string pointer.
+ */
+int32_t latchet_ping(latchet_node node, const char * target, int32_t timeout_ms, char ** out_error);
+
+/*
  * Mints a narrower, shorter lived join key for a child node and writes a
  * caller-owned JSON object ({"token":...,"key_id":...,"expires_at":...}) to
  * out_json.
@@ -751,6 +784,24 @@ int32_t latchet_mint_join_token(latchet_node node, const char * tags_json, uint3
  * The handle must be a value this library returned or zero.
  */
 int32_t latchet_stream_wait_closed(latchet_stream stream, int32_t timeout_ms, char ** out_error);
+
+/*
+ * Says how a stream ended, for a caller that just read end of file.
+ *
+ * The descriptor is one end of a local socket pair, which cannot carry a reset:
+ * a connection that broke off reads the same as one the peer finished. This
+ * call tells them apart and never blocks. It succeeds when the peer ended the
+ * stream in order, and otherwise returns an error with the code
+ * peer_unreachable, or policy_denied when the permission was withdrawn.
+ * stream is the handle latchet_dial, latchet_dial_via or
+ * latchet_accept returned next to the descriptor.
+ *
+ * Safety:
+ *
+ * The handle must be a value this library returned or zero, and out_error
+ * must be null or writable for one string pointer.
+ */
+int32_t latchet_stream_end(latchet_stream stream, char ** out_error);
 
 /*
  * Releases a stream handle, reporting any internal failure through

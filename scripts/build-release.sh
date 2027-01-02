@@ -9,6 +9,7 @@
 #
 # Usage: scripts/build-release.sh
 #        scripts/build-release.sh --stage-installer TARGET [BINARY]
+#        scripts/build-release.sh --stage-gateway TARGET [BINARY]
 #        scripts/build-release.sh --stage-skill
 #        scripts/build-release.sh --stage-sbom
 #        scripts/build-release.sh --finalize-installer
@@ -210,6 +211,19 @@ build_linux_once() {
     fi
 }
 
+# Archive members belong to root, not to whoever builds: unpacking under sudo
+# keeps the stored owner, and that account could then replace the program.
+# macOS archives are packed by BSD tar, which spells the options differently.
+root_tar() {
+    local owner=(--owner=0 --group=0)
+    case "$(tar --version)" in
+        *'GNU tar'*) ;;
+        *) owner=(--uid 0 --gid 0 --uname '' --gname '') ;;
+    esac
+    # COPYFILE_DISABLE=1 stops BSD tar from adding AppleDouble ._* metadata entries.
+    COPYFILE_DISABLE=1 tar "${owner[@]}" --numeric-owner "$@"
+}
+
 stage_installer() (
     local target="$1" binary="${2:-}" os arch format exe unit libc=
     case "$target" in
@@ -290,14 +304,41 @@ PY
             echo "zopfli is needed to pack the Linux archives; install the zopfli package" >&2
             return 1
         fi
-        COPYFILE_DISABLE=1 tar -cf "$scratch/payload.tar" -C "$scratch/payload" "$exe" "$unit"
+        root_tar -cf "$scratch/payload.tar" -C "$scratch/payload" "$exe" "$unit"
         zopfli --i5 -c "$scratch/payload.tar" >"$scratch/$archive"
     elif [ "$format" = zip ]; then
         python3 -m zipfile -c "$scratch/$archive" "$scratch/payload/$exe"
     else
-        # COPYFILE_DISABLE=1 stops macOS BSD tar from adding AppleDouble ._* metadata entries.
-        COPYFILE_DISABLE=1 tar -czf "$scratch/$archive" -C "$scratch/payload" "$exe" "$unit"
+        root_tar -czf "$scratch/$archive" -C "$scratch/payload" "$exe" "$unit"
     fi
+    mv -f -- "$scratch/$archive" "$INSTALLER_DIST/$archive"
+    printf 'staged %s\n' "$INSTALLER_DIST/$archive"
+)
+
+# latchet-gateway is one static program for each architecture, so a small box in
+# an office or a plant runs it whatever its Linux distribution is.
+stage_gateway() (
+    local target="$1" binary="${2:-}" arch archive
+    case "$target" in
+        x86_64-unknown-linux-musl) arch=amd64 ;;
+        aarch64-unknown-linux-musl) arch=arm64 ;;
+        *) echo "unsupported gateway target: $target" >&2; return 2 ;;
+    esac
+    if ! command -v zopfli >/dev/null 2>&1; then
+        echo "zopfli is needed to pack the Linux archives; install the zopfli package" >&2
+        return 1
+    fi
+    if [ -z "$binary" ]; then
+        (cd "$ROOT" && build_linux "$target" -p latchet-gateway)
+        binary="$ROOT/target/$target/release/latchet-gateway"
+    fi
+    mkdir -p "$INSTALLER_DIST"
+    scratch="$(mktemp -d "$INSTALLER_DIST/.stage.XXXXXXXX")"
+    trap 'rm -rf -- "$scratch"' EXIT
+    install -m 0755 "$binary" "$scratch/latchet-gateway"
+    archive="latchet-gateway-linux-$arch.tar.gz"
+    root_tar -cf "$scratch/payload.tar" -C "$scratch" latchet-gateway
+    zopfli --i5 -c "$scratch/payload.tar" >"$scratch/$archive"
     mv -f -- "$scratch/$archive" "$INSTALLER_DIST/$archive"
     printf 'staged %s\n' "$INSTALLER_DIST/$archive"
 )
@@ -369,6 +410,8 @@ finalize_installer() (
         latchet-darwin-arm64.tar.gz
         latchet-windows-amd64.zip
         latchet-windows-arm64.zip
+        latchet-gateway-linux-amd64.tar.gz
+        latchet-gateway-linux-arm64.tar.gz
     )
     local -a archives=() missing=()
     version=$(workspace_version)
@@ -523,6 +566,10 @@ case "${1:-}" in
     --stage-installer)
         [ "$#" -ge 2 ] && [ "$#" -le 3 ] || exit 2
         stage_installer "$2" "${3:-}"
+        exit ;;
+    --stage-gateway)
+        [ "$#" -ge 2 ] && [ "$#" -le 3 ] || exit 2
+        stage_gateway "$2" "${3:-}"
         exit ;;
     --stage-skill)
         [ "$#" -eq 1 ] || exit 2

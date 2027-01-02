@@ -17,9 +17,10 @@ use latchet_core::tls::{Identity, NodeKey};
 use latchet_ffi::{
     latchet_dial_udp_via, latchet_events_free, latchet_events_next, latchet_events_subscribe,
     latchet_listen, latchet_listener_free, latchet_mint_child_key, latchet_mint_join_token,
-    latchet_node_free, latchet_revoke_child_key, latchet_routes_json, latchet_shutdown,
-    latchet_string_free, latchet_udp_recv, latchet_udp_send, latchet_udp_socket_free, latchet_up,
-    LatchetEventStream, LatchetListener, LatchetNode, LatchetOptions, LatchetUdpSocket,
+    latchet_node_free, latchet_ping, latchet_revoke_child_key, latchet_routes_json,
+    latchet_shutdown, latchet_string_free, latchet_udp_recv, latchet_udp_send,
+    latchet_udp_socket_free, latchet_up, LatchetEventStream, LatchetListener, LatchetNode,
+    LatchetOptions, LatchetUdpSocket,
 };
 #[cfg(feature = "packet")]
 use latchet_ffi::{
@@ -590,6 +591,28 @@ fn ffi_live_routes_dial_udp_via_events_and_shutdown_end() {
     assert_eq!(&recv_buf[..recv_len], payload);
     unsafe { latchet_udp_socket_free(udp_sock) };
 
+    // 5b. Ping the reachable router peer and verify an unknown peer fails with a protocol error.
+    let ping_ok_target = CString::new("router").unwrap();
+    let mut err: *mut std::ffi::c_char = ptr::null_mut();
+    assert_eq!(
+        unsafe { latchet_ping(client, ping_ok_target.as_ptr(), 5_000, &mut err) },
+        STATUS_OK,
+        "latchet_ping to reachable peer failed: {:?}",
+        take_opt_error(err)
+    );
+    assert!(err.is_null());
+
+    let missing_target = CString::new("no-such-peer").unwrap();
+    let mut err: *mut std::ffi::c_char = ptr::null_mut();
+    let missing_status = unsafe { latchet_ping(client, missing_target.as_ptr(), 5_000, &mut err) };
+    assert_ne!(missing_status, STATUS_OK);
+    let missing_err: serde_json::Value =
+        serde_json::from_str(&take_c_string(err)).expect("valid error json");
+    assert!(
+        missing_err["code"].as_str().is_some_and(|c| !c.is_empty()),
+        "expected protocol error code, got: {missing_err}"
+    );
+
     // 6. Shut down the client node and verify latchet_events_next drains live events,
     // receives control:stopped, and ends with out_ended == 1 (never timing out).
     let mut err: *mut std::ffi::c_char = ptr::null_mut();
@@ -599,6 +622,14 @@ fn ffi_live_routes_dial_udp_via_events_and_shutdown_end() {
         "latchet_shutdown failed: {:?}",
         take_opt_error(err)
     );
+
+    // Pinging after shutdown must fail with cancelled.
+    let mut err: *mut std::ffi::c_char = ptr::null_mut();
+    let stopped_status = unsafe { latchet_ping(client, ping_ok_target.as_ptr(), 5_000, &mut err) };
+    assert_ne!(stopped_status, STATUS_OK);
+    let stopped_err: serde_json::Value =
+        serde_json::from_str(&take_c_string(err)).expect("valid error json");
+    assert_eq!(stopped_err["code"], "cancelled");
 
     let mut seen_kinds = Vec::new();
     let mut saw_stopped = false;

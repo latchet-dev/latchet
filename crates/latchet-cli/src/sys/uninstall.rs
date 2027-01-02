@@ -126,6 +126,7 @@ const KNOWN_STATE_FILES: &[&str] = &[
     naming::NETWORKS_FILE,
     naming::CLAIMS_FILE,
     naming::FORMER_FILE,
+    crate::sys::resolver::OPENRESOLV_RECORD,
     naming::DAEMON_SOCKET_FILE,
     "system-proxy.json",
     crate::tun::RULE_RECORD_FILE,
@@ -1489,7 +1490,13 @@ pub fn remove_service(
                 {
                     return remove_systemd_dropins(layout, removed, skipped, warnings);
                 }
-                #[cfg(not(target_os = "linux"))]
+                #[cfg(target_os = "macos")]
+                {
+                    // launchd keeps a loaded job, and the copy it ran stays,
+                    // after somebody deleted the service file.
+                    return remove_macos_launchd_service(layout, removed, skipped, warnings);
+                }
+                #[cfg(not(any(target_os = "linux", target_os = "macos")))]
                 {
                     let _ = (removed, skipped, warnings);
                     return false;
@@ -2053,7 +2060,15 @@ pub fn stop_residual_daemons(
     #[cfg(unix)]
     {
         let my_pid = std::process::id();
-        let pids = find_unix_daemon_pids(state_dir, expected_uid, my_pid);
+        let pids = match find_unix_daemon_pids(state_dir, expected_uid, my_pid) {
+            Ok(pids) => pids,
+            Err(err) => {
+                warnings.push(format!(
+                    "Could not check for a running Latchet daemon ({err}). Stop it manually if one is still running."
+                ));
+                return false;
+            }
+        };
         if pids.is_empty() {
             return false;
         }
@@ -2063,7 +2078,7 @@ pub fn stop_residual_daemons(
                 crate::sys::tool::run_command_timeout("kill", &["-TERM", &pid_str], PROBE_TIMEOUT);
         }
         for _ in 0..30 {
-            if find_unix_daemon_pids(state_dir, expected_uid, my_pid).is_empty() {
+            if !daemon_remains(state_dir, expected_uid) {
                 return true;
             }
             std::thread::sleep(Duration::from_millis(500));
@@ -2105,18 +2120,80 @@ pub fn stop_residual_daemons(
     }
 }
 
-#[cfg(unix)]
-fn find_unix_daemon_pids(state_dir: &Path, expected_uid: Option<u32>, self_pid: u32) -> Vec<u32> {
-    let Ok(out) =
-        crate::sys::tool::run_command_timeout("ps", &["-axo", "pid=,uid=,args="], PROBE_TIMEOUT)
-    else {
-        return Vec::new();
-    };
-    if !out.success {
-        return Vec::new();
+/// Whether a `latchet up` daemon of `state_dir` is still running. Windows only
+/// learns this from the daemon's pipe, so it answers no.
+pub fn daemon_remains(state_dir: &Path, expected_uid: Option<u32>) -> bool {
+    #[cfg(unix)]
+    {
+        find_unix_daemon_pids(state_dir, expected_uid, std::process::id())
+            .is_ok_and(|pids| !pids.is_empty())
     }
-    let text = String::from_utf8_lossy(&out.stdout);
-    parse_daemon_pids(&text, &state_dir.to_string_lossy(), expected_uid, self_pid)
+    #[cfg(windows)]
+    {
+        let _ = (state_dir, expected_uid);
+        false
+    }
+}
+
+#[cfg(unix)]
+fn find_unix_daemon_pids(
+    state_dir: &Path,
+    expected_uid: Option<u32>,
+    self_pid: u32,
+) -> Result<Vec<u32>, String> {
+    #[cfg(target_os = "linux")]
+    let text = proc_process_list(Path::new("/proc")).map_err(|error| format!("/proc: {error}"))?;
+    #[cfg(not(target_os = "linux"))]
+    let text = {
+        let out = crate::sys::tool::run_command_timeout(
+            "ps",
+            &["-axo", "pid=,uid=,args="],
+            PROBE_TIMEOUT,
+        )?;
+        if !out.success {
+            return Err(format!("ps: {}", out.status_text));
+        }
+        String::from_utf8_lossy(&out.stdout).into_owned()
+    };
+    Ok(parse_daemon_pids(
+        &text,
+        &state_dir.to_string_lossy(),
+        expected_uid,
+        self_pid,
+    ))
+}
+
+/// The processes of this PID namespace as `ps -axo pid=,uid=,args=` prints
+/// them, read from `/proc`: small systems have no `ps` that takes these
+/// options. A host also lists the processes of its containers, whose root is
+/// the host's root; their daemons are not this machine's.
+#[cfg(any(target_os = "linux", all(test, unix)))]
+fn proc_process_list(proc_dir: &Path) -> io::Result<String> {
+    let own = super::resolver::own_pid_namespace(proc_dir);
+    let mut list = String::new();
+    for entry in std::fs::read_dir(proc_dir)?.flatten() {
+        let name = entry.file_name();
+        let Some(pid) = name.to_str().and_then(|name| name.parse::<u32>().ok()) else {
+            continue;
+        };
+        let dir = entry.path();
+        if !super::resolver::in_pid_namespace(own.as_deref(), &dir) {
+            continue;
+        }
+        // A process that ends meanwhile, and a kernel thread, have nothing here.
+        let (Ok(status), Ok(cmdline)) = (
+            std::fs::read_to_string(dir.join("status")),
+            std::fs::read(dir.join("cmdline")),
+        ) else {
+            continue;
+        };
+        let Some(uid) = parse_proc_status_euid(&status) else {
+            continue;
+        };
+        let args = String::from_utf8_lossy(&cmdline).replace(['\0', '\n'], " ");
+        list.push_str(&format!("{pid} {uid} {}\n", args.trim_end()));
+    }
+    Ok(list)
 }
 
 /// Parses `ps -axo pid=,uid=,args=` output for `latchet ... up ... --state-dir <dir>`
@@ -2262,6 +2339,33 @@ pub fn remove_binary(
     }
 }
 
+/// Removes `dir` from the stored PATH of `scope`. The value is read and written
+/// as it is in the registry: .NET would replace every %VARIABLE% in it with
+/// today's value for good.
+#[cfg(any(windows, test))]
+fn build_windows_path_removal_script(scope: InstallScope, dir: &Path) -> String {
+    let (root, key) = match scope {
+        InstallScope::System => (
+            "LocalMachine",
+            r"SYSTEM\CurrentControlSet\Control\Session Manager\Environment",
+        ),
+        InstallScope::User => ("CurrentUser", "Environment"),
+    };
+    let literal = crate::sys::nrpt::quote(&dir.to_string_lossy());
+    // Removing a variable that is not there changes nothing, but tells open
+    // programs that the environment changed.
+    format!(
+        r"$ErrorActionPreference = 'Stop';
+          $key = [Microsoft.Win32.Registry]::{root}.OpenSubKey('{key}', $true);
+          $path = [string]$key.GetValue('Path', '', 'DoNotExpandEnvironmentNames');
+          $keep = ($path -split ';' | Where-Object {{ $_.TrimEnd('\') -ine {literal} }}) -join ';';
+          if ($path -and $keep -cne $path) {{
+              $key.SetValue('Path', $keep, $key.GetValueKind('Path'));
+              [Environment]::SetEnvironmentVariable('LATCHET_PATH_CHANGED', $null, 'User')
+          }}"
+    )
+}
+
 #[cfg(windows)]
 fn remove_windows_path_entry(layout: &InstallLayout, warnings: &mut Vec<String>) {
     let Some(dir) = &layout.install_dir else {
@@ -2271,14 +2375,8 @@ fn remove_windows_path_entry(layout: &InstallLayout, warnings: &mut Vec<String>)
         InstallScope::System => "Machine",
         InstallScope::User => "User",
     };
-    let literal = crate::sys::nrpt::quote(&dir.to_string_lossy());
     // Update PATH before returning, even when the executable has to delete itself later.
-    let script = format!(
-        r"$ErrorActionPreference = 'Stop';
-          $path = [Environment]::GetEnvironmentVariable('Path', '{scope}');
-          $keep = ($path -split ';' | Where-Object {{ $_.TrimEnd('\') -ine {literal} }}) -join ';';
-          if ($path -and $keep -cne $path) {{ [Environment]::SetEnvironmentVariable('Path', $keep, '{scope}') }}"
-    );
+    let script = build_windows_path_removal_script(layout.scope, dir);
     if !crate::sys::tool::run_command_timeout(
         &crate::sys::tun::powershell(),
         &["-NoProfile", "-NonInteractive", "-Command", &script],
@@ -2452,7 +2550,9 @@ pub fn purge_state_dir(
         // Successful TUN cleanup removes its records. Keep any it left for the next run.
         if matches!(
             name_str.as_ref(),
-            crate::tun::RULE_RECORD_FILE | "resolver-settings"
+            crate::tun::RULE_RECORD_FILE
+                | "resolver-settings"
+                | crate::sys::resolver::OPENRESOLV_RECORD
         ) {
             skipped.push(SkippedItem {
                 path: path.display().to_string(),
@@ -2584,6 +2684,17 @@ fn remove_empty_dir(dir: &Path, removed: &mut Vec<String>) {
     }
 }
 
+/// The address the node's TUN runs answered DNS on, from its saved settings. A
+/// logout forgets them, so an uninstall reads it before it logs out.
+pub fn saved_answerer(state_dir: &Path) -> Option<std::net::Ipv4Addr> {
+    let location = latchet_core::state::StateLocation::directory(state_dir.to_path_buf());
+    latchet_core::state::load_preferences(&location)
+        .ok()
+        .and_then(|saved| saved.local_block)
+        .and_then(latchet_tun::LocalBlock::candidate)
+        .map(|block| block.dns())
+}
+
 /// Removes TUN leftovers (hosts block, resolv.conf backup, bypass routing
 /// rules, per-domain resolver files / Windows NRPT rules) for `state_dir`.
 /// Returns true if any TUN remnant was removed.
@@ -2593,6 +2704,7 @@ fn remove_empty_dir(dir: &Path, removed: &mut Vec<String>) {
 pub fn cleanup_tun_leftovers(
     state_dir: &Path,
     expected_uid: Option<u32>,
+    answerer: Option<std::net::Ipv4Addr>,
     skipped: &mut Vec<SkippedItem>,
     warnings: &mut Vec<String>,
 ) -> bool {
@@ -2656,6 +2768,14 @@ pub fn cleanup_tun_leftovers(
     }
 
     crate::tun::forget_ipv6(&crate::tun::SystemRunner);
+    // Planning the routing removes what a killed daemon left of it, and leaves
+    // that of a daemon whose device is still there.
+    drop(crate::sys::tun_bridge::exit::ExitRules::new(
+        "",
+        crate::sys::tun_bridge::EXIT_MARK,
+        false,
+        &crate::tun::SystemRunner,
+    ));
     let rules_file = state_dir.join(crate::tun::RULE_RECORD_FILE);
     match verify_state_file(state_dir, crate::tun::RULE_RECORD_FILE, expected_uid) {
         VerifyStatus::Ours => {
@@ -2680,6 +2800,33 @@ pub fn cleanup_tun_leftovers(
             ));
         }
         VerifyStatus::Absent => {}
+    }
+
+    if verify_state_file(
+        state_dir,
+        crate::sys::resolver::OPENRESOLV_RECORD,
+        expected_uid,
+    ) == VerifyStatus::Ours
+    {
+        match crate::sys::resolver::remove_stale_openresolv(state_dir) {
+            Ok(removed) => cleaned |= removed,
+            Err(err) => {
+                warnings.push(format!("Could not remove the openresolv entry: {err}."));
+            }
+        }
+    }
+
+    // OpenWrt keeps the forwarding entries across a power loss. Only those at
+    // this node's answerer go, so another daemon's are left alone.
+    let dnsmasq =
+        crate::sys::resolver::DnsmasqLink::detect(std::sync::Arc::new(crate::tun::SystemRunner));
+    if let (Some(link), Some(answerer)) = (dnsmasq, answerer) {
+        match link.remove_stale(answerer) {
+            Ok(removed) => cleaned |= removed,
+            Err(err) => {
+                warnings.push(format!("Could not remove the dnsmasq entries: {err}."));
+            }
+        }
     }
 
     // Remove macOS /etc/resolver files or Windows NRPT rules left by this instance.
@@ -2818,6 +2965,72 @@ mod tests {
             parse_daemon_pids(ps, "/var/lib/latchet", Some(1000), 101),
             vec![106]
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_process_list_leaves_out_containers_and_needs_no_ps() {
+        use std::os::unix::fs::symlink;
+        let proc_dir = temp_dir("proc");
+        std::fs::create_dir_all(proc_dir.join("self/ns")).expect("self");
+        symlink("pid:[1]", proc_dir.join("self/ns/pid")).expect("own namespace");
+        for (pid, namespace) in [(10, Some("pid:[1]")), (11, Some("pid:[2]")), (12, None)] {
+            let dir = proc_dir.join(pid.to_string());
+            std::fs::create_dir_all(dir.join("ns")).expect("process");
+            if let Some(namespace) = namespace {
+                symlink(namespace, dir.join("ns/pid")).expect("namespace");
+            }
+            std::fs::write(dir.join("status"), "Uid:\t0\t0\t0\t0\n").expect("status");
+            std::fs::write(
+                dir.join("cmdline"),
+                "/usr/local/bin/latchet\0up\0--state-dir\0/var/lib/latchet\0",
+            )
+            .expect("command line");
+        }
+        let list = proc_process_list(&proc_dir).expect("list");
+        let mut pids = parse_daemon_pids(&list, "/var/lib/latchet", Some(0), 1);
+        pids.sort_unstable();
+        assert_eq!(pids, vec![10, 12]);
+        let _ = std::fs::remove_dir_all(&proc_dir);
+    }
+
+    /// Needs root, which the policy rules do.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn cleanup_removes_the_exit_node_rules_of_a_killed_daemon() {
+        let ip = |args: &[&str]| {
+            std::process::Command::new("ip")
+                .args(args)
+                .output()
+                .map(|out| String::from_utf8_lossy(&out.stdout).into_owned())
+                .unwrap_or_default()
+        };
+        if !is_elevated() {
+            return;
+        }
+        let table = crate::sys::tun_bridge::EXIT_MARK.to_string();
+        ip(&["rule", "add", "pref", "32710", "table", &table]);
+        if !ip(&["rule", "show"]).contains("32710:") {
+            return;
+        }
+        let state_dir = temp_dir("exit-rules");
+        cleanup_tun_leftovers(
+            &state_dir,
+            current_uid(),
+            None,
+            &mut Vec::new(),
+            &mut Vec::new(),
+        );
+        assert!(!ip(&["rule", "show"]).contains("32710:"));
+        let _ = std::fs::remove_dir_all(&state_dir);
+    }
+
+    #[test]
+    fn path_removal_keeps_the_other_entries_as_they_are_stored() {
+        let script = build_windows_path_removal_script(InstallScope::System, Path::new("C:\\L"));
+        assert!(script.contains("'DoNotExpandEnvironmentNames'"));
+        assert!(script.contains("GetValueKind('Path')"));
+        assert!(!script.contains("GetEnvironmentVariable"));
     }
 
     #[test]
@@ -3147,7 +3360,7 @@ mod tests {
 
         let mut tun_skipped = Vec::new();
         let mut tun_warnings = Vec::new();
-        let _ = cleanup_tun_leftovers(&state_dir, uid, &mut tun_skipped, &mut tun_warnings);
+        let _ = cleanup_tun_leftovers(&state_dir, uid, None, &mut tun_skipped, &mut tun_warnings);
         assert!(target_rules.exists(), "rules symlink target must stay");
         assert!(
             target_mark.exists(),
@@ -3178,6 +3391,7 @@ mod tests {
         assert!(!cleanup_tun_leftovers(
             &state_dir,
             other_uid,
+            None,
             &mut foreign_skipped,
             &mut foreign_warnings
         ));

@@ -85,11 +85,16 @@
 //! accepted locally and then reset; UDP is dropped. Nothing is sent to the
 //! physical network in either case.
 //!
-//! The resolver at `dns` answers only the network's own names and refuses all
-//! others, and the library chooses no public resolver. Queries the host sends
-//! to a public resolver address through the interface go through the exit
-//! router, which needs `udp:53` (and `tcp:53` for large answers) in the route.
-//! Queries the host forwards from a socket outside the tunnel do not.
+//! The resolver at `dns` answers the network's own names and refuses all
+//! others, and the library chooses no public resolver. While an exit node
+//! chosen with [latchet_packet_choose_exit] can look up names, the resolver has
+//! it look up the IPv4 addresses of every other name, whatever ports the route
+//! allows; it refuses only `lan`, `home.arpa` and `localdomain` names then, and
+//! a lookup that fails is answered as failed. An exit node of an older version
+//! cannot, and everything stays as without one. Queries the host sends to a
+//! public resolver address through the interface go through the exit router,
+//! which needs `udp:53` (and `tcp:53` for large answers) in the route. Queries
+//! the host forwards from a socket outside the tunnel do not.
 //!
 //! # Buffers
 //!
@@ -115,10 +120,12 @@ use latchet_proto::ip::Ipv4Cidr;
 use latchet_proto::netmap::Netmap;
 use latchet_proto::policy::Proto;
 use latchet_proto::routes::{
-    check_host_icmp_dial, check_ip_dial, check_ip_icmp_dial, HostPattern, RouteOut, RouteTarget,
+    check_host_icmp_dial, decide_outside_route, FlowKind, HostPattern, OutsideRoute, RouteOut,
+    RouteTarget,
 };
 use latchet_tun::block::{self, HostAddress, HostFacts, LocalBlock};
 use latchet_tun::dns::Records;
+use latchet_tun::exit_names::ExitNames;
 use latchet_tun::joined::{self, MAX_NETWORKS};
 use latchet_tun::mapping::{ipv4_route_targets, route_for_hostname, MappingTable};
 use latchet_tun::names::LocalNames;
@@ -126,15 +133,15 @@ use latchet_tun::networks::{ExitUse, Member, Networks, View};
 use latchet_tun::ownership::{Claim, Why};
 use latchet_tun::stack::{echo_reply_with_payload, echo_request};
 use latchet_tun::{
-    lock_responder, run_controlled, Config as StackConfig, Event, IpPacketIo, Responder, Stack,
-    StackUpdate, TcpFlow, UdpFlow, LOCAL_DEVICE_IPV6,
+    lock_responder, run_controlled, Config as StackConfig, Event, IpPacketIo, Resets, Responder,
+    Stack, StackUpdate, TcpFlow, UdpFlow, LOCAL_DEVICE_IPV6,
 };
 use serde::Serialize;
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::sync::{mpsc, watch, Semaphore};
 use tokio::task::{JoinHandle, JoinSet};
 
-use crate::convert::{optional_string_in, require_out, write_out, write_string_out};
+use crate::convert::{optional_string_in, require_out, string_in, write_out, write_string_out};
 use crate::error::FfiError;
 use crate::handle::{registry, Entry};
 use crate::{call, node_of, runtime, LatchetNode};
@@ -164,10 +171,22 @@ impl LatchetPacket {
 pub const MTU: usize = 1500;
 
 /// How many inbound packets wait between the host and the stack.
-const PACKET_QUEUE: usize = 64;
+const PACKET_QUEUE: usize = if cfg!(feature = "packet-extension") {
+    // Two bursts of a QUIC sender.
+    128
+} else {
+    // Bursts of several flows while the stack waits for a thread.
+    512
+};
 
 /// How many new flows wait between the stack and the flow tasks.
-const EVENT_QUEUE: usize = 32;
+// Every handshake that may be pending has room to be announced, so that a
+// browser opening hundreds of connections at once gets none of them reset.
+const EVENT_QUEUE: usize = if cfg!(feature = "packet-extension") {
+    128
+} else {
+    1024
+};
 
 /// How many routed echo requests wait for their answer at once.
 const PING_LIMIT: usize = 8;
@@ -180,6 +199,9 @@ const ATTACH_TIMEOUT_MS: u64 = 30_000;
 
 /// Prefix length of the network's ULA overlay IPv6 subnet.
 const OVERLAY_V6_PREFIX: u8 = 48;
+
+/// Maximum number of CIDR prefixes accepted in one `latchet_packet_reset_routes` call.
+const MAX_RESET_ROUTES: usize = 4096;
 
 /// Derives the `/48` overlay IPv6 network address from a node's `0xfd...`
 /// overlay address.
@@ -200,12 +222,23 @@ fn stack_config(block: LocalBlock) -> StackConfig {
     // only those of the networks that have one.
     config.overlay_v6 = Some((LOCAL_DEVICE_IPV6, 128));
     // Keep room for QUIC, the network map and the system extension itself.
+    // With every table and buffer full these take about 15 MB of the 50 MB the
+    // system allows: some 50 KB a connection with its copy buffers, 8 KB a
+    // UDP flow and 1 MB of waiting datagrams. The windows are between this
+    // device and its own applications, so small ones keep the rate.
     #[cfg(feature = "packet-extension")]
     {
-        config.max_connections = 64;
-        config.max_pending_handshakes = 16;
-        config.max_udp_associations = 32;
-        config.flow_channel_len = 2;
+        config.max_connections = 256;
+        config.max_pending_handshakes = 128;
+        config.max_udp_associations = 256;
+        config.tcp_rx_bytes = 8 * 1024;
+        config.tcp_tx_bytes = 8 * 1024;
+        config.app_buffer_bytes = 4 * 1024;
+        config.flow_channel_len = 1;
+        // One full datagram in and two out; the rest waits outside.
+        config.udp_rx_bytes = 2 * 1024;
+        config.udp_tx_bytes = 4 * 1024;
+        config.udp_queue_bytes = 1024 * 1024;
     }
     config
 }
@@ -251,6 +284,8 @@ pub(crate) struct PacketState {
     /// until detach.
     addresses: Mutex<Option<LocalAddresses>>,
     device: OnceLock<Arc<Device>>,
+    /// Reset handle for the running packet stack, wired when the packet loop starts.
+    resets: OnceLock<Resets>,
     /// Optional node key of the user-chosen exit router for default-route
     /// (`0.0.0.0/0`) traffic. `None` means automatic router selection.
     pinned_exit: watch::Sender<Option<ProtoNodeId>>,
@@ -293,6 +328,7 @@ impl PacketState {
             tasks: Mutex::new(Vec::new()),
             addresses: Mutex::new(None),
             device: OnceLock::new(),
+            resets: OnceLock::new(),
             pinned_exit,
         }
     }
@@ -347,6 +383,13 @@ impl PacketState {
             return Err(unknown_packet());
         }
         self.device.get().ok_or_else(unknown_packet)
+    }
+
+    fn resets(&self) -> Result<&Resets, FfiError> {
+        if !self.accepts_input() {
+            return Err(unknown_packet());
+        }
+        self.resets.get().ok_or_else(unknown_packet)
     }
 
     /// The block and seed the interface runs on, once it has them.
@@ -705,6 +748,8 @@ struct Device {
     reserved: Mutex<Vec<(NetworkId, PathBuf)>>,
     /// The network whose exit node is on, or none, as the host last said.
     exit: Mutex<Option<Option<NetworkId>>>,
+    /// Who looks up public names while an exit node is on.
+    exit_names: Arc<ExitNames>,
 }
 
 impl Device {
@@ -717,6 +762,7 @@ impl Device {
             revision: Mutex::default(),
             reserved: Mutex::default(),
             exit: Mutex::default(),
+            exit_names: ExitNames::new(true),
         }
     }
 
@@ -815,6 +861,10 @@ impl Device {
             None => ExitUse::Off,
         });
         self.refresh(true);
+        match exit {
+            Some(network) if network != NOBODY => self.exit_names.routed(),
+            _ => self.exit_names.give_back(),
+        }
         true
     }
 
@@ -1333,6 +1383,10 @@ fn start_interface(
     state.set_addresses(addresses);
 
     stack.set_defer_routed_icmp(true);
+    let _ = state.resets.set(stack.resets());
+    stack.set_exit_names(Arc::clone(&device.exit_names));
+    let follow_names = Arc::clone(&device.exit_names)
+        .follow(Arc::clone(&device.networks), state.pinned_exit.subscribe());
     let (events, event_queue) = mpsc::channel(EVENT_QUEUE);
     let (updates, update_queue) = mpsc::channel(PING_LIMIT);
     let io = PacketIo {
@@ -1345,6 +1399,7 @@ fn start_interface(
             // the stack reads end of file, or the stack reports a device error.
             let _ = run_controlled(stack, io, events, update_queue).await;
         });
+        let names_task = runtime.spawn(follow_names);
         let exit_watch = state.pinned_exit.subscribe();
         let pump_task = runtime.spawn(pump_flows(
             event_queue,
@@ -1356,10 +1411,10 @@ fn start_interface(
         // The extension consumes map notifications itself. Only publish
         // records when it takes the matching system settings snapshot.
         if cfg!(feature = "packet-extension") {
-            vec![packet_task, pump_task]
+            vec![packet_task, pump_task, names_task]
         } else {
             let watch_task = runtime.spawn(watch_netmaps(device));
-            vec![packet_task, pump_task, watch_task]
+            vec![packet_task, pump_task, names_task, watch_task]
         }
     });
     if started {
@@ -1403,16 +1458,20 @@ pub unsafe extern "C" fn latchet_packet_input(
         if !state.accepts_input() {
             return Err(unknown_packet());
         }
+        let permit = match state.inbound.try_reserve() {
+            Ok(permit) => permit,
+            Err(mpsc::error::TrySendError::Full(())) => {
+                return Err(FfiError::full(
+                    "The packet queue is full; the packet was dropped.",
+                    "Call latchet_packet_input from the interface read loop as packets arrive; TCP retransmits a dropped packet.",
+                ));
+            }
+            Err(mpsc::error::TrySendError::Closed(())) => return Err(unknown_packet()),
+        };
         // SAFETY: the caller guarantees the pointer is readable for len bytes.
         let packet = unsafe { std::slice::from_raw_parts(bytes, len) }.to_vec();
-        match state.inbound.try_send(packet) {
-            Ok(()) => Ok(()),
-            Err(mpsc::error::TrySendError::Full(_)) => Err(FfiError::full(
-                "The packet queue is full; the packet was dropped.",
-                "Call latchet_packet_input from the interface read loop as packets arrive; TCP retransmits a dropped packet.",
-            )),
-            Err(mpsc::error::TrySendError::Closed(_)) => Err(unknown_packet()),
-        }
+        permit.send(packet);
+        Ok(())
     })
 }
 
@@ -1457,6 +1516,170 @@ pub unsafe extern "C" fn latchet_packet_detach(
         let taken = registry().take_packet(handle.raw());
         drop(taken);
         outcome
+    })
+}
+
+/// One parsed IPv4 or IPv6 CIDR prefix for synchronous route resets.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CidrPrefix {
+    V4 { network: u32, prefix: u8 },
+    V6 { network: u128, prefix: u8 },
+}
+
+impl CidrPrefix {
+    fn parse(text: &str) -> Result<Self, FfiError> {
+        let Some((addr_text, prefix_text)) = text.split_once('/') else {
+            return Err(FfiError::argument(
+                format!("Invalid CIDR route {text:?}: missing '/' prefix length."),
+                "Pass each withdrawn route as an IPv4 or IPv6 CIDR prefix such as 10.0.0.0/8 or fd00::/48.",
+            ));
+        };
+        let ip: IpAddr = addr_text.parse().map_err(|_| {
+            FfiError::argument(
+                format!("Invalid IP address in CIDR route {text:?}."),
+                "Pass each withdrawn route as an IPv4 or IPv6 CIDR prefix.",
+            )
+        })?;
+        let prefix: u8 = prefix_text.parse().map_err(|_| {
+            FfiError::argument(
+                format!("Invalid prefix length in CIDR route {text:?}."),
+                "Pass an integer prefix length (0..=32 for IPv4, 0..=128 for IPv6).",
+            )
+        })?;
+        match ip {
+            IpAddr::V4(v4) if prefix <= 32 => {
+                let mask = if prefix == 0 {
+                    0
+                } else {
+                    u32::MAX << (32 - prefix)
+                };
+                Ok(Self::V4 {
+                    network: u32::from(v4) & mask,
+                    prefix,
+                })
+            }
+            IpAddr::V6(v6) if prefix <= 128 => {
+                let mask = if prefix == 0 {
+                    0
+                } else {
+                    u128::MAX << (128 - prefix)
+                };
+                Ok(Self::V6 {
+                    network: u128::from(v6) & mask,
+                    prefix,
+                })
+            }
+            _ => Err(FfiError::argument(
+                format!("Prefix length {prefix} is out of range in CIDR route {text:?}."),
+                "Pass a prefix length in 0..=32 for IPv4 or 0..=128 for IPv6.",
+            )),
+        }
+    }
+
+    fn contains(self, address: IpAddr) -> bool {
+        match (self, address) {
+            (Self::V4 { network, prefix }, IpAddr::V4(v4)) => {
+                prefix == 0 || (u32::from(v4) & (u32::MAX << (32 - prefix))) == network
+            }
+            (Self::V6 { network, prefix }, IpAddr::V6(v6)) => {
+                prefix == 0 || (u128::from(v6) & (u128::MAX << (128 - prefix))) == network
+            }
+            _ => false,
+        }
+    }
+}
+
+/// Resets active, pending, and deferred-SYN TCP connections matching any of
+/// the given CIDR prefixes and waits until the TCP RST packets have been
+/// written through the write callback (or the bounded reset timeout expires).
+///
+/// Call this before withdrawing routes from the host's virtual interface so
+/// local applications receive resets while the previous tunnel interface is
+/// still active.
+///
+/// The write callback must not call this function: it would wait for itself.
+/// Such a call is refused with an error without blocking.
+///
+/// # Safety
+///
+/// When `count` is non-zero, `routes` must point to `count` readable,
+/// NUL-terminated UTF-8 CIDR strings (each at most `64 KiB`). `out_error` must
+/// be null or writable for one string pointer.
+#[no_mangle]
+pub unsafe extern "C" fn latchet_packet_reset_routes(
+    handle: LatchetPacket,
+    routes: *const *const c_char,
+    count: usize,
+    out_error: *mut *mut c_char,
+) -> i32 {
+    call(out_error, || {
+        if tokio::runtime::Handle::try_current().is_ok() {
+            return Err(FfiError::argument(
+                "latchet_packet_reset_routes was called from the write callback.",
+                "Call latchet_packet_reset_routes from one of your own threads; the callback only has to return.",
+            ));
+        }
+        let state = packet_of(handle)?;
+        let resets = state.resets()?.clone();
+        if count > MAX_RESET_ROUTES {
+            return Err(FfiError::argument(
+                format!("Too many routes ({count}); at most {MAX_RESET_ROUTES} are allowed."),
+                "Pass only the withdrawn CIDR prefixes.",
+            ));
+        }
+        if count == 0 {
+            return Ok(());
+        }
+        if routes.is_null() {
+            return Err(FfiError::argument(
+                "routes must not be null when count is non-zero.",
+                "Pass an array of CIDR strings or set count to zero.",
+            ));
+        }
+        let mut prefixes = Vec::with_capacity(count);
+        for index in 0..count {
+            // SAFETY: the caller guarantees `routes` points to `count` readable
+            // C string pointers.
+            let entry = unsafe { *routes.add(index) };
+            // SAFETY: the caller guarantees each entry is a readable,
+            // NUL-terminated UTF-8 string within the cap.
+            let text = unsafe { string_in(entry, "routes entry") }?;
+            prefixes.push(CidrPrefix::parse(&text)?);
+        }
+        resets.reset(move |address| prefixes.iter().any(|prefix| prefix.contains(address)));
+        Ok(())
+    })
+}
+
+/// Resets all active, pending, and deferred-SYN TCP connections on the
+/// interface and waits until the TCP RST packets have been written through the
+/// write callback (or the bounded reset timeout expires).
+///
+/// Call this before closing the host's virtual interface on disconnect so local
+/// applications receive resets while the tunnel interface is still active.
+///
+/// The write callback must not call this function: it would wait for itself.
+/// Such a call is refused with an error without blocking.
+///
+/// # Safety
+///
+/// `out_error` must be null or writable for one string pointer.
+#[no_mangle]
+pub unsafe extern "C" fn latchet_packet_reset_all(
+    handle: LatchetPacket,
+    out_error: *mut *mut c_char,
+) -> i32 {
+    call(out_error, || {
+        if tokio::runtime::Handle::try_current().is_ok() {
+            return Err(FfiError::argument(
+                "latchet_packet_reset_all was called from the write callback.",
+                "Call latchet_packet_reset_all from one of your own threads; the callback only has to return.",
+            ));
+        }
+        let state = packet_of(handle)?;
+        let resets = state.resets()?.clone();
+        resets.reset(|_| true);
+        Ok(())
     })
 }
 
@@ -1695,6 +1918,9 @@ unsafe fn router_in(router: *const c_char) -> Result<Option<ProtoNodeId>, FfiErr
 /// `latchet_packet_set_exit`: a node key, or null to let the library choose
 /// among the exit routers of that network. A change closes the existing
 /// default-route connections. Read the configuration again afterwards.
+///
+/// While one is on and able to, it also looks up the names that the resolver of
+/// the interface would otherwise refuse.
 ///
 /// # Safety
 ///
@@ -2095,7 +2321,11 @@ async fn pump_flows(
                 exit.borrow_and_update();
                 match event {
                     Some(Event::Tcp(flow)) if flow.remote_addr() == resolver => {
-                        flows.spawn(crate::sys::serve_dns(flow, device.responder.clone()));
+                        flows.spawn(crate::sys::serve_dns(
+                            flow,
+                            device.responder.clone(),
+                            device.exit_names.clone(),
+                        ));
                     }
                     Some(Event::Tcp(flow)) => match way_to(&state, &device, flow.remote_addr().ip()) {
                         Some(way) => {
@@ -2139,32 +2369,6 @@ async fn pump_flows(
     flows.shutdown().await;
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum FlowKind {
-    Tcp(u16),
-    Udp(u16),
-    Icmp,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-enum OutsideRoute {
-    /// Covered by a narrower (non-default) route. Carries only that route's
-    /// own routers, stays open across exit changes, and does not fall back to
-    /// the default route's routers.
-    Specific(Vec<ProtoNodeId>),
-    /// Default-route traffic, which closes when the exit choice changes: the
-    /// chosen router alone, or every exit router in turn when none is chosen.
-    Exit(Vec<ProtoNodeId>),
-}
-
-impl OutsideRoute {
-    fn routers(&self) -> &[ProtoNodeId] {
-        match self {
-            Self::Specific(routers) | Self::Exit(routers) => routers,
-        }
-    }
-}
-
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum FlowDecision {
     Node(String),
@@ -2180,37 +2384,6 @@ enum FlowDecision {
 impl FlowDecision {
     fn is_exit(&self) -> bool {
         matches!(self, Self::Outside(OutsideRoute::Exit(_)))
-    }
-}
-
-fn is_default_route(route: &RouteOut) -> bool {
-    route
-        .targets
-        .iter()
-        .any(|target| matches!(target, RouteTarget::Cidr(cidr) if cidr.prefix() == 0))
-}
-
-fn narrowed_route(route: &RouteOut) -> Option<RouteOut> {
-    let targets: Vec<RouteTarget> = route
-        .targets
-        .iter()
-        .filter(|target| !matches!(target, RouteTarget::Cidr(cidr) if cidr.prefix() == 0))
-        .cloned()
-        .collect();
-    if targets.is_empty() {
-        return None;
-    }
-    let mut narrowed = route.clone();
-    narrowed.targets = targets;
-    Some(narrowed)
-}
-
-fn route_allows(route: &RouteOut, router: ProtoNodeId, address: Ipv4Addr, kind: FlowKind) -> bool {
-    let one = std::slice::from_ref(route);
-    match kind {
-        FlowKind::Tcp(port) => check_ip_dial(one, router, address, Proto::Tcp, port).is_ok(),
-        FlowKind::Udp(port) => check_ip_dial(one, router, address, Proto::Udp, port).is_ok(),
-        FlowKind::Icmp => check_ip_icmp_dial(one, router, address).is_ok(),
     }
 }
 
@@ -2275,63 +2448,6 @@ fn hostname_route_routers(
             primary.map(|_| routers)
         }
     }
-}
-
-/// Decides once per flow how an outside IPv4 destination is routed.
-///
-/// A narrower (non-default) route takes precedence when it allows the flow's
-/// protocol and port, and carries only its own routers so it never fails over
-/// to a default route's routers. Two such routes through different routers may
-/// lead to different private networks that use the same addresses, so the flow
-/// is refused instead of guessing. Every exit router reaches the same
-/// internet, so with no exit chosen the default routes' routers are tried in
-/// the order the network lists them. With an exit chosen, the flow uses only
-/// that router (failing closed if unavailable or disallowed).
-fn decide_outside_route(
-    map: Option<&Netmap>,
-    routes: &[RouteOut],
-    address: Ipv4Addr,
-    kind: FlowKind,
-    pinned: Option<ProtoNodeId>,
-) -> Option<OutsideRoute> {
-    let mut specific_primary: Option<ProtoNodeId> = None;
-    let mut specific_routers: Vec<ProtoNodeId> = Vec::new();
-    for route in routes {
-        let Some(narrowed) = narrowed_route(route) else {
-            continue;
-        };
-        if !route_allows(&narrowed, narrowed.via, address, kind) {
-            continue;
-        }
-        if specific_primary.is_some_and(|via| via != narrowed.via) {
-            return None;
-        }
-        specific_primary = Some(narrowed.via);
-        for router in narrowed.routers() {
-            if !specific_routers.contains(&router) {
-                specific_routers.push(router);
-            }
-        }
-    }
-    if specific_primary.is_some() {
-        return Some(OutsideRoute::Specific(specific_routers));
-    }
-
-    let mut exits: Vec<ProtoNodeId> = Vec::new();
-    for route in routes.iter().filter(|route| is_default_route(route)) {
-        for router in route.routers() {
-            if !exits.contains(&router) && route_allows(route, router, address, kind) {
-                exits.push(router);
-            }
-        }
-    }
-    if let Some(key) = pinned {
-        let online = map
-            .and_then(|map| map.peers.iter().find(|peer| peer.key == key))
-            .is_some_and(|peer| peer.online && !peer.paused);
-        exits.retain(|router| online && *router == key);
-    }
-    (!exits.is_empty()).then_some(OutsideRoute::Exit(exits))
 }
 
 /// The one router whose routes allow ICMP to a host name. Two candidates are
@@ -2545,25 +2661,19 @@ async fn dial_udp(
 
 async fn bridge_tcp(
     mut flow: TcpFlow,
-    mut stream: CoreTcpStream,
+    stream: CoreTcpStream,
     is_exit: bool,
     mut exit_watch: watch::Receiver<Option<ProtoNodeId>>,
 ) {
-    use tokio::io::AsyncWriteExt;
+    let mut stream = stream.reset_unless_finished();
     if is_exit {
         tokio::select! {
             biased;
-            _ = exit_watch.changed() => {
-                stream.reset();
-                flow.abort();
-            }
-            _ = flow.bridge(&mut stream) => {
-                let _ = stream.shutdown().await;
-            }
+            _ = exit_watch.changed() => flow.abort(),
+            _ = flow.bridge(&mut stream) => {}
         }
     } else {
         let _ = flow.bridge(&mut stream).await;
-        let _ = stream.shutdown().await;
     }
 }
 

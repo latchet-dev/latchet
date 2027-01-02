@@ -43,7 +43,6 @@
 //! | Limit | Default |
 //! |---|---|
 //! | pre-authentication datagrams per source address | 100/s, burst 200 |
-//! | HELLOs per source address | 20/s, burst 40 |
 //! | failed AUTH messages per source address | 10 per minute |
 //! | forwarded packets per session | 20000/s, burst 2000 |
 //! | forwarded bytes per session | 25 MiB/s, burst 4 MiB |

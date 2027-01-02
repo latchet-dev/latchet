@@ -1702,6 +1702,47 @@ fn a_route_needs_a_registered_router_and_never_loops() {
 }
 
 #[test]
+fn a_route_that_matches_no_node_yet_is_reviewed_as_a_new_route() {
+    let router_only = vec![node(12, "connector1", &["connector"])];
+    let exit = |src: &str, targets: &[&str]| {
+        route_document(vec![route_spec(
+            "exit",
+            "connector1",
+            targets,
+            &["tcp:443"],
+            &[src],
+        )])
+    };
+    let none = route_document(vec![]);
+    for src in ["*", "tag:not-yet"] {
+        let added = diff(&none, &exit(src, &["0.0.0.0/0"]), &router_only, NOW).unwrap();
+        assert_eq!(added.routes_added.len(), 1, "{src}");
+        assert!(added.routes_added[0].sources.is_empty());
+        assert!(added.widening, "{src}");
+        assert!(
+            added.to_text().contains("src no node yet"),
+            "{}",
+            added.to_text()
+        );
+    }
+
+    // Changes of a route without a source are compared like those of any other.
+    let one = exit("*", &["10.20.0.5"]);
+    let two = exit("*", &["10.20.0.5", "10.20.0.6"]);
+    assert!(diff(&one, &two, &router_only, NOW).unwrap().widening);
+    let narrowed = diff(&two, &one, &router_only, NOW).unwrap();
+    assert_eq!(narrowed.routes_changed.len(), 1);
+    assert!(!narrowed.widening);
+    let removed = diff(&one, &none, &router_only, NOW).unwrap();
+    assert_eq!(removed.routes_removed.len(), 1);
+    assert!(!removed.widening);
+
+    // It still gives nobody the route.
+    let compiled = compile(&one, &router_only, NOW).unwrap();
+    assert!(compiled.routes().is_empty());
+}
+
+#[test]
 fn a_new_or_widened_route_is_widening_and_a_narrowed_one_is_not() {
     let nodes = route_nodes();
     let before = route_document(vec![]);
@@ -2577,5 +2618,195 @@ fn identical_port_lists_across_many_rules_deduplicate_in_bound_check() {
     assert_eq!(
         compiled.allowed(small_nodes[0].id, small_nodes[1].id).len(),
         256
+    );
+}
+
+#[test]
+fn a_document_may_keep_the_names_of_removed_nodes_but_not_add_unknown_ones() {
+    let all = vec![
+        node(1, "a", &[]),
+        node(2, "b", &[]),
+        node(3, "edge", &[GATEWAY_TAG]),
+        node(4, "router", &[]),
+    ];
+    let current = PolicyDocument {
+        rules: vec![
+            rule(&["node:a"], &["node:b"], &["tcp:80"]),
+            rule(&["node:router"], &["node:a"], &["tcp:81"]),
+        ],
+        tests: vec![PolicyTest {
+            src: selector("node:a"),
+            dst: selector("node:b"),
+            port: port("tcp:22"),
+            expect: Expect::Deny,
+        }],
+        endpoints: vec![ingress("web", "edge", 8443, "b", 80, &["0.0.0.0/0"], None)],
+        routes: vec![route_spec(
+            "db",
+            "router",
+            &["10.20.0.5"],
+            &["tcp:5432"],
+            &["node:a", "node:b"],
+        )],
+    };
+    validate_apply(&current, &all, &PolicyLimits::default(), NOW).unwrap();
+
+    let left = &all[..1];
+    let refused = |policy: &PolicyDocument, limits: &PolicyLimits| {
+        let error = validate_apply(policy, left, limits, NOW).unwrap_err();
+        error.message().to_owned()
+    };
+    assert!(refused(&current, &PolicyLimits::default()).contains("not registered"));
+    let mut limits = PolicyLimits::default();
+    limits.keep_removed(&current, left);
+    // Unchanged, and with any one of the entries taken out.
+    let mut changed = vec![current.clone(); 6];
+    changed[1].rules.remove(0);
+    changed[2].rules.remove(1);
+    changed[3].tests.clear();
+    changed[4].endpoints.clear();
+    changed[5].routes.clear();
+    for policy in &changed {
+        validate_apply(policy, left, &limits, NOW).unwrap();
+        run_tests(policy, left).unwrap();
+        assert_eq!(compile(policy, left, NOW).unwrap().group_count(), 0);
+    }
+
+    let mut typo = current.clone();
+    typo.rules
+        .push(rule(&["node:a"], &["node:bb"], &["tcp:80"]));
+    assert!(refused(&typo, &limits).contains("node:bb"));
+    // One name that is gone does not let another through in the same entry.
+    let mut typo = current.clone();
+    typo.endpoints[0].gateway = selector("node:edgy");
+    assert!(refused(&typo, &limits).contains("edgy"));
+    // What an entry says is checked although its nodes are gone.
+    let mut open = current;
+    open.endpoints[0].expires_at = Some(UtcTimestamp::from_unix(NOW - 1));
+    assert!(refused(&open, &limits).contains("expired"));
+}
+
+#[test]
+fn a_gateway_that_lost_its_tag_leaves_only_its_ingress_inactive() {
+    let nodes = vec![node(1, "gw", &[]), node(2, "web", &[])];
+    let policy = document(
+        vec![rule(&["node:gw"], &["node:web"], &["tcp:80"])],
+        vec![],
+        vec![ingress(
+            "demo",
+            "gw",
+            8443,
+            "web",
+            8000,
+            &["0.0.0.0/0"],
+            None,
+        )],
+    );
+    let compiled = compile(&policy, &nodes, NOW).unwrap();
+    assert!(!compiled.is_gateway(node_id(1)));
+    assert_eq!(
+        compiled.allowed(node_id(1), node_id(2)).as_slice(),
+        &[PortSpec::tcp(80)]
+    );
+    diff(&policy, &agent_db_policy(), &nodes, NOW).expect("the policy can still be replaced");
+    assert!(validate_apply(&policy, &nodes, &PolicyLimits::default(), NOW).is_err());
+}
+
+#[test]
+fn naming_a_private_or_metadata_address_under_an_exit_route_is_widening() {
+    let route = |targets: &[&str]| {
+        route_document(vec![route_spec(
+            "internet",
+            "connector1",
+            targets,
+            &["tcp:443"],
+            &["tag:saas"],
+        )])
+    };
+    let widens = |old: &[&str], new: &[&str]| {
+        diff(&route(old), &route(new), &route_nodes(), NOW)
+            .unwrap()
+            .widening
+    };
+    let exit = ["0.0.0.0/0"];
+    assert!(widens(&exit, &["0.0.0.0/0", "10.0.0.0/8"]));
+    assert!(widens(&exit, &["0.0.0.0/0", "169.254.169.254"]));
+    assert!(widens(&exit, &["10.0.0.0/8"]));
+    assert!(widens(&["169.0.0.0/8"], &["169.254.169.254"]));
+    assert!(!widens(&exit, &["0.0.0.0/0", "203.0.113.0/24"]));
+    assert!(!widens(&exit, &["203.0.113.0/24"]));
+    assert!(!widens(&["0.0.0.0/0", "10.0.0.0/8"], &["10.1.0.0/16"]));
+    assert!(!widens(&["10.0.0.0/8"], &["10.1.0.0/16"]));
+}
+
+#[test]
+fn a_selector_that_only_future_nodes_match_is_widening() {
+    let nodes = vec![node(1, "web1", &["web"]), node(2, "db", &[])];
+    let rules = |rules: Vec<Rule>| document(rules, vec![], vec![]);
+    let old = rules(vec![rule(&["node:web1"], &["node:db"], &["tcp:5432"])]);
+    let widens = |old: &PolicyDocument, new: Vec<Rule>| {
+        let difference = diff(old, &rules(new), &nodes, NOW).unwrap();
+        if difference.widening {
+            assert!(difference.widening_reason().is_some_and(|r| !r.is_empty()));
+        }
+        difference.widening
+    };
+    let mut added = old.rules.clone();
+    added.push(rule(&["*"], &["tag:cache"], &["tcp:6379"]));
+    assert!(widens(&old, added));
+    assert!(widens(
+        &old,
+        vec![rule(&["tag:web"], &["node:db"], &["tcp:5432"])]
+    ));
+    assert!(widens(
+        &old,
+        vec![rule(&["*"], &["node:db"], &["tcp:5432"])]
+    ));
+    let tagged = rules(vec![rule(&["tag:web"], &["node:db"], &["tcp:5432"])]);
+    assert!(!widens(&tagged, old.rules.clone()));
+    let any = rules(vec![rule(&["*"], &["*"], &["*"])]);
+    assert!(!widens(
+        &any,
+        vec![rule(&["tag:cache"], &["node:db"], &["tcp:6379"])]
+    ));
+
+    // A route source no node carries yet compiles to nothing on both sides.
+    let route = |source: &str| {
+        route_document(vec![route_spec(
+            "crm",
+            "web1",
+            &["10.20.0.0/24"],
+            &["tcp:5432"],
+            &[source],
+        )])
+    };
+    assert!(
+        diff(&route("tag:a"), &route("tag:b"), &nodes, NOW)
+            .unwrap()
+            .widening
+    );
+}
+
+#[test]
+fn suggestions_split_a_busy_pair_into_rules_that_can_be_proposed() {
+    let nodes = vec![node(1, "scanner", &[]), node(2, "db", &[])];
+    let events: Vec<ObservedAccess> = (1000..1100)
+        .map(|port| ObservedAccess {
+            src: node_id(1),
+            dst: node_id(2),
+            proto: Proto::Tcp,
+            port,
+            result: EventResult::Allowed,
+        })
+        .collect();
+    let draft = suggest(&document(vec![], vec![], vec![]), &nodes, &events);
+    validate_draft(&draft, &nodes, &PolicyLimits::default(), NOW).unwrap();
+    assert_eq!(
+        draft
+            .rules
+            .iter()
+            .map(|rule| rule.ports.len())
+            .sum::<usize>(),
+        100
     );
 }

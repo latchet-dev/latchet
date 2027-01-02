@@ -25,11 +25,32 @@ use latchet_proto::limits::{
 use latchet_proto::policy::Proto;
 use latchet_proto::routes::{self, HostMatch, HostPattern, RouteIn, RouteRefusal, ViaTarget};
 
-/// How long one connection attempt to a routed target may take.
-pub const VIA_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
+/// How long a router takes at most to answer one request, the name lookup
+/// included.
+///
+/// Nodes give up on a session that has not answered a request after
+/// `DIAL_STATUS_REUSED_TIMEOUT_SECS`, and some close it then, with every other
+/// connection through this router.
+pub const VIA_ANSWER_TIMEOUT: Duration = Duration::from_secs(4);
 
-/// How long all attempts for one request may take together.
-pub const VIA_TOTAL_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+/// How often one node is reported for running into one limit of a router.
+const LIMIT_WARNING_EVERY: Duration = Duration::from_secs(60);
+
+/// True when the refusal of `source` for `limit` is due to be logged: whoever
+/// runs the router has no other way to see why a device cannot connect, and
+/// one refusal after another would flood the log.
+pub(crate) fn limit_warning_due(source: NodeId, limit: &'static str) -> bool {
+    static SAID: LazyLock<Mutex<HashMap<(NodeId, &'static str), Instant>>> =
+        LazyLock::new(Default::default);
+    let mut said = SAID.lock().unwrap_or_else(|error| error.into_inner());
+    said.retain(|_, at| at.elapsed() < LIMIT_WARNING_EVERY);
+    let mut due = false;
+    said.entry((source, limit)).or_insert_with(|| {
+        due = true;
+        Instant::now()
+    });
+    due
+}
 
 /// The range this host's own TUN device answers for, if it has one.
 ///
@@ -45,7 +66,13 @@ pub fn set_own_block(block: Option<Ipv4Cidr>) {
     *OWN_BLOCK.write().unwrap_or_else(|error| error.into_inner()) = block;
 }
 
-fn own_block() -> Option<Ipv4Cidr> {
+/// Whether this process has a TUN device of its own.
+#[cfg(feature = "daemon")]
+pub(crate) fn has_own_block() -> bool {
+    own_block().is_some()
+}
+
+pub(crate) fn own_block() -> Option<Ipv4Cidr> {
     *OWN_BLOCK.read().unwrap_or_else(|error| error.into_inner())
 }
 
@@ -114,15 +141,29 @@ pub(crate) fn transport_enters_own_tunnel(to: SocketAddr) -> bool {
 fn enters_tunnel(to: SocketAddr, source: fn(SocketAddr) -> Option<IpAddr>) -> bool {
     match to.ip().to_canonical() {
         IpAddr::V4(ip) => !ip.is_loopback() && enters_device(ip, source),
-        IpAddr::V6(ip) => {
-            crate::path::in_reserved_ipv6(ip)
-                || OWN_IPV6
-                    .read()
-                    .unwrap_or_else(|error| error.into_inner())
-                    .iter()
-                    .any(|own| own.octets()[..6] == ip.octets()[..6])
-        }
+        IpAddr::V6(ip) => !ip.is_loopback() && enters_device6(ip, source),
     }
+}
+
+#[cfg(feature = "daemon")]
+fn enters_device6(ip: std::net::Ipv6Addr, source: fn(SocketAddr) -> Option<IpAddr>) -> bool {
+    if crate::path::in_reserved_ipv6(ip) {
+        return true;
+    }
+    let own = OWN_IPV6
+        .read()
+        .unwrap_or_else(|error| error.into_inner())
+        .clone();
+    // Also without an address of a network: the device has its own address
+    // before the first map arrives, when the exit routing is already back.
+    own.iter()
+        .any(|address| address.octets()[..6] == ip.octets()[..6])
+        || source(SocketAddr::from((ip, 9))).is_some_and(|src| {
+            matches!(
+                src.to_canonical(),
+                IpAddr::V6(src) if own.contains(&src) || crate::path::in_reserved_ipv6(src)
+            )
+        })
 }
 
 /// The addresses of this host's own TUN device in its networks, each of which
@@ -135,6 +176,15 @@ static OWN_IPV6: RwLock<Vec<std::net::Ipv6Addr>> = RwLock::new(Vec::new());
 #[cfg(feature = "daemon")]
 pub fn set_own_ipv6(addresses: Vec<std::net::Ipv6Addr>) {
     *OWN_IPV6.write().unwrap_or_else(|error| error.into_inner()) = addresses;
+}
+
+/// Whether this host's own TUN device has the address in one of its networks.
+#[cfg(feature = "daemon")]
+pub fn is_own_ipv6(ip: std::net::Ipv6Addr) -> bool {
+    OWN_IPV6
+        .read()
+        .unwrap_or_else(|error| error.into_inner())
+        .contains(&ip)
 }
 
 fn in_block(block: Ipv4Cidr, ip: IpAddr) -> bool {
@@ -392,18 +442,16 @@ pub fn address_is_plausible(ip: Ipv4Addr) -> bool {
     !ip.is_broadcast() && !ip.is_multicast() && !ip.is_unspecified()
 }
 
-/// Attempts the addresses in order within one overall deadline.
+/// Attempts the addresses in order until the deadline.
 ///
 /// The first successful connection wins; a refused or timed out address is
 /// skipped, which is what the protocol asks for when a name has several
 /// addresses. Returns None when none of them connected.
-pub async fn connect_any(addresses: &[SocketAddr]) -> Option<TcpStream> {
-    let limit = if addresses.len() <= 1 {
-        VIA_CONNECT_TIMEOUT
-    } else {
-        VIA_TOTAL_CONNECT_TIMEOUT
-    };
-    tokio::time::timeout(limit, crate::egress::connect_routed(addresses))
+pub async fn connect_any(
+    addresses: &[SocketAddr],
+    deadline: tokio::time::Instant,
+) -> Option<TcpStream> {
+    tokio::time::timeout_at(deadline, crate::egress::connect_routed(addresses, deadline))
         .await
         .ok()
         .and_then(Result::ok)
@@ -416,6 +464,12 @@ pub async fn connect_any(addresses: &[SocketAddr]) -> Option<TcpStream> {
 /// number of new ones per second. The table is bounded: stale entries are
 /// dropped before a new source is inserted, so a network with many peers cannot
 /// grow it without limit.
+///
+/// A UDP association has no end that the router could see, so it keeps its
+/// place long after the last datagram: a device that looks up many names would
+/// fill the table with them and get no TCP connection any more. They therefore
+/// have three quarters of the places, and a full table ends the one idle
+/// longest, as a NAT does.
 #[derive(Debug)]
 pub struct SourceLimiter {
     max_connections: usize,
@@ -423,9 +477,40 @@ pub struct SourceLimiter {
     sources: Mutex<HashMap<NodeId, SourceState>>,
 }
 
+/// One UDP association of a source.
+#[derive(Debug)]
+pub struct UdpPlace {
+    last_used: Mutex<Instant>,
+    evicted: tokio::sync::Notify,
+}
+
+impl UdpPlace {
+    /// A datagram passed.
+    pub fn touch(&self) {
+        *self
+            .last_used
+            .lock()
+            .unwrap_or_else(|error| error.into_inner()) = Instant::now();
+    }
+
+    fn last_used(&self) -> Instant {
+        *self
+            .last_used
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+    }
+
+    /// Waits until another connection has taken the place.
+    pub async fn evicted(&self) {
+        self.evicted.notified().await;
+    }
+}
+
 #[derive(Debug)]
 struct SourceState {
     active: usize,
+    /// The UDP associations among them.
+    udp: Vec<Arc<UdpPlace>>,
     window_start: Instant,
     opened_in_window: u32,
 }
@@ -454,6 +539,15 @@ impl SourceLimiter {
     /// The returned permit decrements the active count when it is dropped, so a
     /// connection that ends gives its slot back.
     pub fn try_acquire(self: &Arc<Self>, source: NodeId) -> Option<SourcePermit> {
+        self.admit(source, false)
+    }
+
+    /// Admits one UDP association; see [`SourcePermit::udp`].
+    pub fn try_acquire_udp(self: &Arc<Self>, source: NodeId) -> Option<SourcePermit> {
+        self.admit(source, true)
+    }
+
+    fn admit(self: &Arc<Self>, source: NodeId, udp: bool) -> Option<SourcePermit> {
         let mut sources = self
             .sources
             .lock()
@@ -469,6 +563,7 @@ impl SourceLimiter {
         }
         let state = sources.entry(source).or_insert(SourceState {
             active: 0,
+            udp: Vec::new(),
             window_start: now,
             opened_in_window: 0,
         });
@@ -476,14 +571,28 @@ impl SourceLimiter {
             state.window_start = now;
             state.opened_in_window = 0;
         }
-        if state.active >= self.max_connections || state.opened_in_window >= self.per_second {
+        if state.opened_in_window >= self.per_second {
             return None;
+        }
+        let udp_places = self.max_connections - self.max_connections / 4;
+        if state.active >= self.max_connections || (udp && state.udp.len() >= udp_places) {
+            let idlest = (0..state.udp.len()).min_by_key(|&index| state.udp[index].last_used())?;
+            state.udp.swap_remove(idlest).evicted.notify_one();
+            state.active -= 1;
         }
         state.active += 1;
         state.opened_in_window += 1;
+        let udp = udp.then(|| {
+            Arc::new(UdpPlace {
+                last_used: Mutex::new(now),
+                evicted: tokio::sync::Notify::new(),
+            })
+        });
+        state.udp.extend(udp.clone());
         Some(SourcePermit {
             limiter: self.clone(),
             source,
+            udp,
         })
     }
 }
@@ -493,6 +602,14 @@ impl SourceLimiter {
 pub struct SourcePermit {
     limiter: Arc<SourceLimiter>,
     source: NodeId,
+    udp: Option<Arc<UdpPlace>>,
+}
+
+impl SourcePermit {
+    /// The place of a UDP association, which another connection may take.
+    pub fn udp(&self) -> Option<Arc<UdpPlace>> {
+        self.udp.clone()
+    }
 }
 
 impl Drop for SourcePermit {
@@ -502,9 +619,17 @@ impl Drop for SourcePermit {
             .sources
             .lock()
             .unwrap_or_else(|error| error.into_inner());
-        if let Some(state) = sources.get_mut(&self.source) {
-            state.active = state.active.saturating_sub(1);
+        let Some(state) = sources.get_mut(&self.source) else {
+            return;
+        };
+        if let Some(udp) = &self.udp {
+            let Some(index) = state.udp.iter().position(|place| Arc::ptr_eq(place, udp)) else {
+                // Another connection has the place.
+                return;
+            };
+            state.udp.swap_remove(index);
         }
+        state.active = state.active.saturating_sub(1);
     }
 }
 
@@ -645,6 +770,35 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn a_new_connection_takes_the_place_of_the_idlest_udp_association() {
+        let limiter = Arc::new(SourceLimiter::new(4, 100));
+        let source = key(1);
+        let lookups: Vec<_> = (0..3)
+            .map(|_| limiter.try_acquire_udp(source).unwrap())
+            .collect();
+        for lookup in [1, 2, 0] {
+            tokio::time::sleep(Duration::from_millis(2)).await;
+            lookups[lookup].udp().unwrap().touch();
+        }
+        // UDP leaves a quarter of the places.
+        let fourth = limiter.try_acquire_udp(source).unwrap();
+        lookups[1].udp().unwrap().evicted().await;
+        // It no longer has a place to give back.
+        drop(lookups.into_iter().nth(1));
+        assert_eq!(limiter.sources.lock().unwrap()[&source].active, 1);
+
+        let tcp: Vec<_> = (0..3)
+            .map(|_| limiter.try_acquire(source).unwrap())
+            .collect();
+        let last = limiter.try_acquire(source).unwrap();
+        fourth.udp().unwrap().evicted().await;
+        assert!(limiter.try_acquire(source).is_none());
+        assert!(limiter.try_acquire_udp(source).is_none());
+        drop((fourth, last, tcp));
+        assert_eq!(limiter.sources.lock().unwrap()[&source].active, 0);
+    }
+
     #[test]
     fn source_limiter_enforces_connection_and_rate_limits() {
         let limiter = Arc::new(SourceLimiter::new(2, 10));
@@ -669,6 +823,17 @@ mod tests {
 
     /// The places are shared by the process, and so by tests that run at once.
     static RESOLUTIONS: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+    /// A whole device goes online through an exit node: pages, updates and apps
+    /// open their connections at the same moment and keep many of them.
+    #[test]
+    fn a_device_behind_an_exit_node_opens_hundreds_of_connections_at_once() {
+        let limiter = Arc::new(SourceLimiter::default());
+        let held: Vec<_> = (0..300)
+            .filter_map(|_| limiter.try_acquire(key(1)))
+            .collect();
+        assert_eq!(held.len(), 300);
+    }
 
     #[tokio::test]
     async fn host_name_resolution_is_bounded() {
@@ -763,6 +928,9 @@ mod tests {
 
         #[cfg(feature = "daemon")]
         {
+            let _guard = OWN_IPV6_TEST_LOCK
+                .lock()
+                .unwrap_or_else(|error| error.into_inner());
             let to = |text: &str| enters_own_tunnel(text.parse().unwrap());
             set_own_ipv6(vec!["fd12:3456:789a::1".parse().unwrap()]);
             let inside = (
@@ -775,6 +943,48 @@ mod tests {
             // Mapped names of any network have addresses in the fixed prefix.
             assert!(to("[fd81:a0f3:8d5a:1::5]:443"));
         }
+    }
+
+    #[cfg(feature = "daemon")]
+    static OWN_IPV6_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    /// With `::/1` and `8000::/1` routed into the TUN device (on macOS or
+    /// Windows), a public IPv6 server chooses this device's own IPv6 address
+    /// as its source. `enters_tunnel` must report that as entering the tunnel
+    /// so `bind_to_way` binds the daemon's socket to the transport interface
+    /// instead of the tunnel itself.
+    #[cfg(feature = "daemon")]
+    #[test]
+    fn enters_tunnel_detects_public_ipv6_routed_via_own_ipv6_source() {
+        let _guard = OWN_IPV6_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        const OWN_V6: std::net::Ipv6Addr =
+            std::net::Ipv6Addr::new(0xfd12, 0x3456, 0x789a, 0, 0, 0, 0, 1);
+        const OTHER_V6: std::net::Ipv6Addr =
+            std::net::Ipv6Addr::new(0x2001, 0x0db8, 1, 0, 0, 0, 0, 2);
+        let public_server: SocketAddr = "[2001:db8::1]:443".parse().unwrap();
+        let loopback: SocketAddr = "[::1]:443".parse().unwrap();
+
+        set_own_ipv6(vec![OWN_V6]);
+        let routed_via_tun = enters_tunnel(public_server, |_| Some(IpAddr::V6(OWN_V6)));
+        let routed_via_phys = enters_tunnel(public_server, |_| Some(IpAddr::V6(OTHER_V6)));
+        let no_route = enters_tunnel(public_server, |_| None);
+        let loopback_result = enters_tunnel(loopback, |_| Some(IpAddr::V6(OWN_V6)));
+        set_own_ipv6(Vec::new());
+        // The address the device has in every network.
+        let before_first_map = enters_tunnel(public_server, |_| {
+            Some("fd81:a0f3:8d5a:4::1".parse().unwrap())
+        });
+        let outside_before_first_map = enters_tunnel(public_server, |_| Some(IpAddr::V6(OTHER_V6)));
+
+        assert!(routed_via_tun);
+        assert!(!routed_via_phys);
+        assert!(!no_route);
+        assert!(!loopback_result);
+        assert!(before_first_map);
+        assert!(!outside_before_first_map);
+        assert!(!enters_tunnel(public_server, |_| Some(IpAddr::V6(OWN_V6))));
     }
 
     #[cfg(feature = "daemon")]
@@ -848,5 +1058,17 @@ mod tests {
             icmp_limiter.try_acquire(key(2)).is_some(),
             "other sources keep their own 20/s budget"
         );
+    }
+
+    #[test]
+    fn one_node_at_one_limit_is_reported_once() {
+        let node = NodeId::from_bytes([0xa7; 32]);
+        assert!(limit_warning_due(node, "connections"));
+        assert!(!limit_warning_due(node, "connections"));
+        assert!(limit_warning_due(node, "names"));
+        assert!(limit_warning_due(
+            NodeId::from_bytes([0xa8; 32]),
+            "connections"
+        ));
     }
 }

@@ -38,9 +38,9 @@ use latchet_tun::mapping::{
     HOST_MAPPING_IPV6_PREFIX, LOCAL_DEVICE_IPV6,
 };
 use latchet_tun::{
-    Config as StackConfig, Event, IpPacketIo, LocalBlock, Stack, StackUpdate, TcpFlow, UdpFlow,
+    Config as StackConfig, Event, HostSources, IpPacketIo, LocalBlock, Resets, Stack, StackUpdate,
+    TcpFlow, UdpFlow,
 };
-use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::sync::{mpsc, watch};
 use tokio::task::{JoinHandle, JoinSet};
 use tracing::{debug, info, warn};
@@ -102,7 +102,8 @@ const RESOLV_BEGIN_TEXT: &str = "managed resolver block below, do not edit";
 const RESOLV_END_TEXT: &str = "end of managed resolver block";
 
 /// Capacity of the channel that hands new flows from the stack to the bridge.
-const EVENT_QUEUE: usize = 32;
+// Room to announce every handshake that may be pending.
+const EVENT_QUEUE: usize = 1024;
 /// Capacity of the pipes between one UDP flow and one network association.
 pub const UDP_QUEUE: usize = 16;
 /// Capacity of the channel that carries DNS record updates into the packet loop.
@@ -130,16 +131,32 @@ fn stack_failure(error: latchet_tun::ConfigError) -> ErrorObject {
 /// Peer streams prepared by the connect handshake, keyed by endpoints.
 #[allow(clippy::type_complexity)]
 type ReadyStreams = Arc<
-    std::sync::Mutex<HashMap<(std::net::SocketAddr, std::net::SocketAddr), Box<dyn PeerStream>>>,
+    std::sync::Mutex<
+        HashMap<
+            (std::net::SocketAddr, std::net::SocketAddr),
+            (tokio::time::Instant, Box<dyn PeerStream>),
+        >,
+    >,
 >;
+
+/// How long a dialled stream waits for its application's handshake, which is
+/// local. One that gave up during the dial never completes it.
+const UNCLAIMED: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// A watch on the exit selection that reports the changes from now on. A copy
+/// of a receiver keeps the mark of what that one last saw.
+fn exit_changes(network: &Arc<dyn PeerNetwork>) -> Option<watch::Receiver<Option<NodeId>>> {
+    network.exit_watch().map(|mut rx| {
+        rx.borrow_and_update();
+        rx
+    })
+}
 
 /// One TCP or UDP flow, as the peer network sees it.
 pub type PeerFuture<T> = Pin<Box<dyn Future<Output = io::Result<T>> + Send + 'static>>;
 
 /// A bidirectional byte stream to one peer.
-pub trait PeerStream: AsyncRead + AsyncWrite + Send + Unpin {}
-
-impl<T: AsyncRead + AsyncWrite + Send + Unpin> PeerStream for T {}
+pub use latchet_core::cut::Carried as PeerStream;
 
 /// The two bounded pipes of one UDP flow.
 ///
@@ -192,6 +209,15 @@ pub trait PeerNetwork: Send + Sync + 'static {
     /// Opens a UDP association to a custom name, like [PeerNetwork::dial_tcp_name].
     fn open_udp_name(&self, _name: &str, _port: u16) -> Option<PeerFuture<UdpPipes>> {
         None
+    }
+    /// Optional watch receiver notified whenever the pinned exit router changes.
+    fn exit_watch(&self) -> Option<watch::Receiver<Option<NodeId>>> {
+        None
+    }
+    /// True when traffic to `(peer, port, proto)` uses the default (`0.0.0.0/0`)
+    /// exit route and should be closed when the exit router selection changes.
+    fn is_exit_destination(&self, _peer: IpAddr, _port: u16, _proto: Proto) -> bool {
+        false
     }
     /// The measured path to the peer that owns `peer`, if it is visible.
     fn peer_route(&self, _peer: IpAddr) -> Option<latchet_tun::PeerRoute> {
@@ -581,6 +607,20 @@ impl RoutePlan {
         })
     }
 
+    /// Whether the route takes this address.
+    pub fn covers(&self, address: IpAddr) -> bool {
+        let differ = match (self.network, address) {
+            (IpAddr::V4(network), IpAddr::V4(address)) => {
+                (network.to_bits() ^ address.to_bits()).leading_zeros()
+            }
+            (IpAddr::V6(network), IpAddr::V6(address)) => {
+                (network.to_bits() ^ address.to_bits()).leading_zeros()
+            }
+            _ => return false,
+        };
+        differ >= u32::from(self.prefix_len)
+    }
+
     /// The route that sends a whole local address block into the device.
     pub fn block(block: LocalBlock, device: impl Into<String>) -> Result<Self, ErrorObject> {
         Ok(Self::new(block.network(), block.cidr().prefix(), device)?.with_bypass_rule())
@@ -821,16 +861,27 @@ pub enum RouteTool {
 /// Makes the installed routes equal to `desired`: adds the missing ones, then
 /// removes the ones no longer wanted. They are added in the order given, which
 /// is that of the networks: many routes of a later one do not hold up those of
-/// an earlier one.
+/// an earlier one. The connections that lose their route are reset before it is
+/// removed.
 ///
 /// A route that fails to install is logged and left out, so the next call
-/// tries it again.
+/// tries it again. What the routes of `addresses` carry goes on when one of
+/// these goes.
 pub fn sync_routes(
     installed: &mut Vec<RoutePlan>,
     desired: Vec<RoutePlan>,
     runner: &dyn CommandRunner,
+    resets: &Resets,
+    addresses: &OverlayAddresses,
 ) {
-    sync_routes_with(crate::sys::tun::ROUTE_TOOL, installed, desired, runner);
+    sync_routes_with(
+        crate::sys::tun::ROUTE_TOOL,
+        installed,
+        desired,
+        runner,
+        resets,
+        addresses,
+    );
 }
 
 fn sync_routes_with(
@@ -838,6 +889,8 @@ fn sync_routes_with(
     installed: &mut Vec<RoutePlan>,
     desired: Vec<RoutePlan>,
     runner: &dyn CommandRunner,
+    resets: &Resets,
+    addresses: &OverlayAddresses,
 ) {
     let unwanted: Vec<RoutePlan> = installed
         .extract_if(.., |plan| !desired.contains(plan))
@@ -859,6 +912,15 @@ fn sync_routes_with(
     }
     // Last: one of the new routes can take over a part of an old one, and what
     // it carries must not leave another way in between.
+    if let Some(first) = unwanted.first() {
+        let (gone, mut kept) = (unwanted.clone(), installed.clone());
+        // All of them are routes of the one device.
+        kept.extend(addresses.routes(&first.device));
+        resets.reset(move |address| {
+            let covered = |plans: &[RoutePlan]| plans.iter().any(|plan| plan.covers(address));
+            covered(&gone) && !covered(&kept)
+        });
+    }
     for plan in unwanted {
         if let Err(error) = plan.remove_with(tool, runner) {
             warn!(route = %plan.cidr(), %error, "a route could not be removed");
@@ -985,12 +1047,31 @@ pub struct OverlayAddresses {
 }
 
 impl OverlayAddresses {
+    /// The routes that came with the addresses, to the nodes of each network.
+    fn routes(&self, device: &str) -> Vec<RoutePlan> {
+        let route = |address: &Ipv6Addr| RoutePlan::new_v6(*address, OVERLAY_V6_PREFIX, device);
+        self.on_device
+            .iter()
+            .filter_map(|a| route(a).ok())
+            .collect()
+    }
+
     /// Makes the device carry exactly `wanted`. An address that could not be
     /// added is tried again with the next network map.
-    pub fn sync(&mut self, runner: &dyn CommandRunner, device: &str, wanted: &[Ipv6Addr]) {
+    pub fn sync(
+        &mut self,
+        runner: &dyn CommandRunner,
+        device: &str,
+        wanted: &[Ipv6Addr],
+        resets: &Resets,
+    ) {
         self.on_device.retain(|address| {
             let kept = wanted.contains(address);
             if !kept {
+                // With the address goes the route to the nodes of its network.
+                if let Ok(route) = RoutePlan::new_v6(*address, OVERLAY_V6_PREFIX, device) {
+                    resets.reset(move |address| route.covers(address));
+                }
                 remove_ipv6_address(runner, device, *address, OVERLAY_V6_PREFIX);
             }
             kept
@@ -1278,9 +1359,11 @@ impl HostsBlock {
             })
     }
 
+    /// The file with one character for each byte. It is the machine's own and
+    /// may be in any encoding; what is not ours has to come back unchanged.
     fn read(&self) -> io::Result<String> {
-        match std::fs::read_to_string(&self.path) {
-            Ok(content) => Ok(content),
+        match std::fs::read(&self.path) {
+            Ok(bytes) => Ok(bytes.into_iter().map(char::from).collect()),
             Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(String::new()),
             Err(error) => Err(error),
         }
@@ -1290,60 +1373,9 @@ impl HostsBlock {
         if current == next {
             return Ok(false);
         }
-        let metadata = std::fs::symlink_metadata(&self.path).ok();
-        if metadata
-            .as_ref()
-            .is_some_and(|metadata| metadata.file_type().is_symlink())
-        {
-            // A symlinked hosts file must keep being a symlink. A link to
-            // nothing is not followed: writing would create a file wherever
-            // it points.
-            if std::fs::metadata(&self.path).is_err() {
-                return Err(io::Error::new(
-                    io::ErrorKind::NotFound,
-                    format!(
-                        "{} is a link to a file that does not exist",
-                        self.path.display()
-                    ),
-                ));
-            }
-            std::fs::write(&self.path, next)?;
-            return Ok(true);
-        }
-        let parent = self
-            .path
-            .parent()
-            .filter(|parent| !parent.as_os_str().is_empty())
-            .unwrap_or_else(|| Path::new("."));
-        let name = self
-            .path
-            .file_name()
-            .and_then(|name| name.to_str())
-            .unwrap_or("hosts");
-        let temporary = parent.join(temporary_name(name, &self.instance));
-        let _ = std::fs::remove_file(&temporary);
-        let prepared = crate::sys::tun::create_world_readable(&temporary).and_then(|mut file| {
-            use std::io::Write as _;
-            file.write_all(next.as_bytes())?;
-            if let Some(metadata) = metadata.as_ref() {
-                // The replacement keeps whatever permissions this machine
-                // gave its hosts file; a new one stays world readable.
-                file.set_permissions(metadata.permissions())?;
-            }
-            Ok(())
-        });
-        let renamed = prepared.and_then(|()| std::fs::rename(&temporary, &self.path));
-        let Err(error) = renamed else {
-            return Ok(true);
-        };
-        let _ = std::fs::remove_file(&temporary);
-        if metadata.is_none() {
-            return Err(error);
-        }
-        // A hosts file that is a mount point (a container, for example) cannot
-        // be replaced by a rename, so the block is rewritten in place as a
-        // fallback.
-        std::fs::write(&self.path, next)?;
+        // The same bytes [Self::read] took apart.
+        let next: Vec<u8> = next.chars().map(|byte| byte as u8).collect();
+        write_file(&self.path, &next, &self.instance)?;
         Ok(true)
     }
 }
@@ -1741,7 +1773,9 @@ impl Resolver {
             // openresolv owns the resolver file where it is installed, and an
             // edit of the file would be overwritten by it.
             if let Some(link) = crate::sys::resolver::OpenresolvLink::detect(device, runner) {
-                return Some(Resolver::Openresolv(link));
+                return Some(Resolver::Openresolv(
+                    link.recorded_in(options.state_dir.as_deref()),
+                ));
             }
             return Some(Resolver::Managed(
                 ResolvBlock::new(options.resolv_path.clone()).with_instance(&options.instance),
@@ -1773,6 +1807,13 @@ impl Resolver {
             Resolver::Dnsmasq(link) => link.write(resolver, domains),
             Resolver::Directory(files) => files.write(resolver, domains),
             Resolver::Nrpt(rules) => rules.write(resolver, domains),
+        }
+    }
+
+    /// Empties the cache of a resolver that keeps one.
+    pub fn flush(&self) {
+        if let Resolver::Resolved(link) = self {
+            link.flush();
         }
     }
 
@@ -1954,17 +1995,37 @@ fn write_file(path: &Path, bytes: &[u8], instance: &str) -> io::Result<()> {
         use std::io::Write as _;
         file.write_all(bytes)?;
         if let Some(metadata) = metadata.as_ref() {
+            // The replacement keeps whatever permissions this machine gave
+            // its file.
             file.set_permissions(metadata.permissions())?;
         }
-        Ok(())
+        // Or a power cut can leave the new name with an empty file.
+        file.sync_all()
     });
-    let renamed = prepared.and_then(|()| std::fs::rename(&temporary, path));
-    let Err(error) = renamed else {
+    // Writing in place empties the file first, so it is only for a directory
+    // that takes no new file, and for a mount point a rename cannot replace.
+    // On a full disk it would lose what is there.
+    let in_place = match prepared {
+        Ok(()) => std::fs::rename(&temporary, path).err(),
+        Err(error)
+            if matches!(
+                error.kind(),
+                io::ErrorKind::PermissionDenied | io::ErrorKind::ReadOnlyFilesystem
+            ) =>
+        {
+            Some(error)
+        }
+        Err(error) => {
+            let _ = std::fs::remove_file(&temporary);
+            return Err(error);
+        }
+    };
+    let Some(error) = in_place else {
         return Ok(());
     };
     let _ = std::fs::remove_file(&temporary);
-    // Only a file that exists can be a mount point a rename cannot replace;
-    // writing in place there keeps its permissions.
+    // Only a file that exists can be either; writing in place there keeps its
+    // permissions.
     if metadata.is_none() {
         return Err(error);
     }
@@ -2065,6 +2126,8 @@ pub struct TunOptions {
     /// The node's state directory, where the routing rules it writes are
     /// noted so that a killed run's rules can be removed at the next start.
     pub state_dir: Option<PathBuf>,
+    /// Who looks up public names while an exit node is in use.
+    pub exit_names: Option<Arc<latchet_tun::exit_names::ExitNames>>,
 }
 
 /// The interface name the bridge asks for.
@@ -2090,6 +2153,7 @@ impl TunOptions {
             dns: false,
             dns_resolv_conf: false,
             state_dir: None,
+            exit_names: None,
         }
     }
 }
@@ -2120,6 +2184,7 @@ pub struct TunBridge {
     ipv6: bool,
     /// This node's IPv6 address in each network.
     overlay_v6: Mutex<OverlayAddresses>,
+    resets: Resets,
 }
 
 impl std::fmt::Debug for TunBridge {
@@ -2225,7 +2290,17 @@ impl TunBridge {
             .extra_routes
             .lock()
             .unwrap_or_else(|error| error.into_inner());
-        sync_routes(&mut installed, desired, self.runner.as_ref());
+        let addresses = self
+            .overlay_v6
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        sync_routes(
+            &mut installed,
+            desired,
+            self.runner.as_ref(),
+            &self.resets,
+            &addresses,
+        );
         Ok(())
     }
 
@@ -2242,13 +2317,19 @@ impl TunBridge {
             self.overlay_v6
                 .lock()
                 .unwrap_or_else(|error| error.into_inner())
-                .sync(self.runner.as_ref(), &self.device_name, addresses);
+                .sync(
+                    self.runner.as_ref(),
+                    &self.device_name,
+                    addresses,
+                    &self.resets,
+                );
         }
     }
 
     /// Takes IPv6 off the device: its addresses and every IPv6 route.
     /// Failures are logged; what is left is removed with the device.
     pub fn withdraw_ipv6(&self) {
+        self.resets.reset(|address| address.is_ipv6());
         self.fixed_routes().retain(|plan| !plan.is_v6());
         let mut installed = self
             .extra_routes
@@ -2272,6 +2353,11 @@ impl TunBridge {
             LOCAL_DEVICE_IPV6,
             DEVICE_V6_PREFIX,
         );
+    }
+
+    /// Ends connections before their route goes.
+    pub fn resets(&self) -> &Resets {
+        &self.resets
     }
 
     /// The hosts block and the resolver connection, for the name task.
@@ -2457,6 +2543,18 @@ pub fn give_device_ipv6(runner: &dyn CommandRunner, device: &str, owner: Option<
     true
 }
 
+/// The addresses the device takes traffic from: its own and those of the
+/// host's other interfaces.
+pub fn host_sources(block: LocalBlock) -> HostSources {
+    let is_device = move |source| match source {
+        IpAddr::V4(source) => source == block.self_addr(),
+        IpAddr::V6(source) => {
+            source == LOCAL_DEVICE_IPV6 || latchet_core::routes::is_own_ipv6(source)
+        }
+    };
+    HostSources::new(is_device, latchet_core::egress::interface_addresses)
+}
+
 async fn start_with_io<IO: IpPacketIo + 'static>(
     io: IO,
     device_name: String,
@@ -2501,6 +2599,8 @@ async fn start_with_io_and_resolver<IO: IpPacketIo + 'static>(
     // no resolver, and a container may query it on the extra address.
     let mut stack_config = StackConfig::for_block(block);
     stack_config.mtu = options.mtu;
+    // A computer has more programs than a phone, and the memory for them.
+    stack_config.max_connections = 4096;
     stack_config.overlay_v6 = options
         .ipv6
         .then_some((LOCAL_DEVICE_IPV6, DEVICE_V6_PREFIX));
@@ -2543,8 +2643,13 @@ async fn start_with_io_and_resolver<IO: IpPacketIo + 'static>(
     let (dns_updates, dns_queue) = mpsc::channel(DNS_UPDATE_QUEUE);
     let packet_closed = closed_tx.clone();
     let mut stack = stack;
+    let resets = stack.resets();
     stack.set_defer_icmp(true);
     stack.set_defer_tcp(true);
+    stack.set_sources(host_sources(block));
+    if let Some(names) = options.exit_names {
+        stack.set_exit_names(names);
+    }
     let packet_loop = tokio::spawn(async move {
         let result = latchet_tun::run_controlled(stack, io, events, dns_queue).await;
         if let Err(error) = result {
@@ -2577,6 +2682,7 @@ async fn start_with_io_and_resolver<IO: IpPacketIo + 'static>(
         cleaned: AtomicBool::new(false),
         ipv6: options.ipv6,
         overlay_v6: Mutex::default(),
+        resets,
     };
     // Install the routes the device needs before the caller treats the bridge as
     // started; a failure is logged by the route helper and does not stop the
@@ -2806,23 +2912,44 @@ async fn supervise_flows(
                     let mapping = mapping.clone();
                     flows.spawn(async move {
                         let peer = remote.ip();
+                        let mapped = mapped_host(&mapping, peer);
+                        let is_exit = mapped.is_none()
+                            && network.is_exit_destination(peer, remote.port(), Proto::Tcp);
+                        let mut exit_watch = is_exit.then(|| exit_changes(&network)).flatten();
                         // A host name behind a route is dialled through its
                         // router, exactly as an undeferred flow would be.
                         let dial = async {
-                            match mapped_host(&mapping, peer) {
+                            match mapped {
                                 Some(host) => dial_mapped_tcp(&network, &mapping, &host, remote).await,
                                 None => network.dial_tcp(peer, remote.port()).await,
                             }
                         };
-                        let dialed =
-                            tokio::time::timeout(std::time::Duration::from_secs(10), dial).await;
+                        let dialed = if let Some(ref mut rx) = exit_watch {
+                            tokio::select! {
+                                res = tokio::time::timeout(std::time::Duration::from_secs(10), dial) => res,
+                                _ = rx.changed() => {
+                                    let _ = updates.send(StackUpdate::TcpFailed { app, remote }).await;
+                                    return;
+                                }
+                            }
+                        } else {
+                            tokio::time::timeout(std::time::Duration::from_secs(10), dial).await
+                        };
                         match dialed {
                             Ok(Ok(stream)) => {
+                                let dialed_at = tokio::time::Instant::now();
                                 ready
                                     .lock()
                                     .expect("ready streams")
-                                    .insert((app, remote), stream);
+                                    .insert((app, remote), (dialed_at, stream));
                                 let _ = updates.send(StackUpdate::TcpReady { app, remote }).await;
+                                tokio::time::sleep(UNCLAIMED).await;
+                                let mut ready = ready.lock().expect("ready streams");
+                                // Not a later connection between the same two.
+                                if ready.get(&(app, remote)).is_some_and(|(at, _)| *at == dialed_at)
+                                {
+                                    ready.remove(&(app, remote));
+                                }
                             }
                             Ok(Err(error)) => {
                                 // Same rule as the system-stack mode: refusals
@@ -3112,18 +3239,37 @@ async fn run_tcp_flow(
     let local = flow.local_addr();
     let peer = remote.ip();
     let port = remote.port();
+    let mapped = mapped_host(&mapping, peer);
+    let is_exit = mapped.is_none() && network.is_exit_destination(peer, port, Proto::Tcp);
+    let mut exit_watch = is_exit.then(|| exit_changes(&network)).flatten();
     // The connect handshake already dialled this peer; bridge the stream that
     // established reachability instead of opening a second one.
     let prepared = ready
         .lock()
         .expect("ready streams")
         .remove(&(local, remote));
-    let stream = match prepared {
+    let stream = match prepared.map(|(_, stream)| stream) {
         Some(stream) => Ok(stream),
-        None => match mapped_host(&mapping, peer) {
-            Some(host) => dial_mapped_tcp(&network, &mapping, &host, remote).await,
-            None => network.dial_tcp(peer, port).await,
-        },
+        None => {
+            let dial = async {
+                match mapped {
+                    Some(host) => dial_mapped_tcp(&network, &mapping, &host, remote).await,
+                    None => network.dial_tcp(peer, port).await,
+                }
+            };
+            if let Some(ref mut watch) = exit_watch {
+                tokio::select! {
+                    biased;
+                    _ = watch.changed() => {
+                        flow.abort();
+                        return;
+                    }
+                    result = dial => result,
+                }
+            } else {
+                dial.await
+            }
+        }
     };
     let mut stream = match stream {
         Ok(stream) => stream,
@@ -3133,7 +3279,19 @@ async fn run_tcp_flow(
             return;
         }
     };
-    if let Err(error) = flow.bridge(&mut stream).await {
+    if let Some(mut watch) = exit_watch {
+        tokio::select! {
+            biased;
+            _ = watch.changed() => {
+                flow.abort();
+            }
+            result = flow.bridge(&mut stream) => {
+                if let Err(error) = result {
+                    debug!(%remote, %error, "a TUN TCP flow ended");
+                }
+            }
+        }
+    } else if let Err(error) = flow.bridge(&mut stream).await {
         debug!(%remote, %error, "a TUN TCP flow ended");
     }
 }
@@ -3147,9 +3305,23 @@ async fn run_udp_flow(
     let remote = flow.remote_addr();
     let peer = remote.ip();
     let port = remote.port();
-    let pipes = match mapped_host(&mapping, peer) {
-        Some(host) => open_mapped_udp(&network, &mapping, &host, remote).await,
-        None => network.open_udp(peer, port).await,
+    let mapped = mapped_host(&mapping, peer);
+    let is_exit = mapped.is_none() && network.is_exit_destination(peer, port, Proto::Udp);
+    let mut exit_watch = is_exit.then(|| exit_changes(&network)).flatten();
+    let open = async {
+        match mapped {
+            Some(host) => open_mapped_udp(&network, &mapping, &host, remote).await,
+            None => network.open_udp(peer, port).await,
+        }
+    };
+    let pipes = if let Some(ref mut watch) = exit_watch {
+        tokio::select! {
+            biased;
+            _ = watch.changed() => return,
+            result = open => result,
+        }
+    } else {
+        open.await
     };
     let mut pipes = match pipes {
         Ok(pipes) => pipes,
@@ -3160,6 +3332,13 @@ async fn run_udp_flow(
     };
     loop {
         tokio::select! {
+            biased;
+            _ = async {
+                match exit_watch.as_mut() {
+                    Some(watch) => { let _ = watch.changed().await; }
+                    None => std::future::pending::<()>().await,
+                }
+            } => break,
             datagram = flow.recv() => match datagram {
                 Some(payload) => {
                     if pipes.to_network.send(payload).await.is_err() {
@@ -3192,7 +3371,7 @@ mod tests {
         IpAddress, IpProtocol, Ipv4Packet, Ipv4Repr, TcpControl, TcpPacket, TcpRepr, TcpSeqNumber,
         UdpPacket,
     };
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
     /// The adapter address of the first candidate block.
     const LOCAL_APP: Ipv4Addr = Ipv4Addr::new(100, 127, 1, 1);
@@ -3218,6 +3397,42 @@ mod tests {
         ));
         std::fs::create_dir_all(&dir).expect("temporary directory");
         dir
+    }
+
+    #[test]
+    fn a_hosts_file_in_any_encoding_keeps_its_bytes() {
+        let path = temp_dir().join("hosts");
+        // A comment in a legacy encoding, not valid UTF-8.
+        let own = b"127.0.0.1 localhost\n# \xb1\xbe\xbb\xfa \x85\xa0\n";
+        std::fs::write(&path, own).expect("write");
+        let hosts = HostsBlock::new(&path);
+        let entries = [(IpAddr::V4(REMOTE_IP), "build.latchet".to_owned())];
+        assert!(hosts.write(&entries).expect("written"));
+        assert!(std::fs::read(&path).expect("read").starts_with(own));
+        assert!(hosts.remove().expect("removed"));
+        assert_eq!(std::fs::read(&path).expect("read"), own);
+    }
+
+    #[test]
+    fn a_hosts_file_is_not_emptied_when_its_replacement_cannot_be_made() {
+        let path = temp_dir().join("hosts");
+        std::fs::write(&path, "127.0.0.1 localhost\n").expect("write");
+        // Stands in the way of the temporary file, as a full disk would.
+        let blocked = path.with_file_name(temporary_name("hosts", ""));
+        std::fs::create_dir_all(&blocked).expect("dir");
+        // Windows calls this a missing permission, for which writing in place
+        // is the right answer.
+        if std::fs::File::create(&blocked)
+            .is_err_and(|err| err.kind() == std::io::ErrorKind::PermissionDenied)
+        {
+            return;
+        }
+        let entries = [(IpAddr::V4(REMOTE_IP), "build.latchet".to_owned())];
+        assert!(HostsBlock::new(&path).write(&entries).is_err());
+        assert_eq!(
+            std::fs::read_to_string(&path).expect("read"),
+            "127.0.0.1 localhost\n"
+        );
     }
 
     fn entry(address: impl Into<IpAddr>, name: &str) -> (IpAddr, String) {
@@ -3680,6 +3895,11 @@ mod tests {
         }
     }
 
+    /// The resets of a bridge without a packet loop.
+    fn no_packets() -> Resets {
+        latchet_tun::resets::channel().0
+    }
+
     fn strings(values: &[&str]) -> Vec<String> {
         values.iter().map(|value| (*value).to_owned()).collect()
     }
@@ -3970,12 +4190,16 @@ mod tests {
             &mut installed,
             vec![plan(2), plan(3)],
             &runner,
+            &no_packets(),
+            &OverlayAddresses::default(),
         );
         sync_routes_with(
             RouteTool::Ip,
             &mut installed,
             vec![plan(3), plan(4)],
             &runner,
+            &no_packets(),
+            &OverlayAddresses::default(),
         );
         let calls: Vec<String> = runner
             .calls()
@@ -4079,6 +4303,27 @@ mod tests {
         );
     }
 
+    /// The address of a network that came back brings a route of its own.
+    #[test]
+    fn connections_stay_when_a_network_comes_back() {
+        let back = Ipv6Addr::new(0xfd88, 0x833a, 0x6602, 0, 0, 0, 0, 1);
+        let other = Ipv6Addr::new(0xfd99, 0x833a, 0x6602, 0, 0, 0, 0, 1);
+        let half = |address| RoutePlan::new_v6(address, 49, "latchet0").expect("plan");
+        let mut installed = vec![half(back), half(other)];
+        let (resets, mut requests) = latchet_tun::resets::channel();
+        let mut addresses = OverlayAddresses::default();
+        addresses.sync(&FakeRunner::default(), "latchet0", &[back], &resets);
+        let routes = std::thread::spawn(move || {
+            let runner = FakeRunner::default();
+            sync_routes(&mut installed, vec![], &runner, &resets, &addresses);
+        });
+        let request = requests.blocking_recv().expect("a request");
+        assert!(!request.covers(back.into()));
+        assert!(request.covers(other.into()));
+        drop(request);
+        routes.join().expect("routes");
+    }
+
     /// The peer routes follow the map with the BSD tool exactly as with `ip`.
     #[test]
     fn bsd_peer_host_routes_follow_the_map() {
@@ -4091,12 +4336,16 @@ mod tests {
             &mut installed,
             vec![plan(2), plan(3)],
             &runner,
+            &no_packets(),
+            &OverlayAddresses::default(),
         );
         sync_routes_with(
             RouteTool::Bsd,
             &mut installed,
             vec![plan(3), plan(4)],
             &runner,
+            &no_packets(),
+            &OverlayAddresses::default(),
         );
         let lines: Vec<String> = runner
             .calls()
@@ -4591,6 +4840,8 @@ mod tests {
     /// A stream whose connection to the node is lost.
     struct Lost;
 
+    impl PeerStream for Lost {}
+
     impl tokio::io::AsyncRead for Lost {
         fn poll_read(
             self: std::pin::Pin<&mut Self>,
@@ -4722,6 +4973,70 @@ mod tests {
         let remote = SocketAddr::from((address, 80));
         let dialed = dial_mapped_tcp(&network, &Some(mapping), name, remote).await;
         assert!(dialed.is_err());
+    }
+
+    /// Dials everything, and has had its exit chosen since the bridge started.
+    struct ExitChosenLater {
+        network: Arc<FakeNetwork>,
+        pinned: watch::Receiver<Option<NodeId>>,
+    }
+
+    impl PeerNetwork for ExitChosenLater {
+        fn dial_tcp(&self, peer: IpAddr, port: u16) -> PeerFuture<Box<dyn PeerStream>> {
+            let dial = self.network.dial_tcp(peer, port);
+            Box::pin(async {
+                // Not answered at once, as over a network.
+                tokio::time::sleep(Duration::from_millis(50)).await;
+                dial.await
+            })
+        }
+        fn open_udp(&self, peer: IpAddr, port: u16) -> PeerFuture<UdpPipes> {
+            self.network.open_udp(peer, port)
+        }
+        fn exit_watch(&self) -> Option<watch::Receiver<Option<NodeId>>> {
+            Some(self.pinned.clone())
+        }
+        fn is_exit_destination(&self, _: IpAddr, _: u16, _: Proto) -> bool {
+            true
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_connect_works_after_the_exit_changed_and_an_unclaimed_stream_is_closed() {
+        let (network, mut dials, _targets, _udp) = fake_network();
+        let (selection, pinned) = watch::channel(None);
+        selection.send_replace(Some(NodeId::from_bytes([7; 32])));
+        let (events, event_queue) = mpsc::channel(1);
+        let (_stop, shutdown) = watch::channel(false);
+        let (closed, _ended) = watch::channel(false);
+        let (updates, mut applied) = mpsc::channel(4);
+        tokio::spawn(supervise_flows(
+            event_queue,
+            Arc::new(ExitChosenLater { network, pinned }),
+            shutdown,
+            closed,
+            None,
+            updates,
+            test_block(),
+        ));
+        let app = SocketAddr::from((LOCAL_APP, 41_000));
+        let remote = SocketAddr::from((ROUTED_TARGET, 443));
+        events
+            .send(Event::TcpConnect {
+                app,
+                remote,
+                packet: Vec::new(),
+            })
+            .await
+            .expect("supervised");
+        let update = applied.recv().await.expect("an update");
+        assert!(matches!(update, StackUpdate::TcpReady { .. }), "{update:?}");
+
+        // The application never completes its handshake.
+        let mut peer = dials.recv().await.expect("a dial");
+        let mut byte = [0u8; 1];
+        let end = tokio::time::timeout(2 * UNCLAIMED, peer.read(&mut byte)).await;
+        assert_eq!(end.expect("the stream is closed").expect("read"), 0);
     }
 
     fn v4(address: SocketAddr) -> Ipv4Addr {
@@ -4908,16 +5223,16 @@ mod tests {
                 .count()
         };
         let mut addresses = OverlayAddresses::default();
-        addresses.sync(&runner, "test0", &[a]);
-        addresses.sync(&runner, "test0", &[a, b]);
+        addresses.sync(&runner, "test0", &[a], &no_packets());
+        addresses.sync(&runner, "test0", &[a, b], &no_packets());
         assert_eq!(touched(), 2);
-        addresses.sync(&runner, "test0", &[b]);
+        addresses.sync(&runner, "test0", &[b], &no_packets());
         assert_eq!(touched(), 3);
         // One the device refused is tried again.
         *runner.failing.lock().expect("runner lock") = true;
-        addresses.sync(&runner, "test0", &[a, b]);
+        addresses.sync(&runner, "test0", &[a, b], &no_packets());
         *runner.failing.lock().expect("runner lock") = false;
-        addresses.sync(&runner, "test0", &[a, b]);
+        addresses.sync(&runner, "test0", &[a, b], &no_packets());
         assert_eq!(touched(), 5);
         // What a program still sends to a node without the device stays here.
         if crate::sys::tun::ROUTE_TOOL == RouteTool::Ip {
@@ -5104,6 +5419,31 @@ mod tests {
             .await;
         assert_eq!(end.control, TcpControl::Rst);
         test.finish().await;
+    }
+
+    /// The application must have its reset while the route is still there.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+    async fn a_connection_is_reset_before_its_route_goes() {
+        let mut test = test_bridge().await;
+        let target = (Ipv4Addr::new(10, 77, 1, 0), 24);
+        let routes = |targets: &[_]| test.bridge.update_routes(targets, Vec::new());
+        routes(&[target]).expect("routes");
+        let local = SocketAddr::from((LOCAL_APP, 20_000));
+        let remote = SocketAddr::from((Ipv4Addr::new(10, 77, 1, 7), 8000));
+        handshake(&mut test.app, local, remote).await;
+        let started = std::time::Instant::now();
+        routes(&[]).expect("routes");
+        assert!(
+            started.elapsed() < Duration::from_millis(900),
+            "it waited in vain"
+        );
+        let mut reset = false;
+        while let Ok(packet) = test.app.from_bridge.try_recv() {
+            reset |= parse_tcp(&packet).is_some_and(|info| info.control == TcpControl::Rst);
+        }
+        assert!(reset);
+        test.bridge.shutdown().await.expect("shutdown");
+        let _ = std::fs::remove_dir_all(&test.dir);
     }
 
     #[tokio::test]

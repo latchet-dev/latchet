@@ -49,7 +49,8 @@ asyncio.run(main())
 - `latchet.sync` exposes blocking wrappers for scripts that do not run an
   `asyncio` loop.
 - `latchet.PeerMiddleware` attaches the authenticated peer identity to ASGI
-  requests.
+  requests. Run uvicorn with `--no-proxy-headers`, or a caller sending
+  `X-Forwarded-For` shows up as unknown.
 - `await latchet.httpx_client(node)` returns an `httpx.AsyncClient` that reaches
   peers over Latchet. It needs `pip install "httpx[socks]"`.
 

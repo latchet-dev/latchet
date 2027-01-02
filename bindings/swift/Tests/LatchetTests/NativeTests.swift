@@ -30,6 +30,22 @@ final class NativeTests: XCTestCase {
         }
     }
 
+    #if canImport(Darwin)
+    func testTheStateDirectoryIsLeftOutOfBackups() async throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        _ = try? await Latchet.up(joinKey: "not a token", stateDirectory: directory, timeout: 5)
+        let values = try URL(fileURLWithPath: directory.path).resourceValues(forKeys: [.isExcludedFromBackupKey])
+        XCTAssertEqual(values.isExcludedFromBackup, true)
+        // A folder the app keeps other data in stays in the backups.
+        let documents = try XCTUnwrap(FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first)
+        let before = try documents.resourceValues(forKeys: [.isExcludedFromBackupKey]).isExcludedFromBackup
+        excludeFromBackup(documents)
+        let fresh = URL(fileURLWithPath: documents.path)
+        XCTAssertEqual(try fresh.resourceValues(forKeys: [.isExcludedFromBackupKey]).isExcludedFromBackup, before)
+    }
+    #endif
+
     func testNeitherAStateDirectoryNorEphemeralIsRefused() async {
         do {
             _ = try await Latchet.up(joinKey: "x", timeout: 5)

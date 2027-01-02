@@ -1,0 +1,1271 @@
+# Latchet: Protocol specification (part 4 of 4)
+
+
+<!-- source: https://docs.latchet.dev/spec/cross-org.md -->
+
+# Cross-organization authorization
+
+A cross-organization authorization allows named vendor node keys to reach exact
+customer services for a bounded time through a customer-side connector node. Two
+Ed25519 keys, the customer authorization key (CAK) and the vendor authorization
+key (VAK), both sign the same canonical authorization body bytes, and either
+key can publish signed revocations independently. The connector enforces expiry
+and revocations locally; control planes only record verified artifacts.
+
+The key words MUST, MUST NOT, REQUIRED, SHOULD, SHOULD NOT, MAY and OPTIONAL are
+to be interpreted as described in RFC 2119.
+
+## 1. Objects and keys
+
+| Key | Algorithm | Held by | Used for |
+|---|---|---|---|
+| customer authorization key (CAK) | Ed25519 | customer | signing authorizations and customer revocations |
+| vendor authorization key (VAK) | Ed25519 | vendor | signing authorizations and vendor revocations |
+| connector node key | Ed25519 | connector | connector identity named in `connector_vendor_key` |
+
+One authorization is bound to a single connector key (`connector_vendor_key`).
+
+## 2. The authorization object
+
+An authorization is one canonical body followed by two 64-byte Ed25519
+signatures over the exact type-prefixed body bytes: customer signature first,
+vendor signature second.
+
+### 2.1 Body fields
+
+| Field | Type | Meaning and constraint |
+|---|---|---|
+| `authorization_id` | 16 bytes | Random identifier unique between the two networks |
+| `version` | u64, at least 1 | Monotonic per `authorization_id` |
+| `customer_network_id` | 16 bytes | Customer network ID |
+| `vendor_network_id` | 16 bytes | Vendor network ID |
+| `connector_vendor_key` | 32 bytes | Connector node public key in the vendor network |
+| `not_before` | u64 | UNIX seconds when the grant starts |
+| `not_after` | u64 | UNIX seconds when the grant expires; `not_before < not_after <= not_before + 2592000` (30 days) |
+| `subject_count` | u16, 1..=256 | Number of authorized vendor node keys |
+| subjects | 32 bytes x subject_count | Vendor node public keys, sorted ascending, unique |
+| `service_count` | u16, 1..=64 | Number of service entries |
+| services | see 2.2 | Service entries in canonical order |
+| `max_streams` | u32, 1..=4096 | Maximum concurrent bridged streams |
+| `max_new_streams_per_sec` | u16, 1..=1000 | Maximum new bridged streams per second |
+
+### 2.2 Service entries
+
+| Field | Type | Meaning |
+|---|---|---|
+| `kind` | u8 | 1 = exact IPv4 address, 2 = exact host name |
+| `target` | varies | kind 1: 4 address bytes; kind 2: u8 length plus lowercase ASCII host name |
+| `proto` | u8 | 1 = TCP |
+| `port` | u16, 1..=65535 | Single TCP port |
+
+Service entries accept exact IPv4 addresses, exact host names (DNS names up to
+253 lowercase ASCII characters matching label grammar, no trailing dot or
+digit/dot-only label), and single TCP ports. CIDRs, wildcards, port ranges, and
+UDP are invalid. A host name is resolved once on first use and cached for that
+target while adhering to route address-class restrictions.
+
+### 2.3 Canonical encoding
+
+Integers are big-endian fixed width and byte strings are raw without padding.
+Wire objects begin with an ASCII type prefix:
+
+| Object | ASCII type prefix | Max encoded size |
+|---|---|---|
+| Authorization | `latchet-cross-org-authorization-1` (33 bytes) | 16384 bytes |
+| Revocation | `latchet-cross-org-revocation-1` (30 bytes) | 524288 bytes |
+
+The authorization signing input is `latchet-cross-org-authorization-1` followed
+by the body fields in section 2.1 order. The encoded object is the signing input
+followed by the 64-byte customer signature and the 64-byte vendor signature.
+
+Canonical ordering: subjects sort lexicographically by their 32 bytes; service
+entries sort by `(kind, target bytes, port)`. Duplicates or unsorted entries are
+invalid.
+
+A decoder MUST reject: a wrong or missing type prefix, truncated input, trailing
+bytes, total length over 16384 bytes, `version == 0`, an empty/inverted validity
+window or one exceeding 30 days, counts outside `[1..=256]` or `[1..=64]`,
+unsorted or duplicate subjects/services, unknown `kind`, `proto != 1`,
+`port == 0`, `max_streams` outside `1..=4096`, `max_new_streams_per_sec` outside
+`1..=1000`, and invalid host names.
+
+A reader MUST verify the customer signature against the pinned CAK public key
+and the vendor signature against the pinned VAK public key, rejecting the whole
+object if either fails.
+
+## 3. The revocation object
+
+A revocation is one canonical body followed by one 64-byte Ed25519 signature by
+its publisher.
+
+### 3.1 Body fields
+
+| Field | Type | Meaning |
+|---|---|---|
+| `list_version` | u64, at least 1 | Monotonic per publisher |
+| `network_id` | 16 bytes | Publisher's network ID |
+| `issued_at` | u64 | UNIX seconds when issued (informational) |
+| `entry_count` | u32, 0..=4096 | Number of entries |
+| entries | see 3.2 | Entries in canonical order |
+
+### 3.2 Entries
+
+| Kind | Content | Allowed publisher | Effect |
+|---|---|---|---|
+| 1 | `authorization_id`, 16 bytes | customer or vendor | revokes the named authorization |
+| 2 | vendor node key, 32 bytes | vendor only | revokes all authorizations for this vendor key |
+
+A revocation list carrying an entry kind disallowed for its publisher MUST be
+rejected whole.
+
+The revocation signing input is `latchet-cross-org-revocation-1` followed by the
+body fields in section 3.1 order; the encoded object appends the 64-byte
+signature and MUST be at most 524288 bytes. Entries sort by `(kind, content bytes)`
+without duplicates. Decoders enforce the same structural validation rules as
+section 2.3, and verifiers verify the signature under the pinned public key of
+the network matching `network_id`.
+
+## 4. Validation order on the connector
+
+The connector validates each object in order and discards invalid objects
+individually:
+
+1. **Structure:** rules and bounds of sections 2.3 and 3.2 before allocation.
+2. **Signatures:** both signatures under pinned CAK and VAK for authorizations,
+   or the publisher signature under the pinned publisher key for revocations.
+3. **Binding:** `customer_network_id`, `vendor_network_id`, and
+   `connector_vendor_key` MUST match the connector's configured deployment.
+4. **Version:** authorizations with `version` below the accepted watermark for
+   that `authorization_id` are discarded; at the watermark, only an identical
+   signed body is accepted. Revocation lists require `list_version` strictly
+   greater than the publisher's watermark and matching `network_id`.
+5. **Time:** `not_before <= now < not_after` on the connector's local clock. An
+   authorization that has not started yet does not move the version watermark or
+   replace the accepted version.
+6. **Revocation state:** any authorization matching a kind-1 entry or subject
+   matching a kind-2 entry grants no access.
+
+## 5. Revocation and expiry semantics
+
+* Expiry is enforced on the connector's local clock with no grace window.
+* Deleting an authorization file ends that authorization on the connector. The
+  version watermark is kept.
+* Without a newer revocation list, a connector keeps enforcing its last accepted
+  list until `not_after`.
+* Revocations only narrow access; renewing or widening access requires two fresh
+  signatures over a new authorization body or higher version.
+
+## 6. Approval log records and errors
+
+Control planes recording authorizations or revocations verify the object
+signatures under their pinned customer/vendor public keys before appending
+`CrossOrgApprovalLeaf` or `CrossOrgRevocationLeaf` entries to the approval log
+([Approval log](spec/approvals.md) section 2).
+
+Routed requests refused by the cross-organization connector return
+`policy_denied` on the wire: missing, expired, or revoked authorizations,
+exhausted concurrent stream (`max_streams`) or new-stream rate
+(`max_new_streams_per_sec`) limits, and UDP requests to a routed address. For a
+gate refusal, the connector logs only at debug level (`RUST_LOG=debug`) with
+the reason `Subject` or `Limit` and no authorization id.
+
+The connector silently ignores authorization and revocation files with an
+invalid structure, signature, network id, or version, and discards reload
+errors after startup. `invalid_argument` is returned only when signing or
+recording fails, or when loading the connector at startup fails (pinned keys,
+directory, state file, or persisted revocation limit). Both codes are defined
+in [Error codes](spec/errors.md).
+
+## 7. Names of the other organization
+
+Other-organization nodes and DNS names never enter `names` or the local network
+suffix; a connector exposes only exact authorized services.
+
+
+<!-- source: https://docs.latchet.dev/spec/sharing.md -->
+
+# Sharing a node
+
+A share lets the administrator of one network (the *sharer*) make one of its
+nodes reachable from another network (the *receiver*). In the receiving network
+the shared node looks like an ordinary node with a name from that network, and
+the receiving network's policy decides who reaches it. The sharer decides which
+ports are shared and can end the share at any time. The shared node can never
+open a connection into the receiving network.
+
+Sharing is for "let a friend or another team use this one machine". It is not
+cross-organization authorization ([Cross-organization
+authorization](spec/cross-org.md)); the two do not interact.
+
+Sharing needs a control plane that serves many networks. The hosted service
+implements it; the open-source `latchet-server` serves one network and does not.
+The node and relay parts are open source.
+
+The key words MUST, MUST NOT, REQUIRED, SHOULD, SHOULD NOT, MAY and OPTIONAL are
+to be interpreted as described in RFC 2119.
+
+## 1. Terms
+
+| Term | Meaning |
+|---|---|
+| `X` | The sharer network |
+| `Y` | The receiver network |
+| `S` | The shared node; it stays a member of `X` only |
+| `R` | A node registered in `Y` |
+| foreign node | A node seen in a network it is not registered in: `S` in `Y`, `R` in `X` |
+| scope | The ports of `S` that `Y` may be allowed to reach |
+| label | The first label of a network's suffix, cut to 20 bytes without a trailing `-` |
+
+Both networks belong to the same control plane. A node key is registered in at
+most one network of a control plane.
+
+Only `S` and the relays need to know about sharing. `R` sees `S` as an ordinary
+peer without tags, so a node of the receiving network needs no particular
+release.
+
+## 2. The share
+
+Shares are state of the control plane, managed only through its administration
+interface. No control channel method, SDK call or node-side command creates,
+accepts, changes or ends one.
+
+| Field | Meaning |
+|---|---|
+| `id` | Random identifier for the administration interface; never part of the link |
+| `X`, `S` | Sharer network and shared node |
+| `ports` | Scope: `1..64` single ports, each `tcp:<port>` or `udp:<port>`, or `*` alone for every port `S` publishes |
+| `secret_hash` | `SHA-256` of the link secret; deleted when the share is accepted or ends |
+| `link_expires_at` | 7 days after creation |
+| `expires_at` | Optional end of the share |
+| `created_by` | The administrator who created it |
+| `Y`, `name`, `accepted_by`, `accepted_at` | Set on acceptance; `name` is `S`'s name in `Y` |
+| `ended_at`, `end_reason` | `revoked`, `removed`, `expired` or `node_removed` |
+
+* `ports` defaults to the single ports `S` publishes when the share is created.
+  It is a snapshot: a port published later is not shared until the sharer adds
+  it. A shared port stays shared when another service on `S` uses it later.
+* `*` follows what `S` publishes: a port published later is reachable for `Y`
+  too, also through `latchet expose add all`. It MUST be chosen explicitly, and
+  an interface that offers it says so. `S` still refuses every port it does not
+  publish. Port ranges MUST be refused.
+* The secret is 16 bytes from the operating system CSPRNG. It is carried in the
+  fragment of the link and sent only in a request body, so it does not reach
+  access logs. The control plane finds the share by the hash of the secret.
+* A link is single use. An unknown, used, expired or revoked link always answers
+  `share_link_invalid`.
+
+### 2.1 Who may act
+
+Every action needs a signed-in person who is an administrator of the network it
+changes. API tokens cannot act on shares.
+
+| Action | Who |
+|---|---|
+| Create, change `ports` or `expires_at`, revoke | administrator of `X` |
+| View a link, accept, remove | administrator of `Y`, holding the link for the first two |
+| Write rules for `S` in `Y` | whoever may change the policy of `Y` |
+
+Creating, viewing, accepting, changing and ending a share are written to the
+audit log of `X`; accepting, changes and ending also to that of `Y`. An entry
+never describes the other network's policy.
+
+### 2.2 Creating
+
+The control plane refuses:
+
+* an ephemeral, expired or removed node, or a foreign node (`invalid_argument`);
+* a locked network, on either side, now or when accepting (`invalid_argument`);
+* a node that has not declared `accept_shared_peers` (section 4.1). The error
+  says to upgrade that machine;
+* a network that uses a dedicated relay that does not support sharing, and a
+  network over a limit of section 8 (`resource_limit`).
+
+### 2.3 Accepting
+
+Before accepting, the administrator sees the sharer's organization and network,
+the machine's name, the ports, the end date, the name the machine will get, the
+rule that will be added, and what the sharer will learn (section 7.3).
+
+Accepting is one transaction. It locks both networks in the order of their ids,
+checks the share again, assigns the name (section 5), records the acceptance and
+applies one policy change to `Y`:
+
+~~~
+{"src": ["*"], "dst": ["shared:<name>"], "ports": ["*"]}
+~~~
+
+`ports` is `*` because the scope already bounds it. The change needs the same
+permission, validation, version and history entry as any other policy change by
+that administrator. If the policy cannot be applied, nothing is accepted and the
+link stays usable. Afterwards the rule is an ordinary rule.
+
+The control plane refuses `Y == X`; an `S` already shared into `Y`
+(`invalid_argument`); and a limit of section 8 (`resource_limit`).
+
+### 2.4 Ending
+
+A share ends when either side ends it, at `expires_at`, or when `S` is removed,
+logs out, expires or registers again with a new key, or either network is
+deleted. Turning on the network lock of either network ends its shares, because
+no locked network accepts a foreign node. An ended share never becomes active
+again.
+
+While the organization of either network is suspended the share is inactive: it
+has the effect of an ended share, and works again when the suspension is lifted.
+
+Ending a share does not change `Y`'s policy. Rules that name it match nothing.
+
+## 3. Policy
+
+`Y`'s policy gains one selector, `shared:<name>`, which matches the foreign node
+of that name while its share is active.
+
+* It is allowed only in `rules[].dst` and `tests[].dst`; anywhere else the
+  document fails with `invalid_policy`.
+* `*`, `tag:` and `node:` match only nodes registered in the network. They never
+  match a foreign node, in any position.
+* A name that no share of the network ever had, and `node:` with the name of a
+  foreign node, fail with `invalid_policy`. The names of ended shares MUST stay
+  valid, so that ending a share never blocks a later policy change.
+* An interface that shows `*` calls it "nodes in this network".
+
+For every `R`, `R` may reach `S` on the ports that `Y`'s policy allows and that
+are also in the scope. Nothing allows the other direction. `X`'s policy has no
+part in it.
+
+Tests evaluate `Y`'s policy without the scope. An explanation for a port outside
+the scope says that the port is not shared, whether or not `S` publishes it. An
+access request for `S` is answered the same way in both cases, and approving one
+writes `shared:`, not `node:`.
+
+A foreign node is never a router, route source, gateway, public ingress target,
+custom name target, connector, or parent of delegated keys in the network it is
+foreign to. The control plane MUST refuse a request that would make it one. It
+never plans a peer relay for a foreign node. An unmodified `R` may
+probe one; the probe fails and the path is not used. `S` ignores peer relay
+messages from a foreign peer.
+
+## 4. Network maps
+
+### 4.1 `accept_shared_peers`
+
+`S` calls the control method `accept_shared_peers` (parameters `{}`, result
+`{}`) once per connection, before `watch_netmap`, and does not wait for the
+answer. An older server answers `unknown_method`; the node carries on.
+
+A node that does not know the member `shared` rejects the whole map. Therefore,
+on a connection that has not called the method, the control plane MUST NOT send
+a foreign peer, a `shared` relay or a ticket with `xn`, and MUST leave `S` out of every `R`'s map.
+The control plane remembers the declaration per node, so `R`'s maps stay the same
+while `S` reconnects. A declaration it fails to record still counts as made: it
+tries again at `watch_netmap` and withdraws nothing. `watch_netmap` on a connection that has not declared clears
+it; `register` and a disconnect do not. A node that was downgraded therefore
+loses its shares until it is upgraded, not its own network.
+
+### 4.2 Entries
+
+When `R` may reach `S` on at least one port, each appears in the other's map.
+When not, neither does.
+
+| Member | `S` in `R`'s map | `R` in `S`'s map |
+|---|---|---|
+| `key`, `online`, `paused`, `endpoints` | as for any peer | as for any peer |
+| `name` | the share's `name` | section 5 |
+| `ip6` | derived from `Y`'s network id | derived from `X`'s network id |
+| `tags` | `[]` | `[]` |
+| `services` | published services within the scope | `[]` |
+| `allow_out` | the allowed ports | `[]` |
+| `allow_in` | `[]` | the allowed ports |
+| `offers` | absent | absent |
+| `shared` | absent | `true` |
+
+`home_relay` is the viewer's entry for the peer's home relay, or, when the
+viewer does not have that relay, the relay with the lowest id that both have.
+The relays added to `S`'s list below count as relays of `S`.
+
+Two networks may be served by different relays. When the lists of `S` and `Y`
+have no relay in common, the control plane adds to `relays[]` of `S` the relay of
+`Y` with the lowest id, marked `"shared": true`. It takes a relay dedicated to
+`Y`'s organization only when there is no other, and a relay already added for
+another share counts as common. It adds only a relay that supports `xn`
+(section 6). `S` connects to it only to be reachable by
+foreign peers: it MUST NOT choose it as its home relay, use it for a peer of its
+own network, or use it for multihop. The lists of `R` never change, so sharing
+gives no network access to relays it does not otherwise have.
+
+When `R` is itself shared into `X`, `S` and `R` see one entry for each other. It
+carries the name from the share and the permissions of both shares, and `shared`
+is `true` for each node that has a foreign peer it may accept from.
+
+### 4.3 Rules for `S`
+
+`S` checks every full map and the result of every delta, and rejects the map
+when a peer with `shared`:
+
+* has tags or `offers`;
+* is named by `routes_out[].via`, `routes_out[].standby`, `routes_in[].src`,
+  `names[].targets` or `endpoints[].target`.
+
+A node of a locked network rejects a map with a `shared` peer.
+
+`S` shows a foreign peer as `shared` in its status output, in the peer
+information of an accepted connection, and in the PROXY header as TLV `0xE2` with
+the value `0x01` ([PROXY protocol version 2 header](spec/local-services.md)). Applications MUST use
+that mark, not the shape of a name, to tell a foreign peer from one of their own
+network.
+
+The receiving network chooses the names of foreign peers. `S` MUST NOT offer the
+name of a foreign peer with an empty `allow_out` to the rest of its machine: not
+in the hosts file, a resolver, or the rules of its local proxy.
+
+When the scope is `*`, the rules of `Y` for `S` may name at most 256 different
+ports and ranges. A policy above that is refused, and rules above it that were
+applied before the scope became `*` have no effect.
+
+`S` MUST NOT use multihop toward a foreign peer.
+
+### 4.4 Delivery
+
+These changes reach the other side's maps: accepting, changing or ending a share,
+suspension, `Y`'s policy, the nodes of `Y`, the name, services, addresses, home
+relay and state of `S`, and the relay list of either network.
+
+One share can also change another. A relay added for one receiving network may
+serve a second one, and the shares divide the room in `S`'s map (section 8).
+When the relays added to `S` or the nodes left out of its map change, the control
+plane MUST also send new maps to every other receiving network of `S` in which
+the `home_relay` of `S` changes, or a node starts or stops seeing `S`.
+
+* Accepting, narrowing, ending and suspending commit together with the
+  notification of both networks, which are locked in the order of their ids.
+  Every other change commits in its own network first and reaches the other side
+  through a separate step that survives a restart. No node request waits for a
+  lock of another network.
+* A change that takes access away is sent at once. Other changes are combined to
+  at most one map per second and receiving node, over all its shares; changes
+  only to state, addresses or services are combined over 10 seconds.
+* A change in `Y` wakes `S` only, not the rest of `X`.
+* A map sent to `S` always has a higher `version` than any map sent to `S`
+  before, also after a share ends. Versions of other nodes do not change.
+* `S` receives full maps. The change history of `Y` includes its foreign nodes,
+  so the nodes of `Y` keep receiving deltas and learn when a foreign node leaves.
+* Like every node, `S` receives a full map with a new ticket well before the old
+  one expires, even when nothing changed ([Network map](spec/netmap.md)).
+
+## 5. Names
+
+The name of `S` in `Y` is a single label in node name grammar. The default is
+`<node>-<label>` with `S`'s name and `X`'s label; the administrator of `Y` can
+change it before accepting. The name of `R` in `X` is `<node>-<label>` with
+`R`'s name and `Y`'s label. `<node>` is shortened to fit 63 bytes, and a taken
+name gets `-2`, `-3` and so on.
+
+When a share is accepted, its name must be free: not used by a node, a foreign
+node, a custom name or a managed service of the network, not named by the policy
+or a pending proposal with `node:` or `shared:`, not a reserved node name, and
+never used by an earlier share of the network. Registering, renaming and creating
+names keep their own rules and in addition treat the name of a share that has not
+ended as taken, so no later machine inherits rules written for an earlier one.
+The control plane has to enforce all of this; nodes do not check it.
+Names of `R` in `X` do not block registration: a node of `X` that registers such
+a name gets it, and the foreign node is numbered instead.
+
+## 6. Relays
+
+The ticket of `S` gains the optional claim `xn`: `1..8` network ids in text
+form, sorted by that text, unique and different from `net`. They are the networks `S` is
+shared into. No other node's ticket changes, and the payload stays within 512
+bytes. A relay rejects a malformed `xn` with `ticket_invalid`.
+
+An older relay rejects a ticket with `xn`, which would cut `S` off from that
+relay in its own network too. While any relay of `X` does not support `xn`, all
+shares of `S` are inactive and its ticket carries no `xn`. When `S` and `Y` have
+no relay in common and none of `Y`'s can be added, only the share with `Y` is
+inactive, and `xn` does not name `Y`. A relay is marked as supporting `xn` before
+use, and unmarked before it is downgraded.
+
+* When `xn` gains or loses a network, `S` authenticates again to every relay it is
+  connected to within 5 seconds, and retries until it succeeds.
+* A relay takes `xn` from a ticket whose `exp` is at least that of the ticket it
+  last took it from.
+* A `SEND` from a session of network `a` reaches the session `B` of the target
+  key when `B.net == a`; otherwise when `a` is in `B.xn` or `B.net` is in the
+  sender's `xn`. Otherwise the relay answers as if the target were not
+  connected. The exit relay of a multihop path knows only the sender's network,
+  so it delivers when that is `B.net` or in `B.xn`; this is enough because `S`
+  never uses multihop toward a foreign peer.
+* Traffic counts against the network that sent it, as within a network. What
+  receivers download from `S` through a relay therefore counts against `X`; the
+  interface shows it with the share.
+* A peer relay never forwards for a foreign node.
+
+The relay only decides whose packets may be passed on. `S` decides access: it
+accepts a session only from a key in its applied map, on ports that map allows.
+
+## 7. Security
+
+### 7.1 Ending access
+
+After a share is ended or its ports are narrowed, the control plane sends `S` its
+new map within 1 second and a connected `S` enforces it within 5 seconds:
+connections on ports no longer shared are reset, and connections of a removed
+peer are closed. `S` enforces this alone; nothing depends on the receiver's
+nodes.
+
+`S` may be running without a connection to the control plane. It MUST drop every
+foreign peer when the relay ticket of its applied map expires, checked by a
+timer as well as on wake from sleep, before it accepts another stream. The time
+left is `exp - server_time` of the map, counted from its arrival; elapsed time is
+the larger of the monotonic and the wall clock difference, so sleep counts and a
+wrong clock does not matter. A map that carries the same ticket again does not
+extend the time. This is a local change that keeps the applied version, so `S`
+applies the next map even when it has that version, and the peers are back. A ticket lives at most 1 hour, so
+ending a share takes effect within about an hour in the worst case. Peers of
+`S`'s own network are not affected.
+
+Withdrawing a published port on `S` stops new connections and leaves open ones,
+as it does within a network. Removing the port from the share closes them.
+
+### 7.2 What cannot happen
+
+* A compromised node cannot share itself, accept a share or widen one.
+* `Y` gets nothing in `X` except `S`, and nothing on `S` outside the scope. `S`'s
+  routes, gateways and peer relay role are not available to `Y`.
+* `S` can reach no port, route or service in `Y`, even when compromised. It can at
+  most hold an authenticated session with, and ping, a node that may reach it.
+  Only a share in the other direction changes that.
+* Tags do not cross. A rule written for `*` or a tag never applies to a foreign
+  node.
+* Names are single labels under the network's own suffix, so a share cannot
+  answer for a domain outside it.
+* Someone who intercepts an unused link can accept it into their own network. The
+  link works once and for 7 days; the sharer sees at once which network accepted
+  and can end the share.
+
+### 7.3 What each side learns
+
+| Side | Learns |
+|---|---|
+| `Y`, about `S` | its key, name, shared services, online state, public and local network addresses, and the sharer's organization and network name |
+| `X`, about `Y` | the receiving organization and network name, and for every node of `Y` allowed to reach `S`: its key, name, online state, public and local network addresses |
+
+With the rule added on acceptance that is every node of `Y`, so the accept page
+says so. Neither side learns the other's policy, tags or other nodes. Two
+receivers of the same machine can recognize it by its key.
+
+Connections to `S` appear in the connection events of `X` with the name and
+network label of the foreign node.
+
+## 8. Limits
+
+| Limit | Value |
+|---|---|
+| ports per share, unless it is `*` | 64 |
+| receiving networks per node | 8 |
+| unaccepted links per network | 64 |
+| accepted shares per network, in each direction | 256 |
+| relays added to the map of a shared node | 8 |
+| foreign nodes in the map of one shared node | 1000, taken in turn from each share, the earliest registered first |
+| link lifetime | 7 days |
+| views and acceptance attempts | 30 per 15 minutes and address |
+
+Shares do not count toward either network's node limit. A node left out by the
+limit does not see `S`, and both sides' interfaces say so. Foreign peers are left
+out before `S`'s map would exceed a limit of [Network map](spec/netmap.md), so sharing
+never costs `S` its own network. Ended shares are kept as long as `Y` exists.
+
+
+<!-- source: https://docs.latchet.dev/spec/mcu-gateway.md -->
+
+# MCU gateway
+
+An MCU gateway is a node that stands in for microcontrollers on its local network.
+Each device appears in the network as its own node, with its own name, tags,
+published ports and policy grants, but the device itself only speaks a small
+TLS protocol to the gateway. This document specifies the device link, how a
+device is enrolled and revoked, the limits, and what the gateway enforces.
+
+The key words MUST, MUST NOT, REQUIRED, SHOULD, SHOULD NOT, MAY and OPTIONAL are
+to be interpreted as described in RFC 2119.
+
+## 1. Roles
+
+| Role | Meaning |
+|---|---|
+| device | A microcontroller from any vendor that meets section 2.4 |
+| gateway | A node on the device's local network that runs the device listener |
+| child | The persistent child node that represents one device ([Control channel](spec/control.md) section 6.8) |
+| person | Someone with a shell on the gateway host who approves devices |
+| administrator | Someone with the control plane's admin socket or panel |
+
+The gateway joins with a join key whose delegation scope allows persistent
+children ([Identity and credentials](spec/identity.md) section 6.2). On a
+self-hosted server the administrator creates it with `latchet-server admin key
+create --delegable-tags TAGS --delegable-max-ttl TTL --delegable-max-children N
+--delegable-persistent`. A locked network does not support a gateway.
+
+For every approved device the gateway mints one persistent child token, generates
+the child's Ed25519 node key, and runs the child node in its own process with
+the key in the gateway's state directory. The gateway holds every child key; a device
+never holds a Latchet key and never talks to the control plane, a relay or a
+peer.
+
+## 2. Device link
+
+### 2.1 Transport
+
+* TCP to one address and port the operator configures on the gateway. There is no
+  default address and no discovery protocol.
+* TLS 1.3 only. TLS 1.2 and below, 0-RTT, session resumption, pre-shared keys
+  and certificate compression MUST be refused. The gateway sends no
+  `NewSessionTicket`.
+* Cipher suite `TLS_AES_128_GCM_SHA256`. Key exchange group `x25519`.
+  Signature scheme `ecdsa_secp256r1_sha256` (`0x0403`). Nothing else is offered
+  or accepted. A receiver ignores the renegotiation marker `0x00ff` in a
+  client's cipher suite list.
+* ALPN `latchet-dev/1`. A client that offers only other names fails the
+  handshake; one that offers none is closed after it.
+* Mutual authentication: the gateway requests a client certificate and a session
+  without one is closed.
+* `close_notify` is the half-close of each direction. A TCP connection that ends
+  without it is a truncated stream and MUST be treated as an error.
+* The gateway sends `close_notify` whenever it ends a stream normally. When it
+  refuses a certificate or a request, it also closes gracefully: the alert,
+  then FIN, without a TCP reset.
+
+This link is the only place Latchet uses ECDSA P-256, because the hardware and
+TLS stacks of small devices support it and not Ed25519. Node identities,
+sessions and every other channel stay Ed25519.
+
+### 2.2 Keys and pinning
+
+Each side presents one self-signed X.509 v3 DER certificate of at most 1024
+bytes carrying an ECDSA P-256 SubjectPublicKeyInfo (`1.2.840.10045.2.1` with
+`1.2.840.10045.3.1.7`, uncompressed point). As in [Identity and
+credentials](spec/identity.md) section 7, only the public key is used: subject,
+issuer, serial number, validity and extensions MUST NOT influence identity or
+authorization. The gateway's certificate MUST NOT carry critical extensions,
+`keyUsage` or extended key usage, which common device stacks check. A receiver
+requires byte-for-byte equality of the
+SubjectPublicKeyInfo with the pinned key and verifies `CertificateVerify`.
+
+* The device generates its P-256 key on first boot from its hardware random
+  number generator and keeps it in protected storage (section 2.4). A device
+  without protected storage SHOULD refuse to enroll.
+* The gateway generates its P-256 device-link key once and keeps it in its state
+  directory with owner-only permissions. For provisioning, its public key is the
+  91-byte SubjectPublicKeyInfo DER, which the gateway prints in hex with its
+  fingerprint (section 3).
+* The device pins the gateway key. It SHOULD be provisioned with it when the
+  firmware is flashed. A device that was not provisioned MUST store the key of
+  the gateway after it has verified the gateway's `CertificateVerify` and before
+  it sends its own certificate. The claim code (section 3) then covers a gateway
+  key that was fixed before the device key was known. Such a device therefore
+  remembers the first gateway it completes a handshake with; if the codes
+  differ, the person resets the device. Clearing the stored gateway key MUST
+  also delete the device key.
+* The gateway pins the keys of approved devices. An unknown key is accepted only
+  while claim mode is open (section 3) and only for a claim request.
+
+A device presents the same key to the gateway every time; the SNI it sends, if
+any, MUST NOT affect authentication.
+
+### 2.3 Sessions and requests
+
+One TLS session carries one stream. Every name in a request or an answer is
+1 to 253 bytes of printable ASCII without spaces. There are no multiplexing frames: a device
+that needs two streams opens two sessions. The gateway serves at most 2 sessions
+of one device at a time. When a device opens a third, the gateway ends that
+device's oldest session, without `close_notify` and with a reset of its stream
+toward the peer, and serves the new one. A device that restarted is therefore
+not held up by the sessions of its last run.
+
+After the handshake the device sends one request, at most 258 bytes, within 10
+seconds. All integers are big-endian.
+
+| Byte | Field | Meaning |
+|---|---|---|
+| 0 | `version` | `1`; any other value closes the session |
+| 1 | `kind` | `1` dial, `2` accept, `3` claim; any other value closes the session |
+
+`dial` (`kind` 1) is followed by `port` u16, `len` u8 (`1..253`) and `len`
+bytes of target: a node name, a name under the network suffix, or a service
+name, as a peer would dial it. `port` is not zero. The
+gateway opens a stream from the device's child node to that target and port and
+answers with the status byte of [Peer sessions](spec/session.md) section 3. After
+`0x00` the session carries the stream's bytes both ways; any other status closes
+the session. The status is `0x01` when the child's allow list does not admit the
+port of a peer it sees. A peer that no rule relates to the child is not in its
+network map, so it answers like an unknown name, `0x03`, as does a child node
+that is still starting. A device SHOULD wait at least 30 seconds for the status
+byte; the gateway answers or closes within that.
+
+`accept` (`kind` 2) is followed by `port` u16, which MUST be one of the
+device's published ports. The session then waits for one inbound stream to
+that port. When a peer's stream arrives, the gateway sends `0x00`, `len` u8 and
+`len` bytes of the peer's node name, and the session carries that stream. For a
+port the device does not publish the gateway answers `0x02` and closes. A
+waiting device sends nothing: data, or the end of its sending side, ends the
+session. A peer stream that arrives while no accept session waits for its port
+is reset at once. The gateway does not buffer it. The child node has answered
+the peer's open with success by then, so the peer sees a stream that fails
+without a byte.
+
+`claim` (`kind` 3) has no fields. The gateway answers one byte and closes:
+`0x00` approved, `0x01` pending, `0x03` refused because the pending list has
+no room for this source address (section 6). These claim answers are not the stream status bytes. Section 3 defines
+when each is sent. A claim that follows the device's previous one in less than
+5 seconds is closed without an answer, as is one that arrives after claim mode
+closed.
+
+When the device sends `close_notify`, the gateway half-closes the stream; when
+the peer half-closes the stream, the gateway sends `close_notify`. The stream is
+over when both directions are closed. A device connection that ends without
+`close_notify` resets the stream, and a stream the peer resets ends the device
+connection without one. The device opens a new session for the next stream; a device that serves inbound streams keeps
+one accept session open. A peer can leave a stream it opened idle, and that stream
+holds one of the device's 2 sessions, so a device SHOULD end an inbound stream that
+has carried nothing for a while, rather than have the gateway end its oldest
+session.
+
+TLS records the gateway sends carry at most 4096 bytes of plaintext, so the
+device's receive buffer can stay small. Devices SHOULD send records of the
+same size. The gateway accepts records up to the TLS 1.3 maximum.
+
+### 2.4 Device requirements
+
+The device link is plain TLS 1.3 over TCP, so any conforming TLS stack (for
+example mbedTLS or wolfSSL) on any TCP/IP stack (for example lwIP, Zephyr's
+or a vendor SDK's) can implement it. Nothing in it depends on one vendor's
+chips, SDK or storage format. A device needs:
+
+* a TLS 1.3 client with `TLS_AES_128_GCM_SHA256`, `x25519`, ECDSA P-256
+  signatures, client certificates, and a hook that checks the peer's public key
+  instead of a certificate chain;
+* RAM for up to two TLS 1.3 sessions whose receive buffer holds one 4096-byte
+  record plus TLS overhead, and flash for the TLS stack and this protocol;
+* a hardware random number generator, or a cryptographically secure generator
+  seeded from one, for the device key and the TLS handshakes;
+* protected storage for the private key and the pinned gateway key: storage that
+  keeps the key from being read or replaced without physical tampering, such
+  as encrypted flash, a secure element, or a TrustZone-protected key store;
+* a way to show the claim code to a person, such as a serial console or a
+  display. A device without one MUST be provisioned with the gateway key
+  (section 2.2); the person then matches it by the fingerprint of its own
+  public key (section 3), for example from a label.
+
+The ESP32 family with ESP-IDF is the first reference
+platform; there, NVS with flash encryption is one form of protected storage.
+
+## 3. Enrollment
+
+1. The device boots without an approval and repeatedly opens a session and
+   sends `claim`, at most once every 5 seconds.
+2. A person opens claim mode on the gateway host, for at most 10 minutes. Opening
+   it empties the pending list. Outside claim mode an unknown device key fails the handshake. An unknown key may send
+   only a claim, and its session counts as a handshake in progress until the
+   request has arrived.
+3. In claim mode the gateway records the claim as pending: the device's public
+   key, its source address and when it was first and last seen. It answers
+   `0x01` (pending) and closes. A repeated claim from the same key refreshes
+   the entry instead of adding one. A pending entry expires 10 minutes after
+   the last claim. A claim on a session that was opened before its key was
+   approved is answered `0x00` and is not listed.
+4. Both sides compute the claim code: the first 80 bits of
+   `SHA-256(device SPKI DER || gateway SPKI DER)` in RFC 4648 base32, upper case,
+   shown as four groups of four characters (`ABCD-EFGH-JKLM-NPQR`). A person may
+   type it with or without the dashes and in lower case. The device shows it on its
+   console or display, the gateway lists it with the pending entry.
+   The gateway also lists the device fingerprint, the first 80 bits of
+   `SHA-256(device SPKI DER)` in the same form. A person may compare it, for
+   example with a label, instead of the claim code only for a device that was
+   provisioned with the gateway key and so cannot have pinned another gateway.
+5. The person compares the codes and approves the entry on the gateway host,
+   choosing the device's name, tags (inside the gateway's scope) and up to 4
+   published ports. A code that differs means the device saw another gateway key;
+   the person must not approve it.
+6. On approval the gateway mints a persistent child token, generates the child's
+   node key, starts the child with the chosen name, tags and published ports,
+   and stores the device key with the child. Its next `claim` is answered
+   `0x00`. A device that pinned the gateway key during enrollment keeps it from
+   then on, and then sends `dial` and `accept` requests.
+
+An approval whose child cannot join is undone, and the device claims again. The
+gateway keeps the child's node key from the failed attempt and reuses it, so
+one device never gets two child nodes. If the server had already admitted that
+node, it keeps the name and tags of the first attempt.
+
+Approval exists only on the gateway host. A device cannot approve itself, and
+nothing reachable over the network can approve a device.
+
+## 4. Revocation
+
+* An administrator removes the device's child node (`latchet-server admin node
+  remove NAME`, or the panel). The child's control session ends with
+  `node_removed`; the gateway then deletes the child's node key and the device's
+  pinned key and closes the device's sessions. The device's next handshake
+  fails as an unknown key. Peers lose the child within the 5-second map
+  enforcement deadline of [Peer sessions](spec/session.md) section 8.
+* Removing the gateway node removes all of its children and revokes their unused
+  tokens.
+* A person can forget a device on the gateway host. The gateway then stops the
+  child, deletes the device's pinned key and the child's node key, and prints
+  the administrator command that removes the child node; removing a node stays
+  on the administrator's side.
+* A device that generates a new key enrolls again as a new device.
+
+The admission and the removal of every persistent child are entries in the
+[Approval log](spec/approvals.md).
+
+## 5. Default deny at the gateway
+
+* A device acts only as its own child node. The gateway checks each `dial` against
+  the child's compiled allow list before it opens the stream, and the
+  destination checks it again, as for any node.
+* Inbound streams reach a device only on its published ports and only from
+  peers its allow list admits.
+* Devices never reach each other, the gateway node or the gateway host's own
+  network except through the private network under policy. The gateway does not
+  bridge or route between devices.
+* The device listener is the only socket the gateway opens for devices. It binds
+  to the configured local address and is never published into the network.
+
+## 6. Limits
+
+| Limit | Value |
+|---|---|
+| devices per gateway | 256 (the delegation's `max_children`, at most 256) |
+| pending claims | 16, 4 per source address; see below |
+| pending claim lifetime | 10 minutes after the last claim |
+| claim mode | at most 10 minutes per opening |
+| claim requests per device | 1 per 5 seconds |
+| sessions per device | 2 |
+| TLS handshakes in progress | 128 per gateway, 4 per source address; see below |
+| TLS handshake timeout | 10 s |
+| request size / deadline | 258 bytes / 10 s after the handshake |
+| certificate size | 1024 bytes |
+| plaintext per record the gateway sends | 4096 bytes |
+| published ports per device | 4 |
+| TCP keepalive | after 60 s idle, every 10 s, 3 probes |
+| sent bytes without an acknowledgement (Linux) | 90 s, then the connection is dropped |
+
+A source address that holds 4 pending claims gets `0x03` for another one. When
+the list holds 16, a new claim replaces the oldest entry of the address that
+holds the most entries. When every address in the list holds one, the new claim
+is answered `0x03`.
+
+A new connection is never refused for the number of handshakes in progress. It
+ends another unfinished one instead: the oldest of its own source address when
+that address is at its limit, otherwise, when the gateway is at its limit, one
+chosen at random. The gateway chooses among addresses that are not the last
+address an approved device connected from, as long as there is one. It keeps
+that address in the device's record in its state directory, so it survives a
+restart. It writes the address of one device at most once in 10 minutes.
+
+The time limit for unacknowledged bytes also applies to a device that stops
+reading for that long while the gateway has bytes for it.
+
+## 7. Security considerations
+
+The gateway holds every child's node key and sees device traffic in plaintext
+between the device link and the child's session. See [Threat
+model](threat-model.md) section 6.4 for what a compromised gateway can and
+cannot do.
+
+
+<!-- source: https://docs.latchet.dev/spec/multi-replica-services.md -->
+
+# Multi-replica services
+
+Status: **Implemented in protocol version 2.** This
+document defines how one service name maps to multiple independent nodes, how
+callers pick a healthy replica and fail over when one stops, and which trust
+and policy rules prevent a node from hijacking another service's name.
+
+The key words MUST, MUST NOT, REQUIRED, SHOULD, SHOULD NOT, MAY and OPTIONAL
+are to be interpreted as described in RFC 2119.
+
+## 1. Motivation and scope
+
+A node name in a Latchet network identifies exactly one node. A custom
+entry in `names[]` ([Network map](spec/netmap.md) section 1.6) already carries up
+to eight `targets`, and a peer entry already carries `online`, `paused`, and
+per-port TCP `available`, yet four pieces are needed for multi-replica
+services:
+
+1. A caller dialing a short name or `<service>.<suffix>` resolves a
+   multi-target `names[]` entry when no single node holds that name, and
+   `forward` / TUN callers select an eligible replica per connection instead
+   of pinning one `NodeId` at startup.
+2. Client-side target selection filters by `online`, `paused`, `allow_out`,
+   and published-port TCP `available`, and fails over to another replica when
+   a dial fails.
+3. Policy and control-plane admission control how replicas attach to a shared
+   service name without allowing an untrusted node to self-claim a service
+   name.
+4. Both multi-replica Kubernetes operator proxies and "any node publishing a
+   given port" targets use the same underlying mechanism.
+
+Every replica remains an independent node with its own Ed25519 identity key,
+its own derived Latchet IP, and its own per-node policy evaluation. Shared
+keys across replicas are forbidden.
+
+## 2. Naming and `netmap.names[]` representation
+
+### 2.1 One service name, distinct replica node names
+
+A multi-replica service has:
+
+* One **service name** `<service>` (a valid node-name DNS label, `1..63` chars
+  `[a-z0-9-]`, no leading or trailing `-`), published under the network suffix
+  as `<service>.<suffix>` (or as a custom multi-label DNS name).
+* Two to eight **replica nodes**, each with its own unique node name (for
+  example `<service>-0`, `<service>-1`, or `<service>-<pod-hash>`) and its own
+  Ed25519 `NodeId`.
+
+The service name appears in `netmap.names[]` with `name = "<service>.<suffix>"`
+(or the custom DNS name) and `targets` listing the visible replica `NodeId`s.
+
+### 2.2 Short-name resolution under `<suffix>`
+
+When a caller resolves a single-label target `<label>` (no dots):
+
+1. Check `self.name` and `peers[].name` for an exact match on `<label>` first
+   (preserving current node-name precedence).
+2. If no single node matches `<label>`, look up `<label>.<suffix>` as an exact
+   entry in `names[]`.
+
+When a caller resolves `<label>.<suffix>`, check `self.name` and `peers[].name`
+first, then check `names[]` for `<label>.<suffix>`.
+
+### 2.3 Name collisions
+
+A service name under `<suffix>` shares the node-name namespace:
+
+* The control plane MUST reject creating a service name whose `<service>` label
+  matches an existing single-node name.
+* When a new node requests a `name` that matches an active service name under
+  `<suffix>`, an unlocked network assigns `<name>-2`..`<name>-99` (existing
+  collision numbering), and a locked network rejects registration with
+  `name_taken`.
+
+### 2.4 Target list limit and wire schema
+
+* `names[].targets` keeps the existing `1..8` target limit defined in
+  [Network map](spec/netmap.md) section 1.6.
+* Multi-replica services reuse the existing `netmap.names[]` wire schema
+  unchanged (`targets[].kind = "node"`, with no additional fields on
+  `NameEntry`). Short-name fallback under `<suffix>`, health filtering, and
+  failover are implemented on top of existing `names[]` and `peers[]` fields.
+
+## 3. Authority, admission, and security invariants
+
+### 3.1 Nodes MUST NOT self-claim a service name
+
+A node MUST NOT attach itself to a service name via `register` parameters. If
+a node could declare its own service group during registration, any compromised
+node in the network could hijack traffic destined for another service.
+
+Instead, membership in a service name is decided solely by control-plane
+authority:
+
+1. **Self-hosted control server (`latchet-server admin name`).** An
+   administrator explicitly declares service name membership on the server's
+   local admin socket via `latchet-server admin name`. Nodes never mutate
+   these bindings.
+2. **Hosted control plane (scoped operator token).** A join key minted by a
+   scoped operator token MAY carry a server-enforced `service_group` attribute
+   within the token's authorized namespace and tag scope. The control plane
+   adds nodes admitted by that key to the corresponding `names[]` entry and
+   removes them on logout, expiry, or removal.
+
+### 3.2 Default deny and minimisation
+
+Multi-replica resolution MUST preserve every existing security invariant:
+
+1. **Default deny per replica.** Policy is still compiled per `(source,
+   replica)` pair. A caller MAY dial a replica only if `allow_out` permits
+   `(proto, port)` on that replica and the replica enforces `allow_in` and
+   publishes `(proto, port)`.
+2. **Minimised `names[].targets`.** When building a network map for node `A`,
+   the server MUST filter `names[].targets` to keys that appear in `A.self` or
+   `A.peers`. If zero visible targets remain, the server MUST omit that
+   `names[]` entry from `A`'s map.
+3. **Zero privilege escalation.** If a caller is allowed to reach only a subset
+   of replicas (for example by node-specific rules), only those replicas appear
+   in `targets`.
+4. **Network lock.** In a locked network, every multi-replica `names[]`
+   binding under `<suffix>` MUST be derived deterministically from the signed
+   policy so the control plane cannot steer traffic to an unauthorized node.
+   Unsigned server-side name configuration MUST NOT produce multi-replica
+   bindings under `<suffix>` when network lock is enabled.
+
+## 4. Client-side selection and failover
+
+### 4.1 Eligible replica filter and health signal
+
+Health filtering reuses the existing per-TCP-port `available` probe signal
+carried by `set_services` (rate-limited at 1 per second). Kubernetes proxy
+pods do not feed pod readiness signals into `available`.
+
+Given a resolved `Target` with candidate `NodeId`s `C` and requested
+`(proto, port)`, a node computes the eligible subset `E ⊆ C` from its current
+network map:
+
+1. Candidate `k` is in `peers[]` (or is `self.key` for loopback self-dial if
+   supported).
+2. `peer.online == true`.
+3. `peer.paused != true`.
+4. `peer.allow_out` permits `(proto, port)`.
+5. `peer.services` contains `(proto, port)`, and for TCP `service.available` is
+   not `Some(false)`.
+
+If `C` is non-empty and `E` is empty:
+
+* Return `policy_denied` if no visible candidate allows the port.
+* If every allowed candidate is offline or paused, report the first allowed
+  candidate's state: `peer_paused` if paused, otherwise `peer_unreachable`.
+* If any allowed candidate is online and unpaused, return `service_unavailable`.
+  This includes a missing publication.
+
+### 4.2 Selection order
+
+Among eligible replicas `E`:
+
+* Each new TCP dial selects a starting replica from `E` by rotating a per-name
+  cursor (round-robin), skipping replicas currently in
+  the 5-second local failure cooldown unless all eligible replicas are in
+  cooldown.
+* Established TCP streams stay pinned to the replica that accepted them.
+
+### 4.3 Failover on dial failure
+
+Try up to three distinct replicas in selection order. Each open has a
+1.5-second timeout. Stop as soon as a stream opens.
+
+On `timeout`, `peer_unreachable`, `peer_paused`, `service_unavailable`,
+`port_not_published`, `io_error` or `cancelled`, put the replica and TCP port
+in cooldown for five seconds and try the next candidate. A new network map
+version clears the cooldowns. If attempts run out, return the last error.
+
+Return any other error immediately, including `policy_denied` and
+`invalid_argument`.
+
+### 4.4 UDP associations
+
+A UDP association picks one eligible replica using section 4.1–4.2 and pins
+datagrams for that association to the chosen replica while it remains online
+and eligible. If the pinned replica goes offline or disappears from the
+network map, the next outbound datagram re-selects an eligible replica from
+`E`.
+
+### 4.5 Dynamic resolution in `forward`, local proxy, and TUN
+
+* `forward_tcp` and UDP `forward` MUST retain the symbolic `Target` (service
+  name) and resolve eligible candidates from the current network map on each
+  new connection instead of resolving one `NodeId` once at forward creation.
+* `--local-proxy` (HTTP CONNECT / SOCKS5) resolves the target name per tunnel
+  using section 4.1–4.3.
+* TUN mode maps a multi-replica name to a single local mapped IPv4 address
+  (from `MAPPED_IPV4_CIDR`) or ULA address; each new TCP flow or UDP
+  association to that mapped address selects an eligible replica dynamically.
+
+## 5. Policy interaction
+
+Policy syntax stays unchanged: rules continue using existing `tag:<tag>` and
+`node:<name>` selectors, and no `service:<name>` selector is added to the
+policy language.
+
+* **Tag-based rules:** give all replicas of a service a shared tag (for
+  example `tag:svc-web`) via the admitting join key and write
+  `dst: ["tag:svc-web"]`.
+* **Per-node rules:** name the replica nodes explicitly with `node:<name>`
+  when finer per-replica access control is required.
+
+## 6. Kubernetes operator integration
+
+* The operator accepts `latchet.dev/replicas: "<N>"` for `N` in `1..=8`.
+* Each replica runs as an independent Pod with its own in-memory Ed25519
+  identity (no shared `node.key`) and distinct node name (`<service>-0`,
+  `<service>-1`, ...).
+* Deleting or crashing one replica Pod causes other callers to fail over to a
+  remaining healthy replica within the dial retry window (sub-second on
+  graceful `logout`, bounded by the 5-second local cooldown on abrupt crash).
+* `Service.status.loadBalancer.ingress` reports the shared private DNS name
+  `<service>.<suffix>`.
+
+
+<!-- source: https://docs.latchet.dev/spec/errors.md -->
+
+# Error codes
+
+Every recoverable error carries a stable code string, a summary message, and an
+actionable hint, so callers can branch on `code` without parsing prose.
+
+## 1. Format
+
+A code string is 3 to 40 ASCII characters from `a-z` and `_`, never starting or
+ending with `_`. Codes are part of the wire protocol:
+
+* a code is never renamed, reused, or removed; new codes are only added;
+* a reader receiving an unknown code maps it to `unknown` while preserving the
+  peer's `message` and `hint` verbatim;
+* every code defines a default non-empty `message` and `hint` used when a peer
+  omits `hint`.
+
+Wire JSON error object:
+
+~~~
+{"code": "<code>", "message": "<what happened>", "hint": "<what to do>"}
+~~~
+
+* `message` is one English sentence in the past or present tense describing what
+  happened.
+* `hint` is one English sentence stating an actionable next step.
+* Both are at most 512 bytes and MUST NOT contain private keys, join keys, or relay tickets.
+
+Numeric wire codes in relay `AUTH_ERR` frames ([Relay](spec/relay.md) section 8),
+QUIC stream status bytes ([Peer sessions (QUIC)](spec/session.md) section 3), and QUIC
+application close codes ([Peer sessions (QUIC)](spec/session.md) section 7) map to these string
+codes in section 3.
+
+## 2. The table
+
+"Surface" indicates where a code originates: **S** control server, **C** node
+or client, **R** relay error mapping, **A** administration service.
+
+### 2.1 Protocol and request errors
+
+| Code | What happened | Hint | Surface |
+|---|---|---|---|
+| `invalid_request` | The request was not valid. | Check that the client and server speak the same protocol version and retry. | S C |
+| `invalid_params` | A request parameter is missing or invalid. | Check the request fields against the protocol reference and retry. | S |
+| `unknown_method` | The requested method does not exist. | Update the client or the server so both support the same methods. | S |
+| `unauthorized` | This key is not allowed to perform that operation. | Register this node with a valid join key, or issue administration calls on the control host. | S |
+| `forbidden` | The network does not allow that operation for this node. | Ask an administrator to extend the network policy for this node. | S C |
+| `not_found` | The requested object was not found. | Check the name or id and retry. | S A |
+| `name_taken` | That name is already used by another node in a locked network, or all numbered suffixes are taken. | Pick another name that is not in use. | S |
+| `node_key_in_use` | This node key already belongs to another network. | Remove this node from that network, or delete state.json and node.key from its state directory and join again with a new join key. | S |
+| `version_unsupported` | The two sides speak different protocol versions. | Upgrade the side that runs the older release so both run the same release. | S C |
+| `frame_too_large` | A frame exceeded the maximum frame size. | Reduce the size of the payload to stay within the protocol limit. | S C |
+| `rate_limited` | Too many requests were sent. | Wait a moment and retry; the client backs off automatically. | S |
+| `resource_limit` | A configured resource limit was reached. | Free unused resources, send smaller batches, or raise the configured limit. | S C |
+| `internal` | The server hit an internal error. | Retry once; if it persists, inspect server diagnostics for the same code. | S |
+
+### 2.2 Identity and registration errors
+
+| Code | What happened | Hint | Surface |
+|---|---|---|---|
+| `join_secret_required` | This node needs a join key to register. | Obtain a valid join key from the network administrator and pass it on registration. | S C |
+| `join_secret_invalid` | The join key is not valid. | Verify the join key is complete and unmodified, then retry. | S |
+| `join_secret_expired` | The join key has expired. | Ask an administrator for a new join key. | S |
+| `join_secret_revoked` | The join key was revoked. | Ask an administrator for a new join key. | S |
+| `join_secret_exhausted` | The join key has no uses left. | Ask an administrator for a new join key. | S |
+| `node_expired` | This node has expired. | Join again with a fresh join key. | S |
+| `node_removed` | This node was removed from the network. | Ask an administrator to re-admit the node, then join with a fresh join key. | S |
+| `node_limit` | This network has reached its node limit. | Remove nodes you no longer use, or ask the network's operator to raise the limit. | S |
+| `invalid_join_token` | The join key is not valid. | Supply the full join key with its `latchet1.` or `latchet1_` prefix intact. | C |
+| `server_key_changed` | The server that answered has a key this node does not know. | Try another network, as this one may inspect connections. If the server was set up again, use a new join key. | C |
+| `discovery_unreachable` | The discovery document for the short join key could not be downloaded. | Check that the domain serves `/.well-known/latchet-join` over HTTPS, or use a full join key. | C |
+| `discovery_too_large` | The discovery document or its headers exceed the size limit. | Serve only the signed discovery document at `/.well-known/latchet-join`. | C |
+| `discovery_invalid` | The discovery document is not valid HTTP or JSON. | Serve the signed discovery document unmodified without chunked transfer encoding. | C |
+| `discovery_key_mismatch` | The discovery document names a server key that does not match the join key. | Check the domain and obtain a fresh short join key if the server key rotated. | C |
+| `discovery_signature_invalid` | The discovery document signature failed verification. | Serve the unmodified discovery document signed by the matching server key. | C |
+| `invalid_name` | The name does not follow the naming rules. | Use 1 to 63 lowercase letters, digits, or hyphens with no leading or trailing hyphen. | C S |
+| `permission_denied` | The operation is not permitted on the local system. | Check filesystem ownership and permissions on the state directory. | C A |
+| `state_corrupt` | Saved local state is unreadable or inconsistent. | Restore local state from backup or rejoin with a fresh join key. | C |
+| `state_old` | Saved node state was written by an older release of Latchet, which this one cannot read. | Remove this node from the network, move the state directory away, then join again with `latchet login` or a new join key. | C |
+| `delegation_denied` | This node may not mint join keys. | Obtain a delegable join key or create join keys on the administration side. | S C |
+| `delegation_tag_denied` | The requested tags are outside the delegation scope. | Have the orchestrator request a non-empty subset of the tags permitted by the parent delegation scope. | S |
+| `delegation_ttl_denied` | The requested lifetime exceeds the delegation limit. | Request a lifetime within the maximum allowed by the parent delegation scope. | S |
+| `delegation_limit` | This node already holds the maximum number of child nodes. | Wait for a child node to expire or raise the delegation child limit. | S |
+
+### 2.3 Access, path and relay errors
+
+| Code | What happened | Hint | Surface |
+|---|---|---|---|
+| `policy_denied` | The policy does not allow this access. | Run `latchet request <node>:<port> --reason "..."` to ask an administrator for access, or allow this access in policy. | C R |
+| `ambiguous_route` | More than one route reaches this destination. | Select a specific router explicitly or narrow overlapping route targets. | C |
+| `port_not_published` | The destination does not publish that port. | Publish that port on the destination node and retry. | C |
+| `service_unavailable` | The destination publishes that port, but its local service is unreachable. | Start the local service behind the published port and retry. | C |
+| `peer_unreachable` | The peer could not be reached. | Check that the peer is online and a relay is reachable, then retry. | C R |
+| `peer_paused` | The peer is paused. | Wait for the peer to resume before dialling again. | C |
+| `unsupported` | That operation is not implemented or allowed on this endpoint. | Use a supported operation or upgrade the endpoints. | C R S |
+| `relay_unavailable` | No relay is reachable. | Check relay connectivity and UDP reachability, then retry. | C R |
+| `relay_auth_failed` | The relay rejected authentication. | Refresh the network map to obtain a current ticket and retry. | C R |
+| `ticket_invalid` | The relay ticket is invalid. | Refresh the network map or verify the relay trusts the server public key. | R |
+| `ticket_expired` | The relay ticket has expired. | Refresh the network map and re-authenticate with the relay. | R |
+| `control_unavailable` | The control plane is unreachable. | Check the server endpoint address and outbound TCP connectivity. | C |
+| `tls_invalid` | The peer certificate does not match the expected public key. | Verify the pinned server, peer, or relay key against the network identity. | C |
+| `address_invalid` | A reported node address is not usable. | Provide a valid unicast endpoint with a non-zero port. | C S |
+| `service_invalid` | A published service is malformed or duplicated. | Publish distinct TCP or UDP ports in `1..65535` without duplicates. | C S |
+| `timeout` | The operation timed out. | Check connectivity and retry with a suitable deadline. | C |
+| `cancelled` | The operation was cancelled. | Retry the operation if still needed. | C |
+
+### 2.4 Policy, ingress and administration errors
+
+| Code | What happened | Hint | Surface |
+|---|---|---|---|
+| `invalid_policy` | The policy document is invalid. | Correct the reported rule, route, selector, or port and resubmit. | A |
+| `policy_test_failed` | A policy self test failed. | Review the failed case and correct the draft rules. | A |
+| `invalid_endpoint` | A public endpoint declaration is invalid. | Check the gateway, target, port, and CIDR list. | S A |
+| `endpoint_conflict` | A public ingress conflicts with another ingress or gateway port. | Choose a distinct ingress name, gateway, or listen port. | A |
+| `policy_modified` | The active policy document failed its stored integrity check. | Restore the last server backup; the stored policy must only change via apply. | A |
+| `confirmation_required` | Applying a proposal requires explicit human confirmation. | Confirm review of the proposal digest before applying. | A |
+| `audit_log_invalid` | An approval log stream, entry, or checkpoint failed verification. | Verify the log stream and checkpoint against the trusted log public key. | C A |
+| `audit_inconsistent` | An earlier checkpoint is not a prefix of this approval log. | Verify against an earlier checkpoint from the same log and network. | C |
+| `netmap_invalid` | The network map failed validation. | Report the rejected map to the network administrator; the previous valid map stays active. | C |
+| `netmap_too_large` | The network map exceeds the reassembly limit. | Tighten policy to reduce map size. | S C |
+| `invalid_argument` | A supplied argument was rejected. | Supply valid arguments matching the interface requirements. | C A |
+| `not_running` | The local node service is not running. | Start the node service before issuing requests to it. | C A |
+| `already_running` | A node service is already running for this state. | Use the running service or stop it before starting a new instance. | C A |
+| `io_error` | A local file or socket operation failed. | Verify path existence, free space, and permissions. | C A |
+| `unknown` | The peer reported an unrecognized error code. | Upgrade the receiver to recognize the new error code. | C |
+
+## 3. Mapping from numeric codes
+
+### 3.1 Relay `AUTH_ERR` codes
+
+| Numeric code | Error code |
+|---|---|
+| `0x01` bad cookie | `relay_auth_failed` |
+| `0x02` ticket invalid | `ticket_invalid` |
+| `0x03` ticket expired | `ticket_expired` |
+| `0x04` node mismatch | `ticket_invalid` |
+| `0x05` node signature invalid | `relay_auth_failed` |
+| `0x06` rate limited | `rate_limited` |
+| `0x07` relay internal | `internal` |
+| any other value | `internal` |
+
+### 3.2 Session stream status bytes
+
+| Status byte | Error code |
+|---|---|
+| `0` success | none |
+| `1` policy denied | `policy_denied` |
+| `2` port not published | `port_not_published` |
+| `3` target unreachable | `peer_unreachable` |
+| `4` unsupported | `unsupported` |
+| `5` to `255` | `unsupported` |
+
+### 3.3 QUIC application close codes
+
+| Close code | Meaning | Error code reported to the caller |
+|---|---|---|
+| `0x01` | peer unknown: not in the receiver's network map | `peer_unreachable` |
+| `0x02` | duplicate connection, the other one was kept | `cancelled` |
+| `0x03` | protocol violation by the peer | `invalid_request` |
+| `0x04` | too many streams | `resource_limit` |
+| `0x05` | certificate identity mismatch | `tls_invalid` |
+
+## 4. Rules for implementations
+
+* Retry logic MUST derive decisions from `code`, never from message text:
+  `rate_limited`, `internal`, `timeout`, `control_unavailable`, and
+  `relay_unavailable` are retryable; `join_secret_*`, `node_*`,
+  `version_unsupported`, `invalid_*`, `policy_*`, `unauthorized`, `forbidden`,
+  `not_found`, and `confirmation_required` are permanent until the caller
+  changes input or state.
+* Clients MUST NOT substitute a different `code` when relaying a server error,
+  and servers MUST NOT include private keys, join keys, or relay tickets in
+  `message` or `hint`.

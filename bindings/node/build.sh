@@ -192,7 +192,12 @@ fi
 if [ "$pack" = 1 ]; then
     mkdir -p "$out_dir"
     npm pack --pack-destination "$out_dir" >/dev/null
-    echo "package: $(ls -t "$out_dir"/*.tgz | head -1)"
+    packed="$(ls -t "$out_dir"/*.tgz | head -1)"
+    # As the published packages for Linux.
+    if command -v zopfli >/dev/null; then
+        bash ../../scripts/repack-gzip.sh "$packed"
+    fi
+    echo "package: $packed"
 fi
 
 if [ -n "$backup_dir" ]; then

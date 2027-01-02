@@ -42,6 +42,13 @@ class PeerInfo:
     shared: bool
     def as_dict(self) -> dict[str, Any]: ...
 
+class PeerService:
+    """A port a peer published to the network."""
+
+    proto: str
+    port: int
+    available: Optional[bool]
+
 class PeerStatus:
     """One peer in a status snapshot, with its path and round trip time."""
 
@@ -50,6 +57,7 @@ class PeerStatus:
     paused: bool
     path: Optional[str]
     rtt_ms: Optional[int]
+    services: list[PeerService]
 
 class NodeStats:
     """UDP drop counters since the node started."""
@@ -212,6 +220,12 @@ class Node:
         the router is not a visible peer), `targets` and `ports` as text forms.
         """
         ...
+    def is_router(self) -> bool:
+        """True when this node currently has the router role enabled."""
+        ...
+    def set_router(self, enabled: bool) -> None:
+        """Switch the router role on or off while the node runs."""
+        ...
 
 
     async def proxy(self) -> str: ...
@@ -219,9 +233,14 @@ class Node:
     async def mint_child_key(self, tags: Sequence[str], ttl: int, max_uses: int = 1) -> ChildKey: ...
     async def mint_join_token(self, tags: Sequence[str], ttl: int, max_uses: int = 1) -> str: ...
     async def revoke_child_key(self, key_id: str) -> None: ...
-    def whois(self, address: Union[str, tuple[Any, int]]) -> PeerInfo: ...
+    def whois(
+        self,
+        address: Union[str, tuple[Any, int]],
+        local: Optional[Union[str, tuple[Any, int]]] = None,
+    ) -> PeerInfo: ...
     def peers(self) -> list[PeerInfo]: ...
     def status(self) -> Status: ...
+    async def ping(self, target: str) -> None: ...
     def stats(self) -> NodeStats: ...
     def events(self) -> EventStream: ...
     async def shutdown(self) -> None:
@@ -240,4 +259,5 @@ async def up(
     ephemeral: Optional[bool] = None,
     state_dir: Optional[Union[str, os.PathLike[str]]] = None,
     shutdown_timeout: Optional[float] = None,
+    router: Optional[bool] = None,
 ) -> Node: ...

@@ -38,9 +38,8 @@ use crate::session::SessionLayer;
 
 /// Most tunnels one local proxy carries at the same time.
 ///
-/// A browser opens many connections at once, so this is higher than the limit of
-/// the token protected proxy.
-const LOCAL_PROXY_TUNNELS: usize = 256;
+/// A browser or a whole computer may be behind it.
+const LOCAL_PROXY_TUNNELS: usize = 1024;
 /// Most header lines one request may carry.
 const MAX_HEADER_LINES: usize = 64;
 /// SOCKS5 method "no authentication required".

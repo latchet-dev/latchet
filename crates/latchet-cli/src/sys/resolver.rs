@@ -14,6 +14,7 @@
 //! resolvectl dns <device> <reserved address>
 //! resolvectl domain <device> ~<domain>... <search domain>...
 //! resolvectl dnssec <device> no
+//! resolvectl dnsovertls <device> no
 //! resolvectl revert <device>
 //! ```
 //!
@@ -77,6 +78,9 @@ pub fn flush_dns_cache() {
         }
     }
 }
+
+/// The routed domain that stands for every name.
+const ROOT: &str = ".";
 
 /// One TUN device's configuration inside systemd-resolved.
 pub struct ResolvedLink {
@@ -161,9 +165,11 @@ impl ResolvedLink {
     /// once more without the mark so that a single label such as `db` is
     /// searched under them. The device is told not to validate DNSSEC: the
     /// private names carry no signatures, and a resolver that validates would
-    /// treat every answer for them as forged. All commands are idempotent; a
-    /// network map update calls this again with the new list, which replaces the
-    /// previous domains.
+    /// treat every answer for them as forged. DNS over TLS is turned off on the
+    /// device too, because the answerer speaks plain DNS only and the device
+    /// would otherwise inherit the global setting. All commands are idempotent;
+    /// a network map update calls this again with the new list, which replaces
+    /// the previous domains.
     pub fn write(&self, resolver: Ipv4Addr, domains: &Domains) -> io::Result<bool> {
         self.run(&[
             String::from("dns"),
@@ -171,7 +177,11 @@ impl ResolvedLink {
             resolver.to_string(),
         ])?;
         let mut list: Vec<String> = Vec::with_capacity(domains.route.len() + domains.search.len());
-        let room = MAX_LINK_DOMAINS.saturating_sub(domains.search.len());
+        let mut room = MAX_LINK_DOMAINS.saturating_sub(domains.search.len());
+        if domains.route.iter().any(|domain| domain == ROOT) {
+            list.push(String::from("~."));
+            room = room.saturating_sub(1);
+        }
         for domain in valid_domains(&domains.route).into_iter().take(room) {
             let routed = format!("~{domain}");
             if !list.contains(&routed) {
@@ -197,12 +207,27 @@ impl ResolvedLink {
             self.device.clone(),
             String::from("no"),
         ])?;
+        // A systemd that does not know the verb must keep the rest.
+        if let Err(error) = self.run(&[
+            String::from("dnsovertls"),
+            self.device.clone(),
+            String::from("no"),
+        ]) {
+            tracing::debug!(%error, "DNS over TLS stays as the machine has it");
+        }
         Ok(true)
     }
 
     /// Restores the device to the resolver configuration it had before.
     pub fn revert(&self) -> io::Result<()> {
         self.run(&[String::from("revert"), self.device.clone()])
+    }
+
+    /// Empties the cache. A failure costs a minute of old answers.
+    pub fn flush(&self) {
+        if let Err(error) = self.run(&[String::from("flush-caches")]) {
+            tracing::debug!(%error, "the system name cache was not flushed");
+        }
     }
 
     /// The other links that already route one of the search domains.
@@ -234,39 +259,86 @@ impl ResolvedLink {
     }
 }
 
-/// The links other than `own` that list one of `search` among their domains,
-/// from the output of `resolvectl domain`: one `Link <n> (<name>): <domains>`
-/// line per link.
-fn foreign_links(text: &str, own: &str, search: &[String]) -> Vec<ResolverConflict> {
-    let mut found = Vec::new();
-    for line in text.lines() {
-        let Some(rest) = line.trim().strip_prefix("Link ") else {
-            continue;
+/// What systemd-resolved sends names to besides our own link.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OtherLink {
+    /// The name of the link; none for the settings of systemd-resolved itself.
+    pub link: Option<String>,
+    /// Its domains without the mark for routing, `.` for every name.
+    pub domains: Vec<String>,
+}
+
+/// The links other than `own` with their domains, from the output of
+/// `resolvectl domain`: a `Link <n> (<name>): <domains>` line for each and a
+/// `Global: <domains>` line. It wraps long lists: a line that starts with a
+/// space goes on with the one before.
+fn other_links(text: &str, own: &str) -> Vec<OtherLink> {
+    let line = |line: &str| {
+        let line = line.trim();
+        let (link, domains) = match line.strip_prefix("Global:") {
+            Some(domains) => (None, domains),
+            None => {
+                let (head, domains) = line.strip_prefix("Link ")?.split_once("):")?;
+                (Some(head.split_once(" (")?.1.to_owned()), domains)
+            }
         };
-        let Some((head, domains)) = rest.split_once("):") else {
-            continue;
-        };
-        let Some((_, name)) = head.split_once(" (") else {
-            continue;
-        };
-        if name == own {
-            continue;
-        }
-        let taken = domains
+        let domains: Vec<String> = domains
             .split_whitespace()
             .map(|domain| domain.trim_start_matches('~').to_ascii_lowercase())
-            .find(|domain| {
-                search
-                    .iter()
-                    .any(|wanted| wanted.eq_ignore_ascii_case(domain))
-            });
-        if let Some(domain) = taken {
-            found.push(ResolverConflict {
-                place: format!("link {name}"),
-                did: String::from("Latchet set up its own link and left this one as it is."),
-                todo: format!("Remove {domain} from the domains of link {name}."),
-            });
+            .collect();
+        (link.as_deref() != Some(own) && !domains.is_empty()).then_some(OtherLink { link, domains })
+    };
+    let mut whole: Vec<String> = Vec::new();
+    for part in text.lines() {
+        let heads = ["Link ", "Global:"];
+        let goes_on = part.starts_with(char::is_whitespace)
+            && !heads.iter().any(|head| part.trim_start().starts_with(head));
+        match whole.last_mut() {
+            Some(last) if goes_on => {
+                last.push(' ');
+                last.push_str(part.trim());
+            }
+            _ => whole.push(part.to_owned()),
         }
+    }
+    whole.iter().filter_map(|text| line(text)).collect()
+}
+
+/// [other_links] of this machine for the TUN device `own`.
+pub fn other_links_now(own: &str) -> Vec<OtherLink> {
+    let Some(program) = find_executable("resolvectl") else {
+        return Vec::new();
+    };
+    let program = program.to_string_lossy();
+    match crate::tun::SystemRunner.run(program.as_ref(), &[String::from("domain")]) {
+        Ok(output) if output.success => other_links(&output.stdout, own),
+        _ => Vec::new(),
+    }
+}
+
+/// The links other than `own` that list one of `search` among their domains.
+fn foreign_links(text: &str, own: &str, search: &[String]) -> Vec<ResolverConflict> {
+    let mut found = Vec::new();
+    for other in other_links(text, own) {
+        let is_ours = |domain: &&String| search.iter().any(|own| own.eq_ignore_ascii_case(domain));
+        let Some(domain) = other.domains.iter().find(is_ours) else {
+            continue;
+        };
+        let (place, todo) = match other.link {
+            Some(name) => (
+                format!("link {name}"),
+                format!("Remove {domain} from the domains of link {name}."),
+            ),
+            None => (
+                String::from("the settings of systemd-resolved"),
+                format!("Remove {domain} from Domains= in /etc/systemd/resolved.conf."),
+            ),
+        };
+        found.push(ResolverConflict {
+            place,
+            did: String::from("Latchet set up its own link and left this one as it is."),
+            todo,
+        });
     }
     found
 }
@@ -372,6 +444,20 @@ pub fn resolved_running(service: &dyn Fn() -> Option<bool>, proc_dir: &Path) -> 
     service().unwrap_or_else(|| resolved_process_running(proc_dir))
 }
 
+/// The PID namespace of this process, where `proc_dir` tells it.
+pub(super) fn own_pid_namespace(proc_dir: &Path) -> Option<PathBuf> {
+    std::fs::read_link(proc_dir.join("self/ns/pid")).ok()
+}
+
+/// Whether the process under `process_dir` is of the namespace `own`. A
+/// namespace that cannot be read on either side is not held against it.
+pub(super) fn in_pid_namespace(own: Option<&Path>, process_dir: &Path) -> bool {
+    match (own, std::fs::read_link(process_dir.join("ns/pid")).ok()) {
+        (Some(own), Some(theirs)) => own == theirs,
+        _ => true,
+    }
+}
+
 /// Whether a `systemd-resolved` process of this PID namespace exists, from the
 /// process list under `proc_dir`. The kernel cuts a process name at 15
 /// characters, so the name reads `systemd-resolve`.
@@ -379,7 +465,7 @@ fn resolved_process_running(proc_dir: &Path) -> bool {
     let Ok(entries) = std::fs::read_dir(proc_dir) else {
         return false;
     };
-    let own_namespace = std::fs::read_link(proc_dir.join("self/ns/pid")).ok();
+    let own_namespace = own_pid_namespace(proc_dir);
     entries
         .flatten()
         .filter(|entry| {
@@ -392,17 +478,7 @@ fn resolved_process_running(proc_dir: &Path) -> bool {
             std::fs::read_to_string(entry.path().join("comm"))
                 .is_ok_and(|name| name.trim_end() == "systemd-resolve")
         })
-        .filter(|entry| {
-            // A namespace that cannot be read on either side is not held
-            // against the process.
-            match (
-                &own_namespace,
-                std::fs::read_link(entry.path().join("ns/pid")).ok(),
-            ) {
-                (Some(own), Some(theirs)) => *own == theirs,
-                _ => true,
-            }
-        })
+        .filter(|entry| in_pid_namespace(own_namespace.as_deref(), &entry.path()))
         .any(|entry| {
             std::fs::read_to_string(entry.path().join("stat"))
                 .map(|stat| process_state(&stat) != Some('Z'))
@@ -899,6 +975,8 @@ impl NetworkManagerLink {
 pub struct OpenresolvLink {
     resolvconf: PathBuf,
     interface: String,
+    /// Where the entry is noted, for a start or an uninstall after a kill.
+    record: Option<PathBuf>,
     runner: Arc<dyn CommandRunner>,
 }
 
@@ -925,8 +1003,15 @@ impl OpenresolvLink {
         Some(Self {
             resolvconf: program.to_path_buf(),
             interface: format!("{device}.latchet"),
+            record: None,
             runner,
         })
+    }
+
+    /// Notes the entry in `state_dir` for [remove_stale_openresolv].
+    pub fn recorded_in(mut self, state_dir: Option<&Path>) -> Self {
+        self.record = state_dir.map(|dir| dir.join(OPENRESOLV_RECORD));
+        self
     }
 
     /// Adds or replaces the interface entry.
@@ -936,6 +1021,10 @@ impl OpenresolvLink {
         if !search.is_empty() {
             let joined: Vec<&str> = search.iter().map(|domain| domain.as_str()).collect();
             input.push_str(&format!("search {}\n", joined.join(" ")));
+        }
+        if let Some(record) = &self.record {
+            // The entry matters more than its note, so a failure is not one.
+            let _ = std::fs::write(record, &self.interface);
         }
         let output = self.runner.run_with_input(
             &self.resolvconf.to_string_lossy(),
@@ -958,8 +1047,47 @@ impl OpenresolvLink {
             &self.resolvconf,
             &[String::from("-d"), self.interface.clone()],
             "resolvconf -d",
-        )
+        )?;
+        if let Some(record) = &self.record {
+            let _ = std::fs::remove_file(record);
+        }
+        Ok(())
     }
+}
+
+/// The file in the state directory that names the openresolv entry of a run.
+pub const OPENRESOLV_RECORD: &str = "openresolv-entry";
+
+/// Deletes the openresolv entry a killed run noted in `state_dir`, and reports
+/// whether there was one. Its answerer is gone, and lookups would wait for it.
+pub fn remove_stale_openresolv(state_dir: &Path) -> io::Result<bool> {
+    let Some(program) = find_executable("resolvconf") else {
+        // The entry went with the program that held it.
+        let _ = std::fs::remove_file(state_dir.join(OPENRESOLV_RECORD));
+        return Ok(false);
+    };
+    remove_recorded_entry(&program, state_dir, Arc::new(crate::tun::SystemRunner))
+}
+
+fn remove_recorded_entry(
+    program: &Path,
+    state_dir: &Path,
+    runner: Arc<dyn CommandRunner>,
+) -> io::Result<bool> {
+    let Ok(noted) = std::fs::read_to_string(state_dir.join(OPENRESOLV_RECORD)) else {
+        return Ok(false);
+    };
+    let Some(device) = noted
+        .strip_suffix(".latchet")
+        .filter(|device| device.bytes().all(|byte| byte.is_ascii_alphanumeric()))
+    else {
+        return Ok(false);
+    };
+    let Some(link) = OpenresolvLink::detect_with(program, device, runner) else {
+        return Ok(false);
+    };
+    link.recorded_in(Some(state_dir)).revert()?;
+    Ok(true)
 }
 
 /// The dnsmasq of an OpenWrt router, configured through `uci`.
@@ -1067,6 +1195,16 @@ impl DnsmasqLink {
             self.commit_and_reload()?;
         }
         Ok(())
+    }
+
+    /// For an uninstall: removes the entries that point at the answerer a
+    /// killed run used, since no later start will.
+    pub fn remove_stale(&self, resolver: Ipv4Addr) -> io::Result<bool> {
+        let removed = self.remove_entries(resolver, &[], &mut Vec::new())?;
+        if removed {
+            self.commit_and_reload()?;
+        }
+        Ok(removed)
     }
 
     /// Removes the entries that point at `resolver`, and those for one of
@@ -1453,6 +1591,7 @@ mod tests {
         /// Output for one program, by file name, instead of `stdout`.
         stdout_for: Mutex<std::collections::HashMap<String, String>>,
         inputs: Mutex<Vec<String>>,
+        unknown_verb: Mutex<Option<&'static str>>,
     }
 
     impl RecordingRunner {
@@ -1492,7 +1631,9 @@ mod tests {
                 .cloned()
                 .unwrap_or_else(|| self.stdout.lock().expect("runner lock").clone());
             Ok(CommandOutput {
-                success: !*self.failing.lock().expect("runner lock"),
+                success: !*self.failing.lock().expect("runner lock")
+                    && *self.unknown_verb.lock().expect("runner lock")
+                        != args.first().map(String::as_str),
                 stdout,
                 stderr: String::from("resolvectl said no"),
             })
@@ -1750,7 +1891,7 @@ mod tests {
         )
         .expect("write");
         let calls = runner.calls();
-        assert_eq!(calls.len(), 3);
+        assert_eq!(calls.len(), 4);
         assert_eq!(calls[0].0, "/usr/bin/resolvectl");
         assert_eq!(calls[0].1, strings(&["dns", "latchet0", "100.127.255.53"]));
         // Routing domains first, then the search domain without the mark.
@@ -1766,6 +1907,82 @@ mod tests {
         );
         // The private names are not signed, so the link does not validate.
         assert_eq!(calls[2].1, strings(&["dnssec", "latchet0", "no"]));
+        // The answerer has no TLS, whatever the machine's global setting is.
+        assert_eq!(calls[3].1, strings(&["dnsovertls", "latchet0", "no"]));
+    }
+
+    #[test]
+    fn a_resolvectl_without_dns_over_tls_still_configures_the_link() {
+        let runner = Arc::new(RecordingRunner::default());
+        *runner.unknown_verb.lock().expect("runner lock") = Some("dnsovertls");
+        let link = ResolvedLink::new("resolvectl", "latchet0", runner as Arc<dyn CommandRunner>);
+        link.write(
+            Ipv4Addr::new(100, 127, 255, 53),
+            &domains(&[], &["latchet.internal"]),
+        )
+        .expect("write");
+    }
+
+    /// `~.` is what sends the names of every domain here, so it has to survive
+    /// a long list, and a domain of ours keeps its longer match.
+    #[test]
+    fn every_name_is_routed_by_the_root_domain_first() {
+        let runner = Arc::new(RecordingRunner::default());
+        let link = ResolvedLink::new(
+            "resolvectl",
+            "latchet0",
+            runner.clone() as Arc<dyn CommandRunner>,
+        );
+        let mut routed = vec![String::from("."), String::from("latchet.internal")];
+        routed.extend((0..MAX_LINK_DOMAINS).map(|number| format!("n{number}.internal")));
+        let routed = Domains {
+            search: Vec::new(),
+            route: routed,
+        };
+        link.write(Ipv4Addr::new(100, 127, 255, 53), &routed)
+            .expect("write");
+        let calls = runner.calls();
+        assert_eq!(
+            calls[1].1[..4],
+            strings(&["domain", "latchet0", "~.", "~latchet.internal"])
+        );
+        assert_eq!(calls[1].1.len() - 2, MAX_LINK_DOMAINS);
+    }
+
+    #[test]
+    fn other_links_and_the_global_line_are_read() {
+        let text = "Global: ~.\nLink 2 (eth0): Lan\nLink 3 (wg0):\nLink 7 (latchet0): ~.\n";
+        let other = |link: Option<&str>, domain: &str| OtherLink {
+            link: link.map(str::to_owned),
+            domains: vec![domain.to_owned()],
+        };
+        assert_eq!(
+            other_links(text, "latchet0"),
+            [other(None, "."), other(Some("eth0"), "lan")]
+        );
+    }
+
+    #[test]
+    fn a_wrapped_list_of_domains_is_read_to_its_end() {
+        let text = "Global:\n\
+            Link 6 (wlan0): office.example-corporation.test lab.example-corporation.test\n\
+            \x20               guest.example-corporation.test com\n\
+            Link 7 (latchet0): ~a.internal\n\
+            \x20                  ~b.internal\n\
+            Link 8 (eth0): lan\n";
+        let links = other_links(text, "latchet0");
+        let names: Vec<_> = links.iter().map(|other| other.link.as_deref()).collect();
+        assert_eq!(names, [Some("wlan0"), Some("eth0")]);
+        let all = [
+            "office.example-corporation.test",
+            "lab.example-corporation.test",
+            "guest.example-corporation.test",
+            "com",
+        ];
+        assert_eq!(links[0].domains, all);
+        assert_eq!(links[1].domains, ["lan"]);
+        let search = [String::from("com")];
+        assert_eq!(foreign_links(text, "latchet0", &search).len(), 1);
     }
 
     #[test]
@@ -1782,7 +1999,7 @@ mod tests {
         link.write(address, &domains(&[], &["b.internal"]))
             .expect("second map");
         let calls = runner.calls();
-        assert_eq!(calls[4].1, strings(&["domain", "latchet0", "~b.internal"]));
+        assert_eq!(calls[5].1, strings(&["domain", "latchet0", "~b.internal"]));
     }
 
     #[test]
@@ -1917,6 +2134,63 @@ mod tests {
                 "nameserver 100.127.255.53\nsearch latchet.internal\n"
             )]
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_noted_openresolv_entry_is_deleted_after_a_killed_run() {
+        let dir = temporary("openresolv-leftover");
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let runner = Arc::new(RecordingRunner::default());
+        *runner.stdout.lock().expect("runner lock") = String::from("openresolv 3.13.2\n");
+        let program = Path::new("/sbin/resolvconf");
+        let run = || runner.clone() as Arc<dyn CommandRunner>;
+        OpenresolvLink::detect_with(program, "latchet0", run())
+            .expect("openresolv")
+            .recorded_in(Some(&dir))
+            .write(Ipv4Addr::new(100, 127, 255, 53), &domains(&[], &[]))
+            .expect("write");
+
+        assert!(remove_recorded_entry(program, &dir, run()).expect("remove"));
+        let calls = runner.calls();
+        assert_eq!(
+            calls.last().expect("a call").1,
+            strings(&["-d", "latchet0.latchet"])
+        );
+        assert!(!dir.join(OPENRESOLV_RECORD).exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn openwrt_dnsmasq_entries_of_a_killed_run_are_removed_without_a_new_one() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = temporary("dnsmasq-stale");
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let (release, uci) = (dir.join("openwrt_release"), dir.join("uci"));
+        std::fs::write(&release, "DISTRIB_ID='OpenWrt'\n").expect("release");
+        std::fs::write(&uci, "#!/bin/sh\n").expect("uci");
+        std::fs::set_permissions(&uci, std::fs::Permissions::from_mode(0o755)).expect("mode");
+        let recording = Arc::new(RecordingRunner::default());
+        *recording.stdout.lock().expect("runner lock") =
+            String::from("/latchet.internal/198.19.255.53 /other.internal/100.127.255.53");
+        let runner = recording.clone() as Arc<dyn CommandRunner>;
+        let link = DnsmasqLink::detect_with(&release, &uci, &release, runner).expect("openwrt");
+
+        assert!(link
+            .remove_stale(Ipv4Addr::new(198, 19, 255, 53))
+            .expect("remove"));
+        let deleted: Vec<String> = recording
+            .calls()
+            .into_iter()
+            .filter(|(_, args)| args.first().is_some_and(|arg| arg == "del_list"))
+            .map(|(_, args)| args[1].clone())
+            .collect();
+        assert_eq!(
+            deleted,
+            ["dhcp.@dnsmasq[0].server=/latchet.internal/198.19.255.53"]
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// A run killed on one block leaves entries at that block's answerer; the

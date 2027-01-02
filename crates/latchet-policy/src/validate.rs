@@ -13,14 +13,14 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 
-use latchet_proto::identity::Tag;
+use latchet_proto::identity::{NodeName, Tag};
 use latchet_proto::limits::{
     MAX_INGRESS_PER_GATEWAY, MAX_POLICY_RULES, MAX_POLICY_TESTS, MAX_PORTS_PER_RULE, MAX_ROUTES,
     MAX_ROUTE_ROUTERS, MAX_ROUTE_SOURCES, MAX_SELECTORS_PER_RULE,
 };
 use latchet_proto::policy::{IngressEndpointSpec, PolicyDocument, PortSpec, Selector};
 
-use crate::engine::refuse_router_as_source;
+use crate::engine::refuse_router_as_source_names;
 use crate::model::{NodeIndex, NodeInfo, PolicyLimits, PolicyWarning, Validation, GATEWAY_TAG};
 use crate::PolicyError;
 
@@ -31,7 +31,8 @@ pub fn validate_draft(
     limits: &PolicyLimits,
     now_unix: u64,
 ) -> Result<Validation, PolicyError> {
-    validate(document, nodes, limits, now_unix, Expiry::Report)
+    let index = NodeIndex::new(nodes)?;
+    validate(document, Some(&index), limits, now_unix, Expiry::Report)
 }
 
 /// Validates a document that is about to become effective: an expired public
@@ -42,7 +43,22 @@ pub fn validate_apply(
     limits: &PolicyLimits,
     now_unix: u64,
 ) -> Result<Validation, PolicyError> {
-    validate(document, nodes, limits, now_unix, Expiry::Reject)
+    let index = NodeIndex::new(nodes)?;
+    validate(document, Some(&index), limits, now_unix, Expiry::Reject)
+}
+
+/// Validates a document without a registered node list (for offline checks).
+///
+/// Enforces every apply-time rule that does not depend on registered nodes,
+/// including endpoint expiry, route self-routing, ingress port range, and
+/// structural limits. Node existence, gateway tags, shared nodes, and unused
+/// tag warnings are skipped.
+pub fn validate_apply_without_nodes(
+    document: &PolicyDocument,
+    limits: &PolicyLimits,
+    now_unix: u64,
+) -> Result<Validation, PolicyError> {
+    validate(document, None, limits, now_unix, Expiry::Reject)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -53,21 +69,36 @@ enum Expiry {
 
 fn validate(
     document: &PolicyDocument,
-    nodes: &[NodeInfo],
+    index: Option<&NodeIndex<'_>>,
     limits: &PolicyLimits,
     now_unix: u64,
     expiry: Expiry,
 ) -> Result<Validation, PolicyError> {
-    let index = NodeIndex::new(nodes)?;
     document.validate_with_ingress_port_range(limits.ingress_port_min, limits.ingress_port_max)?;
     let mut warnings = Vec::new();
     let mut used_tags: BTreeSet<String> = BTreeSet::new();
-    validate_shared(document, &index, limits)?;
-    validate_rules(document, &index, &mut used_tags)?;
-    validate_tests(document, &index, &mut used_tags)?;
-    validate_routes(document, &index, &mut used_tags)?;
-    validate_endpoints(document, &index, limits, now_unix, expiry, &mut warnings)?;
-    validate_tags(&index, &used_tags, &mut warnings);
+    if let Some(index) = index {
+        validate_shared(document, index, limits)?;
+    }
+    let known = |name: &NodeName| {
+        index.is_none_or(|index| index.by_name(name).is_some())
+            || limits.removed_nodes.contains(name)
+    };
+    validate_rules(document, &known, &mut used_tags)?;
+    validate_tests(document, &known, &mut used_tags)?;
+    validate_routes(document, &known, &mut used_tags)?;
+    validate_endpoints(
+        document,
+        index,
+        &known,
+        limits,
+        now_unix,
+        expiry,
+        &mut warnings,
+    )?;
+    if let Some(index) = index {
+        validate_tags(index, &used_tags, &mut warnings);
+    }
     Ok(Validation { warnings })
 }
 
@@ -102,7 +133,7 @@ fn validate_shared(
 
 fn validate_rules(
     document: &PolicyDocument,
-    index: &NodeIndex<'_>,
+    known: &dyn Fn(&NodeName) -> bool,
     used_tags: &mut BTreeSet<String>,
 ) -> Result<(), PolicyError> {
     for (rule_index, rule) in document.rules.iter().enumerate() {
@@ -123,7 +154,7 @@ fn validate_rules(
                     "rule {rule_index} lists selector {selector} twice in src"
                 )));
             }
-            check_selector(selector, index, rule_index, "src", used_tags)?;
+            check_selector(selector, known, rule_index, "src", used_tags)?;
         }
         let mut seen = HashSet::new();
         for selector in &rule.dst {
@@ -132,7 +163,7 @@ fn validate_rules(
                     "rule {rule_index} lists selector {selector} twice in dst"
                 )));
             }
-            check_selector(selector, index, rule_index, "dst", used_tags)?;
+            check_selector(selector, known, rule_index, "dst", used_tags)?;
         }
         let mut seen = HashSet::new();
         for port in &rule.ports {
@@ -161,7 +192,7 @@ fn validate_rules(
 
 fn validate_tests(
     document: &PolicyDocument,
-    index: &NodeIndex<'_>,
+    known: &dyn Fn(&NodeName) -> bool,
     used_tags: &mut BTreeSet<String>,
 ) -> Result<(), PolicyError> {
     if document.tests.len() > MAX_POLICY_TESTS {
@@ -179,8 +210,8 @@ fn validate_tests(
                 test.port
             )));
         }
-        check_test_selector(&test.src, index, test_index, "src", used_tags)?;
-        check_test_selector(&test.dst, index, test_index, "dst", used_tags)?;
+        check_test_selector(&test.src, known, test_index, "src", used_tags)?;
+        check_test_selector(&test.dst, known, test_index, "dst", used_tags)?;
     }
     Ok(())
 }
@@ -190,7 +221,7 @@ fn validate_tests(
 /// or reuse a name.
 fn validate_routes(
     document: &PolicyDocument,
-    index: &NodeIndex<'_>,
+    known: &dyn Fn(&NodeName) -> bool,
     used_tags: &mut BTreeSet<String>,
 ) -> Result<(), PolicyError> {
     if document.routes.len() > MAX_ROUTES {
@@ -215,15 +246,18 @@ fn validate_routes(
                 route.name
             )));
         }
-        let mut routers = Vec::with_capacity(route.via.as_slice().len());
+        let mut routers: Vec<&NodeName> = Vec::with_capacity(route.via.as_slice().len());
         for selector in route.via.as_slice() {
             let router = match selector {
-                Selector::Node(name) => index.by_name(name).ok_or_else(|| {
-                    PolicyError::invalid(format!(
-                        "route {} names a via node {name} that is not registered",
-                        route.name
-                    ))
-                })?,
+                Selector::Node(name) => {
+                    if !known(name) {
+                        return Err(PolicyError::invalid(format!(
+                            "route {} names a via node {name} that is not registered",
+                            route.name
+                        )));
+                    }
+                    name
+                }
                 _ => {
                     return Err(PolicyError::invalid(format!(
                         "route {} via must be a node:<name> selector",
@@ -231,13 +265,10 @@ fn validate_routes(
                     )))
                 }
             };
-            if routers
-                .iter()
-                .any(|known: &&NodeInfo| known.id == router.id)
-            {
+            if routers.contains(&router) {
                 return Err(PolicyError::invalid(format!(
                     "route {} names router {} twice in via",
-                    route.name, router.name
+                    route.name, router
                 )));
             }
             routers.push(router);
@@ -256,7 +287,7 @@ fn validate_routes(
                     route.name
                 )));
             }
-            check_route_selector(selector, index, &route.name, used_tags)?;
+            check_route_selector(selector, known, &route.name, used_tags)?;
         }
         let mut seen_ports = HashSet::new();
         for port in &route.ports {
@@ -273,7 +304,7 @@ fn validate_routes(
                 )));
             }
         }
-        refuse_router_as_source(route, &routers)?;
+        refuse_router_as_source_names(route, &routers)?;
     }
     Ok(())
 }
@@ -281,13 +312,13 @@ fn validate_routes(
 /// One selector of a route src list: a node name must exist, a tag may not.
 fn check_route_selector(
     selector: &Selector,
-    index: &NodeIndex<'_>,
+    known: &dyn Fn(&NodeName) -> bool,
     route: &str,
     used_tags: &mut BTreeSet<String>,
 ) -> Result<(), PolicyError> {
     match selector {
         Selector::Node(name) => {
-            if index.by_name(name).is_none() {
+            if !known(name) {
                 return Err(PolicyError::invalid(format!(
                     "route {route} src names a node {name} that is not registered"
                 )));
@@ -402,9 +433,52 @@ pub(crate) fn resolve_ingress_endpoint<'a>(
     }))
 }
 
+fn validate_ingress_endpoint_without_nodes(
+    endpoint: &IngressEndpointSpec,
+) -> Result<&NodeName, PolicyError> {
+    let gateway_name = match &endpoint.gateway {
+        Selector::Node(name) => name,
+        _ => {
+            return Err(PolicyError::endpoint(format!(
+                "public ingress {} gateway must be a node:<name> selector",
+                endpoint.name
+            )))
+        }
+    };
+    let target_name = match &endpoint.target {
+        Selector::Node(name) => name,
+        _ => {
+            return Err(PolicyError::endpoint(format!(
+                "public ingress {} target must be a node:<name> selector",
+                endpoint.name
+            )))
+        }
+    };
+    if gateway_name == target_name {
+        return Err(PolicyError::endpoint(format!(
+            "public ingress {} targets its own gateway node {}",
+            endpoint.name, gateway_name
+        )));
+    }
+    if single_tcp_port(endpoint.listen).is_none() {
+        return Err(PolicyError::endpoint(format!(
+            "public ingress {} listen must be one tcp:<port>",
+            endpoint.name
+        )));
+    }
+    if single_tcp_port(endpoint.port).is_none() {
+        return Err(PolicyError::endpoint(format!(
+            "public ingress {} port must be one tcp:<port>",
+            endpoint.name
+        )));
+    }
+    Ok(gateway_name)
+}
+
 fn validate_endpoints(
     document: &PolicyDocument,
-    index: &NodeIndex<'_>,
+    index: Option<&NodeIndex<'_>>,
+    known: &dyn Fn(&NodeName) -> bool,
     limits: &PolicyLimits,
     now_unix: u64,
     expiry: Expiry,
@@ -412,10 +486,23 @@ fn validate_endpoints(
 ) -> Result<(), PolicyError> {
     let mut per_gateway: BTreeMap<&str, usize> = BTreeMap::new();
     for endpoint in &document.endpoints {
-        let Some(resolved) = resolve_ingress_endpoint(endpoint, index, MissingNode::Reject)? else {
-            continue;
+        let gateway_name = if let Some(index) = index {
+            let named = [&endpoint.gateway, &endpoint.target];
+            let all_known = named
+                .iter()
+                .all(|selector| !matches!(selector, Selector::Node(name) if !known(name)));
+            let missing = if all_known {
+                MissingNode::Skip
+            } else {
+                MissingNode::Reject
+            };
+            match resolve_ingress_endpoint(endpoint, index, missing)? {
+                Some(resolved) => &resolved.gateway.name,
+                None => validate_ingress_endpoint_without_nodes(endpoint)?,
+            }
+        } else {
+            validate_ingress_endpoint_without_nodes(endpoint)?
         };
-        let gateway = resolved.gateway;
         if endpoint.allow_cidrs.is_empty() {
             return Err(PolicyError::endpoint(format!(
                 "public ingress {} must list at least one allow_cidrs entry",
@@ -431,12 +518,12 @@ fn validate_endpoints(
                 )));
             }
         }
-        let count = per_gateway.entry(gateway.name.as_str()).or_insert(0);
+        let count = per_gateway.entry(gateway_name.as_str()).or_insert(0);
         *count += 1;
         if *count > limits.max_ingress_per_gateway() {
             return Err(PolicyError::endpoint(format!(
                 "gateway {} serves more than {} public ingress entries",
-                gateway.name, MAX_INGRESS_PER_GATEWAY
+                gateway_name, MAX_INGRESS_PER_GATEWAY
             )));
         }
         if let Some(expires_at) = endpoint.expires_at {
@@ -478,17 +565,17 @@ fn validate_tags(
 
 fn check_selector(
     selector: &Selector,
-    index: &NodeIndex<'_>,
+    known: &dyn Fn(&NodeName) -> bool,
     rule_index: usize,
     field: &str,
     used_tags: &mut BTreeSet<String>,
 ) -> Result<(), PolicyError> {
     match selector {
         Selector::Node(name) => {
-            if index.by_name(name).is_none() {
+            if !known(name) {
                 return Err(PolicyError::invalid(format!(
-                    "rule {rule_index} {field} selector node:{name} names a node that is not registered"
-                )));
+                        "rule {rule_index} {field} selector node:{name} names a node that is not registered"
+                    )));
             }
         }
         Selector::Tag(tag) => {
@@ -501,17 +588,17 @@ fn check_selector(
 
 fn check_test_selector(
     selector: &Selector,
-    index: &NodeIndex<'_>,
+    known: &dyn Fn(&NodeName) -> bool,
     test_index: usize,
     field: &str,
     used_tags: &mut BTreeSet<String>,
 ) -> Result<(), PolicyError> {
     match selector {
         Selector::Node(name) => {
-            if index.by_name(name).is_none() {
+            if !known(name) {
                 return Err(PolicyError::invalid(format!(
-                    "test {test_index} {field} selector node:{name} names a node that is not registered"
-                )));
+                        "test {test_index} {field} selector node:{name} names a node that is not registered"
+                    )));
             }
         }
         Selector::Tag(tag) => {

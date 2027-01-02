@@ -32,6 +32,9 @@ pub struct Session<O> {
     node: NodeId,
     net: NetworkId,
     last_seen_ms: u64,
+    /// When the session last carried a connection rather than a probe, or
+    /// when it began: one that is new may be about to.
+    carried_ms: u64,
     expires_at: u64,
     multihop: (bool, Option<u8>),
     /// The other networks the node is shared into, and the expiry of the ticket
@@ -55,6 +58,7 @@ impl<O> Session<O> {
             node,
             net,
             last_seen_ms: now_ms,
+            carried_ms: now_ms,
             expires_at,
             multihop: (false, None),
             shared_into: (0, Box::default()),
@@ -114,11 +118,6 @@ impl<O> Session<O> {
         self.net
     }
 
-    /// Authenticated network identity by reference.
-    pub fn net_ref(&self) -> &NetworkId {
-        &self.net
-    }
-
     /// Outbound transport metadata.
     pub fn outbound(&self) -> &O {
         &self.out
@@ -127,6 +126,11 @@ impl<O> Session<O> {
     /// Records a valid message from the node.
     pub fn touch(&mut self, now_ms: u64) {
         self.last_seen_ms = now_ms;
+    }
+
+    /// Records a packet of a connection to or from the node.
+    pub fn carry(&mut self, now_ms: u64) {
+        self.carried_ms = now_ms;
     }
 
     /// Mutable access to this session's rate limiters.
@@ -263,6 +267,17 @@ impl<O> SessionTable<O> {
         matched
     }
 
+    /// Removes the session that has carried no connection for the longest time,
+    /// if that is at least `idle_ms`.
+    pub fn remove_unused(&mut self, now_ms: u64, idle_ms: u64) -> Option<Session<O>> {
+        let (key, session) = self.by_source.iter().min_by_key(|(_, s)| s.carried_ms)?;
+        if now_ms.saturating_sub(session.carried_ms) < idle_ms {
+            return None;
+        }
+        let key = *key;
+        self.remove(&key)
+    }
+
     /// Inserts a session, replacing any previous session for the same identity or source key.
     pub fn insert(&mut self, key: SourceKey, session: Session<O>) -> Inserted<O> {
         let identity = session.identity();
@@ -379,6 +394,26 @@ impl<O> SessionTable<O> {
 mod tests {
     use super::*;
     use std::collections::HashSet;
+
+    #[test]
+    fn only_a_session_without_a_connection_gives_up_its_place() {
+        let mut table = SessionTable::new(3);
+        for i in 1..=3 {
+            let session = make_session(node(i), net(1), 1000 * u64::from(i), 100);
+            assert!(matches!(
+                table.insert(udp_key(u16::from(i)), session),
+                Inserted::Ok(_)
+            ));
+        }
+        assert!(table.remove_unused(60_999, 60_000).is_none());
+        table.get_mut(&udp_key(1)).unwrap().carry(50_000);
+        table.get_mut(&udp_key(3)).unwrap().touch(61_000);
+        assert!(table.remove_unused(61_999, 60_000).is_none());
+        let removed = table.remove_unused(62_000, 60_000).unwrap();
+        assert_eq!(removed.node(), node(2));
+        assert!(table.remove_unused(62_000, 60_000).is_none());
+        assert_eq!(table.len(), 2);
+    }
     use std::net::Ipv4Addr;
 
     fn udp_key(port: u16) -> SourceKey {

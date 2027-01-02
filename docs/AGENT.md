@@ -35,10 +35,10 @@ latchet request db:5432 --reason "Read metrics" --json   # ask an admin for acce
 ```
 
 Write the policy draft to `latchet-policy.json` (rules, tests with at least one
-`deny`, `endpoints: []`). On the hosted service (`https://app.latchet.dev`),
+`deny`, `endpoints: []`). Validate it offline with `latchet policy draft-check --offline latchet-policy.json --json`
+(add `--nodes <file>` to run self tests against fixture nodes) before handing it off. Then
 submit the draft as a proposal via the REST API or hand it to the human to
-review in the panel's **Access** tab (see [Add Latchet to a project](reference/workflow.md#5-hand-the-draft-to-the-human);
-self-hosted commands are in its [Self-hosted](reference/workflow.md#self-hosted) section).
+review in the panel's **Access** tab (see [Add Latchet to a project](reference/workflow.md#5-hand-the-draft-to-the-human)).
 Any command accepts `--help`; every command has `--json`.
 
 ## Choose the setup

@@ -28,6 +28,7 @@ use latchet_proto::control::{
 use latchet_proto::discovery::{JoinCredential, ShortJoinKey};
 use latchet_proto::errors::{ErrorCode, ErrorObject};
 use latchet_proto::identity::{ControlEndpoint, JoinToken, NetworkId, NodeId, NodeName, Tag};
+use latchet_proto::limits::MAX_JOIN_TOKEN_ENDPOINTS;
 use latchet_proto::netmap::Network;
 use latchet_proto::netmap::{
     Endpoint, FallbackReason, Netmap, Offers, PathInfo, PathKind, RelayId, Service,
@@ -79,8 +80,9 @@ const REPORT_QUEUE: usize = 1024;
 /// making the node grow without bound; the map version carried by every event
 /// tells a receiver what it missed.
 const EVENT_CAPACITY: usize = 256;
-/// Spacing between connection event batches, from the control protocol.
-const REPORT_INTERVAL: Duration = Duration::from_secs(5);
+/// Spacing between connection event batches: a little above the server's limit of
+/// one in five seconds, which network jitter would otherwise trip.
+const REPORT_INTERVAL: Duration = Duration::from_millis(5500);
 /// Largest batch the server accepts.
 const REPORT_BATCH: usize = 500;
 /// How often the secret/no-secret registration mode may be flipped before the
@@ -274,6 +276,8 @@ pub struct PeerStatus {
     pub path: Option<PathInfo>,
     /// Key exchange group of the live session with the peer, when there is one.
     pub kx: Option<String>,
+    /// Ports the peer published, in netmap order.
+    pub services: Vec<Service>,
 }
 
 /// A snapshot of the node, cheap to build and safe to hold.
@@ -435,12 +439,25 @@ impl fmt::Display for Target {
     }
 }
 
+/// How well a kind of path is to be reached by; lower is better. A node relay in
+/// use beside a direct path that works was better than that.
+fn path_rank(kind: Option<&PathKind>, direct: impl Fn() -> bool) -> u8 {
+    match kind {
+        Some(PathKind::Direct) => 0,
+        Some(PathKind::PeerRelay(_) | PathKind::PeerRelayChained(_)) if direct() => 0,
+        Some(PathKind::PeerRelay(_)) => 1,
+        Some(PathKind::PeerRelayChained(_)) => 2,
+        Some(_) => 3,
+        None => 4,
+    }
+}
+
 fn not_visible(what: &str) -> ErrorObject {
     ErrorObject::new(
         ErrorCode::NotFound,
         format!("No peer matching {what} is visible in the current network map."),
     )
-    .with_hint("Check the name. A node this one has no access to is not visible either: ask an administrator to allow it.")
+    .with_hint("Check the name. A node this one has no access to is not visible either: run latchet request <node>:<port>, or ask an administrator to allow it.")
 }
 
 /// The error for a dial to a peer the map shows as offline, `None` otherwise.
@@ -817,7 +834,8 @@ impl Join {
 }
 
 struct Inner {
-    _map: crate::netmap_view::MapHolder,
+    /// Until the node stopped: a replacement may start before this one is dropped.
+    map_holder: Mutex<Option<crate::netmap_view::MapHolder>>,
     replicas: Mutex<Replicas>,
     identity: Arc<Identity>,
     location: StateLocation,
@@ -848,7 +866,7 @@ struct Inner {
     /// True when `publish_loop` should forget its last sent `report_paths` snapshot (reconnect).
     paths_report_reset: AtomicBool,
     /// Shared queue of pending `peer_relay_wake` requests from `PathLayer` (wakes `dirty_services`).
-    peer_relay_wakes: Arc<Mutex<Vec<(NodeId, NodeId, latchet_proto::relay::Nonce)>>>,
+    peer_relay_wakes: path::PeerRelayWakeQueue,
     /// Optional daemon peer-relay host hook installed before or after `start_network`.
     #[cfg(feature = "daemon")]
     peer_relay_host: RwLock<Option<Arc<dyn path::peer_relay::PeerRelayHost>>>,
@@ -869,8 +887,6 @@ struct Inner {
     connection: watch::Sender<ConnectionState>,
     /// Key exchange group of the current control connection, for status.
     control_kx: Mutex<Option<String>>,
-    /// Bounded cache of pushed access request decision updates, ordered oldest to newest.
-    access_request_updates: Mutex<Vec<AccessRequestUpdate>>,
     registered: RwLock<Option<RegisterResult>>,
     netmap: RwLock<Option<Arc<Netmap>>>,
     foreign: Arc<crate::foreign::ForeignPeers>,
@@ -893,6 +909,9 @@ struct Inner {
     data_plane: RwLock<Option<Arc<crate::dataplane::DataPlane>>>,
     /// The local service helpers, created when the peer network starts.
     service_helpers: OnceLock<Arc<Services>>,
+    /// Explicitly pinned exit router for default-route traffic (shared with
+    /// the loopback proxy so `latchet proxy` honors the chosen exit).
+    pinned_exit: RwLock<Option<NodeId>>,
     /// Whether the packet path runs on a dedicated thread.
     data_plane_thread: bool,
     /// Shutdown hook for the public ingress gateway, when started in gateway mode.
@@ -904,6 +923,8 @@ struct Inner {
     lock: RwLock<Option<crate::lock::NetworkLock>>,
     session_admission: Option<Arc<crate::session::SessionAdmission>>,
     stopped: AtomicBool,
+    /// The server ended this membership; no later map brings the peers back.
+    ended: AtomicBool,
     /// The stop task. The node owns it, so a caller that stops waiting does
     /// not leave the node half stopped.
     stop_gate: crate::stop::StopGate<Result<(), ErrorObject>>,
@@ -917,6 +938,8 @@ struct Inner {
     sdk_lock: Mutex<Option<state::SdkProcessLock>>,
     #[cfg(feature = "transport-probe")]
     probe_transport: path::ProbeTransportMode,
+    #[cfg(test)]
+    persist_hook: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
 }
 
 impl Inner {
@@ -1069,6 +1092,10 @@ impl ServiceHost for ServiceNode {
     fn pause_watch(&self) -> Option<watch::Receiver<bool>> {
         self.inner.upgrade().map(|inner| inner.silent.subscribe())
     }
+
+    fn pinned_exit(&self) -> Option<NodeId> {
+        self.node().ok().and_then(|node| node.pinned_exit())
+    }
 }
 
 /// Something that must see every applied network map.
@@ -1189,6 +1216,17 @@ fn session_error(error: SessionError) -> ErrorObject {
     ErrorObject::new(error.code(), error.to_string())
 }
 
+/// An expired membership of one replica says nothing about the others, so it
+/// counts as a replica that cannot be reached and not as a policy refusal.
+fn replica_error(peer: NodeId, error: SessionError) -> ErrorObject {
+    match error {
+        SessionError::GrantExpired(expired) if expired == peer => {
+            ErrorObject::new(ErrorCode::PeerUnreachable, error.to_string())
+        }
+        error => session_error(error),
+    }
+}
+
 impl From<SessionError> for ErrorObject {
     fn from(error: SessionError) -> Self {
         session_error(error)
@@ -1221,8 +1259,11 @@ fn locked_name_from_hostname(hostname: &str) -> NodeName {
 }
 
 /// The outbound proxy the configuration and the environment name, if any.
-fn proxy_settings(config: &NodeConfig) -> Result<Option<ProxySettings>, ErrorObject> {
-    ProxySettings::from_environment(config.outbound_proxy.as_deref(), config.no_proxy.as_deref())
+pub(crate) fn proxy_settings(
+    proxy: Option<&str>,
+    no_proxy: Option<&str>,
+) -> Result<Option<ProxySettings>, ErrorObject> {
+    ProxySettings::from_environment(proxy, no_proxy)
         .map_err(|error| {
             ErrorObject::new(
                 ErrorCode::InvalidArgument,
@@ -1244,17 +1285,82 @@ async fn resolve_short_key(
     key: &ShortJoinKey,
 ) -> Result<Option<JoinToken>, ErrorObject> {
     if let Some(saved) = state::load(&config.location)? {
-        if key.pins(&saved.server_key) {
+        let mut known = std::iter::once(&saved.server_key).chain(&saved.former_server_keys);
+        if known.any(|server| key.pins(server)) {
             return Ok(None);
         }
     }
-    let proxy = proxy_settings(config)?;
+    let proxy = proxy_settings(config.outbound_proxy.as_deref(), config.no_proxy.as_deref())?;
     if let Some(proxy) = &proxy {
         proxy.reserve(&[]);
     }
     crate::discovery::resolve(key, proxy.as_ref())
         .await
         .map(Some)
+}
+
+/// A connector that forgot its grants would route without asking for one.
+fn connector_without_grants() -> ErrorObject {
+    ErrorObject::new(
+        ErrorCode::InvalidArgument,
+        "This node runs as a cross-organization connector, and its grant directory was not given.",
+    )
+    .with_hint("Start it with --cross-org-dir. To make it an ordinary router, run latchet logout and join again.")
+}
+
+/// Where to connect and which server key to pin.
+///
+/// A saved registration with the server the join key names, or with the one that
+/// took over from it, is newer than the join key: its server key and endpoints
+/// come first, and a replaced key is never pinned again.
+fn join_for(
+    token: Option<&JoinToken>,
+    saved: Option<&NodeState>,
+) -> Result<(Join, NodeId), ErrorObject> {
+    let known = saved.filter(|saved| {
+        token.is_none_or(|token| {
+            let named = token.server_key();
+            saved.server_key == named || saved.former_server_keys.contains(&named)
+        })
+    });
+    let (mut endpoints, mut canonical, server_key) = match (known, token) {
+        (Some(saved), _) => {
+            let endpoints = saved.endpoints()?;
+            let primary = saved.primary_endpoint()?;
+            let mut canonical = Vec::with_capacity(endpoints.len());
+            if endpoints.contains(&primary) {
+                canonical.push(primary);
+            }
+            for ep in &endpoints {
+                if !canonical.contains(ep) {
+                    canonical.push(ep.clone());
+                }
+            }
+            (endpoints, canonical, saved.server_key)
+        }
+        (None, Some(token)) => (Vec::new(), Vec::new(), token.server_key()),
+        (None, None) => {
+            return Err(ErrorObject::new(
+                ErrorCode::JoinSecretRequired,
+                "This node has no saved identity and no join key.",
+            ))
+        }
+    };
+    for ep in token.iter().flat_map(|token| token.endpoints()) {
+        // The state file holds no more than this.
+        if !endpoints.contains(&ep) && endpoints.len() <= MAX_JOIN_TOKEN_ENDPOINTS {
+            endpoints.push(ep.clone());
+            canonical.push(ep);
+        }
+    }
+    Ok((
+        Join {
+            endpoints: Mutex::new(endpoints),
+            canonical: Mutex::new(canonical),
+            token: token.map(JoinToken::without_lock_material),
+        },
+        server_key,
+    ))
 }
 
 impl Node {
@@ -1317,10 +1423,9 @@ impl Node {
             _ => None,
         };
         let mut preferences = state::load_preferences(&config.location)?;
-        if config.router && !preferences.router {
-            preferences.router = true;
-            state::save_preferences(&config.location, &preferences)?;
-        }
+        let saved_preferences = preferences;
+        preferences.router |= config.router;
+        preferences.cross_org |= config.cross_org_dir.is_some();
         let wants_router = {
             #[cfg(feature = "router")]
             {
@@ -1336,6 +1441,12 @@ impl Node {
                 false
             }
         };
+        if wants_router && preferences.cross_org && config.cross_org_dir.is_none() {
+            return Err(connector_without_grants());
+        }
+        if preferences != saved_preferences {
+            state::save_preferences(&config.location, &preferences)?;
+        }
         let verified_grant = config
             .token
             .as_ref()
@@ -1395,15 +1506,30 @@ impl Node {
         }
         let network_lock = match (verified_grant, locked_name.as_ref()) {
             (Some(grant), Some(name)) => {
-                let lock = crate::lock::NetworkLock::from_verified_grant(
+                let admitted = crate::lock::NetworkLock::from_verified_grant(
                     grant,
                     node_id,
                     name.clone(),
                     unix_now(),
-                )?;
-                Some(match &config.location {
-                    StateLocation::Directory(dir) => lock.with_state_dir(dir)?,
-                    StateLocation::Memory => lock,
+                )
+                .and_then(|lock| match &config.location {
+                    StateLocation::Directory(dir) => lock.with_state_dir(dir),
+                    StateLocation::Memory => Ok(lock),
+                });
+                Some(match admitted {
+                    Ok(lock) => lock,
+                    // A member restarts after its grant's admission window, or
+                    // under a new host name, with the key it enrolled with.
+                    Err(error) => match (&config.location, &config.token) {
+                        (StateLocation::Directory(dir), Some(token)) if saved.is_some() => {
+                            crate::lock::NetworkLock::enrolled(dir, node_id, token)
+                                .filter(|lock| {
+                                    config.name.as_ref().is_none_or(|name| name == lock.name())
+                                })
+                                .ok_or(error)?
+                        }
+                        _ => return Err(error),
+                    },
                 })
             }
             _ if config.token.is_some() => None,
@@ -1418,46 +1544,15 @@ impl Node {
             },
         };
 
-        let (join, pinned_server_key) = match (&config.token, &saved) {
-            (Some(token), _) => {
-                let endpoints = token.endpoints();
-                (
-                    Join {
-                        endpoints: Mutex::new(endpoints.clone()),
-                        canonical: Mutex::new(endpoints),
-                        token: Some(token.without_lock_material()),
-                    },
-                    token.server_key(),
-                )
-            }
-            (None, Some(saved)) => {
-                let endpoints = saved.endpoints()?;
-                let primary = saved.primary_endpoint()?;
-                let mut canonical = Vec::with_capacity(endpoints.len());
-                if endpoints.contains(&primary) {
-                    canonical.push(primary);
-                }
-                for ep in &endpoints {
-                    if !canonical.contains(ep) {
-                        canonical.push(ep.clone());
-                    }
-                }
-                (
-                    Join {
-                        endpoints: Mutex::new(endpoints),
-                        canonical: Mutex::new(canonical),
-                        token: None,
-                    },
-                    saved.server_key,
-                )
-            }
-            (None, None) => {
-                return Err(ErrorObject::new(
-                    ErrorCode::JoinSecretRequired,
-                    "This node has no saved identity and no join key.",
-                ))
-            }
-        };
+        let (join, pinned_server_key) = join_for(config.token.as_ref(), saved.as_ref())?;
+        // A member keeps the name it signed, whatever the host is called now.
+        let requested_name = locked_name
+            .map(|name| {
+                network_lock
+                    .as_ref()
+                    .map_or(name, |lock| lock.name().clone())
+            })
+            .or(config.name);
         // The announced next server key, if a map carried one before this
         // process started. A memory-only node keeps it in memory only.
         let next_server_key = state::server_key_next_for(
@@ -1474,7 +1569,8 @@ impl Node {
         // Resolved once, here, so every connection the node makes uses the
         // same proxy and a malformed setting fails the start instead of one
         // reconnect attempt.
-        let proxy = proxy_settings(&config)?.map(Arc::new);
+        let proxy = proxy_settings(config.outbound_proxy.as_deref(), config.no_proxy.as_deref())?
+            .map(Arc::new);
         if let Some(proxy) = &proxy {
             proxy.reserve(&lock(&join.endpoints));
         }
@@ -1509,13 +1605,13 @@ impl Node {
 
         let node = Node {
             inner: Arc::new(Inner {
-                _map: crate::netmap_view::MapHolder::default(),
+                map_holder: Mutex::new(Some(crate::netmap_view::MapHolder::default())),
                 replicas: Mutex::default(),
                 identity,
                 location: config.location,
                 join,
                 server_keys,
-                requested_name: locked_name.or(config.name),
+                requested_name,
                 hostname: config.hostname,
                 router: AtomicBool::new(wants_router),
                 #[cfg(feature = "daemon")]
@@ -1547,7 +1643,6 @@ impl Node {
                 control: Mutex::new(None),
                 events,
                 control_kx: Mutex::new(None),
-                access_request_updates: Mutex::new(Vec::new()),
                 udp_drops: UdpDropCounters::default(),
                 reports,
                 services: Mutex::new(BTreeMap::new()),
@@ -1559,11 +1654,13 @@ impl Node {
                 data_plane: RwLock::new(None),
                 data_plane_thread: config.data_plane_thread,
                 service_helpers: OnceLock::new(),
+                pinned_exit: RwLock::new(None),
                 gateway_stop: RwLock::new(None),
                 proxy,
                 session_admission: network_lock.as_ref().map(|_| Arc::default()),
                 lock: RwLock::new(network_lock),
                 stopped: AtomicBool::new(false),
+                ended: AtomicBool::new(false),
                 stop_gate: crate::stop::StopGate::default(),
                 shutdown_timeout_ms: AtomicU64::new(
                     config.shutdown_timeout.as_millis().min(u64::MAX as u128) as u64,
@@ -1572,6 +1669,8 @@ impl Node {
                 sdk_lock: Mutex::new(sdk_lock),
                 #[cfg(feature = "transport-probe")]
                 probe_transport,
+                #[cfg(test)]
+                persist_hook: Mutex::new(None),
             }),
         };
 
@@ -1712,13 +1811,10 @@ impl Node {
             (
                 !online,
                 !unpaused,
-                match path.as_ref().map(|info| &info.kind) {
-                    Some(PathKind::Direct) => 0u8,
-                    Some(PathKind::PeerRelay(_)) => 1,
-                    Some(PathKind::PeerRelayChained(_)) => 2,
-                    Some(_) => 3,
-                    None => 4,
-                },
+                path_rank(path.as_ref().map(|info| &info.kind), || {
+                    let path = read(&self.inner.path);
+                    path.as_ref().is_some_and(|path| path.has_direct_path(*key))
+                }),
                 path.and_then(|info| info.rtt_ms).unwrap_or(u32::MAX),
             )
         };
@@ -1754,6 +1850,7 @@ impl Node {
                             .as_ref()
                             .and_then(|session| session.path_info(peer.key))
                             .and_then(|path| path.kx),
+                        services: peer.services.clone(),
                     })
                     .collect()
             })
@@ -2139,16 +2236,15 @@ impl Node {
                     .upgrade()
                     .is_some_and(|session| session.has_active_flow(peer))
             }));
+            let session_routes = Arc::downgrade(&session);
+            path.set_route_hook(Arc::new(move |peer, change| {
+                if let Some(session) = session_routes.upgrade() {
+                    session.route_changed(peer, change);
+                }
+            }));
             let session_stats = Arc::downgrade(&session);
             path.set_quic_stats_query(Arc::new(move |peer| {
-                let session = session_stats.upgrade()?;
-                let (rtt, sent_packets, lost_packets, acks_rx) = session.peer_quic_stats(peer)?;
-                Some(path::multihop::PeerQuicStats {
-                    rtt_us: u64::try_from(rtt.as_micros()).unwrap_or(u64::MAX),
-                    sent_packets,
-                    lost_packets,
-                    acks_rx,
-                })
+                session_stats.upgrade()?.peer_quic_stats(peer)
             }));
         }
         let power_mode = *lock(&self.inner.power_mode);
@@ -2438,7 +2534,7 @@ impl Node {
         self.session()?
             .dial_replica(peer, port)
             .await
-            .map_err(session_error)
+            .map_err(|error| replica_error(peer, error))
     }
 
     /// Opens a TCP connection to an external target through a router node.
@@ -2712,6 +2808,33 @@ impl Node {
             .unwrap_or_default()
     }
 
+    /// The exit node that new connections to public addresses use now: the
+    /// `chosen` one, or else the first that can take a request.
+    #[cfg(feature = "routed-icmp")]
+    pub fn exit_router(&self, chosen: Option<NodeId>) -> Option<NodeId> {
+        read(&self.inner.network).as_ref()?.exit_router(chosen)
+    }
+
+    /// Asks that exit node for the addresses of a name, see
+    /// [SessionLayer::exit_lookup](crate::session::SessionLayer::exit_lookup).
+    #[cfg(feature = "routed-icmp")]
+    pub async fn exit_lookup(
+        &self,
+        router: NodeId,
+        name: latchet_proto::session::LookupName,
+        within: Duration,
+    ) -> Result<
+        (
+            latchet_proto::session::LookupReply,
+            crate::session::AnsweredOn,
+        ),
+        ErrorObject,
+    > {
+        let session = self.session()?;
+        let answer = session.exit_lookup(router, name, within).await;
+        answer.map_err(session_error)
+    }
+
     /// True while a request through this router of a route with standby
     /// routers failed recently and the router has not answered since.
     pub fn router_failed(&self, router: NodeId) -> bool {
@@ -2744,12 +2867,15 @@ impl Node {
     /// tells it at its next registration.
     #[cfg(feature = "router")]
     pub fn set_router(&self, enabled: bool) -> Result<(), ErrorObject> {
+        // The file also holds the daemon's other settings; only this one changes.
+        let mut preferences = state::load_preferences(&self.inner.location)?;
+        if enabled && preferences.cross_org && self.inner.cross_org_dir.is_none() {
+            return Err(connector_without_grants());
+        }
         self.inner.router.store(enabled, Ordering::Release);
         if let Some(session) = read(&self.inner.network).clone() {
             session.set_router(enabled);
         }
-        // The file also holds the daemon's other settings; only this one changes.
-        let mut preferences = state::load_preferences(&self.inner.location)?;
         preferences.router = enabled;
         state::save_preferences(&self.inner.location, &preferences)?;
         self.inner.mark_services_dirty();
@@ -2801,9 +2927,8 @@ impl Node {
 
     /// Same as [Node::expose_tcp], with explicit options.
     ///
-    /// The options change what the helper writes to the local service before the
-    /// forwarded bytes; see [ExposeOptions]. Everything else, including
-    /// publication and whois, is identical to [Node::expose_tcp].
+    /// Apart from what [ExposeOptions] says, everything, including publication
+    /// and whois, is identical to [Node::expose_tcp].
     #[cfg(feature = "daemon")]
     pub async fn expose_tcp_with_options(
         &self,
@@ -2870,6 +2995,23 @@ impl Node {
         self.services()?.forward_tcp(listen, target, port).await
     }
 
+    /// Like [`forward_tcp`](Self::forward_tcp); with `sources`, for a listener
+    /// that other machines reach: only they may use it.
+    #[cfg(feature = "daemon")]
+    pub async fn forward_tcp_from(
+        &self,
+        listen: std::net::SocketAddr,
+        target: impl Into<Target>,
+        port: u16,
+        sources: Option<Arc<crate::lan::Sources>>,
+    ) -> Result<crate::services::ForwardHandle, ErrorObject> {
+        let target = target.into();
+        self.resolve(&target)?;
+        self.services()?
+            .forward_tcp_from(listen, target, port, sources)
+            .await
+    }
+
     /// Listens on a local address and forwards every connection through a router
     /// node to an external target.
     ///
@@ -2883,7 +3025,22 @@ impl Node {
         target: &str,
         port: u16,
     ) -> Result<crate::services::ForwardHandle, ErrorObject> {
-        self.forward_tcp_via_inner(listen.into(), router.into(), target, port)
+        self.forward_tcp_via_inner(listen.into(), router.into(), target, port, None)
+            .await
+    }
+
+    /// Like [`forward_tcp_via`](Self::forward_tcp_via); with `sources`, for a
+    /// listener that other machines reach: only they may use it.
+    #[cfg(feature = "daemon")]
+    pub async fn forward_tcp_via_from(
+        &self,
+        listen: std::net::SocketAddr,
+        router: impl Into<Target>,
+        target: &str,
+        port: u16,
+        sources: Option<Arc<crate::lan::Sources>>,
+    ) -> Result<crate::services::ForwardHandle, ErrorObject> {
+        self.forward_tcp_via_inner(listen.to_string(), router.into(), target, port, sources)
             .await
     }
 
@@ -2895,12 +3052,13 @@ impl Node {
         router: Target,
         target: &str,
         port: u16,
+        sources: Option<Arc<crate::lan::Sources>>,
     ) -> Result<crate::services::ForwardHandle, ErrorObject> {
         let listen = crate::services::parse_endpoint(&listen, "The local listen address")?;
         let router = self.resolve(&router)?;
         let target = routed_target(target)?;
         self.services()?
-            .forward_tcp_via(listen, router, target, port)
+            .forward_tcp_via(listen, router, target, port, sources)
             .await
     }
 
@@ -2943,6 +3101,24 @@ impl Node {
         self.services()?.proxy().await
     }
 
+    /// Sets or clears the explicitly pinned exit router for default-route traffic.
+    pub fn set_pinned_exit(&self, router: Option<NodeId>) {
+        *self
+            .inner
+            .pinned_exit
+            .write()
+            .unwrap_or_else(|e| e.into_inner()) = router;
+    }
+
+    /// Returns the explicitly pinned exit router, if one is set.
+    pub fn pinned_exit(&self) -> Option<NodeId> {
+        *self
+            .inner
+            .pinned_exit
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+    }
+
     /// Starts the token protected proxy on a chosen port and token; see
     /// [`crate::services::Services::proxy_with`].
     #[cfg(feature = "daemon")]
@@ -2960,7 +3136,17 @@ impl Node {
     /// connection arrived through an expose_tcp handle. An address this node never
     /// used for an exposed connection is reported as not found.
     pub fn whois(&self, peer_addr: SocketAddr) -> Result<PeerInfo, ErrorObject> {
-        self.services()?.whois(peer_addr)
+        self.services()?.whois(peer_addr, None)
+    }
+
+    /// Like [Node::whois], but answers only when `local`, the address the local
+    /// service accepted the connection on, matches as well.
+    pub fn whois_on(
+        &self,
+        peer_addr: SocketAddr,
+        local: SocketAddr,
+    ) -> Result<PeerInfo, ErrorObject> {
+        self.services()?.whois(peer_addr, Some(local))
     }
 
     /// Publishes a UDP port on this node and accepts datagrams on it.
@@ -3012,6 +3198,32 @@ impl Node {
         ttl: Duration,
         max_uses: u32,
     ) -> Result<MintChildKeyResult, ErrorObject> {
+        self.mint_child(tags, ttl, max_uses, false).await
+    }
+
+    /// Mints a single-use join key for a persistent child node.
+    ///
+    /// A gateway that stands in for devices holds one persistent child per
+    /// device: it stays a member across restarts until an administrator
+    /// removes it or its parent. `admission` bounds how long the key may wait
+    /// to be used, not how long the child lives. The parent's key must carry a
+    /// persistent delegation scope; the server refuses the call otherwise and
+    /// in a locked network.
+    pub async fn mint_persistent_child_key(
+        &self,
+        tags: &[&str],
+        admission: Duration,
+    ) -> Result<MintChildKeyResult, ErrorObject> {
+        self.mint_child(tags, admission, 1, true).await
+    }
+
+    async fn mint_child(
+        &self,
+        tags: &[&str],
+        ttl: Duration,
+        max_uses: u32,
+        persistent: bool,
+    ) -> Result<MintChildKeyResult, ErrorObject> {
         if self.netmap().is_none() {
             return Err(ErrorObject::new(
                 ErrorCode::PeerUnreachable,
@@ -3058,7 +3270,9 @@ impl Node {
                 "The control client is not running.",
             )
         })?;
-        handle.mint_child_key(parsed, ttl_secs, max_uses).await
+        handle
+            .mint_child_key(parsed, ttl_secs, max_uses, persistent)
+            .await
     }
 
     /// Mints a narrower, shorter lived join key for a child node.
@@ -3134,12 +3348,6 @@ impl Node {
         handle.list_access_requests().await
     }
 
-    /// Returns the bounded local cache of pushed access request updates (newest first).
-    pub fn cached_access_request_updates(&self) -> Vec<AccessRequestUpdate> {
-        let updates = lock(&self.inner.access_request_updates);
-        updates.iter().rev().cloned().collect()
-    }
-
     /// A node that was shut down says so, instead of reporting whatever part
     /// of it the call ran into first.
     fn check_running(&self) -> Result<(), ErrorObject> {
@@ -3213,8 +3421,7 @@ impl Node {
         match self.stop(true).await {
             Ok(()) => state::clear_registration(&self.inner.location),
             Err(error)
-                if error.code == ErrorCode::NodeRemoved
-                    || error.code == ErrorCode::NodeExpired =>
+                if error.code == ErrorCode::NodeRemoved || error.code == ErrorCode::NodeExpired =>
             {
                 state::clear_registration(&self.inner.location)?;
                 Err(ErrorObject::new(
@@ -3227,7 +3434,8 @@ impl Node {
             // the server then reports the identity as removed and the local
             // registration can be cleared instead of staying stuck.
             Err(error) if error.code == ErrorCode::ControlUnavailable => {
-                match crate::control::logout_saved(&self.inner.location).await {
+                let proxy = self.inner.proxy.as_deref().cloned();
+                match crate::control::logout_saved_through(&self.inner.location, proxy).await {
                     Ok(crate::control::SavedLogout::Removed) => Err(ErrorObject::new(
                         ErrorCode::NotFound,
                         "This node was already removed on the server. The local registration has been cleared.",
@@ -3336,6 +3544,7 @@ impl Node {
             .emit(NodeEvent::Control(ConnectionState::Stopped));
         self.inner.connection.send_replace(ConnectionState::Stopped);
         *lock(&self.inner.sdk_lock) = None;
+        *lock(&self.inner.map_holder) = None;
         if logout {
             logout_result
         } else {
@@ -3573,16 +3782,7 @@ async fn dispatch_events(inner: &Arc<Inner>, mut events: mpsc::Receiver<ControlE
             ControlEvent::ServerKeyPinned(key) => on_server_key_pinned(inner, key),
             ControlEvent::KeyExchange(group) => *lock(&inner.control_kx) = group,
             ControlEvent::AccessRequestUpdate(update) => {
-                let update = *update;
-                {
-                    let mut cache = lock(&inner.access_request_updates);
-                    cache.retain(|existing| existing.id != update.id);
-                    if cache.len() >= latchet_proto::limits::MAX_CACHED_ACCESS_REQUEST_UPDATES {
-                        cache.remove(0);
-                    }
-                    cache.push(update.clone());
-                }
-                inner.emit(NodeEvent::AccessRequestUpdate(update));
+                inner.emit(NodeEvent::AccessRequestUpdate(*update));
             }
             ControlEvent::PeerRelays(event) => {
                 if let Some(path) = read(&inner.path).as_ref() {
@@ -3613,7 +3813,7 @@ fn on_server_key_pinned(inner: &Arc<Inner>, key: NodeId) {
     match state::load(&inner.location) {
         Ok(Some(mut node_state)) => {
             if node_state.server_key != key {
-                node_state.server_key = key;
+                node_state.replace_server_key(key);
                 if let Err(error) = state::save(&inner.location, &node_state) {
                     warn!(%error, "the new server key could not be saved");
                 }
@@ -3714,9 +3914,16 @@ fn on_registered(inner: &Arc<Inner>, result: &RegisterResult) -> Result<(), Erro
             }
         }
     }
+    // The replaced keys belong to this server's registration only.
+    if let Ok(Some(saved)) = state::load(&inner.location) {
+        if saved.server_key == state.server_key {
+            state.former_server_keys = saved.former_server_keys;
+        }
+    }
     state.lock_required = inner.session_admission.is_some();
     if let Err(error) = state::save(&inner.location, &state) {
-        if state.lock_required {
+        // Later registrations have a good file on disk already.
+        if state.lock_required && read(&inner.registered).is_none() {
             return Err(error);
         }
         warn!(%error, "the assigned identity could not be saved");
@@ -3743,11 +3950,11 @@ fn on_netmap_rejected(inner: &Inner, error: ErrorObject) {
     inner.emit(NodeEvent::NetmapRejected(error));
 }
 
-pub(crate) fn verify_locked_netmap(
+pub(crate) fn prepare_locked_netmap(
     lock: &mut crate::lock::NetworkLock,
     admission: &crate::session::SessionAdmission,
     map: &mut Netmap,
-) -> Result<(), ErrorObject> {
+) -> Result<crate::lock::PrepareOutcome, ErrorObject> {
     // The lock cannot vouch for a node that its admission key never signed.
     if crate::foreign::has_foreign(map) {
         admission.pause();
@@ -3756,7 +3963,7 @@ pub(crate) fn verify_locked_netmap(
             "The network map of a locked network names a node of another network.",
         ));
     }
-    lock.apply_to_map(map, unix_now()).map_err(|reject| {
+    lock.prepare_map(map, unix_now()).map_err(|reject| {
         admission.pause();
         reject.to_error()
     })
@@ -3777,30 +3984,76 @@ fn on_netmap(inner: &Arc<Inner>, mut map: Arc<Netmap>) {
         .as_ref()
         .map(|registered| registered.network.id);
     if id.is_some_and(|id| id != map.network.id) {
-        return on_netmap_rejected(
+        on_netmap_rejected(
             inner,
             ErrorObject::new(
                 ErrorCode::NetmapInvalid,
                 "The network map is of another network than the one this node joined.",
             ),
         );
+        return;
     }
     // A locked node verifies the signed policy and every peer proof chain and
     // replaces the control plane's compiled view with its own before anything
     // else sees the map. A map that fails verification is not applied at all.
-    let mut network_lock = write(&inner.lock);
-    if let Some((lock, admission)) = network_lock
+    // Verification runs in memory under `inner.lock`; the lock is released
+    // before any disk flush so outbound dials keep reading the previous map.
+    let mut outcome = if let Some(admission) = inner.session_admission.as_deref() {
+        let mut network_lock = write(&inner.lock);
+        if let Some(lock) = network_lock.as_mut() {
+            // The control view keeps the wire map as the base of the next delta, so
+            // the verified view is a separate copy only in a locked network.
+            match prepare_locked_netmap(lock, admission, Arc::make_mut(&mut map)) {
+                Ok(outcome) => Some(outcome),
+                Err(error) => {
+                    drop(network_lock);
+                    warn!(code = %error.code, %error, "the node rejected a network map under the network lock");
+                    inner.emit(NodeEvent::NetmapRejected(error));
+                    return;
+                }
+            }
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+    if let Some(pending_write) = outcome
         .as_mut()
-        .zip(inner.session_admission.as_deref())
+        .and_then(crate::lock::PrepareOutcome::take_pending_write)
     {
-        // The control view keeps the wire map as the base of the next delta, so
-        // the verified view is a separate copy only in a locked network.
-        if let Err(error) = verify_locked_netmap(lock, admission, Arc::make_mut(&mut map)) {
+        #[cfg(test)]
+        if let Some(hook) = lock(&inner.persist_hook).clone() {
+            hook();
+        }
+        if let Err(error) = pending_write.write() {
+            if let Some(lock) = write(&inner.lock).as_mut() {
+                lock.mark_persist_failed();
+            }
+            if let Some(admission) = inner.session_admission.as_deref() {
+                admission.pause();
+            }
             warn!(code = %error.code, %error, "the node rejected a network map under the network lock");
             inner.emit(NodeEvent::NetmapRejected(error));
             return;
         }
     }
+    let prepared = match outcome {
+        Some(crate::lock::PrepareOutcome::OwnMembershipRevoked(commit)) => {
+            if let Some(lock) = write(&inner.lock).as_mut() {
+                lock.commit_policy_prepared(commit);
+            }
+            if let Some(admission) = inner.session_admission.as_deref() {
+                admission.pause();
+            }
+            let error = crate::lock::LockReject::OwnMembershipRevoked.to_error();
+            warn!(code = %error.code, %error, "the node rejected a network map under the network lock");
+            inner.emit(NodeEvent::NetmapRejected(error));
+            return;
+        }
+        Some(crate::lock::PrepareOutcome::Apply(prepared)) => Some(prepared),
+        None => None,
+    };
     // A rotation announcement is verified with the pinned key and kept for the
     // switch. A signature the pinned key did not make is ignored: the map is
     // still applied, because the announcement is optional and a bad one must not
@@ -3831,11 +4084,17 @@ fn on_netmap(inner: &Arc<Inner>, mut map: Arc<Netmap>) {
                 "ignoring an announced next server key that the pinned server key did not sign"
             );
         }
+    } else if inner
+        .server_keys
+        .withdraw(&map.relay_ticket, crate::server_key::unix_now())
+    {
+        if let Err(error) = state::clear_server_key_next(&inner.location) {
+            warn!(%error, "the announced server key file could not be removed");
+        }
     }
-    let map = inner.foreign.admit(map);
-    feed_sinks(inner, &map);
     // Keep cached registration metadata and saved node state in sync when a
-    // network-wide setting such as the domain suffix changes while online.
+    // network-wide setting such as the domain suffix changes while online. The
+    // state is saved before the version is visible, and outside the node lock.
     let updated_registration = {
         let mut guard = write(&inner.registered);
         if let Some(registered) = guard.as_mut() {
@@ -3855,15 +4114,26 @@ fn on_netmap(inner: &Arc<Inner>, mut map: Arc<Netmap>) {
             save_network(&inner.location, registered.network, locked);
         }
     }
-    *write(&inner.netmap) = Some(map);
-    inner.applied.store(version, Ordering::Release);
-    if let Some((lock, admission)) = network_lock
-        .as_ref()
-        .zip(inner.session_admission.as_deref())
     {
-        admission.resume_after(version, lock);
+        let mut network_lock = write(&inner.lock);
+        // Checked under the lock that `end_membership` holds.
+        if inner.ended.load(Ordering::Acquire) {
+            return;
+        }
+        if let (Some(lock), Some(prepared)) = (network_lock.as_mut(), prepared) {
+            lock.commit_prepared(prepared);
+        }
+        let map = inner.foreign.admit(map);
+        feed_sinks(inner, &map);
+        *write(&inner.netmap) = Some(map);
+        inner.applied.store(version, Ordering::Release);
+        if let Some((lock, admission)) = network_lock
+            .as_ref()
+            .zip(inner.session_admission.as_deref())
+        {
+            admission.resume_after(version, lock);
+        }
     }
-    drop(network_lock);
     inner.map_version.send_replace(version);
     inner.emit(NodeEvent::NetmapApplied { version });
 }
@@ -3913,6 +4183,31 @@ fn drop_expired_peers(inner: &Arc<Inner>) {
     *write(&inner.netmap) = Some(map);
     inner.map_version.send_replace(version);
     inner.emit(NodeEvent::NetmapApplied { version });
+    // A clock that jumped ends the time early while the connection is up, and
+    // only a whole map brings a new ticket.
+    if let Some(handle) = inner.control_handle() {
+        handle.resync();
+    }
+}
+
+/// Closes everything towards the peers once the server says this node is no
+/// longer a member: no further map will tell it.
+fn end_membership(inner: &Arc<Inner>) {
+    // Held as in `on_netmap`.
+    let _lock = write(&inner.lock);
+    inner.ended.store(true, Ordering::Release);
+    let Some(applied) = read(&inner.netmap).clone() else {
+        return;
+    };
+    let mut map = Netmap::clone(&applied);
+    map.peers.clear();
+    let map = Arc::new(map);
+    feed_sinks(inner, &map);
+    *write(&inner.netmap) = Some(map);
+    inner.map_version.send_replace(applied.version);
+    inner.emit(NodeEvent::NetmapApplied {
+        version: applied.version,
+    });
 }
 
 /// Decides whether the registration attempt should be retried with the other
@@ -4033,6 +4328,7 @@ async fn control_supervisor(inner: Arc<Inner>, events: mpsc::Sender<ControlEvent
                 return;
             }
             ControlEnd::MembershipEnded(error) => {
+                end_membership(&inner);
                 inner.publish_failure(error);
                 return;
             }
@@ -4056,8 +4352,10 @@ async fn publish_loop(inner: Arc<Inner>, mut dirty: mpsc::Receiver<()>) {
     use latchet_proto::control::Method;
     let mut silent = inner.silent.subscribe();
     let mut reported_paths: Option<(Vec<latchet_proto::control::DirectPeerPath>, bool)> = None;
-    let mut last_paths_report = std::time::Instant::now() - Duration::from_secs(10);
-    while dirty.recv().await.is_some() {
+    let mut last_paths_report = None;
+    // When a publication the server could not take is sent again.
+    let mut retry = Duration::MAX;
+    while tokio::time::timeout(retry, dirty.recv()).await != Ok(None) {
         // A listener or capability set often changes in bursts; one request per burst
         // stays inside the protocol's rate limit. Skip the delay when a wake is queued.
         if lock(&inner.peer_relay_wakes).is_empty() {
@@ -4065,11 +4363,13 @@ async fn publish_loop(inner: Arc<Inner>, mut dirty: mpsc::Receiver<()>) {
         }
         while dirty.try_recv().is_ok() {}
         if inner.is_stopped() || *silent.borrow_and_update() {
+            retry = Duration::MAX;
             continue;
         }
+        let mut failed = false;
         let (batch, mut pending_paths) =
             collect_publish_batch(&inner, &mut reported_paths, last_paths_report);
-        for (method, raw, wake_peer) in batch {
+        for (method, raw, wake) in batch {
             let mut attempts = 0u32;
             loop {
                 if inner.is_stopped()
@@ -4079,13 +4379,14 @@ async fn publish_loop(inner: Arc<Inner>, mut dirty: mpsc::Receiver<()>) {
                     break;
                 }
                 let Some(handle) = inner.control_handle() else {
+                    wake_refused(&inner, wake);
                     break;
                 };
                 match handle.request_raw(method, raw.clone()).await {
                     Ok(_) => {
                         if method == Method::ReportPaths {
                             reported_paths = pending_paths.take();
-                            last_paths_report = std::time::Instant::now();
+                            last_paths_report = Some(std::time::Instant::now());
                         }
                         break;
                     }
@@ -4101,9 +4402,16 @@ async fn publish_loop(inner: Arc<Inner>, mut dirty: mpsc::Receiver<()>) {
                         }
                         break;
                     }
-                    Err(error) if wake_peer.is_some() && error.code == ErrorCode::Unsupported => {
-                        if let (Some(peer), Some(path)) = (wake_peer, read(&inner.path).as_ref()) {
+                    Err(error) if wake.is_some() && error.code == ErrorCode::Unsupported => {
+                        if let (Some((_, peer)), Some(path)) = (wake, read(&inner.path).as_ref()) {
                             path.on_peer_relay_peer_unsupported(peer);
+                        }
+                        break;
+                    }
+                    // Only the member for a relay in use can be unknown.
+                    Err(error) if wake.is_some() && error.code == ErrorCode::InvalidParams => {
+                        if let Some(path) = read(&inner.path).as_ref() {
+                            path.on_peer_relay_server_cannot_keep();
                         }
                         break;
                     }
@@ -4111,12 +4419,12 @@ async fn publish_loop(inner: Arc<Inner>, mut dirty: mpsc::Receiver<()>) {
                         if method == Method::ReportPaths
                             && error.code == ErrorCode::RateLimited =>
                     {
-                        last_paths_report = std::time::Instant::now();
+                        last_paths_report = Some(std::time::Instant::now());
                         break;
                     }
                     Err(error)
-                        if wake_peer.is_none()
-                            && error.code == ErrorCode::RateLimited
+                        if error.code == ErrorCode::RateLimited
+                            && wake.is_none()
                             && attempts < 2 =>
                     {
                         attempts += 1;
@@ -4124,11 +4432,37 @@ async fn publish_loop(inner: Arc<Inner>, mut dirty: mpsc::Receiver<()>) {
                     }
                     Err(error) => {
                         debug!(%error, "publish control request failed");
+                        let again = match method {
+                            Method::SetServices => Some(&inner.services_dirty),
+                            Method::SetPeerRelay => Some(&inner.peer_relay_dirty),
+                            _ => None,
+                        };
+                        // Nothing else would send it again while the connection
+                        // stays up.
+                        if matches!(error.code, ErrorCode::Internal | ErrorCode::RateLimited) {
+                            if let Some(dirty) = again {
+                                dirty.store(true, Ordering::Release);
+                                failed = true;
+                            }
+                        }
+                        wake_refused(&inner, wake);
                         break;
                     }
                 }
             }
         }
+        retry = match retry {
+            _ if !failed => Duration::MAX,
+            Duration::MAX => Duration::from_secs(1),
+            wait => (wait * 2).min(Duration::from_secs(60)),
+        };
+    }
+}
+
+/// Lets a wake request that did not reach the server be made again soon.
+fn wake_refused(inner: &Inner, wake: Option<(NodeId, NodeId)>) {
+    if let (Some((relay, peer)), Some(path)) = (wake, read(&inner.path).as_ref()) {
+        path.on_peer_relay_wake_refused(relay, peer);
     }
 }
 
@@ -4136,14 +4470,14 @@ type PathsReportSnapshot = (Vec<latchet_proto::control::DirectPeerPath>, bool);
 type PublishBatch = Vec<(
     latchet_proto::control::Method,
     Box<serde_json::value::RawValue>,
-    Option<NodeId>,
+    Option<(NodeId, NodeId)>,
 )>;
 
 #[inline(never)]
 fn collect_publish_batch(
     inner: &Inner,
     reported_paths: &mut Option<PathsReportSnapshot>,
-    last_paths_report: std::time::Instant,
+    last_paths_report: Option<std::time::Instant>,
 ) -> (PublishBatch, Option<PathsReportSnapshot>) {
     use latchet_proto::control::{Method, SetServicesParams};
     let mut batch = Vec::new();
@@ -4172,7 +4506,7 @@ fn collect_publish_batch(
     }
     if inner.paths_report_dirty.swap(false, Ordering::AcqRel)
         && pr_supported
-        && last_paths_report.elapsed() >= Duration::from_secs(5)
+        && last_paths_report.is_none_or(|at| at.elapsed() >= Duration::from_secs(5))
     {
         if let Some(path) = read(&inner.path).as_ref() {
             let report = path.direct_paths_report();
@@ -4186,10 +4520,11 @@ fn collect_publish_batch(
     }
     let wakes = std::mem::take(&mut *lock(&inner.peer_relay_wakes));
     if pr_supported {
-        for (relay, peer, nonce) in wakes {
-            if let Ok(raw) = crate::control::encode_peer_relay_wake_nonce_params(relay, peer, nonce)
+        for (relay, peer, nonce, in_use) in wakes {
+            if let Ok(raw) =
+                crate::control::encode_peer_relay_wake_nonce_params(relay, peer, nonce, in_use)
             {
-                batch.push((Method::PeerRelayWake, raw, Some(peer)));
+                batch.push((Method::PeerRelayWake, raw, Some((relay, peer))));
             }
         }
     }
@@ -4592,6 +4927,15 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_relay_that_beats_a_direct_path_ranks_like_one() {
+        let relay = latchet_proto::netmap::peer_relay_id(NodeId::from_bytes([7; 32]));
+        let relayed = PathKind::PeerRelay(relay);
+        assert_eq!(path_rank(Some(&PathKind::Direct), || true), 0);
+        assert_eq!(path_rank(Some(&relayed), || true), 0);
+        assert_eq!(path_rank(Some(&relayed), || false), 1);
+    }
+
+    #[test]
     fn a_map_does_not_bring_back_the_state_of_a_node_that_was_logged_out() {
         let dir = std::env::temp_dir().join(format!("latchet-late-map-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
@@ -4657,6 +5001,37 @@ mod tests {
         .await
         .unwrap_err();
         assert_eq!(denied.code, ErrorCode::PolicyDenied);
+    }
+
+    #[tokio::test]
+    async fn one_dial_passes_a_replica_whose_membership_expired() {
+        let expired = NodeId::from_bytes([1; 32]);
+        let healthy = NodeId::from_bytes([2; 32]);
+        let this = NodeId::from_bytes([3; 32]);
+        let dial = |own: bool| {
+            move |peer: NodeId| async move {
+                match (own, peer == expired) {
+                    (true, _) => Err(replica_error(peer, SessionError::GrantExpired(this))),
+                    (_, true) => Err(replica_error(peer, SessionError::GrantExpired(peer))),
+                    _ => Ok(()),
+                }
+            }
+        };
+        let replicas = Mutex::new(Replicas::default());
+        let keys = [expired, healthy];
+        let (selected, ()) = open_replica(&replicas, 80, keys.into_iter(), dial(false))
+            .await
+            .unwrap();
+        assert_eq!(selected, healthy);
+        let error = open_replica(&replicas, 80, [expired].into_iter(), dial(false))
+            .await
+            .unwrap_err();
+        assert_eq!(error.code, ErrorCode::PeerUnreachable);
+        assert!(error.message.contains("expired"), "{}", error.message);
+        let error = open_replica(&replicas, 80, keys.into_iter(), dial(true))
+            .await
+            .unwrap_err();
+        assert_eq!(error.code, ErrorCode::PolicyDenied);
     }
 
     #[test]
@@ -5010,5 +5385,291 @@ mod tests {
             join.primary().as_ref().map(ToString::to_string).as_deref(),
             Some("c.example:7300")
         );
+    }
+
+    async fn start_locked_test_node(dir: &std::path::Path) -> (Node, Netmap, NodeId) {
+        let (lock_material, map_v1, mut map_v2, peer_key) =
+            crate::lock::tests::locked_policy_update_fixture();
+        let node = crate::control::tests::start_test_node(
+            StateLocation::directory(dir),
+            Some(lock_material),
+            Some(map_v1),
+        )
+        .await;
+        map_v2.self_node.key = node.node_id();
+        map_v2.self_node.ip6 = latchet_proto::names::node_ip6(&map_v2.network.id, &node.node_id());
+        (node, map_v2, peer_key)
+    }
+
+    // The first map is visible, and the node started, a moment before its event
+    // is sent, so that event can still arrive here. The control connection
+    // reports its own state changes on the same channel.
+    async fn next_netmap_event(
+        events: &mut tokio::sync::broadcast::Receiver<NodeEvent>,
+    ) -> NodeEvent {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                match events.recv().await.unwrap() {
+                    NodeEvent::Control(_) | NodeEvent::NetmapApplied { version: 1 } => {}
+                    event => return event,
+                }
+            }
+        })
+        .await
+        .expect("a network map event")
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn resolve_succeeds_while_on_netmap_awaits_lock_persistence() {
+        let dir =
+            std::env::temp_dir().join(format!("latchet-lock-flush-resolve-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let (node, map_v2, peer_key) = start_locked_test_node(&dir).await;
+        assert_eq!(node.map_version(), 1);
+        let target = Target::Name("db".to_owned());
+        assert_eq!(node.resolve(&target).unwrap(), peer_key);
+
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let entered_tx = Mutex::new(Some(entered_tx));
+        let release_rx = Mutex::new(Some(release_rx));
+        *lock(&node.inner.persist_hook) = Some(Arc::new(move || {
+            if let Some(tx) = lock(&entered_tx).take() {
+                let _ = tx.send(());
+            }
+            if let Some(rx) = lock(&release_rx).take() {
+                let _ = rx.recv();
+            }
+        }));
+
+        let mut events = node.inner.events.subscribe();
+        let inner = node.inner.clone();
+        let update_task = tokio::task::spawn_blocking(move || on_netmap(&inner, Arc::new(map_v2)));
+
+        tokio::task::spawn_blocking(move || {
+            entered_rx
+                .recv_timeout(Duration::from_secs(5))
+                .expect("on_netmap should reach lock persistence");
+        })
+        .await
+        .unwrap();
+
+        // While lock.json persistence is blocked, Inner::lock must be released
+        // so outbound dials can resolve against the previously committed map.
+        assert!(
+            node.inner.lock.try_read().is_ok(),
+            "Inner::lock must not be held during disk persistence"
+        );
+        assert_eq!(node.resolve(&target).unwrap(), peer_key);
+        assert_eq!(node.map_version(), 1);
+
+        release_tx.send(()).unwrap();
+        update_task.await.unwrap();
+
+        assert_eq!(node.map_version(), 2);
+        let event = next_netmap_event(&mut events).await;
+        assert!(matches!(event, NodeEvent::NetmapApplied { version: 2 }));
+        let saved: crate::lock::LockStateFile =
+            serde_json::from_slice(&std::fs::read(dir.join(crate::lock::LOCK_STATE_FILE)).unwrap())
+                .unwrap();
+        assert_eq!(saved.policy_version, 2);
+
+        let _ = node.shutdown().await;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn locked_netmap_rejects_and_pauses_admission_when_lock_persist_fails() {
+        let dir =
+            std::env::temp_dir().join(format!("latchet-lock-flush-fail-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let (node, map_v2, _) = start_locked_test_node(&dir).await;
+        assert_eq!(node.map_version(), 1);
+        assert!(
+            !node.inner.session_admission.as_ref().unwrap().is_paused(),
+            "admission should be open after v1"
+        );
+
+        // Point lock state path under a regular file so write_atomic_private fails.
+        let blocker = dir.join("not-a-directory");
+        std::fs::write(&blocker, b"x").unwrap();
+        write(&node.inner.lock)
+            .as_mut()
+            .unwrap()
+            .set_state_path(blocker.join(crate::lock::LOCK_STATE_FILE));
+
+        let mut events = node.inner.events.subscribe();
+        on_netmap(&node.inner, Arc::new(map_v2));
+
+        assert_eq!(node.map_version(), 1);
+        assert!(
+            node.inner.session_admission.as_ref().unwrap().is_paused(),
+            "admission must remain paused after lock persistence failure"
+        );
+        assert!(
+            read(&node.inner.lock)
+                .as_ref()
+                .unwrap()
+                .state_needs_commit(),
+            "lock state_needs_commit must be set after persistence failure"
+        );
+        let event = next_netmap_event(&mut events).await;
+        assert!(matches!(event, NodeEvent::NetmapRejected(_)));
+
+        let _ = node.shutdown().await;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_join_key_naming_a_replaced_server_key_keeps_the_saved_registration() {
+        use latchet_proto::identity::JoinSecret;
+        let key = |byte| NodeId::from_bytes([byte; 32]);
+        let mut saved: NodeState = serde_json::from_value(serde_json::json!({
+            "version": state::STATE_VERSION,
+            "node_id": "11".repeat(32),
+            "name": "laptop",
+            "network": { "id": NetworkId::from_bytes([2; 16]), "suffix": "alpha-fox" },
+            "server_key": "22".repeat(32),
+            "control": "moved.example:443",
+        }))
+        .unwrap();
+        saved.replace_server_key(key(0x33));
+        let token = |server| {
+            JoinToken::new(
+                endpoint("old.example:443"),
+                server,
+                JoinSecret::parse("Yk3pQ7rT1mZ9xW2vB4nC6dE8fG0hJ5kL7mN1oP3qR5s").unwrap(),
+            )
+        };
+        for named in [key(0x22), key(0x33)] {
+            let (join, pinned) = join_for(Some(&token(named)), Some(&saved)).unwrap();
+            assert_eq!(pinned, key(0x33));
+            assert_eq!(
+                *lock(&join.canonical),
+                [endpoint("moved.example:443"), endpoint("old.example:443")]
+            );
+        }
+        // A key for another server replaces the registration.
+        let (join, pinned) = join_for(Some(&token(key(0x44))), Some(&saved)).unwrap();
+        assert_eq!(pinned, key(0x44));
+        assert_eq!(*lock(&join.canonical), [endpoint("old.example:443")]);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_member_restarts_with_its_join_key_under_another_host_name() {
+        use latchet_proto::identity::JoinSecret;
+        let dir = std::env::temp_dir().join(format!("latchet-lock-rejoin-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let location = StateLocation::directory(&dir);
+        let (material, map, _, _) = crate::lock::tests::locked_policy_update_fixture();
+        let node = crate::control::tests::start_test_node(
+            location.clone(),
+            Some(material.clone()),
+            Some(map),
+        )
+        .await;
+        node.shutdown().await.unwrap();
+        let saved = state::load(&location).unwrap().unwrap();
+        // The grant was signed for "api"; no host is called that.
+        let token = JoinToken::new(
+            endpoint("127.0.0.1:1"),
+            saved.server_key,
+            JoinSecret::parse("Yk3pQ7rT1mZ9xW2vB4nC6dE8fG0hJ5kL7mN1oP3qR5s").unwrap(),
+        )
+        .with_lock_material(material);
+        let node = Node::start(NodeConfig::new(location).with_token(token))
+            .await
+            .expect("the member restarts");
+        assert_eq!(node.name().unwrap().as_str(), "api");
+        let _ = node.shutdown().await;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn an_announcement_the_server_dropped_is_forgotten_while_the_old_key_is_accepted() {
+        use ring::signature::{Ed25519KeyPair, KeyPair};
+        let pair = Ed25519KeyPair::from_seed_unchecked(&[5; 32]).unwrap();
+        let pinned = NodeId::from_slice(pair.public_key().as_ref()).unwrap();
+        let payload = b"ticket";
+        let signature = pair.sign(&latchet_proto::sign::relay_ticket_signing_input(payload));
+        let ticket = latchet_proto::netmap::RelayTicket::from_raw(
+            payload,
+            signature.as_ref().try_into().unwrap(),
+        );
+        let next = NextServerKey {
+            key: NodeId::from_bytes([9; 32]),
+            at: 1_000_000,
+        };
+        let trust = ServerKeyTrust::new(pinned, Some(next));
+        // The old key's time is over: its word no longer counts.
+        assert!(!trust.withdraw(&ticket, next.at + 8 * 24 * 60 * 60));
+        let forged = latchet_proto::netmap::RelayTicket::from_raw(payload, &[0; 64]);
+        assert!(!trust.withdraw(&forged, next.at));
+        assert!(trust.withdraw(&ticket, next.at));
+        assert_eq!(trust.next(), None);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_ended_membership_takes_the_peers_and_no_late_map_returns_them() {
+        let dir = std::env::temp_dir().join(format!("latchet-ended-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let (node, map_v2, _) = start_locked_test_node(&dir).await;
+        assert!(!node.peers().is_empty());
+        end_membership(&node.inner);
+        assert!(node.peers().is_empty());
+        on_netmap(&node.inner, Arc::new(map_v2));
+        assert!(node.peers().is_empty());
+        let _ = node.shutdown().await;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_failed_state_write_on_reconnect_keeps_a_locked_node_running() {
+        let dir = std::env::temp_dir().join(format!("latchet-resave-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let (node, _, _) = start_locked_test_node(&dir).await;
+        let registration = read(&node.inner.registered).clone().unwrap();
+        // A directory in its place cannot be replaced by the new file.
+        std::fs::remove_file(dir.join(state::STATE_FILE)).unwrap();
+        std::fs::create_dir_all(dir.join(state::STATE_FILE).join("x")).unwrap();
+        on_registered(&node.inner, &registration).expect("the node goes on");
+        let _ = node.shutdown().await;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(feature = "router")]
+    #[tokio::test]
+    async fn a_connector_does_not_route_without_its_grant_directory() {
+        use latchet_proto::identity::JoinSecret;
+        let dir = std::env::temp_dir().join(format!("latchet-connector-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let location = StateLocation::directory(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        state::save_preferences(
+            &location,
+            &state::NodePreferences {
+                router: true,
+                cross_org: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let token = JoinToken::new(
+            endpoint("127.0.0.1:1"),
+            NodeId::from_bytes([1; 32]),
+            JoinSecret::parse("Yk3pQ7rT1mZ9xW2vB4nC6dE8fG0hJ5kL7mN1oP3qR5s").unwrap(),
+        );
+        let mut config = NodeConfig::new(location).with_token(token);
+        config.router_enabler = Some(enable_router_on_session);
+        let error = Node::start(config).await.expect_err("refused");
+        assert_eq!(error.code, ErrorCode::InvalidArgument);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

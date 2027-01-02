@@ -69,7 +69,8 @@ pub use packet::{
     latchet_packet_add, latchet_packet_attach, latchet_packet_can_forward, latchet_packet_changed,
     latchet_packet_choose_exit, latchet_packet_config_json, latchet_packet_describe,
     latchet_packet_detach, latchet_packet_input, latchet_packet_may_forward, latchet_packet_open,
-    latchet_packet_release, latchet_packet_remove, latchet_packet_reserve, latchet_packet_set_exit,
+    latchet_packet_release, latchet_packet_remove, latchet_packet_reserve,
+    latchet_packet_reset_all, latchet_packet_reset_routes, latchet_packet_set_exit,
     latchet_packet_wait, LatchetPacket, LatchetPacketWrite,
 };
 
@@ -604,6 +605,15 @@ fn peer_id_in(pointer: *const c_char, what: &str) -> Result<latchet::NodeId, Ffi
     })
 }
 
+fn stream_of(stream: LatchetStream) -> Result<Arc<StreamState>, FfiError> {
+    registry().stream(stream.raw()).ok_or_else(|| {
+        FfiError::argument(
+            "The stream handle is not valid.",
+            "Use the handle latchet_dial or latchet_accept returned, and release it only once with latchet_stream_free.",
+        )
+    })
+}
+
 /// The caller's end of one bridged stream: the handle and the descriptor.
 struct Bridged {
     handle: u64,
@@ -623,7 +633,7 @@ fn spawn_bridge<S>(
     wanted: bool,
 ) -> Result<Bridged, FfiError>
 where
-    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
+    S: latchet_core::cut::Carried + 'static,
 {
     let runtime = runtime()?;
     // This runs on the caller's thread, not on a runtime worker, and wrapping a
@@ -641,7 +651,8 @@ where
     })?;
     let state = wanted.then(|| {
         Arc::new(StreamState {
-            ack,
+            ack: ack.clone(),
+            ending: local.ending(),
             ..Default::default()
         })
     });
@@ -650,7 +661,14 @@ where
         .map_or(0, |s| registry().insert(Entry::Stream(s.clone())));
     runtime.spawn(async move {
         // Record failure before dropping the stream can finish a short send.
-        if bridge::run(&mut stream, local).await.is_err() {
+        let sent = async {
+            if let Some(ack) = ack {
+                // This runs once the caller is gone. A peer that reads nothing
+                // would otherwise keep the stream for good.
+                let _ = tokio::time::timeout(latchet_core::cut::DRAIN_TIME, ack.wait()).await;
+            }
+        };
+        if bridge::run(&mut stream, local, sent).await.is_err() {
             if let Some(state) = state {
                 state.copy_failed.store(true, Ordering::Release);
             }
@@ -662,7 +680,7 @@ where
 /// Bridges an SDK stream, keeping its acknowledgement handle for the wait.
 fn bridge_stream(stream: latchet::TcpStream, wanted: bool) -> Result<Bridged, FfiError> {
     let ack = stream.send_ack();
-    spawn_bridge(stream, Some(ack), wanted)
+    spawn_bridge(stream.reset_unless_finished(), Some(ack), wanted)
 }
 
 /// Writes the two results of a bridged stream.
@@ -682,6 +700,66 @@ unsafe fn write_bridged(
     }
     // SAFETY: as above.
     unsafe { write_out(out_fd, bridged.descriptor, "out_fd") }
+}
+
+/// Reads and validates the destination target and port for a direct dial.
+///
+/// # Safety
+///
+/// `target` must be null or point to a readable, NUL terminated UTF-8 byte
+/// sequence of at most [`convert::MAX_C_STRING`] bytes.
+unsafe fn validate_dial_args(target: *const c_char, port: u16) -> Result<String, FfiError> {
+    // SAFETY: the pointer contract is documented above.
+    let target = unsafe { string_in(target, "target")? };
+    if target.trim().is_empty() {
+        return Err(FfiError::argument(
+            "target must not be empty.",
+            "Pass a member name, a suffixed name or a node id.",
+        ));
+    }
+    if port == 0 {
+        return Err(FfiError::argument(
+            "Port 0 is not a valid destination port.",
+            "Pass a port between 1 and 65535.",
+        ));
+    }
+    Ok(target)
+}
+
+/// Reads and validates the router, external target and port for a routed dial.
+///
+/// # Safety
+///
+/// `router` and `target` must each be null or point to a readable, NUL
+/// terminated UTF-8 byte sequence of at most [`convert::MAX_C_STRING`] bytes.
+unsafe fn validate_routed_dial_args(
+    router: *const c_char,
+    target: *const c_char,
+    port: u16,
+) -> Result<(String, String), FfiError> {
+    // SAFETY: the pointer contract is documented above.
+    let router = unsafe { string_in(router, "router")? };
+    // SAFETY: as above.
+    let target = unsafe { string_in(target, "target")? };
+    if router.trim().is_empty() {
+        return Err(FfiError::argument(
+            "router must not be empty.",
+            "Pass the name of the member that routes the connection.",
+        ));
+    }
+    if target.trim().is_empty() {
+        return Err(FfiError::argument(
+            "target must not be empty.",
+            "Pass an address or a host name outside the network.",
+        ));
+    }
+    if port == 0 {
+        return Err(FfiError::argument(
+            "Port 0 is not a valid destination port.",
+            "Pass a port between 1 and 65535.",
+        ));
+    }
+    Ok((router, target))
 }
 
 /// Takes accepted connections off the network and hands them to the caller.
@@ -1085,19 +1163,7 @@ pub unsafe extern "C" fn latchet_dial(
         require_out(out_fd, "out_fd")?;
         let node = node_of(node)?;
         // SAFETY: the pointer contract is documented above.
-        let target = unsafe { string_in(target, "target")? };
-        if target.trim().is_empty() {
-            return Err(FfiError::argument(
-                "target must not be empty.",
-                "Pass a member name, a suffixed name or a node id.",
-            ));
-        }
-        if port == 0 {
-            return Err(FfiError::argument(
-                "Port 0 is not a valid destination port.",
-                "Pass a port between 1 and 65535.",
-            ));
-        }
+        let target = unsafe { validate_dial_args(target, port)? };
         let stream = block_on(
             timeout_ms,
             DEFAULT_TIMEOUT_MS,
@@ -1140,26 +1206,7 @@ pub unsafe extern "C" fn latchet_dial_via(
         require_out(out_fd, "out_fd")?;
         let node = node_of(node)?;
         // SAFETY: the pointer contract is documented above.
-        let router = unsafe { string_in(router, "router")? };
-        let target = unsafe { string_in(target, "target")? };
-        if router.trim().is_empty() {
-            return Err(FfiError::argument(
-                "router must not be empty.",
-                "Pass the name of the member that routes the connection.",
-            ));
-        }
-        if target.trim().is_empty() {
-            return Err(FfiError::argument(
-                "target must not be empty.",
-                "Pass an address or a host name outside the network.",
-            ));
-        }
-        if port == 0 {
-            return Err(FfiError::argument(
-                "Port 0 is not a valid destination port.",
-                "Pass a port between 1 and 65535.",
-            ));
-        }
+        let (router, target) = unsafe { validate_routed_dial_args(router, target, port)? };
         let stream = block_on(
             timeout_ms,
             DEFAULT_TIMEOUT_MS,
@@ -1542,19 +1589,7 @@ pub unsafe extern "C" fn latchet_dial_udp(
         require_out(out_socket, "out_socket")?;
         let node = node_of(node)?;
         // SAFETY: the pointer contract is documented above.
-        let target = unsafe { string_in(target, "target")? };
-        if target.trim().is_empty() {
-            return Err(FfiError::argument(
-                "target must not be empty.",
-                "Pass a member name, a suffixed name or a node id.",
-            ));
-        }
-        if port == 0 {
-            return Err(FfiError::argument(
-                "Port 0 is not a valid destination port.",
-                "Pass a port between 1 and 65535.",
-            ));
-        }
+        let target = unsafe { validate_dial_args(target, port)? };
         let socket = block_on(
             timeout_ms,
             DEFAULT_TIMEOUT_MS,
@@ -1562,7 +1597,7 @@ pub unsafe extern "C" fn latchet_dial_udp(
             node.dial_udp(Target::from(target.as_str()), port),
         )?;
         let identifier = registry().insert(Entry::UdpSocket(Arc::new(socket)));
-        // SAFETY: the out parameter is checked against null by write_out.
+        // SAFETY: the out parameter was checked against null above.
         unsafe { write_out(out_socket, LatchetUdpSocket(identifier), "out_socket")? };
         Ok(())
     })
@@ -1596,26 +1631,7 @@ pub unsafe extern "C" fn latchet_dial_udp_via(
         require_out(out_socket, "out_socket")?;
         let node = node_of(node)?;
         // SAFETY: the pointer contract is documented above.
-        let router = unsafe { string_in(router, "router")? };
-        let target = unsafe { string_in(target, "target")? };
-        if router.trim().is_empty() {
-            return Err(FfiError::argument(
-                "router must not be empty.",
-                "Pass the name of the member that routes the connection.",
-            ));
-        }
-        if target.trim().is_empty() {
-            return Err(FfiError::argument(
-                "target must not be empty.",
-                "Pass an address or a host name outside the network.",
-            ));
-        }
-        if port == 0 {
-            return Err(FfiError::argument(
-                "Port 0 is not a valid destination port.",
-                "Pass a port between 1 and 65535.",
-            ));
-        }
+        let (router, target) = unsafe { validate_routed_dial_args(router, target, port)? };
         let socket = block_on(
             timeout_ms,
             DEFAULT_TIMEOUT_MS,
@@ -1623,7 +1639,7 @@ pub unsafe extern "C" fn latchet_dial_udp_via(
             node.dial_udp_via(Target::from(router.as_str()), &target, port),
         )?;
         let identifier = registry().insert(Entry::UdpSocket(Arc::new(socket)));
-        // SAFETY: the out parameter is checked against null by write_out.
+        // SAFETY: the out parameter was checked against null above.
         unsafe { write_out(out_socket, LatchetUdpSocket(identifier), "out_socket")? };
         Ok(())
     })
@@ -1752,9 +1768,11 @@ pub unsafe extern "C" fn latchet_udp_recv(
 
 /// Finds out which member is behind a local address of an exposed connection.
 ///
-/// `addr` is the peer address the local service saw, written as `IP:PORT`. The
-/// answer is only available while the connection is open. Returns the same peer
-/// object as `latchet_accept`.
+/// `addr` is the peer address the local service saw, written as `IP:PORT`. It
+/// may be followed by one space and the local address the service accepted the
+/// connection on; with both addresses the answer is for exactly this
+/// connection. The answer is only available while the connection is open.
+/// Returns the same peer object as `latchet_accept`.
 ///
 /// # Safety
 ///
@@ -1772,13 +1790,19 @@ pub unsafe extern "C" fn latchet_whois(
         let node = node_of(node)?;
         // SAFETY: the pointer contract is documented above.
         let text = unsafe { string_in(addr, "addr")? };
-        let address: SocketAddr = text.parse().map_err(|_| {
-            FfiError::argument(
-                "addr is not an IP:PORT address.",
-                "Pass the source address the local service saw, for example 127.0.0.1:53122.",
-            )
-        })?;
-        let peer = node.whois(address).map_err(FfiError::protocol)?;
+        let parse = |text: &str| {
+            text.parse::<SocketAddr>().map_err(|_| {
+                FfiError::argument(
+                    "addr is not an IP:PORT address.",
+                    "Pass the source address the local service saw, for example 127.0.0.1:53122.",
+                )
+            })
+        };
+        let peer = match text.split_once(' ') {
+            Some((source, local)) => node.whois_on(parse(source)?, parse(local)?),
+            None => node.whois(parse(&text)?),
+        }
+        .map_err(FfiError::protocol)?;
         let text = json::peer_text(&peer);
         // SAFETY: the out parameter is checked against null by the helper.
         unsafe { write_string_out(out_peer_json, &text, "out_peer_json")? };
@@ -2007,6 +2031,64 @@ pub unsafe extern "C" fn latchet_set_power_mode(
     })
 }
 
+/// Tells the node that the host's network changed, for example from a mobile
+/// operating system's connectivity callback.
+///
+/// The node connects to its relays again and probes its peers at once. Hosts
+/// whose kernel reports network changes do not need this. The call returns
+/// immediately.
+///
+/// # Safety
+///
+/// The handle must be a value returned by `latchet_up` or zero.
+#[no_mangle]
+pub unsafe extern "C" fn latchet_network_changed(
+    node: LatchetNode,
+    out_error: *mut *mut c_char,
+) -> i32 {
+    call(out_error, || {
+        node_of(node)?.network_changed();
+        Ok(())
+    })
+}
+
+/// Round trips a small encrypted message to another member.
+///
+/// This opens the session to the peer if there is none, checking the path, the
+/// peer identity and that the peer answers without requiring a published port.
+/// `target` may be a member name, a suffixed name or a node id. A `timeout_ms`
+/// of zero uses the default deadline of 30 seconds.
+///
+/// # Safety
+///
+/// `target` must be NUL terminated UTF-8, and `out_error` must be null or
+/// writable for one string pointer.
+#[no_mangle]
+pub unsafe extern "C" fn latchet_ping(
+    node: LatchetNode,
+    target: *const c_char,
+    timeout_ms: i32,
+    out_error: *mut *mut c_char,
+) -> i32 {
+    call(out_error, || {
+        let node = node_of(node)?;
+        // SAFETY: the pointer contract is documented above.
+        let target = unsafe { string_in(target, "target")? };
+        if target.trim().is_empty() {
+            return Err(FfiError::argument(
+                "target must not be empty.",
+                "Pass a member name, a suffixed name or a node id.",
+            ));
+        }
+        block_on(
+            timeout_ms,
+            DEFAULT_TIMEOUT_MS,
+            "Pinging the member",
+            node.ping(Target::from(target.as_str())),
+        )
+    })
+}
+
 fn mint_child_key_inner(
     node: LatchetNode,
     tags_json: *const c_char,
@@ -2172,12 +2254,7 @@ pub unsafe extern "C" fn latchet_stream_wait_closed(
     out_error: *mut *mut c_char,
 ) -> i32 {
     call(out_error, || {
-        let state = registry().stream(stream.raw()).ok_or_else(|| {
-            FfiError::argument(
-                "The stream handle is not valid.",
-                "Use the handle latchet_dial or latchet_accept returned, and release it only once with latchet_stream_free.",
-            )
-        })?;
+        let state = stream_of(stream)?;
         let Some(ack) = &state.ack else {
             return Ok(());
         };
@@ -2194,6 +2271,53 @@ pub unsafe extern "C" fn latchet_stream_wait_closed(
             ));
         }
         Ok(())
+    })
+}
+
+/// Says how a stream ended, for a caller that just read end of file.
+///
+/// The descriptor is one end of a local socket pair, which cannot carry a reset:
+/// a connection that broke off reads the same as one the peer finished. This
+/// call tells them apart and never blocks. It succeeds when the peer ended the
+/// stream in order, and otherwise returns an error with the code
+/// `peer_unreachable`, or `policy_denied` when the permission was withdrawn.
+/// `stream` is the handle `latchet_dial`, `latchet_dial_via` or
+/// `latchet_accept` returned next to the descriptor.
+///
+/// # Safety
+///
+/// The handle must be a value this library returned or zero, and `out_error`
+/// must be null or writable for one string pointer.
+#[no_mangle]
+pub unsafe extern "C" fn latchet_stream_end(
+    stream: LatchetStream,
+    out_error: *mut *mut c_char,
+) -> i32 {
+    call(out_error, || {
+        let state = stream_of(stream)?;
+        if !state.ending.broken.load(Ordering::Acquire) {
+            return Ok(());
+        }
+        // The two codes a caller can act on. Whatever else the transport saw
+        // means the same to it: the rest of the answer is not coming.
+        let denied = state.ack.as_ref().and_then(latchet::SendAck::error_code)
+            == Some(latchet::ErrorCode::PolicyDenied);
+        let (code, message, hint) = if denied {
+            (
+                latchet::ErrorCode::PolicyDenied,
+                "The permission for this connection was withdrawn.",
+                "Ask an administrator to allow this access in the network policy.",
+            )
+        } else {
+            (
+                latchet::ErrorCode::PeerUnreachable,
+                "The connection broke off before the peer finished sending.",
+                "Treat what arrived as incomplete and connect again.",
+            )
+        };
+        Err(FfiError::protocol(
+            latchet::Error::new(code, message).with_hint(hint),
+        ))
     })
 }
 
@@ -2692,5 +2816,126 @@ mod tests {
         assert_eq!(rejected_val["hint"], "retry later");
 
         assert_eq!(json::routes_list_text(&[]), "[]");
+    }
+
+    #[test]
+    fn validate_dial_args_checks_target_and_port() {
+        let valid = std::ffi::CString::new("db").expect("cstr");
+        // SAFETY: valid is a NUL terminated C string.
+        assert_eq!(
+            unsafe { validate_dial_args(valid.as_ptr(), 5432) }.expect("valid dial args"),
+            "db"
+        );
+
+        // SAFETY: null pointer is explicitly handled by string_in.
+        let err = unsafe { validate_dial_args(std::ptr::null(), 5432) }.expect_err("null target");
+        assert_eq!(err.status(), crate::error::STATUS_INVALID_ARGUMENT);
+        assert_eq!(err.object().code, latchet::ErrorCode::InvalidArgument);
+        assert_eq!(err.object().message, "target must not be null.");
+
+        let bad_utf8: [u8; 3] = [0xff, 0xfe, 0x00];
+        // SAFETY: bad_utf8 is NUL terminated.
+        let err = unsafe { validate_dial_args(bad_utf8.as_ptr().cast(), 5432) }
+            .expect_err("invalid utf8");
+        assert_eq!(err.status(), crate::error::STATUS_INVALID_ARGUMENT);
+        assert_eq!(err.object().message, "target is not valid UTF-8.");
+        assert_eq!(err.object().hint, "Pass text encoded as UTF-8.");
+
+        for blank in ["", "   \t\n"] {
+            let blank = std::ffi::CString::new(blank).expect("cstr");
+            // SAFETY: blank is a NUL terminated C string.
+            let err = unsafe { validate_dial_args(blank.as_ptr(), 0) }.expect_err("empty target");
+            assert_eq!(err.status(), crate::error::STATUS_INVALID_ARGUMENT);
+            assert_eq!(err.object().message, "target must not be empty.");
+            assert_eq!(
+                err.object().hint,
+                "Pass a member name, a suffixed name or a node id."
+            );
+        }
+
+        // SAFETY: valid is a NUL terminated C string.
+        let err = unsafe { validate_dial_args(valid.as_ptr(), 0) }.expect_err("port zero");
+        assert_eq!(err.status(), crate::error::STATUS_INVALID_ARGUMENT);
+        assert_eq!(
+            err.object().message,
+            "Port 0 is not a valid destination port."
+        );
+        assert_eq!(err.object().hint, "Pass a port between 1 and 65535.");
+    }
+
+    #[test]
+    fn validate_routed_dial_args_checks_router_target_and_port() {
+        let router = std::ffi::CString::new("gw").expect("cstr");
+        let target = std::ffi::CString::new("db.example.test").expect("cstr");
+        // SAFETY: router and target are NUL terminated C strings.
+        assert_eq!(
+            unsafe { validate_routed_dial_args(router.as_ptr(), target.as_ptr(), 5432) }
+                .expect("valid routed dial args"),
+            ("gw".to_owned(), "db.example.test".to_owned())
+        );
+
+        // SAFETY: null pointer is explicitly handled by string_in.
+        let err = unsafe { validate_routed_dial_args(std::ptr::null(), target.as_ptr(), 5432) }
+            .expect_err("null router");
+        assert_eq!(err.status(), crate::error::STATUS_INVALID_ARGUMENT);
+        assert_eq!(err.object().message, "router must not be null.");
+
+        // Null or invalid UTF-8 target must still fail before empty-router checks.
+        let empty = std::ffi::CString::new("  ").expect("cstr");
+        // SAFETY: empty is a NUL terminated C string and null target is handled by string_in.
+        let err = unsafe { validate_routed_dial_args(empty.as_ptr(), std::ptr::null(), 5432) }
+            .expect_err("null target with blank router");
+        assert_eq!(err.status(), crate::error::STATUS_INVALID_ARGUMENT);
+        assert_eq!(err.object().message, "target must not be null.");
+
+        let bad_utf8: [u8; 3] = [0xff, 0xfe, 0x00];
+        // SAFETY: bad_utf8 and target are NUL terminated.
+        let err =
+            unsafe { validate_routed_dial_args(bad_utf8.as_ptr().cast(), target.as_ptr(), 5432) }
+                .expect_err("invalid utf8 router");
+        assert_eq!(err.status(), crate::error::STATUS_INVALID_ARGUMENT);
+        assert_eq!(err.object().message, "router is not valid UTF-8.");
+        assert_eq!(err.object().hint, "Pass text encoded as UTF-8.");
+
+        // SAFETY: empty and bad_utf8 are NUL terminated.
+        let err =
+            unsafe { validate_routed_dial_args(empty.as_ptr(), bad_utf8.as_ptr().cast(), 5432) }
+                .expect_err("invalid utf8 target with blank router");
+        assert_eq!(err.status(), crate::error::STATUS_INVALID_ARGUMENT);
+        assert_eq!(err.object().message, "target is not valid UTF-8.");
+        assert_eq!(err.object().hint, "Pass text encoded as UTF-8.");
+
+        for blank in ["", " \t\n "] {
+            let blank = std::ffi::CString::new(blank).expect("cstr");
+            // SAFETY: blank and target are NUL terminated C strings.
+            let err = unsafe { validate_routed_dial_args(blank.as_ptr(), target.as_ptr(), 5432) }
+                .expect_err("empty router");
+            assert_eq!(err.status(), crate::error::STATUS_INVALID_ARGUMENT);
+            assert_eq!(err.object().message, "router must not be empty.");
+            assert_eq!(
+                err.object().hint,
+                "Pass the name of the member that routes the connection."
+            );
+
+            // SAFETY: router and blank are NUL terminated C strings.
+            let err = unsafe { validate_routed_dial_args(router.as_ptr(), blank.as_ptr(), 0) }
+                .expect_err("empty target");
+            assert_eq!(err.status(), crate::error::STATUS_INVALID_ARGUMENT);
+            assert_eq!(err.object().message, "target must not be empty.");
+            assert_eq!(
+                err.object().hint,
+                "Pass an address or a host name outside the network."
+            );
+        }
+
+        // SAFETY: router and target are NUL terminated C strings.
+        let err = unsafe { validate_routed_dial_args(router.as_ptr(), target.as_ptr(), 0) }
+            .expect_err("port zero");
+        assert_eq!(err.status(), crate::error::STATUS_INVALID_ARGUMENT);
+        assert_eq!(
+            err.object().message,
+            "Port 0 is not a valid destination port."
+        );
+        assert_eq!(err.object().hint, "Pass a port between 1 and 65535.");
     }
 }

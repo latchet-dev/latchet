@@ -27,24 +27,24 @@ use latchet_proto::errors::{ErrorCode, ErrorObject};
 use latchet_proto::names::network_prefix;
 use latchet_proto::policy::Proto;
 use latchet_tun::dns::Responder;
+use latchet_tun::exit_names::{ExitNames, Reply};
 use latchet_tun::mapping::{
     DEFAULT_MAPPING_CAPACITY, DEFAULT_MAPPING_TTL_MS, FLOW_IDENTITY_IPV6_NET,
     FLOW_IDENTITY_IPV6_PREFIX, HOST_MAPPING_IPV6_NET, HOST_MAPPING_IPV6_PREFIX,
 };
+use latchet_tun::resets::Reset;
 use latchet_tun::rewrite::PeerStream;
 use latchet_tun::{
-    lock_responder, PeerFuture, RewriteConfig, RewriteHost, RewriteTarget, RewriteTerminator,
-    UdpAssociation,
+    lock_responder, PeerFuture, Resets, RewriteConfig, RewriteHost, RewriteTarget,
+    RewriteTerminator, UdpAssociation,
 };
 use latchet_tun::{LocalBlock, LOCAL_DEVICE_IPV6};
 
-use super::exit::{ExitClock, ExitNode};
+use super::exit::{decide_outside_route, ExitClock, ExitNode, FlowKind};
 use super::{Attachment, StartFailure, TunSettings};
 use crate::daemon::view::TunView;
 use crate::sys::tun::{TunConfig, TunDevice};
-use crate::tun::{
-    self, CommandRunner, HostsBlock, Resolver, RoutePlan, SystemRunner, TunOptions, UDP_QUEUE,
-};
+use crate::tun::{self, CommandRunner, HostsBlock, Resolver, RoutePlan, SystemRunner, TunOptions};
 use crate::tun_check::TunChecks;
 use crate::tun_guard::{GuardSpec, SharedChecks, TunGuard};
 use crate::tun_names::{self, lock_files, LocalNames, NameFiles, NameSync};
@@ -112,6 +112,7 @@ struct Resources {
     device: String,
     guard: Arc<TunGuard>,
     monitor: JoinHandle<()>,
+    exit_names: JoinHandle<()>,
     /// The listeners that serve the answerer to the containers of this host and
     /// to the local proxy.
     listeners: Vec<JoinHandle<()>>,
@@ -120,6 +121,7 @@ struct Resources {
 impl Resources {
     fn stop_tasks(&mut self) {
         self.monitor.abort();
+        self.exit_names.abort();
         self.name_sync.stop();
         for listener in &self.listeners {
             listener.abort();
@@ -141,6 +143,7 @@ struct RouteState {
     guard: Arc<TunGuard>,
     names: Arc<LocalNames>,
     networks: Arc<Networks>,
+    resets: Resets,
 }
 
 impl RouteState {
@@ -148,7 +151,7 @@ impl RouteState {
         if self.names.has_ipv6() {
             let own = view.own_ipv6();
             self.overlay_v6
-                .sync(self.runner.as_ref(), &self.device, &own);
+                .sync(self.runner.as_ref(), &self.device, &own, &self.resets);
             latchet_core::routes::set_own_ipv6(own);
         }
         let allowed = self.guard.allow_routes(view);
@@ -162,7 +165,13 @@ impl RouteState {
         if self.names.has_ipv6() {
             desired.extend(tun::away_ipv6_routes(view, &self.device));
         }
-        tun::sync_routes(&mut self.map_routes, desired, self.runner.as_ref());
+        tun::sync_routes(
+            &mut self.map_routes,
+            desired,
+            self.runner.as_ref(),
+            &self.resets,
+            &self.overlay_v6,
+        );
         // Now, and not only after the exit rules: those run more commands.
         latchet_core::routes::own_routes_changed();
         let guard = &self.guard;
@@ -183,6 +192,8 @@ impl RouteState {
     }
 
     fn withdraw_ipv6(&mut self, view: &View) {
+        self.resets.reset(|address| address.is_ipv6());
+        self.exit.withdraw_ipv6(self.runner.as_ref());
         self.routes.retain(|plan| {
             if plan.is_v6() {
                 if let Err(error) = plan.remove(self.runner.as_ref()) {
@@ -194,7 +205,7 @@ impl RouteState {
             }
         });
         self.overlay_v6
-            .sync(self.runner.as_ref(), &self.device, &[]);
+            .sync(self.runner.as_ref(), &self.device, &[], &self.resets);
         tun::remove_ipv6_address(
             self.runner.as_ref(),
             &self.device,
@@ -487,12 +498,15 @@ pub async fn start_system(
     config.flow_identity_base = block.flow_identities().network();
     config.flow_identity_prefix = block.flow_identities().prefix();
     config.relay_hop_block = Some(block);
+    let pinned_watch = exit.pinned_watch();
     let host = Arc::new(NodeRewriteHost {
         networks: Arc::clone(&networks),
         responder: Arc::clone(&responder),
         names: Arc::clone(&names),
+        pinned: pinned_watch.clone(),
+        exit_names: Arc::clone(exit.names()),
     });
-    let engine = match RewriteTerminator::new(config, host, tokio::runtime::Handle::current()) {
+    let mut engine = match RewriteTerminator::new(config, host, tokio::runtime::Handle::current()) {
         Ok(engine) => engine,
         Err(error) => {
             for listener in listeners {
@@ -508,6 +522,7 @@ pub async fn start_system(
             .into());
         }
     };
+    engine.set_sources(tun::host_sources(block));
 
     let view = TunView {
         device: device_name.clone(),
@@ -531,7 +546,19 @@ pub async fn start_system(
     let checks = guard.checks();
     lock_files(&files).set_checks(Arc::clone(&checks));
     let monitor = guard.spawn_monitor(Arc::clone(&networks));
-    let exit = ExitNode::new(exit, &device_name, runner.as_ref());
+    exit.names()
+        .connect(Arc::new(tun_names::SystemResolver(Arc::clone(&files))));
+    let exit_names = super::follow_names(&exit, &networks, &guard);
+    let (resets, reset_requests) = latchet_tun::resets::channel();
+    let exit = ExitNode::new(
+        exit,
+        &device_name,
+        address_v6.is_some(),
+        runner.as_ref(),
+        &networks,
+        block,
+        resets.clone(),
+    );
     let exit_clock = exit.clock();
     let name_sync = NameSync::start(Arc::clone(&files), initial);
     let attachment = Attachment::new(&guard, &names);
@@ -545,6 +572,7 @@ pub async fn start_system(
         guard: Arc::clone(&guard),
         names: Arc::clone(&names),
         networks: Arc::clone(&networks),
+        resets,
     };
     // The route targets are routed before the bridge counts as started.
     let now = networks.refresh();
@@ -559,6 +587,7 @@ pub async fn start_system(
         device: device_name,
         guard,
         monitor,
+        exit_names,
         listeners,
     };
     if let Err(error) =
@@ -584,7 +613,9 @@ pub async fn start_system(
             responder,
             resources,
             route_state,
+            reset_requests,
             exit_clock,
+            pinned_watch,
             shutdown_rx,
         )
         .await;
@@ -606,6 +637,19 @@ fn resources_cleanup(routes: &[RoutePlan], runner: &dyn CommandRunner) {
     }
 }
 
+/// Ends the connections through the exit node once another network has it: they
+/// would go on through the former one.
+fn leave_exit(
+    view: &View,
+    former: &mut Option<latchet_proto::identity::NetworkId>,
+    engine: &mut RewriteTerminator,
+) {
+    let now = view.exit_network();
+    if std::mem::replace(former, now) != now {
+        engine.close_exit_flows();
+    }
+}
+
 /// The packet loop: device in, engine, device out; map updates on the side.
 #[allow(clippy::too_many_arguments)]
 async fn run(
@@ -616,11 +660,15 @@ async fn run(
     responder: Arc<Mutex<Responder>>,
     mut resources: Resources,
     route_state: RouteState,
+    mut reset_requests: mpsc::Receiver<Reset>,
     mut exit_clock: ExitClock,
+    mut pinned_watch: watch::Receiver<Option<latchet_proto::identity::NodeId>>,
     mut shutdown: watch::Receiver<bool>,
 ) {
+    let _ = pinned_watch.borrow_and_update();
     let (mut reader, mut writer) = tokio::io::split(device);
     let mut lost6 = resources.guard.lost6();
+    let mut exit_network = networks.view().exit_network();
     let mut route_work = RouteWork::Idle(Box::new(route_state));
     let mut pending = PendingWork::default();
     let mut pace = Pace::default();
@@ -651,6 +699,13 @@ async fn run(
             _ = tokio::time::sleep(Duration::from_millis(tick)) => {
                 pump(&mut engine, &mut writer).await;
             }
+            () = engine.ready() => pump(&mut engine, &mut writer).await,
+            Some(request) = reset_requests.recv() => {
+                engine.reset(|address| request.covers(address));
+                pump(&mut engine, &mut writer).await;
+                // Now the route goes.
+                drop(request);
+            }
             done = route_work.finish() => match done {
                 Ok(start) => {
                     route_pace.count(start);
@@ -667,11 +722,13 @@ async fn run(
                 if changed.is_err() {
                     break;
                 }
-                pending.view = Some(pace.run(|| {
+                let view = pace.run(|| {
                     let view = networks.refresh();
                     apply_names(&networks, &view, &responder, &resources.names, &resources.name_sync);
                     view
-                }));
+                });
+                leave_exit(&view, &mut exit_network, &mut engine);
+                pending.view = Some(view);
                 pump(&mut engine, &mut writer).await;
             }
             () = route_pace.wait(), if pending.view.is_some() && route_work.is_idle() => {
@@ -683,10 +740,20 @@ async fn run(
                 if networks.current().exit_network() != networks.view().exit_network() {
                     let view = networks.refresh();
                     apply_names(&networks, &view, &responder, &resources.names, &resources.name_sync);
+                    leave_exit(&view, &mut exit_network, &mut engine);
+                    pump(&mut engine, &mut writer).await;
                     pending.view = Some(view);
                 }
                 pending.exit_check = true;
                 route_work = route_work.maybe_start(&mut pending, || networks.view());
+            }
+            changed = pinned_watch.changed() => {
+                if changed.is_ok() {
+                    let _ = pinned_watch.borrow_and_update();
+                    if engine.close_exit_flows() > 0 {
+                        pump(&mut engine, &mut writer).await;
+                    }
+                }
             }
             changed = lost6.changed() => {
                 if changed.is_ok() {
@@ -706,6 +773,10 @@ async fn run(
         }
     }
     resources.stop_tasks();
+    // Before the routes go. A pass that still runs waits for no more resets.
+    engine.reset(|_| true);
+    pump(&mut engine, &mut writer).await;
+    drop(reset_requests);
     if let Some(mut state) = route_work.into_state().await {
         let _ = tokio::task::spawn_blocking(move || state.cleanup()).await;
     }
@@ -780,6 +851,8 @@ struct NodeRewriteHost {
     networks: Arc<Networks>,
     responder: Arc<Mutex<Responder>>,
     names: Arc<LocalNames>,
+    pinned: watch::Receiver<Option<latchet_proto::identity::NodeId>>,
+    exit_names: Arc<ExitNames>,
 }
 
 impl NodeRewriteHost {
@@ -802,6 +875,11 @@ impl NodeRewriteHost {
             RewriteTarget::Name(name) | RewriteTarget::Via { target: name, .. } => {
                 self.networks.node_of_name(name)
             }
+            RewriteTarget::ViaRouters { target, .. } => target
+                .parse::<IpAddr>()
+                .ok()
+                .and_then(|address| self.networks.node_of_address(address))
+                .or_else(|| self.networks.node_of_name(target)),
         }
         .ok_or_else(|| io::Error::from(io::ErrorKind::HostUnreachable))
     }
@@ -940,6 +1018,22 @@ impl RewriteHost for NodeRewriteHost {
         if let Some(name) = block_target(&self.names, address) {
             return name.map(RewriteTarget::Name);
         }
+        if let IpAddr::V4(v4) = address {
+            let node = self.node_at(address, None)?;
+            let routes = node.routes();
+            let map = node.netmap();
+            let pinned = *self.pinned.borrow();
+            let kind = match proto {
+                Proto::Tcp => FlowKind::Tcp(port),
+                Proto::Udp => FlowKind::Udp(port),
+            };
+            let outside = decide_outside_route(map.as_deref(), &routes, v4, kind, pinned)?;
+            return Some(RewriteTarget::ViaRouters {
+                routers: outside.routers().to_vec(),
+                target: v4.to_string(),
+                exit: outside.is_exit(),
+            });
+        }
         Some(RewriteTarget::Address(address))
     }
 
@@ -952,13 +1046,16 @@ impl RewriteHost for NodeRewriteHost {
                 RewriteTarget::Via { router, target } => {
                     node.dial_tcp_via(router, &target, port).await
                 }
+                RewriteTarget::ViaRouters {
+                    routers, target, ..
+                } => node.dial_tcp_via_routers(&routers, &target, port).await,
                 RewriteTarget::Name(name) => {
                     node.dial_tcp_target(&latchet_core::node::Target::Name(name), port)
                         .await
                 }
             }
             .map_err(io_failure)?;
-            Ok(Box::new(stream) as Box<dyn PeerStream>)
+            Ok(Box::new(stream.reset_unless_finished()) as Box<dyn PeerStream>)
         })
     }
 
@@ -971,37 +1068,16 @@ impl RewriteHost for NodeRewriteHost {
                 RewriteTarget::Via { router, target } => {
                     node.dial_udp_via(router, &target, port).await
                 }
+                RewriteTarget::ViaRouters {
+                    routers, target, ..
+                } => node.dial_udp_via_routers(&routers, &target, port).await,
                 RewriteTarget::Name(name) => {
                     node.dial_udp_target(&latchet_core::node::Target::Name(name), port)
                         .await
                 }
             }
             .map_err(io_failure)?;
-            let (to_network, mut outbound) = mpsc::channel::<Vec<u8>>(UDP_QUEUE);
-            let (inbound, from_network) = mpsc::channel::<Vec<u8>>(UDP_QUEUE);
-            tokio::spawn(async move {
-                loop {
-                    tokio::select! {
-                        payload = outbound.recv() => match payload {
-                            Some(payload) => {
-                                if socket.send(&payload).is_err() {
-                                    break;
-                                }
-                            }
-                            None => break,
-                        },
-                        received = socket.recv() => match received {
-                            Some(payload) => {
-                                if inbound.send(payload).await.is_err() {
-                                    break;
-                                }
-                            }
-                            None => break,
-                        },
-                    }
-                }
-                socket.close();
-            });
+            let (to_network, from_network) = super::spawn_udp_pump(socket);
             Ok(UdpAssociation {
                 to_network,
                 from_network,
@@ -1025,36 +1101,40 @@ impl RewriteHost for NodeRewriteHost {
         payload: Vec<u8>,
     ) -> Option<PeerFuture<Vec<u8>>> {
         let mapped_name = self.mapped_name(IpAddr::V4(destination));
-        let node = self.node_at(IpAddr::V4(destination), mapped_name.as_deref())?;
-        let (router, target_text) = pick_icmp_router(
-            &node,
+        let pinned = *self.pinned.borrow();
+        ping_routed_for(
+            &self.node_at(IpAddr::V4(destination), mapped_name.as_deref())?,
             self.names.block(),
             destination,
             mapped_name.as_deref(),
-        )?;
-        let node = node.clone();
-        Some(Box::pin(async move {
-            let outcome = node
-                .icmp_echo_via(router, &target_text, id, seq, payload)
-                .await
-                .map_err(io_failure)?;
-            Ok(outcome.payload)
-        }))
+            pinned,
+            (id, seq),
+            payload,
+        )
     }
 
     fn routed_icmp_path(&self, destination: Ipv4Addr) -> Option<latchet_tun::RoutedIcmpPath> {
         let mapped_name = self.mapped_name(IpAddr::V4(destination));
+        let pinned = *self.pinned.borrow();
         let node = self.node_at(IpAddr::V4(destination), mapped_name.as_deref())?;
-        routed_icmp_path_for(&node, &self.names, destination, mapped_name.as_deref())
+        routed_icmp_path_for(
+            &node,
+            &self.names,
+            destination,
+            mapped_name.as_deref(),
+            pinned,
+        )
     }
 
     fn ping_exit(&self, destination: Ipv4Addr) -> Option<PeerFuture<()>> {
         let mapped_name = self.mapped_name(IpAddr::V4(destination));
+        let pinned = *self.pinned.borrow();
         ping_exit_for(
             &self.node_at(IpAddr::V4(destination), mapped_name.as_deref())?,
             self.names.block(),
             destination,
             mapped_name.as_deref(),
+            pinned,
         )
     }
 
@@ -1067,15 +1147,29 @@ impl RewriteHost for NodeRewriteHost {
         payload: Vec<u8>,
     ) -> Option<PeerFuture<latchet_tun::RoutedProbeReply>> {
         let mapped_name = self.mapped_name(IpAddr::V4(destination));
+        let pinned = *self.pinned.borrow();
         probe_routed_for(
             &self.node_at(IpAddr::V4(destination), mapped_name.as_deref())?,
             self.names.block(),
             destination,
             mapped_name.as_deref(),
+            pinned,
             (id, seq),
             ttl,
             payload,
         )
+    }
+
+    fn serve_names(&self, destination: SocketAddr, payload: &[u8]) -> Option<Reply> {
+        if !self.exit_names.is_taken() {
+            return None;
+        }
+        let responder = lock_responder(&self.responder);
+        if !is_dns_destination(responder.address(), destination) {
+            return None;
+        }
+        self.exit_names
+            .reply(&responder, payload, latchet_tun::now_ms())
     }
 
     fn serve_udp(&self, destination: SocketAddr, payload: &[u8]) -> Option<Vec<u8>> {
@@ -1134,14 +1228,14 @@ pub(super) fn pick_icmp_router(
     block: LocalBlock,
     destination: Ipv4Addr,
     mapped_host: Option<&str>,
+    pinned: Option<latchet_proto::identity::NodeId>,
 ) -> Option<(latchet_proto::identity::NodeId, String)> {
     if !routed_icmp_allowed(block, destination, mapped_host) {
         return None;
     }
     let map = node.netmap()?;
     let routes = map.self_node.routes_out.as_deref()?;
-    let mut routers: Vec<latchet_proto::identity::NodeId> = Vec::new();
-    let target_text = if let Some(host) = mapped_host {
+    if let Some(host) = mapped_host {
         // Custom names resolve to overlay peers, not routed ICMP targets.
         if map
             .names
@@ -1151,6 +1245,7 @@ pub(super) fn pick_icmp_router(
             return None;
         }
         let pattern = latchet_proto::routes::HostPattern::parse(host).ok()?;
+        let mut routers: Vec<latchet_proto::identity::NodeId> = Vec::new();
         for route in routes {
             if !routers.contains(&route.via)
                 && latchet_proto::routes::check_host_icmp_dial(routes, route.via, &pattern).is_ok()
@@ -1158,26 +1253,49 @@ pub(super) fn pick_icmp_router(
                 routers.push(route.via);
             }
         }
-        host.to_owned()
-    } else {
-        for route in routes {
-            if !routers.contains(&route.via)
-                && latchet_proto::routes::check_ip_icmp_dial(routes, route.via, destination).is_ok()
-            {
-                routers.push(route.via);
-            }
+        if routers.len() != 1 {
+            return None;
         }
-        destination.to_string()
-    };
-    if routers.len() != 1 {
-        return None;
+        let router = routers[0];
+        let online = map
+            .peers
+            .iter()
+            .any(|peer| peer.key == router && peer.online && !peer.paused);
+        return online.then_some((router, host.to_owned()));
     }
-    let router = routers[0];
-    let online = map
-        .peers
-        .iter()
-        .any(|peer| peer.key == router && peer.online);
-    online.then_some((router, target_text))
+    let outside = decide_outside_route(Some(&map), routes, destination, FlowKind::Icmp, pinned)?;
+    let router = outside.routers().iter().copied().find(|candidate| {
+        map.peers
+            .iter()
+            .any(|peer| peer.key == *candidate && peer.online && !peer.paused)
+    })?;
+    Some((router, destination.to_string()))
+}
+
+/// Sends one routed ICMP echo through the exit router serving `destination`.
+pub(super) fn ping_routed_for(
+    node: &Node,
+    block: LocalBlock,
+    destination: Ipv4Addr,
+    mapped_host: Option<&str>,
+    pinned: Option<latchet_proto::identity::NodeId>,
+    echo_id: (u16, u16),
+    payload: Vec<u8>,
+) -> Option<PeerFuture<Vec<u8>>> {
+    let (id, seq) = echo_id;
+    let (router, target_text) = pick_icmp_router(node, block, destination, mapped_host, pinned)?;
+    let node = node.clone();
+    Some(Box::pin(async move {
+        let outcome = if pinned.is_some() {
+            node.icmp_echo_via_routers(&[router], &target_text, id, seq, payload)
+                .await
+        } else {
+            node.icmp_echo_via(router, &target_text, id, seq, payload)
+                .await
+        }
+        .map_err(io_failure)?;
+        Ok(outcome.payload)
+    }))
 }
 
 /// Returns the Latchet path to the exit router serving `destination` (or its
@@ -1187,8 +1305,9 @@ pub(super) fn routed_icmp_path_for(
     names: &LocalNames,
     destination: Ipv4Addr,
     mapped_host: Option<&str>,
+    pinned: Option<latchet_proto::identity::NodeId>,
 ) -> Option<latchet_tun::RoutedIcmpPath> {
-    let (router, _) = pick_icmp_router(node, names.block(), destination, mapped_host)?;
+    let (router, _) = pick_icmp_router(node, names.block(), destination, mapped_host, pinned)?;
     let status = node.status();
     let peer = status
         .peers
@@ -1217,8 +1336,9 @@ pub(super) fn ping_exit_for(
     block: LocalBlock,
     destination: Ipv4Addr,
     mapped_host: Option<&str>,
+    pinned: Option<latchet_proto::identity::NodeId>,
 ) -> Option<PeerFuture<()>> {
-    let (router, _) = pick_icmp_router(node, block, destination, mapped_host)?;
+    let (router, _) = pick_icmp_router(node, block, destination, mapped_host, pinned)?;
     let node = node.clone();
     Some(Box::pin(async move {
         node.ping(router).await.map_err(io_failure)
@@ -1226,17 +1346,19 @@ pub(super) fn ping_exit_for(
 }
 
 /// Sends one TTL-limited traceroute probe through the exit router serving `destination`.
+#[allow(clippy::too_many_arguments)]
 pub(super) fn probe_routed_for(
     node: &Node,
     block: LocalBlock,
     destination: Ipv4Addr,
     mapped_host: Option<&str>,
+    pinned: Option<latchet_proto::identity::NodeId>,
     echo_id: (u16, u16),
     ttl: u8,
     payload: Vec<u8>,
 ) -> Option<PeerFuture<latchet_tun::RoutedProbeReply>> {
     let (id, seq) = echo_id;
-    let (router, target_text) = pick_icmp_router(node, block, destination, mapped_host)?;
+    let (router, target_text) = pick_icmp_router(node, block, destination, mapped_host, pinned)?;
     let node = node.clone();
     Some(Box::pin(async move {
         let outcome = node
@@ -1399,7 +1521,9 @@ mod tests {
         ));
         let record = test_record_path(tag);
         let exit = ExitNode::with_record(
-            Arc::new(super::super::exit::ExitSwitch::new(false)),
+            Arc::new(super::super::exit::ExitSwitch::new(
+                super::super::exit::ExitMode::Off,
+            )),
             "latchet0",
             record.clone(),
             runner.as_ref(),
@@ -1415,6 +1539,7 @@ mod tests {
                 guard,
                 names,
                 networks: Networks::new(Vec::new(), None),
+                resets: latchet_tun::resets::channel().0,
             },
             record,
         )

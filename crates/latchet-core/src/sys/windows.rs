@@ -542,6 +542,56 @@ pub(crate) fn set_reuse_port(_socket: &socket2::Socket) -> io::Result<()> {
     ))
 }
 
+/// See [crate::cut::Carried::undelivered]. Windows only counts what it has
+/// sent. A reset there also takes what the other end has received and not read.
+pub(crate) fn undelivered(stream: &tokio::net::TcpStream) -> crate::cut::Undelivered {
+    crate::cut::Undelivered::Moving(tcp_info(stream).BytesOut)
+}
+
+/// See [crate::cut::LocalStream::delivered]. Windows does not count what is
+/// queued, but it reaches these states only when the end of the stream, which
+/// comes last, was acknowledged.
+pub(crate) fn delivered(stream: &tokio::net::TcpStream) -> bool {
+    use windows_sys::Win32::Networking::WinSock::{
+        TCPSTATE_CLOSED, TCPSTATE_FIN_WAIT_2, TCPSTATE_TIME_WAIT,
+    };
+    matches!(
+        tcp_info(stream).State,
+        TCPSTATE_CLOSED | TCPSTATE_FIN_WAIT_2 | TCPSTATE_TIME_WAIT
+    )
+}
+
+/// What Windows knows about a connection; all zero, which reads as closed, when
+/// it does not answer.
+fn tcp_info(
+    stream: &tokio::net::TcpStream,
+) -> windows_sys::Win32::Networking::WinSock::TCP_INFO_v0 {
+    use std::os::windows::io::AsRawSocket;
+    use windows_sys::Win32::Networking::WinSock::{TCP_INFO_v0, WSAIoctl, SIO_TCP_INFO, SOCKET};
+
+    let version = 0u32;
+    let mut info = TCP_INFO_v0::default();
+    let mut returned = 0;
+    // SAFETY: the socket is live for the call. Winsock reads one u32 from
+    // version and writes at most the size given to info, plain integers that are
+    // valid whatever it writes. Without an overlapped structure nothing outlives
+    // the call.
+    unsafe {
+        WSAIoctl(
+            stream.as_raw_socket() as SOCKET,
+            SIO_TCP_INFO,
+            (&version as *const u32).cast(),
+            size_of::<u32>() as u32,
+            (&mut info as *mut TCP_INFO_v0).cast(),
+            size_of::<TCP_INFO_v0>() as u32,
+            &mut returned,
+            std::ptr::null_mut(),
+            None,
+        );
+    }
+    info
+}
+
 /// Makes Windows fail an oversized send instead of fragmenting it.
 ///
 /// The path socket carries QUIC, whose path MTU probes only mean something when
@@ -596,15 +646,96 @@ pub(crate) fn set_socket_mark<S: std::os::windows::io::AsSocket>(
 
 /// Whether [bind_to_interface] works here.
 #[cfg(feature = "daemon")]
-pub(crate) const BINDS_TO_INTERFACE: bool = false;
+pub(crate) const BINDS_TO_INTERFACE: bool = true;
 
-/// There is no exit routing on Windows that would need it.
+/// Keeps what a socket sends with one address family on one interface, whatever
+/// the routing table says; index zero undoes it. A socket of the other family
+/// is left alone.
+///
+/// Windows uses `IP_UNICAST_IF` (interface index in network byte order) for
+/// IPv4 and `IPV6_UNICAST_IF` (interface index in host byte order) for IPv6.
+/// Dual-stack IPv6 sockets (`IPV6_V6ONLY == 0`) take part in both, so
+/// IPv4-mapped sends follow the interface of IPv4. The socket family is read via
+/// `SO_PROTOCOL_INFOW` rather than `getsockname`, because `getsockname` fails
+/// on unbound `TcpSocket`s on Windows.
 #[cfg(feature = "daemon")]
 pub(crate) fn bind_to_interface<S: std::os::windows::io::AsSocket>(
-    _socket: &S,
-    _index: u32,
+    socket: &S,
+    ipv6: bool,
+    index: u32,
 ) -> io::Result<()> {
-    Err(io::Error::from(io::ErrorKind::Unsupported))
+    use std::os::windows::io::AsRawSocket;
+    use windows_sys::Win32::Networking::WinSock::{
+        getsockopt, setsockopt, AF_INET, AF_INET6, IPPROTO_IP, IPPROTO_IPV6, IPV6_UNICAST_IF,
+        IPV6_V6ONLY, IP_UNICAST_IF, SOCKET, SOL_SOCKET, SO_PROTOCOL_INFOW, WSAPROTOCOL_INFOW,
+    };
+
+    fn set_u32(raw: SOCKET, level: i32, option: i32, value: u32) -> io::Result<()> {
+        // SAFETY: `raw` is a live socket owned by the caller for this call, and
+        // `value` is a readable 4-byte DWORD that Winsock copies synchronously.
+        let result = unsafe {
+            setsockopt(
+                raw,
+                level,
+                option,
+                (&value as *const u32).cast(),
+                size_of::<u32>() as i32,
+            )
+        };
+        if result != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(())
+    }
+
+    let raw = socket.as_socket().as_raw_socket() as SOCKET;
+    let mut info = std::mem::MaybeUninit::<WSAPROTOCOL_INFOW>::zeroed();
+    let mut info_len = size_of::<WSAPROTOCOL_INFOW>() as i32;
+    // SAFETY: `raw` is a live socket and `info` is a writable buffer of size
+    // `info_len` for `SO_PROTOCOL_INFOW`.
+    let result = unsafe {
+        getsockopt(
+            raw,
+            SOL_SOCKET,
+            SO_PROTOCOL_INFOW,
+            info.as_mut_ptr().cast(),
+            &mut info_len,
+        )
+    };
+    if result != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: `getsockopt` succeeded and initialized `WSAPROTOCOL_INFOW`.
+    let family = unsafe { info.assume_init() }.iAddressFamily;
+    if family != i32::from(AF_INET) && family != i32::from(AF_INET6) {
+        return Err(io::Error::from(io::ErrorKind::Unsupported));
+    }
+    let is_ipv6 = family == i32::from(AF_INET6);
+    if ipv6 {
+        return if is_ipv6 {
+            set_u32(raw, IPPROTO_IPV6, IPV6_UNICAST_IF, index)
+        } else {
+            Ok(())
+        };
+    }
+    if is_ipv6 {
+        let mut v6only: u32 = 1;
+        let mut opt_len = size_of::<u32>() as i32;
+        // SAFETY: `raw` is a live IPv6 socket and `v6only` is a writable DWORD.
+        let got = unsafe {
+            getsockopt(
+                raw,
+                IPPROTO_IPV6,
+                IPV6_V6ONLY,
+                (&mut v6only as *mut u32).cast(),
+                &mut opt_len,
+            )
+        };
+        if got != 0 || v6only != 0 {
+            return Ok(());
+        }
+    }
+    set_u32(raw, IPPROTO_IP, IP_UNICAST_IF, index.to_be())
 }
 
 /// Checks whether Windows unprivileged ICMP (`IcmpCreateFile`) is available.
@@ -1376,5 +1507,98 @@ mod tests {
         server.write_all(b"pong").await.expect("server write");
         client.read_exact(&mut buffer).await.expect("client read");
         assert_eq!(&buffer, b"pong");
+    }
+
+    #[cfg(feature = "daemon")]
+    #[test]
+    fn a_socket_of_either_family_is_bound_to_an_interface_and_unbound() {
+        use std::os::windows::io::AsRawSocket;
+        use windows_sys::Win32::Networking::WinSock::{
+            getsockopt, IPPROTO_IP, IPPROTO_IPV6, IPV6_UNICAST_IF, IP_UNICAST_IF, SOCKET,
+        };
+
+        fn read_u32(raw: SOCKET, level: i32, option: i32) -> u32 {
+            let mut value: u32 = 0;
+            let mut len = size_of::<u32>() as i32;
+            let result = unsafe {
+                getsockopt(
+                    raw,
+                    level,
+                    option,
+                    (&mut value as *mut u32).cast(),
+                    &mut len,
+                )
+            };
+            assert_eq!(
+                result,
+                0,
+                "getsockopt failed: {}",
+                io::Error::last_os_error()
+            );
+            value
+        }
+
+        let index = if_addrs::get_if_addrs()
+            .expect("interfaces")
+            .into_iter()
+            .find(|interface| interface.is_loopback())
+            .and_then(|interface| interface.index)
+            .expect("loopback index");
+
+        let v4 = std::net::UdpSocket::bind("0.0.0.0:0").expect("bind v4");
+        let raw_v4 = v4.as_raw_socket() as SOCKET;
+        bind_to_interface(&v4, false, index).expect("bind v4 to interface");
+        assert_eq!(read_u32(raw_v4, IPPROTO_IP, IP_UNICAST_IF), index);
+        bind_to_interface(&v4, false, 0).expect("unbind v4");
+        assert_eq!(read_u32(raw_v4, IPPROTO_IP, IP_UNICAST_IF), 0);
+
+        let v6 = std::net::UdpSocket::bind("[::]:0").expect("bind v6");
+        let raw_v6 = v6.as_raw_socket() as SOCKET;
+        bind_to_interface(&v6, true, index).expect("bind v6 to interface");
+        assert_eq!(read_u32(raw_v6, IPPROTO_IPV6, IPV6_UNICAST_IF), index);
+        bind_to_interface(&v6, true, 0).expect("unbind v6");
+        assert_eq!(read_u32(raw_v6, IPPROTO_IPV6, IPV6_UNICAST_IF), 0);
+        // What the caller goes by; a card whose IPv6 is off answers the same.
+        let refused = bind_to_interface(&v6, true, u32::from(u16::MAX)).expect_err("no such card");
+        assert_eq!(refused.kind(), io::ErrorKind::InvalidInput);
+
+        // A dual-stack UDP socket follows the interface of each family.
+        let dual = socket2::Socket::new(
+            socket2::Domain::IPV6,
+            socket2::Type::DGRAM,
+            Some(socket2::Protocol::UDP),
+        )
+        .expect("dual socket");
+        dual.set_only_v6(false).expect("dual stack");
+        let raw_dual = dual.as_raw_socket() as SOCKET;
+        bind_to_interface(&dual, true, index).expect("bind dual for IPv6");
+        assert_eq!(read_u32(raw_dual, IPPROTO_IPV6, IPV6_UNICAST_IF), index);
+        assert_eq!(read_u32(raw_dual, IPPROTO_IP, IP_UNICAST_IF), 0);
+        bind_to_interface(&dual, false, index).expect("bind dual for IPv4");
+        assert_eq!(read_u32(raw_dual, IPPROTO_IPV6, IPV6_UNICAST_IF), index);
+        assert_eq!(read_u32(raw_dual, IPPROTO_IP, IP_UNICAST_IF), index);
+        bind_to_interface(&dual, true, 0).expect("unbind dual for IPv6");
+        assert_eq!(read_u32(raw_dual, IPPROTO_IPV6, IPV6_UNICAST_IF), 0);
+        assert_eq!(read_u32(raw_dual, IPPROTO_IP, IP_UNICAST_IF), index);
+        bind_to_interface(&dual, false, 0).expect("unbind dual for IPv4");
+        assert_eq!(read_u32(raw_dual, IPPROTO_IP, IP_UNICAST_IF), 0);
+
+        // Unbound TCP sockets (as created by egress::connect_one) must bind cleanly.
+        let tcp_v4 = tokio::net::TcpSocket::new_v4().expect("tcp v4");
+        bind_to_interface(&tcp_v4, false, index).expect("bind unbound tcp v4");
+        assert_eq!(
+            read_u32(tcp_v4.as_raw_socket() as SOCKET, IPPROTO_IP, IP_UNICAST_IF),
+            index
+        );
+        let tcp_v6 = tokio::net::TcpSocket::new_v6().expect("tcp v6");
+        bind_to_interface(&tcp_v6, true, index).expect("bind unbound tcp v6");
+        assert_eq!(
+            read_u32(
+                tcp_v6.as_raw_socket() as SOCKET,
+                IPPROTO_IPV6,
+                IPV6_UNICAST_IF
+            ),
+            index
+        );
     }
 }

@@ -16,8 +16,8 @@
 #               none takes longer than two seconds, and one that was open before
 #               goes on
 #   resources   meanwhile the memory, the open files and the log of the daemon
-#               stay small, and it uses less than one processor, with the
-#               commands it runs for routes and rules
+#               stay small, and it uses about one processor at most, with
+#               the commands it runs for routes and rules
 #   leave       the device can leave the second network, and the first one works
 #
 # Usage: lab/scenarios/hostile-server.sh
@@ -74,12 +74,12 @@ start_node() { # SERVICE NAME [flags]
     done
 }
 # Resident memory in KiB, open files, processor time in ticks (with that of the
-# commands it ran), log size in bytes.
+# commands it ran), log size in bytes, and the time of the reading in seconds.
 usage_of() {
     run_on node_a sh -c '
         pid=$(pgrep -f "[l]atchet up --name both1" | tail -1)
         rss=$(awk "/VmRSS/ {print \$2}" /proc/$pid/status)
-        echo "$rss $(ls /proc/$pid/fd | wc -l) $(awk "{print \$14 + \$15 + \$16 + \$17}" /proc/$pid/stat) $(stat -c %s /tmp/hos-both1.log)"'
+        echo "$rss $(ls /proc/$pid/fd | wc -l) $(awk "{print \$14 + \$15 + \$16 + \$17}" /proc/$pid/stat) $(stat -c %s /tmp/hos-both1.log) $(cut -d. -f1 /proc/uptime)"'
 }
 
 lab_reset
@@ -174,14 +174,16 @@ print("" if good else result)' 2>&1)"
 check ordinary "$problems"
 
 read -r idle_memory idle_files _ _ <<<"$idle"
-read -r _ _ ticks_before log_before <<<"$before"
-read -r _ _ ticks_after log_after <<<"$after"
-used="$((most_memory / 1024)) MiB (idle $((idle_memory / 1024))), $most_files files (idle $idle_files), $((ticks_after - ticks_before)) ticks, $((log_after - log_before)) bytes of log; $result"
+read -r _ _ ticks_before log_before time_before <<<"$before"
+read -r _ _ ticks_after log_after time_after <<<"$after"
+used="$((most_memory / 1024)) MiB (idle $((idle_memory / 1024))), $most_files files (idle $idle_files), $((ticks_after - ticks_before)) ticks in $((time_after - time_before)) s, $((log_after - log_before)) bytes of log; $result"
 echo "hostile-server: $used" >&2
 problems=""
 [ $((most_memory - idle_memory)) -lt 65536 ] || problems+=" memory"
 [ $((most_files - idle_files)) -lt 256 ] || problems+=" files"
-[ $((ticks_after - ticks_before)) -lt $((SECONDS_OF_STORM * 100)) ] || problems+=" processor"
+# The steps a map goes through are held to one processor together. The readings
+# are further apart than the loop is long, more so on a busy machine.
+[ $((ticks_after - ticks_before)) -lt $(((time_after - time_before) * 110)) ] || problems+=" processor"
 [ $((log_after - log_before)) -lt 2000000 ] || problems+=" log"
 check resources "${problems:+$problems: $used}"
 

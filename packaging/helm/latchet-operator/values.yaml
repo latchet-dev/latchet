@@ -13,25 +13,27 @@ proxyImage:
   pullPolicy: IfNotPresent
 
 # Logical cluster name reported in proxy registration hostnames (k8s-svc:<cluster>/<ns>/<svc>).
+# Use a value no other cluster on the same network uses: two clusters with the same
+# name remove each other's nodes for Services or Connectors of the same name.
+# "default" is refused when cloud.enabled is true with injection or Connectors.
 clusterName: default
 
 # Leave empty to watch Services in all namespaces, or set one namespace name to limit scope.
 watchNamespace: ""
 
-# Self-hosted control server mode: pre-created Secret in the operator namespace
-# holding a reusable ephemeral join key:
+# Pre-created Secret in the operator namespace holding a reusable ephemeral
+# join key:
 #   printf '%s' "$LATCHET_JOIN" | kubectl -n latchet-system create secret generic latchet-operator-join \
 #     --from-file=LATCHET_JOIN=/dev/stdin
 joinSecret:
   name: latchet-operator-join
   key: LATCHET_JOIN
 
-# Optional hosted-cloud scoped operator token mode (cloud endpoint shipped separately).
-# When enabled, the operator mounts a scoped token restricted to one network and
-# an allowed tag subset, and mints one ephemeral join key per managed Service.
+# Use an operator token instead of the join Secret. When enabled, the operator mounts a scoped token restricted to one network and
+# an allowed tag subset, mints one ephemeral join key per managed Service or Connector, and auto-rotates latchet-sidecar-join.
 cloud:
   enabled: false
-  apiUrl: ""
+  apiUrl: https://app.latchet.dev/api
   tokenSecretName: latchet-operator-cloud-token
   tokenSecretKey: LATCHET_OPERATOR_TOKEN
 
@@ -84,9 +86,11 @@ securityContext:
     drop:
       - ALL
 
-# Self-hosted only. Set one trusted application namespace to enable injection.
+# Set one trusted application namespace to enable sidecar injection.
 injection:
   namespace: ""
   rotateSeconds: 86400
+  # Tags requested for the auto-rotated sidecar join key in cloud mode (must be allowed by the operator token).
+  tags: []
 connectors:
   enabled: false

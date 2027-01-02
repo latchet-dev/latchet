@@ -1,0 +1,78 @@
+From: Turone <1109439+turone@users.noreply.github.com>
+Subject: [PATCH] proto: reject a final size below data that was already received
+
+Upstream: https://github.com/quinn-rs/quinn/commit/e533a3fddf49e17dea32e6cbf48842e0142bf7e6
+on the 0.11.x branch, after quinn-proto 0.11.19.
+License: MIT OR Apache-2.0, as quinn-proto.
+
+A following RESET_STREAM underflowed the count of received data, which
+switched off the connection receive window.
+Drop this patch once a quinn-proto 0.11 release contains the change.
+
+diff --git a/src/connection/streams/recv.rs b/src/connection/streams/recv.rs
+index 6a3b43eb..3bddbee9 100644
+--- a/src/connection/streams/recv.rs
++++ b/src/connection/streams/recv.rs
+@@ -62,6 +62,11 @@ impl Recv {
+                 debug!(end, final_offset, "final size error");
+                 return Err(TransportError::FINAL_SIZE_ERROR(""));
+             }
++        } else if frame.fin && end < self.end {
++            debug!(end, received = self.end, "final size error");
++            return Err(TransportError::FINAL_SIZE_ERROR(
++                "lower than high water mark",
++            ));
+         }
+ 
+         let new_bytes = self.credit_consumed_by(end, received, max_data)?;
+diff --git a/src/connection/streams/state.rs b/src/connection/streams/state.rs
+index 9df0b396..0ced4b0a 100644
+--- a/src/connection/streams/state.rs
++++ b/src/connection/streams/state.rs
+@@ -1927,6 +1927,46 @@ mod tests {
+         assert_eq!(client.local_max_data - initial_max, 48);
+     }
+ 
++    #[test]
++    fn final_size_below_received_data() {
++        let id = StreamId::new(Side::Server, Dir::Uni, 0);
++        let stream_frame = |offset, len, fin| frame::Stream {
++            id,
++            offset,
++            fin,
++            data: Bytes::from_static(&[0; 16][..len]),
++        };
++        for stopped in [false, true] {
++            let mut client = make(Side::Client);
++            let _ = client.received(stream_frame(0, 10, false), 10).unwrap();
++            if stopped {
++                let mut pending = Retransmits::default();
++                RecvStream {
++                    id,
++                    state: &mut client,
++                    pending: &mut pending,
++                }
++                .stop(0u32.into())
++                .unwrap();
++            }
++            // The stream can't end before data that was already received
++            for (offset, len) in [(0, 0), (0, 5), (9, 0)] {
++                assert_eq!(
++                    client
++                        .received(stream_frame(offset, len, true), len)
++                        .unwrap_err()
++                        .code,
++                    TransportErrorCode::FINAL_SIZE_ERROR,
++                    "final size {} with 10 bytes received, stopped: {stopped}",
++                    offset + len as u64
++                );
++            }
++            // It can end where that data ends
++            let _ = client.received(stream_frame(10, 0, true), 0).unwrap();
++            assert_eq!(client.data_recvd, 10);
++        }
++    }
++
+     #[test]
+     fn stream_limit_fixed() {
+         let mut client = make(Side::Client);

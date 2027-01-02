@@ -22,10 +22,10 @@ on:
         description: Publish the Go module that the run of this release tag built (for example v0.2.4) when its own publish-go could not; needs dry_run off
         type: string
         default: ""
-      publish_missing:
-        description: Upload to PyPI and crates.io what the current version is missing there (needs dry_run off; what is already published is skipped)
-        type: boolean
-        default: false
+      publish_missing_from_tag:
+        description: Upload to PyPI and crates.io what this release tag (for example v0.2.7) is missing there from its source; needs dry_run off (what is already published is skipped)
+        type: string
+        default: ""
 
 permissions:
   contents: read
@@ -47,16 +47,17 @@ jobs:
       run_python_builds: ${{ steps.route.outputs.run_python_builds }}
       run_image_builds: ${{ steps.route.outputs.run_image_builds }}
       run_audit: ${{ steps.route.outputs.run_audit }}
-      source_ref: ${{ steps.route.outputs.source_ref }}
+      source_ref: ${{ steps.verify-tag.outputs.source_ref || steps.route.outputs.source_ref }}
     steps:
       - name: Compute release plan
         id: route
         env:
           EVENT_NAME: ${{ github.event_name }}
+          DRY_RUN: ${{ inputs.dry_run }}
           PUBLISH_TEST_REGISTRIES: ${{ inputs.publish_test_registries }}
           IMAGES_FROM_TAG: ${{ inputs.images_from_tag }}
           GO_FROM_TAG: ${{ inputs.go_from_tag }}
-          PUBLISH_MISSING: ${{ inputs.publish_missing }}
+          PUBLISH_MISSING_FROM_TAG: ${{ inputs.publish_missing_from_tag }}
         run: |
           set -euo pipefail
 
@@ -75,11 +76,29 @@ jobs:
               echo "error: images_from_tag must not contain whitespace; pass a release tag such as v0.2.2" >&2
               exit 1
             fi
+            if [[ "$PUBLISH_MISSING_FROM_TAG" =~ [[:space:]] ]]; then
+              echo "error: publish_missing_from_tag must not contain whitespace; pass a release tag such as v0.2.7" >&2
+              exit 1
+            fi
+            if [ -n "$PUBLISH_MISSING_FROM_TAG" ]; then
+              if [[ "$PUBLISH_MISSING_FROM_TAG" != v* ]]; then
+                echo "error: publish_missing_from_tag must start with v; pass a release tag such as v0.2.7" >&2
+                exit 1
+              fi
+              if [[ "$PUBLISH_MISSING_FROM_TAG" == *-rc.* ]]; then
+                echo "error: publish_missing_from_tag does not allow pre-release -rc. tags; pass a release tag such as v0.2.7" >&2
+                exit 1
+              fi
+              if [[ "$PUBLISH_MISSING_FROM_TAG" == */* ]] || ! git check-ref-format "refs/tags/$PUBLISH_MISSING_FROM_TAG" >/dev/null 2>&1; then
+                echo "error: publish_missing_from_tag must be a valid release tag such as v0.2.7" >&2
+                exit 1
+              fi
+            fi
 
             modes=()
             [ -n "$GO_FROM_TAG" ] && modes+=("go_from_tag")
             [ -n "$IMAGES_FROM_TAG" ] && modes+=("images_from_tag")
-            [ "$PUBLISH_MISSING" = "true" ] && modes+=("publish_missing")
+            [ -n "$PUBLISH_MISSING_FROM_TAG" ] && modes+=("publish_missing_from_tag")
             [ "$PUBLISH_TEST_REGISTRIES" = "true" ] && modes+=("publish_test_registries")
 
             if [ "${#modes[@]}" -gt 1 ]; then
@@ -98,7 +117,11 @@ jobs:
               run_image_builds=true
               run_audit=true
               source_ref="$IMAGES_FROM_TAG"
-            elif [ "$PUBLISH_MISSING" = "true" ]; then
+            elif [ -n "$PUBLISH_MISSING_FROM_TAG" ]; then
+              if [ "$DRY_RUN" != "true" ] && [ "$GITHUB_REF" != "refs/heads/main" ]; then
+                echo "error: publish_missing_from_tag with dry_run off must be dispatched from refs/heads/main (got $GITHUB_REF)" >&2
+                exit 1
+              fi
               run_sdk_builds=false
               run_python_builds=true
               run_image_builds=false
@@ -118,6 +141,35 @@ jobs:
             echo "run_audit=$run_audit"
             echo "source_ref=$source_ref"
           } | tee -a "$GITHUB_OUTPUT"
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        if: github.event_name == 'workflow_dispatch' && inputs.publish_missing_from_tag != ''
+        with:
+          ref: refs/tags/${{ inputs.publish_missing_from_tag }}
+      - name: Verify publish_missing_from_tag
+        id: verify-tag
+        if: github.event_name == 'workflow_dispatch' && inputs.publish_missing_from_tag != ''
+        env:
+          PUBLISH_MISSING_FROM_TAG: ${{ inputs.publish_missing_from_tag }}
+        run: |
+          set -euo pipefail
+          tagged="$(git rev-parse --verify --quiet "refs/tags/${PUBLISH_MISSING_FROM_TAG}^{commit}" || true)"
+          if [ -z "$tagged" ]; then
+            echo "error: tag $PUBLISH_MISSING_FROM_TAG does not exist" >&2
+            exit 1
+          fi
+          head_sha="$(git rev-parse HEAD)"
+          if [ "$tagged" != "$head_sha" ]; then
+            echo "error: checked out $head_sha, expected $PUBLISH_MISSING_FROM_TAG commit $tagged" >&2
+            exit 1
+          fi
+          workspace="$(sed -n '/^\[workspace.package\]/,/^\[/s/^version = "\(.*\)"/\1/p' Cargo.toml)"
+          [ -n "$workspace" ] || { echo "error: cannot read the workspace version from Cargo.toml" >&2; exit 1; }
+          expected="${PUBLISH_MISSING_FROM_TAG#v}"
+          if [ "$workspace" != "$expected" ]; then
+            echo "error: tag $PUBLISH_MISSING_FROM_TAG does not match Cargo.toml workspace version $workspace" >&2
+            exit 1
+          fi
+          echo "source_ref=$tagged" | tee -a "$GITHUB_OUTPUT"
 
   pick-mac:
     needs: plan
@@ -143,7 +195,7 @@ jobs:
           set -euo pipefail
           mkdir -p dist/crates
           : > dist/cargo-list.txt
-          for crate in latchet-proto latchet-sys latchet-audit latchet-policy latchet-tun latchet-core latchet latchet-control latchet-ffi; do
+          for crate in latchet-proto latchet-sys latchet-audit latchet-policy latchet-core latchet-tun latchet latchet-control latchet-ffi; do
             echo "=== $crate ===" >> dist/cargo-list.txt
             cargo package -p "$crate" --list >> dist/cargo-list.txt
           done
@@ -191,6 +243,8 @@ jobs:
     runs-on: ${{ matrix.os != 'macos-15' && matrix.os || github.run_attempt == 1 && needs.pick-mac.outputs.first || needs.pick-mac.outputs.retry }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          ref: ${{ needs.plan.outputs.source_ref }}
       - uses: dtolnay/rust-toolchain@62b06d8e4ae0728df1020d4e7e75e9a881fca394 # 1.91.0
         if: "!endsWith(matrix.target, '-linux-musl')"
         with:
@@ -255,6 +309,8 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          ref: ${{ needs.plan.outputs.source_ref }}
       - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
         with:
           python-version: "3.12"
@@ -314,6 +370,9 @@ jobs:
           - os: windows-latest
             target: x86_64-pc-windows-msvc
             pkg_suffix: win32-x64-msvc
+            # npm's name filter refuses latchet-win32-x64-msvc. native.js
+            # knows this name too.
+            pkg_name: latchet-windows-x64
             npm_os: win32
             npm_cpu: x64
             npm_libc: ""
@@ -357,17 +416,19 @@ jobs:
           fi
       - name: Pack platform prebuild package
         shell: bash
+        env:
+          PKG_NAME: ${{ matrix.pkg_name || format('latchet-{0}', matrix.pkg_suffix) }}
         run: |
           set -euo pipefail
           version="$(node -p "require('./bindings/node/package.json').version")"
-          stage="dist/node-platform/latchet-${{ matrix.pkg_suffix }}"
+          stage="dist/node-platform/$PKG_NAME"
           mkdir -p "$stage"
           cp "bindings/node/latchet-node.${{ matrix.pkg_suffix }}.node" "$stage/"
           cp LICENSE-APACHE NOTICE "$stage/"
           node -e '
             const fs = require("fs");
             const pkg = {
-              name: "latchet-" + process.argv[1],
+              name: process.env.PKG_NAME,
               version: process.argv[2],
               description: "Prebuilt native addon for latchet (" + process.argv[1] + ")",
               license: "Apache-2.0",
@@ -383,6 +444,10 @@ jobs:
           ' "${{ matrix.pkg_suffix }}" "$version" "${{ matrix.npm_os }}" "${{ matrix.npm_cpu }}" "${{ matrix.npm_libc }}" "$stage"
           mkdir -p dist/tarballs
           (cd "$stage" && npm pack --pack-destination ../../tarballs)
+          if [ "$RUNNER_OS" = Linux ]; then
+            command -v zopfli >/dev/null || { sudo apt-get update -qq && sudo apt-get install -y --no-install-recommends zopfli; }
+            bash scripts/repack-gzip.sh dist/tarballs/*.tgz
+          fi
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: node-platform-${{ matrix.pkg_suffix }}
@@ -457,7 +522,7 @@ jobs:
     needs: [plan, pick-mac]
     if: needs.plan.outputs.run_sdk_builds == 'true'
     # The two macOS CLI archives and macos-provenance.json, the same files the
-    # release build takes from the Mac builder. The archives are ad-hoc signed
+    # release build takes from here. The archives are ad-hoc signed
     # by the linker only; there is no Developer ID signing or notarization.
     name: macOS CLI archives
     runs-on: ${{ github.run_attempt == 1 && needs.pick-mac.outputs.first || needs.pick-mac.outputs.retry }}
@@ -719,34 +784,6 @@ jobs:
       version: ${{ github.ref_name }}
       check_sites: false
 
-  # A manual publish uploads what the workflow built from the current commit, so
-  # that commit has to be the one the release tag points at: a registry upload
-  # cannot be taken back, and main moves on after the tag.
-  check-publish-source:
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
-        if: github.event_name == 'workflow_dispatch' && inputs.publish_missing
-        with:
-          fetch-depth: 0
-      - name: The commit is the one the release tag points at
-        if: github.event_name == 'workflow_dispatch' && inputs.publish_missing
-        run: |
-          set -euo pipefail
-          workspace="$(sed -n '/^\[workspace.package\]/,/^\[/s/^version = "\(.*\)"/\1/p' Cargo.toml)"
-          [ -n "$workspace" ] || { echo "cannot read the workspace version from Cargo.toml"; exit 1; }
-          tag="v$workspace"
-          tagged="$(git rev-parse --verify --quiet "refs/tags/$tag^{commit}" || true)"
-          if [ -z "$tagged" ]; then
-            echo "tag $tag does not exist, so this commit is not a release: publish_missing only uploads a tagged release. Tag the release first, then run this workflow from the tagged commit."
-            exit 1
-          fi
-          if [ "$tagged" != "$GITHUB_SHA" ]; then
-            echo "this run is at $GITHUB_SHA but tag $tag points at $tagged: publish_missing would upload code that is not the release. Run it again from the commit that $tag points at."
-            exit 1
-          fi
-          echo "$tag points at this commit ($tagged)"
-
   publish-testpypi:
     needs: [audit-crates, build-python, build-python-sdist]
     if: github.event_name == 'workflow_dispatch' && inputs.publish_test_registries == true
@@ -776,11 +813,11 @@ jobs:
           packages-dir: dist/python
 
   publish-crates:
-    needs: [audit-crates, check-publish-source]
+    needs: [plan, audit-crates]
     if: >-
       (github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') && !contains(github.ref, '-rc.')) ||
       (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' &&
-       inputs.publish_missing && !inputs.dry_run)
+       inputs.publish_missing_from_tag != '' && !inputs.dry_run)
     runs-on: ubuntu-latest
     environment: release-crates
     permissions:
@@ -788,6 +825,8 @@ jobs:
       contents: read
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          ref: ${{ needs.plan.outputs.source_ref }}
       - uses: dtolnay/rust-toolchain@62b06d8e4ae0728df1020d4e7e75e9a881fca394 # 1.91.0
       # The script takes a fresh trusted-publishing token for each crate: one
       # token lasts 30 minutes, less than the crates.io rate-limit waits.
@@ -796,11 +835,11 @@ jobs:
           bash scripts/publish-crates.sh
 
   publish-pypi:
-    needs: [audit-crates, build-python, build-python-sdist, check-publish-source]
+    needs: [plan, audit-crates, build-python, build-python-sdist]
     if: >-
       (github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') && !contains(github.ref, '-rc.')) ||
       (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' &&
-       inputs.publish_missing && !inputs.dry_run)
+       inputs.publish_missing_from_tag != '' && !inputs.dry_run)
     runs-on: ubuntu-latest
     environment: release-pypi
     permissions:
@@ -864,7 +903,7 @@ jobs:
             exit 1
           fi
           version="$(node -p "require('./bindings/node/package.json').version")"
-          for suffix in linux-x64-gnu linux-arm64-gnu linux-riscv64-gnu linux-x64-musl darwin-x64 darwin-arm64 win32-x64-msvc win32-arm64-msvc; do
+          for suffix in linux-x64-gnu linux-arm64-gnu linux-riscv64-gnu linux-x64-musl darwin-x64 darwin-arm64 windows-x64 win32-arm64-msvc; do
             tgz="dist/node-platform/latchet-${suffix}-${version}.tgz"
             if [ ! -f "$tgz" ] || [ ! -s "$tgz" ]; then
               echo "missing or empty platform tarball: $tgz"
@@ -879,13 +918,10 @@ jobs:
               }
             ' "latchet-${suffix}" "$version" "$tgz"
           done
-      # npm's name filter refuses latchet-win32-x64-msvc, so that addon ships
-      # inside the main package instead; native.js loads it from beside itself.
       - name: Publish platform prebuild packages with OIDC provenance
         run: |
           set -euo pipefail
           for tgz in dist/node-platform/*.tgz; do
-            case "$tgz" in *latchet-win32-x64-msvc-*) continue ;; esac
             # A rerun after a partial publish must not stop at the packages
             # that already went out: npm refuses to publish a version twice.
             spec="$(tar -xOzf "$tgz" package/package.json | node -p 'const p=JSON.parse(require("fs").readFileSync(0,"utf8")); p.name+"@"+p.version')"
@@ -899,12 +935,11 @@ jobs:
           stage="dist/node-main"
           mkdir -p "$stage"
           cp bindings/node/index.js bindings/node/index.d.ts bindings/node/native.js bindings/node/README.md LICENSE-APACHE NOTICE "$stage/"
-          tar -xzf dist/node-platform/latchet-win32-x64-msvc-"$version".tgz -C "$stage" --strip-components=1 package/latchet-node.win32-x64-msvc.node
           node -e '
             const fs = require("fs");
             const pkg = JSON.parse(fs.readFileSync("bindings/node/package.json", "utf8"));
             const v = pkg.version;
-            pkg.files = ["index.js", "index.d.ts", "native.js", "latchet-node.win32-x64-msvc.node", "README.md", "LICENSE-APACHE", "NOTICE"];
+            pkg.files = ["index.js", "index.d.ts", "native.js", "README.md", "LICENSE-APACHE", "NOTICE"];
             pkg.optionalDependencies = {
               "latchet-linux-x64-gnu": v,
               "latchet-linux-arm64-gnu": v,
@@ -912,6 +947,7 @@ jobs:
               "latchet-linux-riscv64-gnu": v,
               "latchet-darwin-x64": v,
               "latchet-darwin-arm64": v,
+              "latchet-windows-x64": v,
               "latchet-win32-arm64-msvc": v
             };
             fs.writeFileSync(process.argv[1] + "/package.json", JSON.stringify(pkg, null, 2) + "\n");

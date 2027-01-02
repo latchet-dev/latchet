@@ -84,6 +84,9 @@ int main(void) {
     expect("wait on a stream that was never returned",
            latchet_stream_wait_closed(99, 100, &error), LATCHET_INVALID_ARGUMENT);
     expect_code("wait on a stream that was never returned", &error, "invalid_argument");
+    expect("end of a stream that was never returned",
+           latchet_stream_end(99, &error), LATCHET_INVALID_ARGUMENT);
+    expect_code("end of a stream that was never returned", &error, "invalid_argument");
 
     /* Options: null, without a size, without a state location, unknown flag. */
     latchet_options options = {0};

@@ -95,8 +95,7 @@ impl Path {
             let now = self.base + at;
             let pn = first_pn + i as u64;
             self.in_flight -= MSS;
-            self.bbr
-                .on_packet_acked(now, now - RTT, MSS, false, RTT, RTT);
+            self.bbr.on_packet_acked(now, now - RTT, MSS, false, RTT);
             self.bbr.on_end_acks(now, self.in_flight, false, Some(pn));
             check(&self.bbr);
         }
@@ -189,7 +188,7 @@ fn probe_rtt_waits_ten_seconds_after_first_ack_before_entering() {
 
     // Even when the very first ACK is application-limited, min_rtt must be
     // captured and the 10 s expiry window anchored without entering ProbeRtt.
-    bbr.on_packet_acked(base, base, MSS, true, RTT, RTT);
+    bbr.on_packet_acked(base, base - RTT, MSS, true, RTT);
     bbr.on_end_acks(base, MSS, true, Some(0));
     assert_eq!(bbr.min_rtt, RTT);
     assert_eq!(bbr.mode, Mode::Startup);
@@ -226,7 +225,7 @@ fn probe_rtt_waits_ten_seconds_after_first_ack_before_entering() {
     let drain_now = path.base + path.clock + Duration::from_millis(50);
     path.bbr.on_sent(drain_now, MSS, path.next_pn);
     path.bbr
-        .on_packet_acked(drain_now, drain_now - RTT, MSS, false, RTT, RTT);
+        .on_packet_acked(drain_now, drain_now - RTT, MSS, false, RTT);
     path.bbr
         .on_end_acks(drain_now, 0, false, Some(path.next_pn));
     assert!(path.bbr.exit_probe_rtt_at.is_some());
@@ -234,11 +233,26 @@ fn probe_rtt_waits_ten_seconds_after_first_ack_before_entering() {
     let exit_now = drain_now + PROBE_RTT_TIME + Duration::from_millis(10);
     path.bbr.on_sent(exit_now, MSS, path.next_pn + 1);
     path.bbr
-        .on_packet_acked(exit_now, exit_now - RTT, MSS, false, RTT, RTT);
+        .on_packet_acked(exit_now, exit_now - RTT, MSS, false, RTT);
     path.bbr
         .on_end_acks(exit_now, 0, false, Some(path.next_pn + 1));
     assert_eq!(path.bbr.mode, Mode::ProbeBw);
     assert!(path.bbr.probe_rtt_last_started_at.unwrap() > enter_anchor);
+}
+
+#[test]
+fn probe_rtt_keeps_the_rate_of_a_local_network() {
+    let window = |min_rtt| {
+        let mut bbr = Bbr::new(MSS as u16);
+        bbr.min_rtt = min_rtt;
+        bbr.max_bandwidth.max_filter.update_max(1, 20 * FAST);
+        bbr.mode = Mode::ProbeRtt;
+        bbr.window()
+    };
+    // 200 Mbit/s with answers after 1 ms, although packets travel for 0.1 ms.
+    assert!(window(Duration::from_micros(100)) >= 20 * FAST / 1000);
+    // A longer path still gives up a quarter of its window.
+    assert_eq!(window(RTT), 20 * FAST / 20 * 3 / 4);
 }
 
 #[test]
@@ -317,10 +331,9 @@ fn transport_probe_tracks_in_flight_delivery_and_jitter() {
     bbr.on_sent(now, 4 * MSS, 1);
     bbr.on_packet_acked(
         now,
-        now,
+        now - Duration::from_millis(20),
         2 * MSS,
         false,
-        Duration::from_millis(20),
         Duration::from_millis(20),
     );
     bbr.record_probe_rtt_values(20_000, 20_000, 20_000);
@@ -330,10 +343,9 @@ fn transport_probe_tracks_in_flight_delivery_and_jitter() {
     bbr.on_sent(now, 4 * MSS, 2);
     bbr.on_packet_acked(
         now,
-        now,
+        now - Duration::from_millis(20),
         4 * MSS,
         false,
-        Duration::from_millis(20),
         Duration::from_millis(20),
     );
     bbr.record_probe_rtt_values(21_500, 20_000, 32_000);
@@ -388,7 +400,6 @@ struct Sim {
     in_flight: u64,
     next_send: Duration,
     srtt: Duration,
-    min_rtt: Duration,
     events: BinaryHeap<Event>,
     rng: u64,
     sent: u64,
@@ -422,7 +433,6 @@ impl Sim {
             in_flight: 0,
             next_send: Duration::ZERO,
             srtt: Duration::ZERO,
-            min_rtt: Duration::MAX,
             events: BinaryHeap::new(),
             rng: 0x2545_f491_4f6c_dd1d,
             sent: 0,
@@ -486,6 +496,15 @@ impl Sim {
             let next_event = self.events.peek().map(|e| e.0 .0);
             let can_send = self.in_flight + MSS <= self.bbr.window();
             let send_at = self.next_send.max(self.now);
+            let sends = can_send.then_some(send_at);
+            if next_event
+                .into_iter()
+                .chain(sends)
+                .min()
+                .is_none_or(|t| t >= until)
+            {
+                break;
+            }
             if can_send && next_event.is_none_or(|t| send_at <= t) {
                 self.now = send_at;
                 let pn = self.next_pn;
@@ -531,21 +550,14 @@ impl Sim {
                 self.next_send = self.next_send.max(at + self.wake);
             }
             let sample = at - sent_at;
-            self.min_rtt = self.min_rtt.min(sample);
             self.srtt = if self.srtt.is_zero() {
                 sample
             } else {
                 (self.srtt * 7 + sample) / 8
             };
             self.largest_acked = self.largest_acked.max(pn);
-            self.bbr.on_packet_acked(
-                now,
-                self.base + sent_at,
-                MSS,
-                self.app_limited,
-                self.min_rtt,
-                self.srtt,
-            );
+            self.bbr
+                .on_packet_acked(now, self.base + sent_at, MSS, self.app_limited, self.srtt);
             self.bbr.on_end_acks(
                 now,
                 self.in_flight,
@@ -767,7 +779,7 @@ fn lossy_rounds(bbr: &mut Bbr, at: &mut Instant, rounds: u64, srtt: Duration) {
         *at += RTT;
         bbr.on_congestion_event(*at, *at - RTT, false, LOST * MSS);
         for _ in LOST..PER_ROUND {
-            bbr.on_packet_acked(*at, *at - srtt, MSS, false, RTT, srtt);
+            bbr.on_packet_acked(*at, *at - srtt, MSS, false, srtt);
         }
         bbr.on_end_acks(*at, 0, false, Some(first + PER_ROUND - 1));
     }
@@ -784,8 +796,12 @@ fn a_lossy_interval_with_a_standing_queue_is_not_a_policer_sample() {
 
     let mut shaped = Bbr::new(MSS as u16);
     let mut at = Instant::now();
-    lossy_rounds(&mut shaped, &mut at, 40, RTT + Duration::from_millis(30));
-    assert!(!shaped.policer.in_use, "shaper taken for a policer");
+    // The first packet finds the queue empty.
+    shaped.on_packet_acked(at, at - RTT, MSS, false, RTT);
+    for _ in 0..40 {
+        lossy_rounds(&mut shaped, &mut at, 1, RTT + Duration::from_millis(30));
+        assert!(!shaped.policer.in_use, "shaper taken for a policer");
+    }
 }
 
 #[test]
@@ -894,7 +910,6 @@ fn the_policed_window_covers_the_wait_for_acks() {
             sent,
             MSS,
             false,
-            bbr.min_rtt,
             bbr.smoothed_rtt,
         );
     }
@@ -913,4 +928,88 @@ fn the_policed_window_covers_the_wait_for_acks() {
     bbr.cwnd = 1 << 20;
     bbr.calculate_cwnd(MSS, 0);
     assert_eq!(bbr.cwnd, POLICED * 4 / 1000);
+}
+
+#[test]
+fn a_longer_path_keeps_its_rate_after_a_short_one() {
+    for (before, after) in [(2, 80), (20, 60), (20, 200)] {
+        let (before, after) = (Duration::from_millis(before), Duration::from_millis(after));
+        let mut sim = Sim::new(
+            before,
+            Limit::Shaper {
+                rate: POLICED,
+                queue: 512 << 10,
+            },
+        );
+        let (_, rate) = sim.measure(secs(2.0), secs(5.0));
+        assert!(rate * 10 >= POLICED * 8, "{before:?}: {:.1}", mbit(rate));
+        // Later than every packet sent on the old route.
+        sim.now = secs(5.0);
+        sim.rtt = after;
+        sim.bbr.rerouted.store(THERE, Ordering::Release);
+        assert!(sim.bbr.restart_on_new_route(sim.base + sim.now));
+        assert!(!sim.bbr.restart_on_new_route(sim.base + sim.now));
+        // Packets of the old route are still being acknowledged, and the queue
+        // in front of the link is the old one.
+        let (_, rate) = sim.measure(secs(7.0), secs(20.0));
+        assert!(
+            rate * 10 >= POLICED * 8,
+            "{:.1} Mbit/s of {:.1} after going from {before:?} to {after:?}, window {}",
+            mbit(rate),
+            mbit(POLICED),
+            sim.bbr.window()
+        );
+    }
+}
+
+/// The peer's packets may move to another route before or after ours do.
+#[test]
+fn a_longer_way_back_keeps_the_rate() {
+    for (first, second, third) in [(2, 41, 80), (20, 20, 80), (150, 95, 150)] {
+        let ms = Duration::from_millis;
+        let mut sim = Sim::new(
+            ms(first),
+            Limit::Shaper {
+                rate: POLICED,
+                queue: 512 << 10,
+            },
+        );
+        sim.run(secs(5.0), |_, _| {});
+        sim.now = secs(5.0);
+        sim.rtt = ms(second);
+        sim.bbr.rerouted.store(THERE, Ordering::Release);
+        assert!(sim.bbr.restart_on_new_route(sim.base + sim.now));
+        sim.run(secs(10.0), |_, _| {});
+        sim.now = secs(10.0);
+        sim.rtt = ms(third);
+        sim.run(secs(11.0), |_, _| {});
+        sim.bbr.rerouted.store(BACK, Ordering::Release);
+        for (from, until) in [(13.0, 20.0), (60.0, 65.0)] {
+            let (_, rate) = sim.measure(secs(from), secs(until));
+            assert!(
+                rate * 10 >= POLICED * 8,
+                "{first}, {second}, {third} ms: {:.1} Mbit/s of {:.1}",
+                mbit(rate),
+                mbit(POLICED)
+            );
+        }
+        assert!(sim.bbr.min_rtt < ms(third) * 5 / 4, "{:?}", sim.bbr.min_rtt);
+    }
+}
+
+/// The patched quinn-proto asks for a change before it sends, and the stock one
+/// never does.
+#[test]
+fn the_first_packet_on_a_new_route_counts_for_it() {
+    let ms = Duration::from_millis;
+    let (start, mut bbr) = (Instant::now(), Bbr::new(1200));
+    bbr.rerouted.store(THERE, Ordering::Release);
+    let sent = start + ms(10);
+    #[cfg(patched_quinn_proto)]
+    assert!(bbr.take_path_change(sent));
+    bbr.on_sent(sent, 1200, 1);
+    bbr.on_packet_acked(start + ms(50), start, 1200, false, ms(40));
+    assert_eq!(bbr.delivered, 0);
+    bbr.on_packet_acked(start + ms(50), sent, 1200, false, ms(40));
+    assert_eq!(bbr.delivered, 1);
 }

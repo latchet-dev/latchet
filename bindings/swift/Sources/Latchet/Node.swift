@@ -68,6 +68,7 @@ public enum Latchet {
             try FileManager.default.createDirectory(
                 at: directory, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700]
             )
+            excludeFromBackup(directory)
             statePath = directory.path
         }
         let flags: UInt32 = (ephemeral ? UInt32(LATCHET_FLAG_EPHEMERAL) : 0) | (gateway ? UInt32(LATCHET_FLAG_GATEWAY) : 0)
@@ -440,13 +441,16 @@ public final class Node: @unchecked Sendable {
     // MARK: Information
 
     /// Finds the member behind a local address (`IP:PORT`) of an exposed connection.
-    public func whois(_ address: String) async throws -> Peer {
+    /// `local` is the address the service accepted the connection on; with both
+    /// addresses the answer is for exactly this connection.
+    public func whois(_ address: String, local: String? = nil) async throws -> Peer {
         try ensureOpen()
         let handle = self.handle
         let json: String? = try await blocking {
             var peer: UnsafeMutablePointer<CChar>?
             var error: UnsafeMutablePointer<CChar>?
-            let status = address.withCString { latchet_whois(handle, $0, &peer, &error) }
+            let ends = local.map { "\(address) \($0)" } ?? address
+            let status = ends.withCString { latchet_whois(handle, $0, &peer, &error) }
             let text = takeString(peer)
             try check(status, error)
             return text
@@ -577,6 +581,23 @@ public final class Node: @unchecked Sendable {
         var error: UnsafeMutablePointer<CChar>?
         let status = latchet_set_power_mode(handle, rawMode, &error)
         try check(status, error)
+    }
+
+    /// Round trips a small encrypted message to another member.
+    ///
+    /// This opens the session to the peer if there is none, checking the path,
+    /// the peer identity, and that the peer answers without requiring a
+    /// published port. `target` is a member name, a suffixed name, or a node id.
+    public func ping(_ target: String, timeout: TimeInterval = 30) async throws {
+        try ensureOpen()
+        try requireTarget(target)
+        let handle = self.handle
+        let deadline = timeoutMillis(timeout, fallback: maxTimeoutMs)
+        try await blocking {
+            var error: UnsafeMutablePointer<CChar>?
+            let status = target.withCString { latchet_ping(handle, $0, deadline, &error) }
+            try check(status, error)
+        }
     }
 
     /// Reports lifecycle changes for the node (`.stateChanged`, `.reconnecting`,

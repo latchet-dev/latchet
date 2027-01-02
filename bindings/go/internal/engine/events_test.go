@@ -6,8 +6,11 @@ import (
 	"crypto/ed25519"
 	"crypto/rand"
 	"encoding/json"
+	"io"
 	"net"
 	"path/filepath"
+	"slices"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -126,6 +129,9 @@ func TestEventStreamEmitsAllParityKindsAndDrainsOnFinish(t *testing.T) {
 		}
 		if parsed["kind"] != want {
 			t.Fatalf("event %d: got kind=%v, want %s (%s)", i, parsed["kind"], want, payload)
+		}
+		if want == "connection" && parsed["proto"] != "tcp" {
+			t.Fatalf("connection event: proto=%q", parsed["proto"])
 		}
 		if i == len(wantKinds)-1 && parsed["state"] != Stopped {
 			t.Fatalf("final control event: got state=%v, want %s", parsed["state"], Stopped)
@@ -501,6 +507,88 @@ func TestEngineStartNetworkWiresUDPBlockedAndUDPDropPeerPort(t *testing.T) {
 	if dropEv["kind"] != "udp_drop" || dropEv["reason"] != "udp_send_dropped" ||
 		dropEv["peer"] != remoteID.ID.String() || dropEv["port"] != float64(5353) {
 		t.Fatalf("unexpected udp_drop event from full replica queue: %s", raw)
+	}
+}
+
+func TestDialPassesAReplicaWhoseMembershipExpired(t *testing.T) {
+	services := []map[string]any{{"proto": "tcp", "port": 80}}
+	serverSess, clientSess, serverID, clientID, _, _ := newTestLoopbackPair(t, "replica-2", services, "")
+	listener, err := serverSess.ListenTCP(80, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer listener.Close()
+
+	expired := newTestIdentity(t).ID
+	var peers, targets []map[string]any
+	for i, key := range []wire.NodeID{expired, serverID.ID} {
+		peers = append(peers, map[string]any{
+			"key": key.String(), "name": []string{"replica-1", "replica-2"}[i], "ip6": wire.NodeIP6(wire.NetworkID{1, 2, 3}, key).String(),
+			"tags": []any{}, "online": true, "home_relay": nil, "endpoints": []any{}, "services": services,
+			"allow_in": []string{"*"}, "allow_out": []string{"*"},
+		})
+		targets = append(targets, map[string]any{"kind": "node", "key": key.String()})
+	}
+	slices.SortFunc(targets, func(a, b map[string]any) int { return strings.Compare(a["key"].(string), b["key"].(string)) })
+	netmap := buildTestNetmap(t, clientID.ID, peers, []map[string]any{{"name": "svc.latchet.internal", "targets": targets}})
+	netmap.Version = 2
+	clientSess.Apply(netmap)
+
+	admission := session.NewAdmission()
+	admission.SetClock(func() uint64 { return 1000 })
+	clientSess.SetAdmission(admission)
+	ctx, stop := context.WithCancel(context.Background())
+	defer stop()
+	node := &Node{identity: clientID, session: clientSess, netmap: netmap, admission: admission, ctx: ctx, stop: stop}
+
+	// Whichever replica is first in turn, both dials reach the one that is left.
+	admission.ResumeAfter(2, nil, nil, map[wire.NodeID]uint64{expired: 999})
+	for range 2 {
+		node.replicas.resting = nil
+		stream, derr := node.Dial(ctx, "svc", 80)
+		if derr != nil {
+			t.Fatalf("dial: %v", derr)
+		}
+		stream.Close()
+	}
+
+	// This node's own expired membership concerns every replica.
+	own := uint64(999)
+	admission.ResumeAfter(2, nil, &own, nil)
+	if _, derr := node.Dial(ctx, "svc", 80); derr == nil || derr.Code != wire.CodePolicyDenied {
+		t.Fatalf("own expired membership: got %v", derr)
+	}
+}
+
+// The peer must not take the first bytes of a request for all of it.
+func TestAProxyThatStopsDuringTheSetupBreaksTheTunnelOff(t *testing.T) {
+	serverSess, clientSess, _, clientID, _, netmap := newTestLoopbackPair(t, "svc", []map[string]any{{"proto": "tcp", "port": 80}}, "")
+	listener, err := serverSess.ListenTCP(80, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer listener.Close()
+	node := &Node{identity: clientID, session: clientSess, netmap: netmap, admission: session.NewAdmission(), ctx: t.Context()}
+	program, client := tcpPair(t)
+	head := connectHead("svc:80", testToken+":"+testToken)
+	if _, err := io.WriteString(program, head+"half"); err != nil {
+		t.Fatal(err)
+	}
+	go func() {
+		_, _ = program.Read(make([]byte, 64))
+	}()
+	node.serveProxy(client, testToken, func() bool {
+		// The peer has the bytes by the time the node stops.
+		time.Sleep(200 * time.Millisecond)
+		return false
+	})
+	in, failure := listener.Accept(nil)
+	if failure != nil {
+		t.Fatal(failure)
+	}
+	defer in.Stream.Close()
+	if got, err := io.ReadAll(in.Stream); err == nil {
+		t.Fatalf("%q looks complete", got)
 	}
 }
 

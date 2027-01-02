@@ -5,14 +5,18 @@
 import { spawnSync } from 'node:child_process'
 import {
   copyFileSync,
+  mkdirSync,
   mkdtempSync,
   readFileSync,
   rmSync,
+  writeFileSync,
 } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
+import { setFlagsFromString } from 'node:v8'
+import { runInNewContext } from 'node:vm'
 
 import native from '../native.js'
 import { withDeadline } from '../lab/harness.mjs'
@@ -547,6 +551,19 @@ test('the loader explains a package without an addon', () => {
     )
     assert.notEqual(winArm.status, 0)
     assert.match(winArm.stderr, /native addon for win32-arm64-msvc was not found/)
+
+    const addon = join(directory, 'node_modules', 'latchet-windows-x64')
+    mkdirSync(addon, { recursive: true })
+    writeFileSync(join(addon, 'index.js'), "module.exports = 'windows x64'")
+    const win = spawnSync(
+      process.execPath,
+      [
+        '-e',
+        `Object.defineProperty(process, 'platform', { value: 'win32' }); Object.defineProperty(process, 'arch', { value: 'x64' }); console.log(require(${JSON.stringify(join(directory, 'native.js'))}))`,
+      ],
+      { encoding: 'utf8', env: { ...process.env, LATCHET_NODE_ADDON: '' } },
+    )
+    assert.equal(win.stdout.trim(), 'windows x64', win.stderr)
   } finally {
     rmSync(directory, { recursive: true, force: true })
   }
@@ -612,4 +629,216 @@ test('events map path_changed fallbackReason, udp_drop peer/port, and shutdown_i
     undeliveredBytes: 2048,
     streams: 1,
   })
+})
+
+test('up() validates router option and Node exposes setRouter/isRouter', async () => {
+  const bad = await rejected(up({ ephemeral: true, router: 'yes' }))
+  assert.ok(bad instanceof LatchetError)
+  assert.equal(bad.code, 'invalid_argument')
+
+  let routerEnabled = false
+  const node = new Node({
+    isRouter: () => routerEnabled,
+    setRouter: (enabled) => {
+      routerEnabled = enabled
+    },
+    shutdown: async () => {},
+  })
+  assert.equal(node.isRouter(), false)
+  node.setRouter(true)
+  assert.equal(node.isRouter(), true)
+  node.setRouter(false)
+  assert.equal(node.isRouter(), false)
+
+  assert.throws(
+    () => node.setRouter('true'),
+    (error) => error instanceof LatchetError && error.code === 'invalid_argument',
+  )
+
+  await node.shutdown()
+  assert.throws(
+    () => node.setRouter(true),
+    (error) => error instanceof LatchetError && error.code === 'cancelled',
+  )
+})
+
+test('socks5Proxy() shares one cached NativeProxy with proxy() until shutdown()', async () => {
+  const token = 'secret-shared-proxy-token-987654'
+  const httpUrl = `http://latchet:${token}@127.0.0.1:41234`
+  const socks5Url = `socks5h://latchet:${token}@127.0.0.1:41234`
+  let proxyStarts = 0
+  let proxyCloses = 0
+
+  const node = new Node({
+    proxy: async () => {
+      proxyStarts += 1
+      return {
+        httpUrl,
+        socks5Url,
+        port: 41234,
+        close: () => {
+          proxyCloses += 1
+        },
+      }
+    },
+    shutdown: async () => {},
+  })
+
+  // Concurrent callers deduplicate onto one NativeProxy start.
+  const [gotHttp, gotSocks5] = await Promise.all([
+    node.proxy(),
+    node.socks5Proxy(),
+  ])
+  assert.equal(gotHttp, httpUrl)
+  assert.equal(gotSocks5, socks5Url)
+  assert.equal(new URL(gotHttp).port, new URL(gotSocks5).port)
+  assert.equal(proxyStarts, 1)
+
+  // Subsequent calls reuse the cached NativeProxy.
+  assert.equal(await node.proxy(), httpUrl)
+  assert.equal(await node.socks5Proxy(), socks5Url)
+  assert.equal(proxyStarts, 1)
+
+  await node.shutdown()
+  assert.equal(proxyCloses, 1)
+  await assert.rejects(
+    node.proxy(),
+    (error) => error instanceof LatchetError && error.code === 'cancelled',
+  )
+  await assert.rejects(
+    node.socks5Proxy(),
+    (error) => error instanceof LatchetError && error.code === 'cancelled',
+  )
+})
+
+test('proxy() and socks5Proxy() retry after a failed start and close on shutdown race', async () => {
+  let attempts = 0
+  let closes = 0
+  let resolveSecond = null
+
+  const node = new Node({
+    proxy: () => {
+      attempts += 1
+      if (attempts === 1) {
+        return Promise.reject(
+          new Error('internal\u001ftransient start failure\u001fRetry.'),
+        )
+      }
+      return new Promise((resolve) => {
+        resolveSecond = () =>
+          resolve({
+            httpUrl: 'http://latchet:tok@127.0.0.1:41235',
+            socks5Url: 'socks5h://latchet:tok@127.0.0.1:41235',
+            port: 41235,
+            close: () => {
+              closes += 1
+            },
+          })
+      })
+    },
+    shutdown: async () => {},
+  })
+
+  await assert.rejects(
+    node.socks5Proxy(),
+    (error) => error instanceof LatchetError && error.code === 'internal',
+  )
+  assert.equal(attempts, 1)
+
+  // Second call retries; shutting down before it resolves closes the late proxy.
+  const pending = node.socks5Proxy()
+  assert.equal(attempts, 2)
+  const shuttingDown = node.shutdown()
+  resolveSecond()
+
+  await assert.rejects(
+    pending,
+    (error) => error instanceof LatchetError && error.code === 'cancelled',
+  )
+  await shuttingDown
+  assert.equal(closes, 1)
+})
+
+test('ping() validates target, delegates to native, and fails after shutdown', async () => {
+  const seen = []
+  const node = new Node({
+    ping: async (target) => {
+      seen.push(target)
+      if (target === 'missing') {
+        throw new Error('not_found\u001fPeer not found.\u001fCheck the peer name.')
+      }
+    },
+    shutdown: async () => {},
+  })
+
+  for (const bad of ['', '   ', null, 42]) {
+    const error = await rejected(node.ping(bad))
+    assert.ok(error instanceof LatchetError)
+    assert.equal(error.code, 'invalid_argument')
+    assert.ok(error.hint.length > 0)
+  }
+
+  await node.ping('db')
+  assert.deepEqual(seen, ['db'])
+
+  const missing = await rejected(node.ping('missing'))
+  assert.ok(missing instanceof LatchetError)
+  assert.equal(missing.code, 'not_found')
+
+  await node.shutdown()
+  const afterClose = await rejected(node.ping('db'))
+  assert.ok(afterClose instanceof LatchetError)
+  assert.equal(afterClose.code, 'cancelled')
+})
+
+
+test('a running node outlives the references the program drops', async () => {
+  setFlagsFromString('--expose-gc')
+  const gc = runInNewContext('gc')
+  const collect = async () => {
+    await new Promise((resolve) => setImmediate(resolve))
+    gc()
+  }
+  let node = new Node({
+    expose: async () => ({ port: 80, local: '127.0.0.1:80', close() {} }),
+    shutdown: async () => {},
+  })
+  await node.expose(80, '127.0.0.1:80')
+  const ref = new WeakRef(node)
+  node = null
+  await collect()
+  assert.ok(ref.deref(), 'collecting the node would unpublish the port')
+
+  await ref.deref().shutdown()
+  await collect()
+  assert.equal(ref.deref(), undefined, 'a stopped node must not be kept')
+})
+
+test('an exception in a connection handler does not close the server', () => {
+  const index = JSON.stringify(
+    new URL('../index.js', import.meta.url).pathname,
+  )
+  const script = `
+    const { Server } = require(${index})
+    let accepted = 0
+    const server = new Server({
+      port: 5000,
+      accept: async () =>
+        accepted++ < 2 ? { peer: null } : new Promise(() => {}),
+      close: async () => console.log('unpublished'),
+    })
+    process.on('uncaughtException', (error) => console.log('uncaught', error.message))
+    let handled = 0
+    server.on('connection', () => {
+      console.log('connection', ++handled)
+      if (handled === 1) throw new Error('boom')
+    })
+  `
+  const result = spawnSync(process.execPath, ['-e', script], {
+    encoding: 'utf8',
+  })
+  assert.equal(result.status, 0, result.stderr)
+  assert.match(result.stdout, /uncaught boom/)
+  assert.match(result.stdout, /connection 2/)
+  assert.doesNotMatch(result.stdout, /unpublished/)
 })

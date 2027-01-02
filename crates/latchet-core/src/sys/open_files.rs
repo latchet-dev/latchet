@@ -1,8 +1,8 @@
 //! How many files and sockets this process may have open.
 //!
 //! macOS starts a service with room for 256 and most Linux systems with 1024,
-//! while the administrator usually allows far more. All networks of the daemon
-//! share the room.
+//! while the administrator usually allows far more. Everything one process
+//! serves, every network or device of it, shares the room.
 
 /// The most this process asks for.
 const WANTED: u64 = 65_536;
@@ -16,11 +16,11 @@ pub fn raise_limit() -> Option<u64> {
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 mod imp {
     use super::WANTED;
-    use std::os::raw::c_int;
+    use std::ffi::c_int;
 
     /// `rlim_t`: a C `long` in glibc, 64 bits everywhere else.
     #[cfg(target_env = "gnu")]
-    type Count = std::os::raw::c_ulong;
+    type Count = std::ffi::c_ulong;
     #[cfg(not(target_env = "gnu"))]
     type Count = u64;
 

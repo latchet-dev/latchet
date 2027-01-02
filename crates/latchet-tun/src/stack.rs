@@ -14,9 +14,10 @@
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex, MutexGuard};
 
-use smoltcp::iface::{Config as IfaceConfig, Interface, SocketHandle, SocketSet, SocketStorage};
+use smoltcp::iface::{Config as IfaceConfig, Interface, SocketHandle, SocketSet};
 use smoltcp::phy::{ChecksumCapabilities, Device, DeviceCapabilities, Medium, RxToken, TxToken};
 use smoltcp::socket::{tcp, udp};
 use smoltcp::time::{Duration, Instant};
@@ -25,11 +26,14 @@ use smoltcp::wire::{
     IpEndpoint, IpListenEndpoint, IpProtocol, Ipv4Cidr, Ipv4Packet, Ipv4Repr, Ipv6Cidr, Ipv6Packet,
     Ipv6Repr, TcpPacket, UdpPacket,
 };
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, Semaphore};
 
 use crate::dns::{self, Records, Responder};
-use crate::flow::{bridge, DirtyWake, TcpFlow, UdpFlow};
+use crate::exit_names::{ExitNames, Reply};
+use crate::flow::{bridge, DirtyWake, QueuedDatagram, SocketState, TcpFlow, UdpFlow};
 use crate::mapping::MappingTable;
+use crate::resets::{self, Reset, Resets};
+use crate::source::HostSources;
 use crate::{Config, ConfigError};
 
 const IPV4_HEADER_LEN: usize = 20;
@@ -38,6 +42,17 @@ const IPV6_MIN_MTU: usize = 1280;
 const HOUSEKEEPING_MS: u64 = 1_000;
 const STREAM_SCRATCH_BYTES: usize = 4 * 1024;
 const RX_QUEUE_MIN: usize = 4;
+/// Datagrams one flow can have waiting for its stream: a QUIC sender bursts up
+/// to 64, and the reader may be scheduled only after the next burst began.
+const UDP_FLOW_QUEUE: usize = 128;
+/// Passes over the sockets in one poll to send the replies that did not fit
+/// their buffers at once; the next poll takes the rest.
+const UDP_ROUNDS: usize = 64;
+/// A connection without data for this long may make room for a new one. A
+/// shorter pause is what a long poll or an idle shell looks like.
+const TCP_EVICT_IDLE_MS: u64 = 300_000;
+/// Answers of the exit node that wait for the packet loop.
+const FOUND_QUEUE: usize = 16;
 
 /// A new flow produced by the stack.
 #[derive(Debug)]
@@ -93,7 +108,23 @@ struct Connection {
     app_write_closed: bool,
     close_sent: bool,
     abort: mpsc::Receiver<()>,
+    /// Shared with the [TcpFlow].
+    state: Arc<SocketState>,
+    /// Bytes of the flow that the socket took.
+    sent: u64,
+    /// Its route goes, see [Stack::reset].
+    reset: bool,
     last_active_ms: u64,
+}
+
+impl Drop for Connection {
+    fn drop(&mut self) {
+        if self.to_app.is_some() {
+            self.state.cut.store(true, Ordering::Release);
+        }
+        // Nothing that was written can arrive any more.
+        self.state.received.store(u64::MAX, Ordering::Relaxed);
+    }
 }
 
 /// The name answerer of one stack and the replies it queued.
@@ -105,6 +136,9 @@ struct DnsState {
     address: Ipv4Addr,
     responder: Arc<Mutex<Responder>>,
     out: VecDeque<Vec<u8>>,
+    /// Who looks up public names, and the answers that come from there.
+    exit: Option<Arc<ExitNames>>,
+    found: (mpsc::Sender<Vec<u8>>, mpsc::Receiver<Vec<u8>>),
 }
 
 impl DnsState {
@@ -133,9 +167,11 @@ struct UdpAssociation {
 
 struct UdpFlowState {
     /// Datagrams the local application sent, on their way to the network.
-    to_network: mpsc::Sender<Vec<u8>>,
+    to_network: mpsc::Sender<QueuedDatagram>,
     /// Payloads the network sent back, on their way to the application.
     from_network: mpsc::Receiver<Vec<u8>>,
+    /// A payload the socket had no room for.
+    held: Option<Vec<u8>>,
     last_active_ms: u64,
 }
 
@@ -158,6 +194,7 @@ pub struct Stack {
     stream_scratch: Box<[u8; STREAM_SCRATCH_BYTES]>,
     udp: HashMap<SocketAddr, UdpAssociation>,
     udp_flow_count: usize,
+    udp_budget: Arc<Semaphore>,
     flows: VecDeque<TcpFlow>,
     udp_flows: VecDeque<UdpFlow>,
     icmp_out: VecDeque<Vec<u8>>,
@@ -170,7 +207,10 @@ pub struct Stack {
     defer_routed_icmp: bool,
     defer_tcp: bool,
     dns: Option<DnsState>,
+    sources: Option<HostSources>,
     wake: Arc<DirtyWake>,
+    resets: Resets,
+    reset_requests: mpsc::Receiver<Reset>,
     next_housekeeping_ms: u64,
 }
 
@@ -216,14 +256,6 @@ impl Stack {
             }
         }
 
-        let socket_capacity = config.max_connections
-            + config.max_pending_handshakes
-            + config.max_udp_associations
-            + 1;
-        let storage: Vec<SocketStorage<'static>> = std::iter::repeat_with(|| SocketStorage::EMPTY)
-            .take(socket_capacity)
-            .collect();
-
         let dns = config.dns.map(|address| {
             let range = config
                 .block
@@ -237,12 +269,17 @@ impl Stack {
                 address,
                 responder: Arc::new(Mutex::new(Responder::new(address, mapping))),
                 out: VecDeque::new(),
+                exit: None,
+                found: mpsc::channel(FOUND_QUEUE),
             }
         });
 
+        let (resets, reset_requests) = resets::channel();
+        let udp_budget = Arc::new(Semaphore::new(config.udp_queue_bytes));
         Ok(Self {
             rx_queue: VecDeque::with_capacity(config.max_queued_packets.min(RX_QUEUE_MIN)),
-            sockets: SocketSet::new(storage),
+            // Grows with the flows, so an idle stack holds no empty slots.
+            sockets: SocketSet::new(Vec::new()),
             config,
             iface,
             pending: HashMap::new(),
@@ -255,6 +292,7 @@ impl Stack {
             stream_scratch: Box::new([0u8; STREAM_SCRATCH_BYTES]),
             udp: HashMap::new(),
             udp_flow_count: 0,
+            udp_budget,
             flows: VecDeque::new(),
             udp_flows: VecDeque::new(),
             icmp_out: VecDeque::new(),
@@ -267,7 +305,10 @@ impl Stack {
             defer_routed_icmp: false,
             defer_tcp: false,
             dns,
+            sources: None,
             wake: Arc::new(DirtyWake::new()),
+            resets,
+            reset_requests,
             next_housekeeping_ms: HOUSEKEEPING_MS,
         })
     }
@@ -296,6 +337,49 @@ impl Stack {
     /// socket. Lock it with [lock_responder].
     pub fn responder(&self) -> Option<Arc<Mutex<Responder>>> {
         self.dns.as_ref().map(|state| Arc::clone(&state.responder))
+    }
+
+    /// Takes new flows, queries and echo requests only from these addresses.
+    /// Without it the caller answers for where its packets come from.
+    pub fn set_sources(&mut self, sources: HostSources) {
+        self.sources = Some(sources);
+    }
+
+    fn is_from_host(&self, source: IpAddr) -> bool {
+        self.sources
+            .as_ref()
+            .is_none_or(|sources| sources.has(source))
+    }
+
+    /// Ends connections before their route goes, while [run] drives this stack.
+    pub fn resets(&self) -> Resets {
+        self.resets.clone()
+    }
+
+    /// Resets the TCP connections to the addresses `gone` says yes to, also the
+    /// ones still being opened. The next [poll](Self::poll) writes the resets.
+    fn reset(&mut self, gone: impl Fn(IpAddr) -> bool) {
+        for (handle, connection) in &mut self.connections {
+            if gone(connection.tuple.1.ip()) {
+                connection.reset = true;
+                self.dirty.insert(*handle);
+            }
+        }
+        for ((_, remote), pending) in &self.pending {
+            if gone(remote.ip()) {
+                self.sockets.get_mut::<tcp::Socket>(pending.handle).abort();
+            }
+        }
+        for ((app, remote), syn) in self.deferred_syn.extract_if(|key, _| gone(key.1.ip())) {
+            self.icmp_out.extend(tcp_refused(app, remote, &syn));
+        }
+    }
+
+    /// Has the exit node look up public names whenever `names` says so.
+    pub fn set_exit_names(&mut self, names: Arc<ExitNames>) {
+        if let Some(state) = self.dns.as_mut() {
+            state.exit = Some(names);
+        }
     }
 
     /// Replaces the names the answerer knows.
@@ -346,17 +430,40 @@ impl Stack {
             return;
         }
         // A query to the reserved address is answered here instead of becoming a
-        // flow: the address names this process, not a peer. Only a local
-        // application can send one, because the host is the only thing that
-        // routes the address into this stack.
+        // flow: the address names this process, not a peer.
         if let Some(state) = self.dns.as_mut() {
             if dst == state.address && ip.next_header() == IpProtocol::Udp {
                 if let Ok(udp) = UdpPacket::new_checked(ip.payload()) {
                     if udp.dst_port() == dns::PORT {
-                        let reply = state.responder().packet_answer(udp.payload(), now_ms);
+                        let sources = self.sources.as_ref();
+                        if sources.is_some_and(|sources| !sources.has(src.into())) {
+                            return;
+                        }
+                        let question = udp.payload();
+                        let port = udp.src_port();
+                        let taken = state
+                            .exit
+                            .as_ref()
+                            .and_then(|exit| exit.reply(&state.responder(), question, now_ms));
+                        let reply = match taken {
+                            None => state.responder().packet_answer(question, now_ms),
+                            Some(Reply::Now(reply)) => reply,
+                            Some(Reply::Later(later)) => {
+                                let found = state.found.0.clone();
+                                tokio::spawn(async move {
+                                    let reply = later.await;
+                                    let packet =
+                                        reply.and_then(|reply| udp_reply(dst, src, port, &reply));
+                                    if let Some(packet) = packet {
+                                        let _ = found.send(packet).await;
+                                    }
+                                });
+                                return;
+                            }
+                        };
                         if let Some(reply) = reply {
                             if state.out.len() < self.config.max_queued_packets {
-                                if let Some(packet) = udp_reply(dst, src, udp.src_port(), &reply) {
+                                if let Some(packet) = udp_reply(dst, src, port, &reply) {
                                     state.out.push_back(packet);
                                 }
                             }
@@ -381,6 +488,9 @@ impl Stack {
                 _ => false,
             };
             if intercept {
+                if !self.is_from_host(src.into()) {
+                    return;
+                }
                 if self.probe_events.len() < self.config.max_queued_packets {
                     self.probe_events.push_back((
                         IpAddr::V4(dst),
@@ -393,6 +503,9 @@ impl Stack {
             }
         }
         if protocol == IpProtocol::Icmp {
+            if !self.is_from_host(src.into()) {
+                return;
+            }
             if self.defer_icmp
                 || (self.defer_routed_icmp
                     && !self.in_overlay_v4(dst)
@@ -481,6 +594,9 @@ impl Stack {
             && hop_limit <= 2
             && matches!(protocol, IpProtocol::Tcp | IpProtocol::Udp)
         {
+            if !self.is_from_host(src.into()) {
+                return;
+            }
             if self.probe_events.len() < self.config.max_queued_packets {
                 self.probe_events.push_back((
                     IpAddr::V6(dst),
@@ -495,6 +611,9 @@ impl Stack {
             let payload = ip.payload();
             // Only handle Echo Request (type 128, code 0); ignore ND/MLD.
             if payload.len() < 8 || payload[0] != 128 || payload[1] != 0 {
+                return;
+            }
+            if !self.is_from_host(src.into()) {
                 return;
             }
             if self.defer_icmp {
@@ -536,20 +655,37 @@ impl Stack {
                 let local = SocketAddr::new(src, tcp.src_port());
                 let remote = SocketAddr::new(dst, tcp.dst_port());
                 let key = (local, remote);
+                let connection = self.connections_by_tuple.get(&key).copied();
+                // Also in the middle of a connection, which would get a reset.
+                if connection.is_none() && !self.is_from_host(src) {
+                    return;
+                }
                 if tcp.syn() && !tcp.ack() {
-                    if self.defer_tcp && !self.admitted_syn.contains(&key) {
-                        if !self.deferred_syn.contains_key(&key)
-                            && self.deferred_syn.len() < self.config.max_pending_handshakes
+                    // A retransmit of a handshake already under way must not
+                    // be dialled again.
+                    let new = !self.pending.contains_key(&key);
+                    if self.defer_tcp && new && !self.admitted_syn.contains(&key) {
+                        if self.deferred_syn.contains_key(&key) {
+                            return;
+                        }
+                        if self.deferred_syn.len() < self.config.max_pending_handshakes
+                            && self.make_tcp_room(self.deferred_syn.len(), now_ms)
                         {
                             self.deferred_syn.insert(key, packet.to_vec());
                             self.tcp_connect_events
                                 .push_back((local, remote, packet.to_vec()));
+                        } else {
+                            // Silence would keep the application waiting.
+                            self.icmp_out.extend(tcp_refused(local, remote, packet));
                         }
                         return;
                     }
-                    self.ensure_tcp_listener(local, remote, now_ms);
+                    if !self.ensure_tcp_listener(local, remote, now_ms) {
+                        self.icmp_out.extend(tcp_refused(local, remote, packet));
+                        return;
+                    }
                 }
-                if let Some(&handle) = self.connections_by_tuple.get(&key) {
+                if let Some(handle) = connection {
                     self.dirty.insert(handle);
                 }
             }
@@ -559,7 +695,9 @@ impl Stack {
                 };
                 let local = SocketAddr::new(src, udp.src_port());
                 let remote = SocketAddr::new(dst, udp.dst_port());
-                self.ensure_udp_flow(local, remote, now_ms);
+                if !self.ensure_udp_flow(local, remote, now_ms) {
+                    return;
+                }
             }
             _ => return,
         }
@@ -596,6 +734,20 @@ impl Stack {
         self.promote_handshakes(now_ms);
         self.wake.drain_udp_into(&mut self.dirty_udp);
         self.drain_udp(now_ms);
+        for _ in 0..UDP_ROUNDS {
+            if self.dirty_udp.is_empty() {
+                break;
+            }
+            let mut device = QueueDevice {
+                rx: &mut self.rx_queue,
+                current: None,
+                tx_buf: Vec::new(),
+                mtu: self.config.mtu,
+                out,
+            };
+            self.iface.poll(now, &mut device, &mut self.sockets);
+            self.drain_udp(now_ms);
+        }
         while let Some(packet) = self.icmp_out.pop_front() {
             out(&packet);
         }
@@ -647,6 +799,7 @@ impl Stack {
         };
         self.admitted_syn.insert(key);
         self.ingest(&packet, now_ms);
+        self.admitted_syn.remove(&key);
     }
 
     /// Forgets a deferred SYN whose dial failed.
@@ -697,23 +850,45 @@ impl Stack {
         self.udp_flows.pop_front()
     }
 
-    fn ensure_tcp_listener(&mut self, local: SocketAddr, remote: SocketAddr, now_ms: u64) {
+    /// False when the table of connections is full and none of them has been
+    /// idle long enough to make room. `waiting` are the dials not counted yet.
+    fn make_tcp_room(&mut self, waiting: usize, now_ms: u64) -> bool {
+        if self.connections.len() + self.pending.len() + waiting < self.config.max_connections {
+            return true;
+        }
+        let idle = self
+            .connections
+            .iter_mut()
+            .filter(|(_, connection)| {
+                !connection.reset
+                    && now_ms.saturating_sub(connection.last_active_ms) >= TCP_EVICT_IDLE_MS
+            })
+            .min_by_key(|(_, connection)| connection.last_active_ms);
+        let Some((handle, connection)) = idle else {
+            return false;
+        };
+        connection.reset = true;
+        self.dirty.insert(*handle);
+        true
+    }
+
+    /// False for a SYN that has to be refused.
+    fn ensure_tcp_listener(&mut self, local: SocketAddr, remote: SocketAddr, now_ms: u64) -> bool {
         let key = (local, remote);
         if self.pending.contains_key(&key) {
-            return;
+            return true;
         }
-        if self.pending.len() >= self.config.max_pending_handshakes {
-            return;
-        }
-        if self.connections.len() + self.pending.len() >= self.config.max_connections {
-            return;
+        if self.pending.len() >= self.config.max_pending_handshakes
+            || !self.make_tcp_room(0, now_ms)
+        {
+            return false;
         }
         let Some(listen) = listen_endpoint(remote) else {
-            return;
+            return false;
         };
         let mut socket = tcp_socket(&self.config);
         if socket.listen(listen).is_err() {
-            return;
+            return false;
         }
         let handle = self.sockets.add(socket);
         self.pending.insert(
@@ -723,22 +898,27 @@ impl Stack {
                 created_ms: now_ms,
             },
         );
+        true
     }
 
-    fn ensure_udp_flow(&mut self, local: SocketAddr, remote: SocketAddr, now_ms: u64) {
+    /// False for a datagram that must not go any further.
+    fn ensure_udp_flow(&mut self, local: SocketAddr, remote: SocketAddr, now_ms: u64) -> bool {
         if let Some(association) = self.udp.get_mut(&remote) {
             self.dirty_udp.insert(remote);
             if let Some(flow) = association.flows.get_mut(&local) {
                 flow.last_active_ms = now_ms;
-                return;
+                return true;
             }
         }
+        if !self.is_from_host(local.ip()) {
+            return false;
+        }
         if self.udp_flow_count >= self.config.max_udp_associations {
-            return;
+            self.drop_idlest_udp();
         }
         if !self.udp.contains_key(&remote) {
             let Some(listen) = listen_endpoint(remote) else {
-                return;
+                return true;
             };
             let mut socket = udp::Socket::new(
                 udp::PacketBuffer::new(
@@ -751,7 +931,7 @@ impl Stack {
                 ),
             );
             if socket.bind(listen).is_err() {
-                return;
+                return true;
             }
             let handle = self.sockets.add(socket);
             self.udp.insert(
@@ -762,16 +942,17 @@ impl Stack {
                 },
             );
         }
-        let (to_network, from_app) = mpsc::channel(self.config.flow_channel_len);
+        let (to_network, from_app) = mpsc::channel(UDP_FLOW_QUEUE);
         let (to_app, from_network) = mpsc::channel(self.config.flow_channel_len);
         let Some(association) = self.udp.get_mut(&remote) else {
-            return;
+            return true;
         };
         association.flows.insert(
             local,
             UdpFlowState {
                 to_network,
                 from_network,
+                held: None,
                 last_active_ms: now_ms,
             },
         );
@@ -784,6 +965,32 @@ impl Stack {
             to_app,
             Arc::clone(&self.wake),
         ));
+        true
+    }
+
+    /// A full table makes room as a NAT does: the flow idle longest goes.
+    fn drop_idlest_udp(&mut self) {
+        let idlest = self
+            .udp
+            .iter()
+            .flat_map(|(remote, association)| {
+                association
+                    .flows
+                    .iter()
+                    .map(|(local, flow)| (flow.last_active_ms, *remote, *local))
+            })
+            .min_by_key(|(last_active_ms, ..)| *last_active_ms);
+        let Some((_, remote, local)) = idlest else {
+            return;
+        };
+        if let Some(association) = self.udp.get_mut(&remote) {
+            association.flows.remove(&local);
+            self.udp_flow_count -= 1;
+            if association.flows.is_empty() {
+                self.sockets.remove(association.handle);
+                self.udp.remove(&remote);
+            }
+        }
     }
 
     fn service_dirty_batch(&mut self, now_ms: u64) {
@@ -801,7 +1008,7 @@ impl Stack {
             // The daemon rejected the flow outright: reset the connection
             // instead of closing it, so the local application sees a refusal
             // rather than an orderly end of a connection nobody served.
-            if connection.abort.try_recv().is_ok() {
+            if connection.abort.try_recv().is_ok() || std::mem::take(&mut connection.reset) {
                 socket.abort();
                 continue;
             }
@@ -826,6 +1033,7 @@ impl Stack {
                     }
                     Ok(n) => {
                         progressed = true;
+                        connection.sent += n as u64;
                         if offset + n < data.len() {
                             connection.tx_pending = Some((data, offset + n));
                             break;
@@ -834,6 +1042,9 @@ impl Stack {
                     Err(_) => break,
                 }
             }
+
+            let received = connection.sent - socket.send_queue() as u64;
+            connection.state.received.store(received, Ordering::Relaxed);
 
             if connection.app_write_closed
                 && connection.tx_pending.is_none()
@@ -844,8 +1055,13 @@ impl Stack {
             }
 
             let scratch = &mut *self.stream_scratch;
+            let mut finished = false;
             while connection.rx_pending.len() < self.config.flow_channel_len {
                 match socket.recv_slice(scratch) {
+                    Err(tcp::RecvError::Finished) => {
+                        finished = true;
+                        break;
+                    }
                     Ok(0) | Err(_) => break,
                     Ok(n) => {
                         connection.rx_pending.push_back(scratch[..n].to_vec());
@@ -867,7 +1083,12 @@ impl Stack {
                 }
             }
 
-            if connection.to_app.is_some() && !socket.may_recv() && connection.rx_pending.is_empty()
+            // Only an orderly end takes the sender away here. A socket that is
+            // closed without one leaves it to the drop, which marks the cut.
+            if connection.to_app.is_some()
+                && !socket.may_recv()
+                && connection.rx_pending.is_empty()
+                && (finished || socket.state() != tcp::State::Closed)
             {
                 connection.to_app = None;
             }
@@ -915,7 +1136,7 @@ impl Stack {
         self.dirty_batch.clear();
     }
 
-    fn promote_handshakes(&mut self, _now_ms: u64) {
+    fn promote_handshakes(&mut self, now_ms: u64) {
         if self.pending.is_empty() {
             return;
         }
@@ -953,12 +1174,14 @@ impl Stack {
             let (to_app_tx, to_app_rx) = mpsc::channel(self.config.flow_channel_len);
             let (from_app_tx, from_app_rx) = mpsc::channel(self.config.flow_channel_len);
             let (abort_tx, abort_rx) = mpsc::channel(1);
+            let state = Arc::<SocketState>::default();
             tokio::spawn(bridge(
                 stack_side,
                 to_app_rx,
                 from_app_tx,
                 pending.handle,
                 Arc::clone(&self.wake),
+                self.config.app_buffer_bytes.min(16 * 1024),
             ));
             self.connections.insert(
                 pending.handle,
@@ -971,7 +1194,10 @@ impl Stack {
                     app_write_closed: false,
                     close_sent: false,
                     abort: abort_rx,
-                    last_active_ms: 0,
+                    state: state.clone(),
+                    sent: 0,
+                    reset: false,
+                    last_active_ms: now_ms,
                 },
             );
             self.connections_by_tuple.insert(tuple, pending.handle);
@@ -981,6 +1207,7 @@ impl Stack {
                 remote_addr,
                 app,
                 abort_tx,
+                state,
                 pending.handle,
                 Arc::clone(&self.wake),
             ));
@@ -1000,15 +1227,36 @@ impl Stack {
                 let Some(association) = self.udp.get_mut(&remote) else {
                     continue;
                 };
-                // Network to application: payloads the daemon wrote back.
-                for (local, flow) in association.flows.iter_mut() {
-                    while let Ok(payload) = flow.from_network.try_recv() {
-                        let socket = self.sockets.get_mut::<udp::Socket>(association.handle);
+                // Network to application: payloads the daemon wrote back, one of
+                // each flow in turn so that none takes the whole buffer.
+                let socket = self.sockets.get_mut::<udp::Socket>(association.handle);
+                let mut progressed = true;
+                while progressed {
+                    progressed = false;
+                    for (local, flow) in association.flows.iter_mut() {
+                        let Some(payload) = flow
+                            .held
+                            .take()
+                            .or_else(|| flow.from_network.try_recv().ok())
+                        else {
+                            continue;
+                        };
                         let Some(endpoint) = endpoint_of(*local) else {
                             continue;
                         };
-                        if socket.send_slice(&payload, endpoint).is_ok() {
-                            flow.last_active_ms = now_ms;
+                        match socket.send_slice(&payload, endpoint) {
+                            Ok(()) => {
+                                flow.last_active_ms = now_ms;
+                                progressed = true;
+                            }
+                            Err(udp::SendError::BufferFull) => {
+                                // One larger than the whole buffer never fits.
+                                if payload.len() <= socket.payload_send_capacity() {
+                                    flow.held = Some(payload);
+                                    self.dirty_udp.insert(remote);
+                                }
+                            }
+                            Err(udp::SendError::Unaddressable) => {}
                         }
                     }
                 }
@@ -1023,8 +1271,12 @@ impl Stack {
                     // A queue that cannot take the datagram drops it: UDP is
                     // allowed to lose packets and the stack never grows a backlog
                     // for a stalled daemon.
+                    let bytes = n.max(64) as u32;
+                    let Ok(room) = self.udp_budget.clone().try_acquire_many_owned(bytes) else {
+                        continue;
+                    };
                     if let Ok(permit) = flow.to_network.try_reserve() {
-                        permit.send(scratch[..n].to_vec());
+                        permit.send((scratch[..n].to_vec(), room));
                     }
                 }
                 // A flow the daemon stopped reading is finished.
@@ -1083,9 +1335,10 @@ impl Stack {
                     .flows
                     .iter()
                     .filter(|(_, flow)| {
+                        let idle =
+                            crate::udp_idle_ms(remote.port(), self.config.udp_idle_timeout_ms);
                         flow.to_network.is_closed()
-                            || now_ms.saturating_sub(flow.last_active_ms)
-                                >= self.config.udp_idle_timeout_ms
+                            || now_ms.saturating_sub(flow.last_active_ms) >= idle
                     })
                     .map(|(local, _)| (*remote, *local))
             })
@@ -1170,6 +1423,7 @@ async fn run_from<IO: crate::IpPacketIo>(
 
     let mut buffer = vec![0u8; stack.config.mtu.max(2048)];
     let mut outbound: Vec<Vec<u8>> = Vec::with_capacity(16);
+    let mut resetting = None;
     loop {
         let now_ms = crate::now_ms();
         stack.poll(now_ms, &mut |packet| outbound.push(packet.to_vec()));
@@ -1182,6 +1436,8 @@ async fn run_from<IO: crate::IpPacketIo>(
                 ));
             }
         }
+        // The resets are written, so the route may go.
+        drop(resetting.take());
         while let Some(flow) = stack.take_tcp_flow() {
             // A full event queue rejects the connection instead of buffering
             // without bound: the local application must not wait for a daemon
@@ -1205,11 +1461,15 @@ async fn run_from<IO: crate::IpPacketIo>(
             });
         }
         while let Some((app, remote, packet)) = stack.take_tcp_connect_event() {
-            let _ = events.try_send(Event::TcpConnect {
+            let event = Event::TcpConnect {
                 app,
                 remote,
                 packet,
-            });
+            };
+            if events.try_send(event).is_err() {
+                // Nobody will dial it: the next retransmit is offered again.
+                stack.reject_tcp(app, remote);
+            }
         }
         while let Some((destination, ttl, protocol, packet)) = stack.take_probe_event() {
             let _ = events.try_send(Event::Probe {
@@ -1251,9 +1511,22 @@ async fn run_from<IO: crate::IpPacketIo>(
                     None => {}
                 }
             }
+            Some(request) = stack.reset_requests.recv() => {
+                stack.reset(|address| request.covers(address));
+                resetting = Some(request);
+            }
+            Some(packet) = next_found(&mut stack.dns) => stack.inject_packet(packet),
             _ = stack.wake.notified() => {}
             _ = &mut sleep => {}
         }
+    }
+}
+
+/// Waits for an answer that the exit node gave, or forever without an answerer.
+async fn next_found(dns: &mut Option<DnsState>) -> Option<Vec<u8>> {
+    match dns {
+        Some(state) => state.found.1.recv().await,
+        None => std::future::pending().await,
     }
 }
 
@@ -1354,6 +1627,11 @@ fn tcp_socket(config: &Config) -> tcp::Socket<'static> {
         tcp::SocketBuffer::new(vec![0u8; config.tcp_tx_bytes]),
     );
     socket.set_timeout(Some(Duration::from_millis(config.tcp_idle_timeout_ms)));
+    // A silent connection is not a dead one. This device's own kernel answers
+    // the probes, nothing goes over the network, and only an application side
+    // that is gone runs into the timeout.
+    let probe = (config.tcp_idle_timeout_ms / 4).max(1);
+    socket.set_keep_alive(Some(Duration::from_millis(probe)));
     socket
 }
 
@@ -2710,6 +2988,101 @@ mod tests {
         assert!(stack.connections_by_tuple.is_empty());
     }
 
+    /// An application whose other side has ended can still send, and one that
+    /// waits for an answer to its SYN is about to.
+    #[tokio::test]
+    async fn half_closed_and_opening_connections_are_reset_before_the_route_goes() {
+        use tokio::io::AsyncWriteExt;
+        let mut stack = Stack::new(Config::new(Ipv4Addr::new(100, 64, 0, 0), 10)).expect("stack");
+        let (mut flow, _, remote, _, _) = establish_tcp(&mut stack, 42_000, 0);
+        flow.shutdown().await.expect("shutdown");
+        tokio::task::yield_now().await;
+        stack.poll(1, &mut |_| {});
+        stack.set_defer_tcp(true);
+        let syn = smoltcp::wire::TcpControl::Syn;
+        let opening = SocketAddr::from((LOCAL_APP, 42_001));
+        stack.ingest(&tcp_segment(opening, remote, syn, 7, None, &[]), 1);
+
+        let resets = |stack: &mut Stack| {
+            let mut ports = Vec::new();
+            stack.poll(2, &mut |packet| {
+                let packet = parse_tcp(packet).expect("TCP");
+                if packet.control == smoltcp::wire::TcpControl::Rst {
+                    ports.push(packet.dst_port);
+                }
+            });
+            ports
+        };
+        stack.reset(|address| address != remote.ip());
+        assert!(resets(&mut stack).is_empty());
+        stack.reset(|address| address == remote.ip());
+        assert_eq!(resets(&mut stack), [42_000, 42_001]);
+        assert!(stack.connections.is_empty() && stack.deferred_syn.is_empty());
+    }
+
+    /// What was written counts as undelivered until the application has it.
+    #[tokio::test]
+    async fn a_flow_knows_what_the_application_has_received() {
+        use latchet_core::cut::{Carried, Undelivered::Bytes};
+        use tokio::io::AsyncWriteExt;
+        let mut stack = Stack::new(Config::new(Ipv4Addr::new(100, 64, 0, 0), 10)).expect("stack");
+        let (mut flow, local, remote, seq, ack) = establish_tcp(&mut stack, 42_103, 0);
+        flow.write_all(b"data").await.expect("write");
+        assert_eq!(flow.undelivered(), Bytes(4));
+        let none = smoltcp::wire::TcpControl::None;
+        for now in 1..100 {
+            tokio::task::yield_now().await;
+            stack.poll(now, &mut |_| {});
+        }
+        assert_eq!(flow.undelivered(), Bytes(4));
+        stack.ingest(
+            &tcp_segment(local, remote, none, seq, Some(ack + 4), &[]),
+            100,
+        );
+        stack.poll(100, &mut |_| {});
+        assert_eq!(flow.undelivered(), Bytes(0));
+        flow.write_all(b"more").await.expect("write");
+        assert_eq!(flow.undelivered(), Bytes(4));
+        stack.connections.clear();
+        assert_eq!(flow.undelivered(), Bytes(0));
+    }
+
+    /// The node at the other end must not take half a transfer for the whole.
+    #[tokio::test]
+    async fn an_application_that_broke_off_does_not_look_finished() {
+        use smoltcp::wire::TcpControl::{Fin, Rst};
+        use tokio::io::AsyncReadExt;
+        for (port, controls) in [
+            (42_100, &[Fin][..]),
+            (42_101, &[Rst]),
+            (42_102, &[Fin, Rst]),
+        ] {
+            let mut stack =
+                Stack::new(Config::new(Ipv4Addr::new(100, 64, 0, 0), 10)).expect("stack");
+            let (mut flow, local, remote, seq, ack) = establish_tcp(&mut stack, port, 0);
+            let none = smoltcp::wire::TcpControl::None;
+            stack.ingest(
+                &tcp_segment(local, remote, none, seq, Some(ack), b"half"),
+                1,
+            );
+            stack.poll(1, &mut |_| {});
+            let mut next = seq + 4;
+            for control in controls {
+                stack.ingest(
+                    &tcp_segment(local, remote, *control, next, Some(ack), &[]),
+                    2,
+                );
+                next += 1;
+            }
+            stack.poll(2, &mut |_| {});
+            let mut got = Vec::new();
+            let end = flow.read_to_end(&mut got).await;
+            assert_eq!(got, b"half");
+            let orderly = controls[0] == Fin;
+            assert_eq!(end.is_ok(), orderly, "{controls:?}: {end:?}");
+        }
+    }
+
     #[tokio::test]
     async fn housekeep_reaps_sockets_closed_by_internal_smoltcp_timers() {
         let mut config = Config::new(Ipv4Addr::new(100, 64, 0, 0), 10);
@@ -2725,13 +3098,212 @@ mod tests {
 
         // Advance past tcp_idle_timeout_ms without any inbound packet or bridge event.
         // smoltcp closes the socket via its internal timer, and housekeep reaps it.
-        stack.poll(2_500, &mut |_| {});
+        let mut reset = false;
+        stack.poll(2_500, &mut |packet| {
+            let packet = parse_tcp(packet).expect("TCP");
+            reset |= packet.control == smoltcp::wire::TcpControl::Rst;
+        });
+        assert!(reset, "the application must not go on with it");
         assert!(
             stack.connections.is_empty(),
             "housekeep must reap timer-closed sockets"
         );
         assert!(!stack.connections_by_tuple.contains_key(&(local, remote)));
         drop(flow);
+    }
+
+    #[tokio::test]
+    async fn a_silent_connection_lasts_as_long_as_its_application_answers() {
+        let mut stack = limited(4, 4, 1);
+        let flow = establish(&mut stack, 40_000, 0);
+        let idle = stack.config.tcp_idle_timeout_ms;
+        for now in (10_000..3 * idle).step_by(10_000) {
+            for packet in polled(&mut stack, now) {
+                let (_, _, rst, port, seq) = flags(&packet);
+                assert!(!rst, "reset after {now} ms of silence");
+                // The kernel's answer to a probe.
+                let ack = tcp_segment(
+                    SocketAddr::from((LOCAL_APP, port)),
+                    SocketAddr::from((PEER, 80)),
+                    smoltcp::wire::TcpControl::None,
+                    1_001,
+                    Some(seq.wrapping_add(1)),
+                    &[],
+                );
+                stack.ingest(&ack, now);
+            }
+        }
+        assert_eq!(stack.connections.len(), 1);
+
+        // Nobody answers any more.
+        let mut gone = Vec::new();
+        for now in (3 * idle..5 * idle).step_by(10_000) {
+            gone.extend(resets(&polled(&mut stack, now)));
+        }
+        assert_eq!(gone, [40_000]);
+        assert!(stack.connections.is_empty());
+        drop(flow);
+    }
+
+    const PEER: Ipv4Addr = Ipv4Addr::new(100, 64, 0, 5);
+    const PEER6: Ipv6Addr = Ipv6Addr::new(0xfd88, 0x833a, 0x6602, 0, 0, 0, 0, 5);
+    const LAN: [IpAddr; 2] = [
+        IpAddr::V4(LOCAL_APP),
+        IpAddr::V6(Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, 0x10)),
+    ];
+    const NEIGHBOUR: [IpAddr; 2] = [
+        IpAddr::V4(Ipv4Addr::new(192, 0, 2, 11)),
+        IpAddr::V6(Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, 0x11)),
+    ];
+
+    fn stack_with_sources(own: &[IpAddr]) -> (Stack, crate::source::tests::Interfaces) {
+        let mut config = Config::new(Ipv4Addr::new(100, 64, 0, 0), 10)
+            .with_overlay_v6("fd88:833a:6602::".parse().unwrap(), 48);
+        config.dns = Some(RESOLVER);
+        let mut stack = Stack::new(config).expect("a stack");
+        let (sources, interfaces) = crate::source::tests::host(&[], own);
+        stack.set_sources(sources);
+        (stack, interfaces)
+    }
+
+    fn udp6_packet(src: Ipv6Addr, dst: Ipv6Addr, src_port: u16, dst_port: u16) -> Vec<u8> {
+        let repr = Ipv6Repr {
+            src_addr: src,
+            dst_addr: dst,
+            next_header: IpProtocol::Udp,
+            payload_len: 9,
+            hop_limit: 64,
+        };
+        let mut buffer = vec![0u8; repr.buffer_len() + 9];
+        let mut packet = Ipv6Packet::new_unchecked(&mut buffer[..]);
+        repr.emit(&mut packet);
+        let ports = UdpRepr { src_port, dst_port };
+        ports.emit(
+            &mut UdpPacket::new_unchecked(packet.payload_mut()),
+            &src.into(),
+            &dst.into(),
+            1,
+            |payload| payload.fill(b'x'),
+            &ChecksumCapabilities::default(),
+        );
+        buffer
+    }
+
+    /// A SYN, a datagram and an echo request from `source`.
+    fn first_packets(source: IpAddr) -> [Vec<u8>; 3] {
+        match source {
+            IpAddr::V4(source) => {
+                let mut echo = echo_packet(7, 9, b"ping");
+                let mut ip = Ipv4Packet::new_unchecked(&mut echo[..]);
+                ip.set_src_addr(source);
+                ip.fill_checksum();
+                [
+                    syn_packet(source, PEER, 40_000, 8000),
+                    udp_datagram(source, 40_000, PEER, 9000, b"x"),
+                    echo,
+                ]
+            }
+            IpAddr::V6(source) => [
+                ipv6_syn_packet(source, PEER6, 40_000, 8000),
+                udp6_packet(source, PEER6, 40_000, 9000),
+                ipv6_echo_packet(source, PEER6, 7, 9, b"ping"),
+            ],
+        }
+    }
+
+    fn written(stack: &mut Stack) -> Vec<Vec<u8>> {
+        let mut out = Vec::new();
+        stack.poll(0, &mut |packet| out.push(packet.to_vec()));
+        out
+    }
+
+    #[tokio::test]
+    async fn only_the_addresses_of_the_host_start_anything() {
+        for deferred in [false, true] {
+            let (mut stack, _) = stack_with_sources(&LAN);
+            stack.set_defer_tcp(deferred);
+            stack.set_defer_icmp(deferred);
+            crate::source::tests::listed().await;
+            // A socket for the same peer must not take the datagram either.
+            for source in LAN {
+                stack.ingest(&first_packets(source)[1], 0);
+                assert!(stack.take_udp_flow().is_some(), "{source}");
+            }
+            assert!(written(&mut stack).is_empty());
+            for source in NEIGHBOUR {
+                for packet in first_packets(source) {
+                    stack.ingest(&packet, 0);
+                    let mut probe = packet;
+                    match source {
+                        IpAddr::V4(_) => {
+                            let mut ip = Ipv4Packet::new_unchecked(&mut probe[..]);
+                            ip.set_hop_limit(1);
+                            ip.fill_checksum();
+                        }
+                        IpAddr::V6(_) => probe[7] = 1,
+                    }
+                    stack.ingest(&probe, 0);
+                }
+                let mut ack = first_packets(source)[0].clone();
+                let header = ack.len() - 20;
+                TcpPacket::new_unchecked(&mut ack[header..]).clear_flags();
+                stack.ingest(&ack, 0);
+            }
+            assert!(stack.rx_queue.is_empty());
+            assert!(stack.pending.is_empty());
+            assert!(stack.take_udp_flow().is_none());
+            assert!(stack.take_tcp_connect_event().is_none());
+            assert!(stack.take_icmp_event().is_none());
+            assert!(stack.take_probe_event().is_none());
+            assert!(written(&mut stack).is_empty());
+
+            for source in LAN {
+                let [syn, _, echo] = first_packets(source);
+                stack.ingest(&syn, 0);
+                stack.ingest(&echo, 0);
+                if deferred {
+                    assert!(stack.take_tcp_connect_event().is_some(), "{source}");
+                    assert!(stack.take_icmp_event().is_some(), "{source}");
+                } else {
+                    assert_eq!(written(&mut stack).len(), 2, "{source}");
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_query_from_another_machine_is_not_answered() {
+        let (mut stack, _) = stack_with_sources(&LAN);
+        crate::source::tests::listed().await;
+        let query = dns_query("db.latchet.internal");
+        for (source, answers) in [(Ipv4Addr::new(192, 0, 2, 11), 0), (LOCAL_APP, 1)] {
+            stack.ingest(&udp_packet(source, RESOLVER, 50_000, &query), 0);
+            assert_eq!(written(&mut stack).len(), answers, "{source}");
+        }
+    }
+
+    /// A roaming host: the flows from the address it gave up go on, and those
+    /// from its new one are taken after the packet that showed it.
+    #[tokio::test]
+    async fn the_addresses_of_the_host_may_change() {
+        for (old, new) in LAN.into_iter().zip(NEIGHBOUR) {
+            let (mut stack, interfaces) = stack_with_sources(&[old]);
+            crate::source::tests::listed().await;
+            let datagram = |source| first_packets(source)[1].clone();
+            stack.ingest(&datagram(old), 0);
+            let mut flow = stack.take_udp_flow().expect("a flow");
+            *interfaces.lock().expect("interfaces") = vec![new];
+            stack.ingest(&datagram(new), 0);
+            assert!(stack.take_udp_flow().is_none());
+            crate::source::tests::listed().await;
+            stack.ingest(&datagram(new), 0);
+            assert!(stack.take_udp_flow().is_some());
+            stack.ingest(&datagram(old), 0);
+            assert!(written(&mut stack).is_empty());
+            for _ in 0..2 {
+                assert_eq!(flow.recv().await.as_deref(), Some(&b"x"[..]));
+            }
+        }
     }
 
     #[tokio::test]
@@ -2957,58 +3529,6 @@ mod tests {
         assert!(stack.udp.is_empty());
         assert_eq!(stack.udp_flow_count, 0);
         assert!(stack.dirty_udp.is_empty());
-    }
-
-    #[tokio::test]
-    async fn refused_udp_sources_mark_existing_association_dirty_and_do_not_starve_accepted_flow() {
-        let mut config = Config::new(Ipv4Addr::new(100, 64, 0, 0), 10);
-        config.max_udp_associations = 1;
-        let mut stack = Stack::new(config).expect("stack");
-        let peer_ip = Ipv4Addr::new(100, 64, 0, 5);
-        let remote = SocketAddr::from((peer_ip, 9000));
-
-        // Fill the single allowed UDP flow slot with an accepted source.
-        stack.ingest(
-            &udp_datagram(LOCAL_APP, 5000, peer_ip, 9000, b"accepted-1"),
-            0,
-        );
-        stack.poll(0, &mut |_| {});
-        let mut accepted = stack.take_udp_flow().expect("accepted udp flow");
-        assert_eq!(accepted.try_recv(), Some(b"accepted-1".to_vec()));
-
-        // Send more than 8 datagrams from refused sources to the same known remote
-        // (the smoltcp UDP socket RX metadata ring holds 8 datagrams). Each must
-        // still mark the association dirty so drain_udp discards them instead of
-        // letting them fill the buffer.
-        for i in 0..10u16 {
-            let now_ms = 1 + u64::from(i);
-            stack.ingest(
-                &udp_datagram(LOCAL_APP, 5001 + i, peer_ip, 9000, b"refused"),
-                now_ms,
-            );
-            assert!(
-                stack.dirty_udp.contains(&remote),
-                "refused datagram to an existing association must mark remote dirty"
-            );
-            stack.poll(now_ms, &mut |_| {});
-            assert!(stack.dirty_udp.is_empty());
-        }
-        assert!(
-            stack.take_udp_flow().is_none(),
-            "refused sources must not open flows past max_udp_associations"
-        );
-
-        // The next datagram on the accepted flow must still be delivered.
-        stack.ingest(
-            &udp_datagram(LOCAL_APP, 5000, peer_ip, 9000, b"accepted-2"),
-            20,
-        );
-        stack.poll(20, &mut |_| {});
-        assert_eq!(
-            accepted.try_recv(),
-            Some(b"accepted-2".to_vec()),
-            "accepted flow datagram must not be lost behind undrained refused datagrams"
-        );
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -3274,5 +3794,196 @@ mod tests {
         let mut short_v6 = ipv6_syn_packet(app_v6, peer_v6, 40_000, 80);
         short_v6.truncate(IPV6_HEADER_LEN + 8);
         assert!(tcp_probe_reset(&short_v6).is_none());
+    }
+
+    fn limited(connections: usize, pending: usize, udp: usize) -> Stack {
+        let mut config = Config::new(Ipv4Addr::new(100, 64, 0, 0), 10);
+        config.max_connections = connections;
+        config.max_pending_handshakes = pending;
+        config.max_udp_associations = udp;
+        Stack::new(config).expect("a stack")
+    }
+
+    fn polled(stack: &mut Stack, now_ms: u64) -> Vec<Vec<u8>> {
+        let mut out = Vec::new();
+        stack.poll(now_ms, &mut |packet| out.push(packet.to_vec()));
+        out
+    }
+
+    fn flags(packet: &[u8]) -> (bool, bool, bool, u16, u32) {
+        let tcp = TcpPacket::new_checked(&packet[20..]).expect("tcp");
+        (
+            tcp.syn(),
+            tcp.ack(),
+            tcp.rst(),
+            tcp.dst_port(),
+            tcp.seq_number().0 as u32,
+        )
+    }
+
+    fn establish(stack: &mut Stack, port: u16, now_ms: u64) -> TcpFlow {
+        stack.ingest(&syn_packet(LOCAL_APP, PEER, port, 80), now_ms);
+        let out = polled(stack, now_ms);
+        let (.., seq) = out
+            .iter()
+            .map(|packet| flags(packet))
+            .find(|(syn, ack, _, dst, _)| *syn && *ack && *dst == port)
+            .expect("a SYN-ACK");
+        let ack = tcp_segment(
+            SocketAddr::from((LOCAL_APP, port)),
+            SocketAddr::from((PEER, 80)),
+            smoltcp::wire::TcpControl::None,
+            1_001,
+            Some(seq.wrapping_add(1)),
+            &[],
+        );
+        stack.ingest(&ack, now_ms);
+        polled(stack, now_ms);
+        stack.take_tcp_flow().expect("a flow")
+    }
+
+    fn resets(out: &[Vec<u8>]) -> Vec<u16> {
+        out.iter()
+            .map(|packet| flags(packet))
+            .filter(|(_, _, rst, ..)| *rst)
+            .map(|(.., port, _)| port)
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn a_full_connection_table_refuses_and_then_drops_the_idle_one() {
+        let mut stack = limited(2, 2, 1);
+        let _a = establish(&mut stack, 40_000, 0);
+        let _b = establish(&mut stack, 40_001, 1_000);
+
+        stack.ingest(&syn_packet(LOCAL_APP, PEER, 40_002, 80), 2_000);
+        assert_eq!(resets(&polled(&mut stack, 2_000)), [40_002]);
+
+        let later = TCP_EVICT_IDLE_MS + 500;
+        stack.ingest(&syn_packet(LOCAL_APP, PEER, 40_002, 80), later);
+        let out = polled(&mut stack, later);
+        assert_eq!(resets(&out), [40_000], "the longest idle one goes");
+        assert!(out
+            .iter()
+            .map(|packet| flags(packet))
+            .any(|(syn, ack, _, port, _)| syn && ack && port == 40_002));
+    }
+
+    #[test]
+    fn a_syn_over_the_pending_limit_is_reset_not_ignored() {
+        let mut stack = limited(8, 1, 1);
+        stack.ingest(&syn_packet(LOCAL_APP, PEER, 40_000, 80), 0);
+        stack.ingest(&syn_packet(LOCAL_APP, PEER, 40_001, 80), 0);
+        assert_eq!(resets(&polled(&mut stack, 0)), [40_001]);
+
+        let mut deferred = limited(8, 1, 1);
+        deferred.set_defer_tcp(true);
+        deferred.ingest(&syn_packet(LOCAL_APP, PEER, 40_000, 80), 0);
+        deferred.ingest(&syn_packet(LOCAL_APP, PEER, 40_001, 80), 0);
+        assert_eq!(resets(&polled(&mut deferred, 0)), [40_001]);
+    }
+
+    #[test]
+    fn a_tuple_used_again_waits_for_its_dial_again() {
+        let mut stack = limited(8, 8, 1);
+        stack.set_defer_tcp(true);
+        let syn = syn_packet(LOCAL_APP, PEER, 40_000, 80);
+        stack.ingest(&syn, 0);
+        let (app, remote, _) = stack.take_tcp_connect_event().expect("a dial");
+        stack.admit_tcp(app, remote, 0);
+        polled(&mut stack, 0);
+        // A retransmit while the handshake runs is not a second dial.
+        stack.ingest(&syn, 1);
+        assert!(stack.take_tcp_connect_event().is_none());
+        // The handshake is given up; the same ports then ask again.
+        polled(&mut stack, 40_000);
+        stack.ingest(&syn, 40_001);
+        assert!(stack.take_tcp_connect_event().is_some());
+    }
+
+    #[tokio::test]
+    async fn a_full_udp_table_drops_the_flow_idle_longest() {
+        let mut stack = limited(8, 8, 2);
+        let datagram = |port| udp_packet(LOCAL_APP, PEER, port, b"x");
+        stack.ingest(&datagram(5_000), 0);
+        stack.ingest(&datagram(5_001), 10);
+        let mut first = stack.take_udp_flow().expect("first");
+        let mut second = stack.take_udp_flow().expect("second");
+        polled(&mut stack, 10);
+        stack.ingest(&datagram(5_000), 20);
+        stack.ingest(&datagram(5_002), 30);
+        polled(&mut stack, 30);
+        assert!(stack.take_udp_flow().is_some(), "the new flow is served");
+        assert_eq!(second.recv().await, Some(b"x".to_vec()));
+        assert_eq!(second.recv().await, None, "the idle one is gone");
+        assert_eq!(first.recv().await, Some(b"x".to_vec()));
+        assert_eq!(
+            first.recv().await,
+            Some(b"x".to_vec()),
+            "the used one stays"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_dial_nobody_takes_is_offered_again() {
+        use tokio::sync::mpsc::unbounded_channel;
+        struct Device(tokio::sync::mpsc::UnboundedReceiver<Vec<u8>>);
+        impl tokio::io::AsyncRead for Device {
+            fn poll_read(
+                mut self: std::pin::Pin<&mut Self>,
+                cx: &mut std::task::Context<'_>,
+                buf: &mut tokio::io::ReadBuf<'_>,
+            ) -> std::task::Poll<std::io::Result<()>> {
+                self.0.poll_recv(cx).map(|packet| {
+                    if let Some(packet) = packet {
+                        buf.put_slice(&packet);
+                    }
+                    Ok(())
+                })
+            }
+        }
+        impl tokio::io::AsyncWrite for Device {
+            fn poll_write(
+                self: std::pin::Pin<&mut Self>,
+                _: &mut std::task::Context<'_>,
+                buf: &[u8],
+            ) -> std::task::Poll<std::io::Result<usize>> {
+                std::task::Poll::Ready(Ok(buf.len()))
+            }
+            fn poll_flush(
+                self: std::pin::Pin<&mut Self>,
+                _: &mut std::task::Context<'_>,
+            ) -> std::task::Poll<std::io::Result<()>> {
+                std::task::Poll::Ready(Ok(()))
+            }
+            fn poll_shutdown(
+                self: std::pin::Pin<&mut Self>,
+                _: &mut std::task::Context<'_>,
+            ) -> std::task::Poll<std::io::Result<()>> {
+                std::task::Poll::Ready(Ok(()))
+            }
+        }
+        impl crate::IpPacketIo for Device {}
+
+        let (device, inbound) = unbounded_channel();
+        let (events, mut queue) = mpsc::channel(1);
+        let mut stack = limited(8, 8, 1);
+        stack.set_defer_tcp(true);
+        tokio::spawn(run(stack, Device(inbound), events));
+        let port = |event: Option<Event>| match event {
+            Some(Event::TcpConnect { app, .. }) => app.port(),
+            other => panic!("{other:?}"),
+        };
+        let syn = |port| syn_packet(LOCAL_APP, PEER, port, 80);
+        device.send(syn(40_000)).expect("device");
+        device.send(syn(40_001)).expect("device");
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        assert_eq!(port(queue.recv().await), 40_000);
+        device.send(syn(40_001)).expect("device");
+        assert_eq!(
+            port(queue.recv().await),
+            40_001,
+            "the retransmit is offered"
+        );
     }
 }

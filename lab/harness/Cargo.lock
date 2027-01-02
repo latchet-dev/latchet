@@ -12,6 +12,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "anstyle"
+version = "1.0.15"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "6c7a9e344b352bef7873e51ff425c2f90d5aa2a252db2b84289c93ff30beb3d7"
+
+[[package]]
 name = "base64"
 version = "0.22.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -61,6 +67,44 @@ dependencies = [
  "cpufeatures",
  "rand_core",
 ]
+
+[[package]]
+name = "clap"
+version = "4.6.10"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "50066ca966813ca8957ee15361752f19424a8ff620dbe9c8993d9f99d99b04b3"
+dependencies = [
+ "clap_builder",
+ "clap_derive",
+]
+
+[[package]]
+name = "clap_builder"
+version = "4.6.10"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a0ed97c96ef4efb3cc84e09fa388df4463e7cc3224ec38d7b1d9e45749333590"
+dependencies = [
+ "anstyle",
+ "clap_lex",
+]
+
+[[package]]
+name = "clap_derive"
+version = "4.6.9"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "b4c174f11f949b9ca8c60580925e282b9cbd5454750e506f08648b2038080cd7"
+dependencies = [
+ "heck",
+ "proc-macro2",
+ "quote",
+ "syn 3.0.10",
+]
+
+[[package]]
+name = "clap_lex"
+version = "1.1.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "e0921b3876b3a1df8a1c9f912e7f94342458022c2e84288015893d83c4d62a79"
 
 [[package]]
 name = "cpufeatures"
@@ -149,6 +193,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "heck"
+version = "0.5.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "2304e00983f87ffb38b55b444b5e3b60a884b5d30c0fca7d82fe33449bbe55ea"
+
+[[package]]
 name = "hex"
 version = "0.4.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -183,7 +233,7 @@ dependencies = [
 
 [[package]]
 name = "latchet"
-version = "0.2.7"
+version = "0.2.9"
 dependencies = [
  "latchet-core",
  "latchet-proto",
@@ -192,7 +242,7 @@ dependencies = [
 
 [[package]]
 name = "latchet-core"
-version = "0.2.7"
+version = "0.2.9"
 dependencies = [
  "base64",
  "bytes",
@@ -220,20 +270,45 @@ dependencies = [
 ]
 
 [[package]]
+name = "latchet-gateway"
+version = "0.2.9"
+dependencies = [
+ "clap",
+ "hex",
+ "latchet",
+ "latchet-core",
+ "latchet-proto",
+ "ring",
+ "rustls",
+ "rustls-webpki",
+ "serde",
+ "serde_json",
+ "socket2",
+ "tokio",
+ "tokio-rustls",
+ "tracing",
+ "tracing-subscriber",
+ "zeroize",
+]
+
+[[package]]
 name = "latchet-lab-harness"
 version = "0.1.0"
 dependencies = [
  "latchet",
+ "latchet-gateway",
  "ring",
+ "rustls",
  "serde_json",
  "tokio",
+ "tokio-rustls",
  "tracing",
  "tracing-subscriber",
 ]
 
 [[package]]
 name = "latchet-proto"
-version = "0.2.7"
+version = "0.2.9"
 dependencies = [
  "base64",
  "hex",
@@ -245,7 +320,7 @@ dependencies = [
 
 [[package]]
 name = "latchet-sys"
-version = "0.2.7"
+version = "0.2.9"
 dependencies = [
  "libc",
 ]

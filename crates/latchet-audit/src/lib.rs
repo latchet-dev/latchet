@@ -32,9 +32,10 @@ pub use export::{
     LEAVES_FILE_PREFIX, MAX_CHECKPOINT_BYTES, MAX_EXPORT_BYTES, MAX_LEAVES,
 };
 pub use leaf::{
-    CrossOrgApprovalLeaf, CrossOrgRevocationLeaf, Leaf, LeafKind, NodeTagsLeaf, Role,
-    CROSS_ORG_APPROVAL_TYPE_PREFIX, CROSS_ORG_REVOCATION_TYPE_PREFIX, LEAF_TYPE_PREFIX,
-    MAX_LEAF_BYTES, NODE_TAGS_TYPE_PREFIX,
+    ChildEvent, CrossOrgApprovalLeaf, CrossOrgRevocationLeaf, Leaf, LeafKind, NodeTagsLeaf,
+    PersistentChildLeaf, Role, CROSS_ORG_APPROVAL_TYPE_PREFIX, CROSS_ORG_REVOCATION_TYPE_PREFIX,
+    LEAF_TYPE_PREFIX, MAX_LEAF_BYTES, NODE_OPERATOR_UID, NODE_TAGS_TYPE_PREFIX,
+    PERSISTENT_CHILD_TYPE_PREFIX,
 };
 pub use merkle::{
     consistency_proof, empty_root, leaf_hash, node_hash, root_hash, verify_consistency,

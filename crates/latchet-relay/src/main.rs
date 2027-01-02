@@ -19,6 +19,7 @@ use latchet_relay::config::{RelayConfig, RelayLimits, DEFAULT_LISTEN};
 use latchet_relay::error::RelayError;
 use latchet_relay::key::{load_or_create_identity, DEFAULT_KEY_FILE};
 use latchet_relay::Relay;
+use tokio::signal::unix::{signal, SignalKind};
 use tracing::{info, warn};
 
 #[derive(Debug, Parser)]
@@ -124,13 +125,11 @@ struct RunArgs {
     #[arg(long, value_name = "N", default_value_t = RelayLimits::default().preauth_packets_burst)]
     preauth_packets_burst: u32,
 
-    /// HELLO messages per source address per second.
-    #[arg(long, value_name = "N", default_value_t = RelayLimits::default().hellos_per_sec)]
-    hellos_per_sec: u32,
-
-    /// HELLO burst per source address.
-    #[arg(long, value_name = "N", default_value_t = RelayLimits::default().hellos_burst)]
-    hellos_burst: u32,
+    // These two never had an effect. A start command that has them keeps working.
+    #[arg(long, hide = true)]
+    hellos_per_sec: Option<u32>,
+    #[arg(long, hide = true)]
+    hellos_burst: Option<u32>,
 
     /// Failed AUTH messages per source address per minute; further AUTH
     /// messages are dropped until the minute is over.
@@ -218,8 +217,6 @@ impl RunArgs {
             max_tcp_connections: self.max_tcp_connections,
             preauth_packets_per_sec: self.preauth_packets_per_sec,
             preauth_packets_burst: self.preauth_packets_burst,
-            hellos_per_sec: self.hellos_per_sec,
-            hellos_burst: self.hellos_burst,
             auth_failures_per_minute: self.auth_failures_per_minute,
             session_packets_per_sec: self.session_packets_per_sec,
             session_packets_burst: self.session_packets_burst,
@@ -401,6 +398,12 @@ async fn run(args: RunArgs) -> Result<(), RelayError> {
     config.routing_table = args.routing_table;
     config.stats_socket = args.stats_socket;
     config.pool = args.pool;
+    // Every fallback connection is a descriptor, and the default soft limit is
+    // about as large as the connection limit.
+    latchet_core::sys::raise_open_file_limit();
+    // Installed before the relay says it is ready, so that no early signal is lost.
+    let mut interrupt = signal(SignalKind::interrupt()).map_err(RelayError::Signal)?;
+    let mut terminate = signal(SignalKind::terminate()).map_err(RelayError::Signal)?;
     let relay = Relay::bind(config).await?;
     // A script that registers this relay needs the key and the addresses, and
     // parsing a log line is fragile. These three lines are the stable interface:
@@ -424,15 +427,13 @@ async fn run(args: RunArgs) -> Result<(), RelayError> {
         "relay ready"
     );
 
-    // Wait for the interrupt before stopping: the relay runs until something
-    // asks it to stop, and only then are the tasks joined.
-    let shutdown = relay.shutdown_handle();
-    let stopper = tokio::spawn(async move {
-        let _ = tokio::signal::ctrl_c().await;
-        info!("stopping on interrupt");
-        shutdown.shutdown();
-    });
-    let _ = stopper.await;
+    // The relay runs until something asks it to stop, and only then are the
+    // tasks joined. A container runtime asks with SIGTERM, which is ignored
+    // for the first process of a container unless it is handled.
+    tokio::select! {
+        _ = interrupt.recv() => info!("stopping on interrupt"),
+        _ = terminate.recv() => info!("stopping on terminate"),
+    }
     relay.shutdown().await;
     Ok(())
 }

@@ -47,6 +47,7 @@ impl std::fmt::Debug for ListenerState {
 #[derive(Default)]
 pub(crate) struct StreamState {
     pub(crate) copy_failed: std::sync::atomic::AtomicBool,
+    pub(crate) ending: Arc<crate::sys::Ending>,
     /// Synthetic streams in bridge tests have no transport acknowledgement.
     pub(crate) ack: Option<latchet::SendAck>,
 }

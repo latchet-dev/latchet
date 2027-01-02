@@ -55,6 +55,10 @@ func (s *Session) connection(ctx context.Context, peer wire.NodeID) (c *conn, re
 		}
 		s.mu.Lock()
 		if c := s.conns[peer]; c != nil && !c.closed.Load() {
+			if err := s.admitStream(peer); err != nil {
+				s.mu.Unlock()
+				return nil, false, err
+			}
 			c.dials++
 			s.mu.Unlock()
 			return c, attempt == 0, nil
@@ -62,6 +66,10 @@ func (s *Session) connection(ctx context.Context, peer wire.NodeID) (c *conn, re
 		if attempt > 1 {
 			s.mu.Unlock()
 			return nil, false, wire.NewError(wire.CodePeerUnreachable)
+		}
+		if err := s.admitPeer(peer); err != nil {
+			s.mu.Unlock()
+			return nil, false, err
 		}
 		r := s.rounds[peer]
 		if r == nil && !s.stopping {
@@ -100,6 +108,9 @@ func (s *Session) dial(peer wire.NodeID) *wire.Error {
 	last := wire.NewError(wire.CodeTimeout)
 	for attempt := 0; ; attempt++ {
 		if _, err := s.usable(peer); err != nil {
+			return err
+		}
+		if err := s.admitPeer(peer); err != nil {
 			return err
 		}
 		addr := s.path.Addr(peer)
@@ -182,7 +193,9 @@ type opened struct {
 
 // request opens a stream and reads the status the peer answers with. A
 // connection that does not answer is most likely a leftover of a peer that
-// restarted, so one more try gets a new one. The caller settles the connection.
+// restarted, so one more try gets a new one. When it still serves others, only
+// this request is slow and they go on. The caller settles the
+// connection.
 func (s *Session) request(ctx context.Context, peer wire.NodeID, header wire.StreamHeader, retry bool) (opened, wire.Status, *wire.Error) {
 	encoded := header.Encode()
 	for {
@@ -190,16 +203,18 @@ func (s *Session) request(ctx context.Context, peer wire.NodeID, header wire.Str
 		if err != nil {
 			return opened{}, 0, err
 		}
-		limit := statusTimeout
-		if reused {
-			limit = reusedTimeout
-		}
-		qs, status, err := c.request(ctx, encoded, limit)
+		received := c.tracker.received.Load()
+		qs, status, err := c.request(ctx, encoded, reused, received)
 		if err == nil {
+			c.answered(true)
 			return opened{c, qs}, status, nil
 		}
+		slow := err.Code == wire.CodeTimeout && c.servesOthers(received)
+		if slow {
+			c.answered(false)
+		}
 		c.settle()
-		if err.Code == wire.CodePolicyDenied || err.Code == wire.CodeCancelled || !retry || ctx.Err() != nil || c.duplicate() {
+		if err.Code == wire.CodePolicyDenied || err.Code == wire.CodeCancelled || !retry || ctx.Err() != nil || c.duplicate() || slow {
 			return opened{conn: c}, 0, err
 		}
 		retry = false
@@ -207,9 +222,16 @@ func (s *Session) request(ctx context.Context, peer wire.NodeID, header wire.Str
 	}
 }
 
-func (c *conn) request(ctx context.Context, header []byte, limit time.Duration) (*quic.Stream, wire.Status, *wire.Error) {
-	limited, cancel := context.WithTimeout(ctx, limit)
+func (c *conn) request(ctx context.Context, header []byte, reused bool, received uint64) (*quic.Stream, wire.Status, *wire.Error) {
+	limited, cancel := context.WithTimeout(ctx, statusTimeout)
 	defer cancel()
+	if reused {
+		defer time.AfterFunc(reusedTimeout, func() {
+			if !c.servesOthers(received) {
+				cancel()
+			}
+		}).Stop()
+	}
 	qs, err := c.qc.OpenStreamSync(limited)
 	if err != nil {
 		return nil, 0, c.interrupted(ctx, limited, err)
@@ -229,6 +251,22 @@ func (c *conn) request(ctx context.Context, header []byte, limit time.Duration) 
 		return nil, 0, c.interrupted(ctx, limited, err)
 	}
 	return qs, wire.KnownStatus(status[0]), nil
+}
+
+func (c *conn) answered(yes bool) {
+	c.session.mu.Lock()
+	defer c.session.mu.Unlock()
+	c.unanswered = !yes
+}
+
+// servesOthers reports whether the peer sent anything since it had sent
+// `received` packets, on a connection that not only this request needs. After
+// one request without an answer, others that only wait for one as well do not
+// count.
+func (c *conn) servesOthers(received uint64) bool {
+	c.session.mu.Lock()
+	defer c.session.mu.Unlock()
+	return c.tracker.received.Load() != received && (c.flows > 0 || c.dials > 1 && !c.unanswered)
 }
 
 // duplicate reports whether the connection ended because another one to the same
@@ -409,7 +447,7 @@ func throughRouters[T any](ctx context.Context, s *Session, named wire.NodeID, t
 			s.routerAnswered(router)
 			return value, nil
 		}
-		if len(order) == 1 || ctx.Err() != nil || !routerFailed(err.Code) {
+		if len(order) == 1 || ctx.Err() != nil || !routerFailed(err.Code) && !s.admission.Load().PeerExpired(router) {
 			return none, err
 		}
 		s.routerSilent(router)
@@ -484,7 +522,7 @@ func (s *Session) routerReady(peer *wire.Peer) bool {
 		s.run(func() {
 			ctx, cancel := context.WithTimeout(s.ctx, routerProbeEvery)
 			defer cancel()
-			if s.ping(ctx, key) == nil {
+			if s.Ping(ctx, key) == nil {
 				s.routerAnswered(key)
 			}
 		})
@@ -492,7 +530,8 @@ func (s *Session) routerReady(peer *wire.Peer) bool {
 	return false
 }
 
-func (s *Session) ping(ctx context.Context, peer wire.NodeID) *wire.Error {
+// Ping round trips a small encrypted message to peer, opening a session if needed.
+func (s *Session) Ping(ctx context.Context, peer wire.NodeID) *wire.Error {
 	c, _, err := s.connection(ctx, peer)
 	if err != nil {
 		return err

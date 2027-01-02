@@ -15,11 +15,12 @@ members = [
     "crates/latchet-control",
     "crates/latchet-server",
     "crates/latchet-k8s-operator",
+    "crates/latchet-gateway",
 ]
 exclude = ["third_party"]
 
 [workspace.package]
-version = "0.2.7"
+version = "0.2.9"
 edition = "2021"
 rust-version = "1.91"
 authors = ["Latchet contributors"]

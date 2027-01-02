@@ -66,7 +66,7 @@ or client, **R** relay error mapping, **A** administration service.
 | `node_removed` | This node was removed from the network. | Ask an administrator to re-admit the node, then join with a fresh join key. | S |
 | `node_limit` | This network has reached its node limit. | Remove nodes you no longer use, or ask the network's operator to raise the limit. | S |
 | `invalid_join_token` | The join key is not valid. | Supply the full join key with its `latchet1.` or `latchet1_` prefix intact. | C |
-| `server_key_changed` | The server presented a key this node does not trust after key rotation. | Obtain a new join key carrying the current server key and rejoin. | C |
+| `server_key_changed` | The server that answered has a key this node does not know. | Try another network, as this one may inspect connections. If the server was set up again, use a new join key. | C |
 | `discovery_unreachable` | The discovery document for the short join key could not be downloaded. | Check that the domain serves `/.well-known/latchet-join` over HTTPS, or use a full join key. | C |
 | `discovery_too_large` | The discovery document or its headers exceed the size limit. | Serve only the signed discovery document at `/.well-known/latchet-join`. | C |
 | `discovery_invalid` | The discovery document is not valid HTTP or JSON. | Serve the signed discovery document unmodified without chunked transfer encoding. | C |
@@ -75,7 +75,7 @@ or client, **R** relay error mapping, **A** administration service.
 | `invalid_name` | The name does not follow the naming rules. | Use 1 to 63 lowercase letters, digits, or hyphens with no leading or trailing hyphen. | C S |
 | `permission_denied` | The operation is not permitted on the local system. | Check filesystem ownership and permissions on the state directory. | C A |
 | `state_corrupt` | Saved local state is unreadable or inconsistent. | Restore local state from backup or rejoin with a fresh join key. | C |
-| `state_old` | Saved node state was written by an older release of Latchet, which this one cannot read. | Remove this node in the panel or with `latchet-server admin node remove`, move the state directory away, then join again with `latchet login` or a new join key. | C |
+| `state_old` | Saved node state was written by an older release of Latchet, which this one cannot read. | Remove this node from the network, move the state directory away, then join again with `latchet login` or a new join key. | C |
 | `delegation_denied` | This node may not mint join keys. | Obtain a delegable join key or create join keys on the administration side. | S C |
 | `delegation_tag_denied` | The requested tags are outside the delegation scope. | Have the orchestrator request a non-empty subset of the tags permitted by the parent delegation scope. | S |
 | `delegation_ttl_denied` | The requested lifetime exceeds the delegation limit. | Request a lifetime within the maximum allowed by the parent delegation scope. | S |
@@ -111,7 +111,7 @@ or client, **R** relay error mapping, **A** administration service.
 | `policy_test_failed` | A policy self test failed. | Review the failed case and correct the draft rules. | A |
 | `invalid_endpoint` | A public endpoint declaration is invalid. | Check the gateway, target, port, and CIDR list. | S A |
 | `endpoint_conflict` | A public ingress conflicts with another ingress or gateway port. | Choose a distinct ingress name, gateway, or listen port. | A |
-| `policy_modified` | The active policy document failed its stored integrity check. | Restore a verified policy proposal; the stored policy must only change via apply. | A |
+| `policy_modified` | The active policy document failed its stored integrity check. | Restore the last server backup; the stored policy must only change via apply. | A |
 | `confirmation_required` | Applying a proposal requires explicit human confirmation. | Confirm review of the proposal digest before applying. | A |
 | `audit_log_invalid` | An approval log stream, entry, or checkpoint failed verification. | Verify the log stream and checkpoint against the trusted log public key. | C A |
 | `audit_inconsistent` | An earlier checkpoint is not a prefix of this approval log. | Verify against an earlier checkpoint from the same log and network. | C |

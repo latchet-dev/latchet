@@ -18,19 +18,25 @@ use std::net::{Ipv4Addr, SocketAddr};
 #[cfg(feature = "daemon")]
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, RwLock, RwLockReadGuard, RwLockWriteGuard};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use base64::engine::general_purpose::STANDARD as BASE64;
 use base64::Engine as _;
 use latchet_proto::errors::{ErrorCode, ErrorObject};
 use latchet_proto::identity::NodeId;
+use latchet_proto::netmap::Netmap;
 use latchet_proto::policy::Proto;
-use latchet_proto::routes::ViaTarget;
+use latchet_proto::routes::{
+    decide_outside_route, is_default_route, FlowKind, HostPattern, RouteOut, RouteTarget, ViaTarget,
+};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::sync::{watch, Semaphore};
 use tokio::task::JoinHandle;
-use tracing::debug;
+use tracing::{debug, warn};
 
+#[cfg(feature = "daemon")]
+use crate::cut::Carried;
+use crate::cut::{carry, LocalStream};
 use crate::node::{Target, UdpDropReason};
 use crate::own_ports::OwnPort;
 use crate::session::{self, PeerInfo, SessionLayer};
@@ -47,11 +53,9 @@ const PROXY_CLOSE_DRAIN_TIMEOUT: Duration = Duration::from_secs(1);
 /// Longest endpoint text accepted for a listen or local address.
 const MAX_ENDPOINT_TEXT: usize = 128;
 /// Most connections one forward listener carries at the same time.
-pub(crate) const FORWARD_CONNECTIONS: usize = 256;
+pub(crate) const FORWARD_CONNECTIONS: usize = 1024;
 /// Most tunnel connections one proxy carries at the same time.
-const PROXY_TUNNELS: usize = 64;
-/// Most entries kept in the whois table.
-const WHOIS_ENTRIES: usize = 4096;
+const PROXY_TUNNELS: usize = 1024;
 /// Random bytes behind the proxy token.
 const TOKEN_BYTES: usize = 16;
 /// SOCKS5 protocol version.
@@ -139,6 +143,11 @@ pub trait ServiceHost: fmt::Debug + Send + Sync {
     fn pause_watch(&self) -> Option<watch::Receiver<bool>> {
         None
     }
+
+    /// Explicitly pinned exit router for default-route traffic, when set.
+    fn pinned_exit(&self) -> Option<NodeId> {
+        None
+    }
 }
 
 /// How often one exposed local service is probed for reachability.
@@ -158,6 +167,21 @@ pub struct ExposeOptions {
     /// connection: the header is not application data and a service that treats
     /// it as such fails. It is never on by default.
     pub proxy_protocol: bool,
+    /// Contact the service only for a peer that dials it.
+    ///
+    /// By default its reachability is probed with a connection every
+    /// [`SERVICE_PROBE_INTERVAL`]. A printer or a controller that serves one or
+    /// two connections at a time cannot spare one for that. Peers then learn
+    /// that it is unreachable from the dial, not from the network map.
+    #[cfg(feature = "daemon")]
+    pub on_demand: bool,
+    /// End the open connections as well when the handle closes or is dropped.
+    ///
+    /// By default they go on until either side closes them. When the target may
+    /// become another machine, or one that must not be reached any more, they
+    /// have to end with the publication.
+    #[cfg(feature = "daemon")]
+    pub cut_on_close: bool,
 }
 
 /// The local service helpers of one node.
@@ -168,7 +192,9 @@ pub struct ExposeOptions {
 #[derive(Debug)]
 pub struct Services {
     host: Arc<dyn ServiceHost>,
-    whois: RwLock<HashMap<SocketAddr, PeerInfo>>,
+    /// Source address of each forwarded connection, with the peer behind it and
+    /// the address it was made to.
+    whois: RwLock<HashMap<SocketAddr, (PeerInfo, SocketAddr)>>,
 }
 
 impl Services {
@@ -190,8 +216,21 @@ impl Services {
     /// The address is the one the local service sees as its peer: this node
     /// connects out to the local service, so the application can pass the address
     /// it read from its own listener to find out who is on the other end.
-    pub fn whois(&self, addr: SocketAddr) -> Result<PeerInfo, ErrorObject> {
-        read(&self.whois).get(&addr).cloned().ok_or_else(|| {
+    ///
+    /// With `local`, the address the service accepted the connection on, the
+    /// answer is given only when both ends match the forwarded connection.
+    pub fn whois(
+        &self,
+        addr: SocketAddr,
+        local: Option<SocketAddr>,
+    ) -> Result<PeerInfo, ErrorObject> {
+        // A dual stack listener reports IPv4 addresses in their mapped form.
+        let plain = |addr: SocketAddr| SocketAddr::new(addr.ip().to_canonical(), addr.port());
+        let found = read(&self.whois)
+            .get(&plain(addr))
+            .filter(|(_, to)| local.is_none_or(|local| plain(local) == plain(*to)))
+            .map(|(peer, _)| peer.clone());
+        found.ok_or_else(|| {
             ErrorObject::new(
                 ErrorCode::NotFound,
                 format!("No network peer is using the local address {addr}."),
@@ -202,16 +241,9 @@ impl Services {
         })
     }
 
-    fn remember(&self, addr: SocketAddr, peer: PeerInfo) {
-        let mut table = write(&self.whois);
-        if table.len() >= WHOIS_ENTRIES {
-            // A stale entry is far less harmful than an unbounded table; the
-            // oldest entries belong to connections that are most likely gone.
-            if let Some(oldest) = table.keys().next().copied() {
-                table.remove(&oldest);
-            }
-        }
-        table.insert(addr, peer);
+    fn remember(&self, addr: SocketAddr, to: SocketAddr, peer: PeerInfo) {
+        // An entry goes with its connection, and each port limits those.
+        write(&self.whois).insert(addr, (peer, to));
     }
 
     fn forget(&self, addr: SocketAddr) {
@@ -234,8 +266,8 @@ impl Services {
 
     /// Publishes a listener with explicit options.
     ///
-    /// Same contract as [Services::expose_tcp]; the options only change what the
-    /// helper writes to the local service before the forwarded bytes.
+    /// Same contract as [Services::expose_tcp], apart from what [`ExposeOptions`]
+    /// says.
     pub fn expose_tcp_options(
         self: &Arc<Self>,
         listener: session::TcpListener,
@@ -255,21 +287,27 @@ impl Services {
         ));
         // A service that is unreachable when it is published is reported at
         // once; afterwards one probe every interval keeps the map current.
-        let probe = tokio::spawn(probe_loop(
-            self.host.clone(),
-            Proto::Tcp,
-            port,
-            local.clone(),
-            SERVICE_PROBE_INTERVAL,
-            shutdown_rx,
-        ));
+        #[cfg(feature = "daemon")]
+        let probed = !options.on_demand;
+        #[cfg(not(feature = "daemon"))]
+        let probed = true;
+        let probe = probed.then(|| {
+            tokio::spawn(probe_loop(
+                self.host.clone(),
+                Proto::Tcp,
+                port,
+                local.clone(),
+                SERVICE_PROBE_INTERVAL,
+                shutdown_rx,
+            ))
+        });
         ExposeHandle {
             port,
             local,
             options,
             shutdown,
             task,
-            probe: Some(probe),
+            probe,
             services: self.clone(),
         }
     }
@@ -301,6 +339,55 @@ impl Services {
         target: impl Into<Target>,
         port: u16,
     ) -> Result<ForwardHandle, ErrorObject> {
+        self.start_forward_tcp(
+            listen,
+            ForwardTarget::Direct(target.into()),
+            port,
+            #[cfg(feature = "daemon")]
+            None,
+        )
+        .await
+    }
+
+    /// Like [`forward_tcp`](Self::forward_tcp); with `sources`, for a listener
+    /// that other machines reach: only they may use it.
+    #[cfg(feature = "daemon")]
+    pub async fn forward_tcp_from(
+        self: &Arc<Self>,
+        listen: SocketAddr,
+        target: impl Into<Target>,
+        port: u16,
+        sources: Option<Arc<crate::lan::Sources>>,
+    ) -> Result<ForwardHandle, ErrorObject> {
+        let target = ForwardTarget::Direct(target.into());
+        self.start_forward_tcp(listen, target, port, sources).await
+    }
+
+    /// Listens on a local address and forwards every connection through a router
+    /// node to an external target.
+    ///
+    /// The router applies its own route checks; this side only refuses locally
+    /// what it already knows is outside its route list.
+    #[cfg(feature = "daemon")]
+    pub async fn forward_tcp_via(
+        self: &Arc<Self>,
+        listen: SocketAddr,
+        router: NodeId,
+        target: ViaTarget,
+        port: u16,
+        sources: Option<Arc<crate::lan::Sources>>,
+    ) -> Result<ForwardHandle, ErrorObject> {
+        let target = ForwardTarget::Via { router, target };
+        self.start_forward_tcp(listen, target, port, sources).await
+    }
+
+    async fn start_forward_tcp(
+        self: &Arc<Self>,
+        listen: SocketAddr,
+        target: ForwardTarget,
+        port: u16,
+        #[cfg(feature = "daemon")] sources: Option<Arc<crate::lan::Sources>>,
+    ) -> Result<ForwardHandle, ErrorObject> {
         if port == 0 {
             return Err(ErrorObject::new(
                 ErrorCode::InvalidArgument,
@@ -316,47 +403,12 @@ impl Services {
         let accepting = forward_loop(
             self.host.clone(),
             listener,
-            target.into(),
+            target,
             port,
+            #[cfg(feature = "daemon")]
+            sources,
             shutdown_rx,
         );
-        let task = tokio::spawn(async move {
-            let _own = own;
-            accepting.await;
-        });
-        Ok(ForwardHandle {
-            local,
-            shutdown,
-            task,
-        })
-    }
-
-    /// Listens on a local address and forwards every connection through a router
-    /// node to an external target.
-    ///
-    /// The router applies its own route checks; this side only refuses locally
-    /// what it already knows is outside its route list.
-    #[cfg(feature = "daemon")]
-    pub async fn forward_tcp_via(
-        self: &Arc<Self>,
-        listen: SocketAddr,
-        router: NodeId,
-        target: ViaTarget,
-        port: u16,
-    ) -> Result<ForwardHandle, ErrorObject> {
-        if port == 0 {
-            return Err(ErrorObject::new(
-                ErrorCode::InvalidArgument,
-                "Port 0 is not a valid destination.",
-            ));
-        }
-        let named = OwnPort::claim(Proto::Tcp, listen);
-        let listener = bind_forward(listen).await?;
-        let local = local_forward_addr(&listener)?;
-        let own = (named, OwnPort::claim(Proto::Tcp, local));
-        let session = self.host.session()?;
-        let (shutdown, shutdown_rx) = watch::channel(false);
-        let accepting = forward_loop_via(session, listener, router, target, port, shutdown_rx);
         let task = tokio::spawn(async move {
             let _own = own;
             accepting.await;
@@ -649,9 +701,9 @@ fn bad_target(what: &str) -> ErrorObject {
 /// A TCP port published to the network and forwarded to a local service.
 ///
 /// Dropping the handle closes the listener, unpublishes the port and leaves the
-/// local service alone. Connections that are already open end when the peer or
-/// the local service closes them; the session layer enforces the withdrawn
-/// publication, so they stop rather than stay reachable.
+/// local service alone. Connections that are already open go on until the peer
+/// or the local service closes them, unless [`ExposeOptions::cut_on_close`] is
+/// set.
 pub struct ExposeHandle {
     port: u16,
     local: LocalTarget,
@@ -680,6 +732,14 @@ impl ExposeHandle {
 
     /// Stops the listener and unpublishes the port.
     pub fn close(self) {}
+
+    /// Like [`close`](Self::close), and returns when the listener is gone, so
+    /// that the port can be published again at once.
+    #[cfg(feature = "daemon")]
+    pub async fn closed(mut self) {
+        self.shutdown.send_replace(true);
+        let _ = (&mut self.task).await;
+    }
 }
 
 impl fmt::Debug for ExposeHandle {
@@ -989,13 +1049,18 @@ async fn probe_loop(
         }
         tokio::select! {
             _ = shutdown.changed() => return,
-            _ = async {
-                if let Some(watch) = pause_watch.as_mut() {
-                    let _ = watch.changed().await;
-                } else {
-                    std::future::pending::<()>().await;
+            changed = async {
+                match pause_watch.as_mut() {
+                    Some(watch) => watch.changed().await,
+                    None => std::future::pending().await,
                 }
-            }, if pause_watch.is_some() => {}
+            } => {
+                // The node is gone. A closed watch would end every later wait
+                // at once.
+                if changed.is_err() {
+                    return;
+                }
+            }
             _ = tokio::time::sleep(interval) => {}
         }
     }
@@ -1018,10 +1083,22 @@ async fn expose_loop(
                     Err(_) => return,
                 };
                 let services = services.clone();
+                #[cfg(feature = "daemon")]
+                let shutdown = shutdown.clone();
 
                 tokio::spawn(async move {
                     let _permit = permit;
-                    forward_to_local(services, stream, peer, port, backend, options).await;
+                    forward_to_local(
+                        services,
+                        stream,
+                        peer,
+                        port,
+                        backend,
+                        options,
+                        #[cfg(feature = "daemon")]
+                        shutdown,
+                    )
+                    .await;
                 });
             }
         }
@@ -1030,20 +1107,26 @@ async fn expose_loop(
 
 async fn forward_to_local(
     services: Arc<Services>,
-    mut stream: session::TcpStream,
+    stream: session::TcpStream,
     peer: PeerInfo,
     port: u16,
-    mut local_stream: tokio::net::TcpStream,
+    local_stream: tokio::net::TcpStream,
     options: ExposeOptions,
+    #[cfg(feature = "daemon")] mut shutdown: watch::Receiver<bool>,
 ) {
+    let mut stream = stream.reset_unless_finished();
     // The local service sees this address as its peer; it is the key whois uses.
-    let source = match local_stream.local_addr() {
-        Ok(address) => address,
+    let (source, target) = match local_stream
+        .local_addr()
+        .and_then(|source| Ok((source, local_stream.peer_addr()?)))
+    {
+        Ok(ends) => ends,
         Err(error) => {
             debug!(%error, "expose: the local source address is unknown");
             return;
         }
     };
+    let mut local_stream = LocalStream::new(local_stream);
     // The header goes out before any forwarded byte, and only after the local
     // connection exists: a service that is not listening never sees one. A
     // service that does not parse the header reads it as application data,
@@ -1055,7 +1138,7 @@ async fn forward_to_local(
     });
     #[cfg(not(feature = "daemon"))]
     let _ = (&options, port);
-    services.remember(source, peer);
+    services.remember(source, target, peer);
     #[cfg(feature = "daemon")]
     if let Some(header) = header {
         if let Err(error) = local_stream.write_all(&header).await {
@@ -1064,7 +1147,24 @@ async fn forward_to_local(
             return;
         }
     }
-    let _ = tokio::io::copy_bidirectional(&mut stream, &mut local_stream).await;
+    #[cfg(not(feature = "daemon"))]
+    let _ = carry(&mut local_stream, &mut stream).await;
+    #[cfg(feature = "daemon")]
+    {
+        let closed = async {
+            if options.cut_on_close {
+                let _ = shutdown.wait_for(|closed| *closed).await;
+            } else {
+                std::future::pending::<()>().await;
+            }
+        };
+        tokio::select! {
+            // First, so that nothing more is copied once the port is closed.
+            biased;
+            () = closed => {}
+            _ = carry(&mut local_stream, &mut stream) => {}
+        }
+    }
     services.forget(source);
 }
 
@@ -1096,82 +1196,130 @@ pub(crate) async fn accept_failed(error: std::io::Error) {
     tokio::time::sleep(Duration::from_millis(100)).await;
 }
 
-async fn forward_loop(
-    host: Arc<dyn ServiceHost>,
-    listener: tokio::net::TcpListener,
-    target: Target,
-    port: u16,
-    mut shutdown: watch::Receiver<bool>,
-) {
-    let permits = Arc::new(Semaphore::new(FORWARD_CONNECTIONS));
-    loop {
-        tokio::select! {
-            _ = shutdown.changed() => return,
-            accepted = listener.accept() => {
-                let (local, _addr) = match accepted {
-                    Ok(accepted) => accepted,
-                    Err(error) => { accept_failed(error).await; continue }
+/// Where a local TCP forward listener sends accepted connections.
+#[derive(Clone)]
+enum ForwardTarget {
+    Direct(Target),
+    #[cfg(feature = "daemon")]
+    Via {
+        router: NodeId,
+        target: ViaTarget,
+    },
+}
+
+impl ForwardTarget {
+    fn log_limit_reached(&self) {
+        let limit = FORWARD_CONNECTIONS;
+        match self {
+            Self::Direct(target) => {
+                warn!(%target, limit, "forward is full: new connections are closed");
+            }
+            #[cfg(feature = "daemon")]
+            Self::Via { router, .. } => {
+                warn!(router = %router.short(), limit, "forward is full: new connections are closed");
+            }
+        }
+    }
+
+    async fn dial(self, host: &dyn ServiceHost, port: u16) -> Option<session::TcpStream> {
+        match self {
+            Self::Direct(target) => match open_target(host, &target, port).await {
+                Ok(stream) => Some(stream),
+                Err(error) => {
+                    debug!(%error, %target, "forward: the dial failed");
+                    None
+                }
+            },
+            #[cfg(feature = "daemon")]
+            Self::Via { router, target } => {
+                let session = match host.session() {
+                    Ok(session) => session,
+                    Err(error) => {
+                        debug!(%error, router = %router.short(), "forward via: the dial failed");
+                        return None;
+                    }
                 };
-                let Ok(permit) = permits.clone().try_acquire_owned() else {
-                    debug!(%target, "forward connection limit reached");
-                    continue;
-                };
-                let host=host.clone(); let target=target.clone();
-                // The connection is not owned by the listener handle: dropping
-                // the handle only stops new ones.
-                tokio::spawn(async move {
-                    let _permit = permit;
-                    let mut local = local;
-                    let mut remote = match open_target(host.as_ref(),&target,port).await {
-                        Ok(stream) => stream,
-                        Err(error) => {
-                            debug!(%error, %target, "forward: the dial failed");
-                            return;
-                        }
-                    };
-                    let _ = tokio::io::copy_bidirectional(&mut local, &mut remote).await;
-                });
+                match session.dial_tcp_via(router, target, port).await {
+                    Ok(stream) => Some(stream),
+                    Err(error) => {
+                        debug!(%error, router = %router.short(), "forward via: the dial failed");
+                        None
+                    }
+                }
             }
         }
     }
 }
 
-/// One local forwarding loop that reaches its target through a router node.
-#[cfg(feature = "daemon")]
-async fn forward_loop_via(
-    session: Arc<SessionLayer>,
+/// True when a full listener is due to be logged again: every connection it
+/// turns away would flood the log.
+pub(crate) fn limit_warning_due(warned: &mut Option<Instant>) -> bool {
+    let due = warned.is_none_or(|at| at.elapsed() >= Duration::from_secs(60));
+    if due {
+        *warned = Some(Instant::now());
+    }
+    due
+}
+
+async fn forward_loop(
+    host: Arc<dyn ServiceHost>,
     listener: tokio::net::TcpListener,
-    router: NodeId,
-    target: ViaTarget,
+    target: ForwardTarget,
     port: u16,
+    #[cfg(feature = "daemon")] sources: Option<Arc<crate::lan::Sources>>,
     mut shutdown: watch::Receiver<bool>,
 ) {
     let permits = Arc::new(Semaphore::new(FORWARD_CONNECTIONS));
+    let mut warned = None;
     loop {
         tokio::select! {
             _ = shutdown.changed() => return,
             accepted = listener.accept() => {
-                let (local, _addr) = match accepted {
+                let (local, addr) = match accepted {
                     Ok(accepted) => accepted,
                     Err(error) => { accept_failed(error).await; continue }
                 };
+                #[cfg(not(feature = "daemon"))]
+                let _ = addr;
+                #[cfg(feature = "daemon")]
+                let place = match &sources {
+                    // Refused before anything is sent into the network.
+                    Some(sources) => match sources.admit(addr.ip()) {
+                        Some(place) => Some(place),
+                        None => continue,
+                    },
+                    None => None,
+                };
                 let Ok(permit) = permits.clone().try_acquire_owned() else {
-                    debug!(router = %router.short(), "forward via connection limit reached");
+                    if limit_warning_due(&mut warned) {
+                        target.log_limit_reached();
+                    }
                     continue;
                 };
-                let session = session.clone();
+                let host = host.clone();
                 let target = target.clone();
+                // The connection is not owned by the listener handle: dropping
+                // the handle only stops new ones.
                 tokio::spawn(async move {
                     let _permit = permit;
-                    let mut local = local;
-                    let mut remote = match session.dial_tcp_via(router, target, port).await {
-                        Ok(stream) => stream,
-                        Err(error) => {
-                            debug!(%error, router = %router.short(), "forward via: the dial failed");
+                    let carry = async move {
+                        let mut local = LocalStream::new(local);
+                        let Some(remote) = target.dial(host.as_ref(), port).await else {
                             return;
-                        }
+                        };
+                        let mut remote = remote.reset_unless_finished();
+                        let _ = carry(&mut remote, &mut local).await;
                     };
-                    let _ = tokio::io::copy_bidirectional(&mut local, &mut remote).await;
+                    // Both ends are cut off once the source loses the right.
+                    #[cfg(feature = "daemon")]
+                    if let Some(place) = place {
+                        tokio::select! {
+                            () = place.revoked() => {}
+                            () = carry => {}
+                        }
+                        return;
+                    }
+                    carry.await;
                 });
             }
         }
@@ -1221,6 +1369,7 @@ pub(crate) async fn proxy_loop(
     mut shutdown: watch::Receiver<bool>,
 ) {
     let permits = Arc::new(Semaphore::new(tunnels));
+    let mut warned = None;
     loop {
         tokio::select! {
             _ = shutdown.changed() => return,
@@ -1230,7 +1379,10 @@ pub(crate) async fn proxy_loop(
                     Err(error) => { accept_failed(error).await; continue }
                 };
                 let Ok(permit) = permits.clone().try_acquire_owned() else {
-                    debug!("proxy connection limit reached");
+                    // An answer would need the client's handshake first.
+                    if limit_warning_due(&mut warned) {
+                        warn!(limit = tunnels, "proxy is full: new connections are closed");
+                    }
                     continue;
                 };
                 let services = services.clone();
@@ -1244,16 +1396,11 @@ pub(crate) async fn proxy_loop(
     }
 }
 
-/// The far end of a tunnel: a session stream to a peer, or a direct connection.
-#[cfg(feature = "daemon")]
-trait TunnelStream: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send {}
-#[cfg(feature = "daemon")]
-impl<T: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send> TunnelStream for T {}
-
 /// One tunnelled connection, ready to be spliced.
 struct Tunnel {
+    /// A session stream to a peer, or a direct connection.
     #[cfg(feature = "daemon")]
-    remote: Box<dyn TunnelStream>,
+    remote: Box<dyn Carried>,
     #[cfg(not(feature = "daemon"))]
     remote: session::TcpStream,
     /// Bytes the client sent after its HTTP head; they belong to the tunnel.
@@ -1282,10 +1429,11 @@ async fn serve_proxy_client(
             return;
         }
     };
+    let mut client = LocalStream::new(client);
     if !tunnel.leftover.is_empty() && tunnel.remote.write_all(&tunnel.leftover).await.is_err() {
         return;
     }
-    let _ = tokio::io::copy_bidirectional(&mut client, &mut tunnel.remote).await;
+    let _ = carry(&mut tunnel.remote, &mut client).await;
 }
 
 /// Reads the first byte, decides which proxy protocol the client speaks and
@@ -1693,7 +1841,7 @@ async fn open_remote(
     services: &Arc<Services>,
     access: &ProxyAccess,
     target: &ProxyTarget,
-) -> Result<Box<dyn TunnelStream>, ErrorObject> {
+) -> Result<Box<dyn Carried>, ErrorObject> {
     let through;
     let services = match access {
         ProxyAccess::Token(_) => services,
@@ -1712,7 +1860,9 @@ async fn open_remote(
         },
     };
     Ok(Box::new(
-        connect_target(services, &target.host, target.port).await?,
+        connect_target(services, &target.host, target.port)
+            .await?
+            .reset_unless_finished(),
     ))
 }
 
@@ -1723,7 +1873,9 @@ async fn open_remote(
     _access: &ProxyAccess,
     target: &ProxyTarget,
 ) -> Result<session::TcpStream, ErrorObject> {
-    connect_target(services, &target.host, target.port).await
+    connect_target(services, &target.host, target.port)
+        .await
+        .map(session::TcpStream::reset_unless_finished)
 }
 
 /// Connects to a public destination with the system resolver.
@@ -1732,7 +1884,7 @@ async fn connect_direct(
     host: &str,
     port: u16,
     refused_address: impl Fn(std::net::SocketAddr) -> bool,
-) -> Result<Box<dyn TunnelStream>, ErrorObject> {
+) -> Result<Box<dyn Carried>, ErrorObject> {
     if port == 0 {
         return Err(ErrorObject::new(
             ErrorCode::InvalidArgument,
@@ -1769,7 +1921,55 @@ async fn connect_direct(
             .with_hint("Check that the address is reachable from this machine.")
         })?;
     let _ = stream.set_nodelay(true);
-    Ok(Box::new(stream))
+    Ok(Box::new(LocalStream::new(stream)))
+}
+
+/// Picks routers for a hostname proxy target when an exit router is pinned.
+///
+/// A narrower hostname route keeps its own routers. Otherwise, default-route
+/// (`0.0.0.0/0`) traffic uses only `pinned` (failing closed if offline, paused,
+/// or not permitted for `port`).
+fn decide_proxy_host_routers(
+    map: Option<&Netmap>,
+    routes: &[RouteOut],
+    host: &HostPattern,
+    port: u16,
+    pinned: NodeId,
+) -> Option<Vec<NodeId>> {
+    for route in routes {
+        if !route.admits(Proto::Tcp, port) {
+            continue;
+        }
+        let matches_host = route.targets.iter().any(|target| match target {
+            RouteTarget::Host(pattern) => pattern.matches(host.as_str()),
+            RouteTarget::Ip(_) | RouteTarget::Cidr(_) => false,
+        });
+        if matches_host {
+            return Some(route.routers().collect());
+        }
+    }
+    let online = map
+        .and_then(|map| map.peers.iter().find(|peer| peer.key == pinned))
+        .is_some_and(|peer| peer.online && !peer.paused);
+    if !online {
+        return None;
+    }
+    let permitted = routes.iter().any(|route| {
+        is_default_route(route)
+            && route.admits(Proto::Tcp, port)
+            && route.routers().any(|router| router == pinned)
+    });
+    permitted.then(|| vec![pinned])
+}
+
+fn pinned_exit_unavailable(host: &str, port: u16) -> ErrorObject {
+    ErrorObject::new(
+        ErrorCode::PeerUnreachable,
+        format!("The chosen exit router cannot reach {host}:{port}."),
+    )
+    .with_hint(
+        "Check latchet status or latchet exit-node list, or switch with latchet set exit-node auto.",
+    )
 }
 
 /// Resolves a proxy target and opens a session stream to it.
@@ -1788,7 +1988,22 @@ async fn connect_target(
         ));
     }
     let session = services.host.session()?;
+    let pinned = services.host.pinned_exit();
     if let Ok(ip) = host.parse::<std::net::Ipv4Addr>() {
+        if let Some(key) = pinned {
+            let (map, routes) = services
+                .host
+                .node_handle()
+                .map(|node| (node.netmap(), node.routes()))
+                .unwrap_or_default();
+            let outside =
+                decide_outside_route(map.as_deref(), &routes, ip, FlowKind::Tcp(port), Some(key))
+                    .ok_or_else(|| pinned_exit_unavailable(host, port))?;
+            return session
+                .dial_tcp_via_routers(outside.routers(), ViaTarget::Ip(ip), port)
+                .await
+                .map_err(ErrorObject::from);
+        }
         return session
             .dial_tcp_to(ip, port)
             .await
@@ -1805,6 +2020,27 @@ async fn connect_target(
         )
         .with_hint("Publish the service on a node, or ask an administrator to add a route for this target.")
     })?;
+    if let Some(key) = pinned {
+        let (map, routes) = services
+            .host
+            .node_handle()
+            .map(|node| (node.netmap(), node.routes()))
+            .unwrap_or_default();
+        let routers = match &via_target {
+            ViaTarget::Host(pattern) => {
+                decide_proxy_host_routers(map.as_deref(), &routes, pattern, port, key)
+            }
+            ViaTarget::Ip(ip) => {
+                decide_outside_route(map.as_deref(), &routes, *ip, FlowKind::Tcp(port), Some(key))
+                    .map(|route| route.routers().to_vec())
+            }
+        }
+        .ok_or_else(|| pinned_exit_unavailable(host, port))?;
+        return session
+            .dial_tcp_via_routers(&routers, via_target, port)
+            .await
+            .map_err(ErrorObject::from);
+    }
     session
         .dial_tcp_via_any(via_target, port)
         .await
@@ -1993,441 +2229,4 @@ fn write<T>(lock: &RwLock<T>) -> RwLockWriteGuard<'_, T> {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use base64::engine::general_purpose::STANDARD as BASE64;
-    #[cfg(feature = "daemon")]
-    use latchet_proto::identity::{NodeName, Tag};
-    use std::sync::Mutex;
-
-    fn basic(user: &str, password: &str) -> String {
-        format!("Basic {}", BASE64.encode(format!("{user}:{password}")))
-    }
-
-    #[test]
-    fn an_authority_needs_a_host_and_a_usable_port() {
-        assert_eq!(split_authority("api:80"), Some(("api".to_owned(), 80)));
-        assert_eq!(
-            split_authority("100.64.0.7:5432"),
-            Some(("100.64.0.7".to_owned(), 5432))
-        );
-        for bad in ["", "api", "api:", ":80", "api:0", "api:70000", "[::1]:80"] {
-            assert!(split_authority(bad).is_none(), "{bad}");
-        }
-        let long = format!("{}:80", "a".repeat(254));
-        assert!(split_authority(&long).is_none());
-    }
-
-    #[test]
-    fn the_head_ends_after_the_first_empty_line() {
-        assert_eq!(find_head_end(b"a\r\n\r\nb"), Some(5));
-        assert_eq!(find_head_end(b"a\r\nb"), None);
-        assert_eq!(find_head_end(b"\r\n\r\n"), Some(4));
-    }
-
-    #[test]
-    fn the_token_is_accepted_alone_or_as_credentials() {
-        let test_token = hex::encode([0x4c; 16]);
-        let token = test_token.as_str();
-        assert!(secret_matches(token.as_bytes(), token));
-        assert!(secret_matches(format!("{token}:").as_bytes(), token));
-        assert!(secret_matches(format!("{token}:{token}").as_bytes(), token));
-        assert!(!secret_matches(b"wrong", token));
-        assert!(!secret_matches(format!("wrong:{token}").as_bytes(), token));
-        assert!(!secret_matches(format!("{token}:wrong").as_bytes(), token));
-        assert!(!secret_matches(token.as_bytes(), "a-different-token"));
-    }
-
-    #[test]
-    fn basic_authorization_carries_the_token() {
-        let test_token = hex::encode([0x4c; 16]);
-        let token = test_token.as_str();
-        assert!(basic_token_matches(&basic(token, token), token));
-        assert!(basic_token_matches(&basic(token, ""), token));
-        assert!(!basic_token_matches(&basic("other", "other"), token));
-        assert!(!basic_token_matches("Bearer abc", token));
-        assert!(!basic_token_matches("Basic not-base64!", token));
-    }
-
-    #[test]
-    fn the_denied_page_names_a_command_only_where_there_is_one() {
-        let target = ProxyTarget {
-            host: "api".to_owned(),
-            port: 80,
-        };
-        let error = ErrorObject::from_code(ErrorCode::PolicyDenied);
-        let reject = http_target_error(&target, &error);
-        let page = std::str::from_utf8(reject.reply()).expect("text");
-        assert_eq!(page.contains("latchet request"), cfg!(feature = "daemon"));
-        assert!(page.contains("administrator"));
-    }
-
-    #[test]
-    fn proxy_failures_map_to_the_protocol_status() {
-        let denied = ErrorObject::new(ErrorCode::PolicyDenied, "denied");
-        assert_eq!(http_status_for(&denied), (403, "Forbidden"));
-        assert_eq!(socks5_status_for(&denied), 0x02);
-        let missing = ErrorObject::new(ErrorCode::PortNotPublished, "missing");
-        assert_eq!(http_status_for(&missing), (502, "Port Not Published"));
-        assert_eq!(socks5_status_for(&missing), 0x05);
-        // Clients see only the status, so an offline peer and a closed port
-        // must not look alike.
-        let offline = ErrorObject::new(ErrorCode::PeerUnreachable, "offline");
-        assert_eq!(socks5_status_for(&offline), 0x04);
-        assert_eq!(http_status_for(&offline), (502, "Peer Unreachable"));
-        let timeout_error = ErrorObject::new(ErrorCode::Timeout, "slow");
-        assert_eq!(http_status_for(&timeout_error), (504, "Gateway Timeout"));
-        assert_eq!(socks5_status_for(&timeout_error), 0x06);
-    }
-
-    #[test]
-    fn a_proxy_failure_says_why_in_the_body() {
-        let target = ProxyTarget {
-            host: "api".to_owned(),
-            port: 8000,
-        };
-        let error = ErrorObject::new(ErrorCode::PortNotPublished, "The port is not published.");
-        let reject = http_target_error(&target, &error);
-        let reply = std::str::from_utf8(reject.reply()).expect("text");
-        let (head, body) = reply.split_once("\r\n\r\n").expect("a head and a body");
-        assert!(head.starts_with("HTTP/1.1 502 Port Not Published\r\n"));
-        assert!(head.contains(&format!("Content-Length: {}\r\n", body.len())));
-        assert!(body.starts_with("Latchet could not open api:8000.\nThe port is not published.\n"));
-        assert!(body.contains(&error.hint));
-    }
-
-    fn http_head(request: &str) -> Vec<u8> {
-        format!("{request}\r\n\r\n").into_bytes()
-    }
-
-    #[test]
-    fn a_connect_head_is_parsed_with_the_token() {
-        let test_token = hex::encode([0x4c; 16]);
-        let token = test_token.as_str();
-        let credentials = BASE64.encode(format!("{token}:{token}"));
-        let head = http_head(&format!(
-            "CONNECT api:8000 HTTP/1.1\r\nHost: api:8000\r\nProxy-Authorization: Basic {credentials}"
-        ));
-        let target = parse_http_connect(&head, token).expect("connect");
-        assert_eq!(target.host, "api");
-        assert_eq!(target.port, 8000);
-    }
-
-    #[test]
-    fn a_connect_head_without_the_token_needs_authentication() {
-        let head = http_head("CONNECT api:8000 HTTP/1.1\r\nHost: api:8000");
-        let reject = parse_http_connect(&head, "0123456789abcdef").expect_err("refused");
-        assert!(reject.reply().starts_with(b"HTTP/1.1 407"));
-        assert!(reject.reply().ends_with(b"\r\n\r\n"));
-    }
-
-    #[test]
-    fn a_connect_head_that_is_not_a_request_is_refused() {
-        let test_token = hex::encode([0x4c; 16]);
-        let token = test_token.as_str();
-        assert!(parse_http_connect(&http_head("GET / HTTP/1.1"), token).is_err());
-        assert!(parse_http_connect(&http_head("CONNECT api HTTP/1.1"), token).is_err());
-        assert!(parse_http_connect(b"", token).is_err());
-        assert!(parse_http_connect(&http_head("CONNECT api:0 HTTP/1.1"), token).is_err());
-    }
-
-    #[test]
-    fn a_connect_head_longer_than_the_limit_is_refused() {
-        let mut head = b"CONNECT ".to_vec();
-        head.extend(std::iter::repeat_n(b'a', PROXY_HEADER_LIMIT));
-        let reject = parse_http_connect(&head, "token").expect_err("too large");
-        assert!(reject.reply().starts_with(b"HTTP/1.1 431"));
-    }
-
-    #[test]
-    fn a_socks5_greeting_offers_user_pass_authentication() {
-        assert_eq!(parse_socks5_greeting(&[5, 1, 2]).expect("method"), 2);
-        assert_eq!(parse_socks5_greeting(&[5, 2, 0, 2]).expect("method"), 2);
-        let refused = parse_socks5_greeting(&[5, 1, 0]).expect_err("no method");
-        assert_eq!(refused.reply(), &[5, 0xff]);
-        assert!(parse_socks5_greeting(&[5]).is_err());
-        assert!(parse_socks5_greeting(&[]).is_err());
-        assert!(parse_socks5_greeting(&[4, 1, 2]).is_err());
-    }
-
-    #[test]
-    fn a_socks5_auth_requires_the_token() {
-        let test_token = hex::encode([0x4c; 16]);
-        let token = test_token.as_str();
-        let mut accepted = vec![1, token.len() as u8];
-        accepted.extend_from_slice(token.as_bytes());
-        accepted.push(token.len() as u8);
-        accepted.extend_from_slice(token.as_bytes());
-        parse_socks5_auth(&accepted, token).expect("accepted");
-
-        let mut wrong = vec![1, token.len() as u8];
-        wrong.extend_from_slice(token.as_bytes());
-        wrong.push(token.len() as u8);
-        wrong.extend_from_slice(b"wrong");
-        let refused = parse_socks5_auth(&wrong, token).expect_err("wrong password");
-        assert_eq!(refused.reply(), &[1, 1]);
-        assert!(parse_socks5_auth(&[1, 200], token).is_err());
-        assert!(parse_socks5_auth(&[2, 0, 0], token).is_err());
-        assert!(parse_socks5_auth(&[], token).is_err());
-    }
-
-    #[test]
-    fn a_socks5_connect_request_accepts_ipv4_and_names() {
-        let ipv4 = [5u8, 1, 0, 1, 100, 64, 0, 7, 0x1f, 0x90];
-        let target = parse_socks5_request(&ipv4).expect("ipv4");
-        assert_eq!(target.host, "100.64.0.7");
-        assert_eq!(target.port, 8080);
-
-        let mut domain = vec![5u8, 1, 0, 3, 3];
-        domain.extend_from_slice(b"api");
-        domain.extend_from_slice(&8000u16.to_be_bytes());
-        let target = parse_socks5_request(&domain).expect("domain");
-        assert_eq!(target.host, "api");
-        assert_eq!(target.port, 8000);
-
-        // IPv6, other commands and truncated requests are refused.
-        assert_eq!(
-            parse_socks5_request(&[5, 1, 0, 4, 0, 1])
-                .expect_err("ipv6")
-                .reply()[1],
-            0x08
-        );
-        assert_eq!(
-            parse_socks5_request(&[5, 2, 0, 1])
-                .expect_err("bind")
-                .reply()[1],
-            0x07
-        );
-        assert!(parse_socks5_request(&[5, 1, 0, 1, 1]).is_err());
-        assert!(parse_socks5_request(&[]).is_err());
-        // A zero length domain is malformed, never an empty host.
-        assert!(parse_socks5_request(&[5, 1, 0, 3, 0, 0, 80]).is_err());
-        // The whole request is refused when the name is not UTF-8.
-        let mut bad = vec![5u8, 1, 0, 3, 1, 0xff];
-        bad.extend_from_slice(&8000u16.to_be_bytes());
-        assert!(parse_socks5_request(&bad).is_err());
-    }
-
-    #[cfg(feature = "daemon")]
-    fn peer(name: &str, tags: &[&str], ip6: Ipv6Addr) -> PeerInfo {
-        PeerInfo {
-            key: NodeId::from_bytes([7u8; 32]),
-            name: NodeName::parse(name).expect("name"),
-            tags: tags
-                .iter()
-                .map(|tag| Tag::parse(tag).expect("tag"))
-                .collect(),
-            ip6,
-            shared: false,
-        }
-    }
-
-    /// What a minimal PROXY v2 reader finds in a header.
-    #[cfg(feature = "daemon")]
-    struct ParsedProxy {
-        family: u8,
-        source: Ipv6Addr,
-        destination: Ipv6Addr,
-        source_port: u16,
-        destination_port: u16,
-        tlvs: Vec<(u8, Vec<u8>)>,
-    }
-
-    /// An independent reader written from the PROXY protocol text, not from
-    /// the builder: it checks the signature, the version and command, the
-    /// length field against the buffer, and walks the TLVs to the end.
-    #[cfg(feature = "daemon")]
-    fn parse_proxy_v2(header: &[u8]) -> ParsedProxy {
-        assert_eq!(&header[..12], b"\r\n\r\n\x00\r\nQUIT\n");
-        assert_eq!(header[12], 0x21, "version 2, PROXY command");
-        let family = header[13];
-        let length = usize::from(u16::from_be_bytes([header[14], header[15]]));
-        assert_eq!(header.len(), 16 + length, "the length covers the rest");
-        assert!(length >= 36);
-        let body = &header[16..];
-        let address = |at: usize| {
-            let mut bytes = [0u8; 16];
-            bytes.copy_from_slice(&body[at..at + 16]);
-            Ipv6Addr::from(bytes)
-        };
-        let port = |at: usize| u16::from_be_bytes([body[at], body[at + 1]]);
-        let mut tlvs = Vec::new();
-        let mut rest = &body[36..];
-        while !rest.is_empty() {
-            let size = usize::from(u16::from_be_bytes([rest[1], rest[2]]));
-            tlvs.push((rest[0], rest[3..3 + size].to_vec()));
-            rest = &rest[3 + size..];
-        }
-        ParsedProxy {
-            family,
-            source: address(0),
-            destination: address(16),
-            source_port: port(32),
-            destination_port: port(34),
-            tlvs,
-        }
-    }
-
-    #[cfg(feature = "daemon")]
-    fn v6(last: u16) -> Ipv6Addr {
-        Ipv6Addr::new(0xfdaa, 0xb2e9, 0x7684, 0x358e, 0, 0, 0, last)
-    }
-
-    #[cfg(feature = "daemon")]
-    #[test]
-    fn the_proxy_header_carries_both_ip6_addresses() {
-        let peer = peer("api", &["db", "prod"], v6(7));
-        let header = proxy_v2_header(&peer, v6(5), 8000);
-        let parsed = parse_proxy_v2(&header);
-        assert_eq!(parsed.family, 0x21, "TCP over IPv6");
-        assert_eq!(parsed.source, v6(7));
-        assert_eq!(parsed.destination, v6(5));
-        assert_eq!(parsed.source_port, 0);
-        assert_eq!(parsed.destination_port, 8000);
-        assert_eq!(
-            parsed.tlvs,
-            vec![
-                (0xe0, b"api".to_vec()),
-                (0xe1, b"db".to_vec()),
-                (0xe1, b"prod".to_vec()),
-            ]
-        );
-    }
-
-    #[cfg(feature = "daemon")]
-    #[test]
-    fn a_peer_without_tags_carries_only_its_name() {
-        let peer = peer("edge", &[], v6(9));
-        let header = proxy_v2_header(&peer, v6(5), 443);
-        assert_eq!(
-            &header[header.len() - 7..],
-            &[0xe0, 0, 4, b'e', b'd', b'g', b'e']
-        );
-        assert_eq!(parse_proxy_v2(&header).tlvs.len(), 1);
-    }
-
-    #[cfg(feature = "daemon")]
-    #[test]
-    fn a_peer_of_another_network_is_marked() {
-        let mut peer = peer("app-lab", &[], v6(9));
-        peer.shared = true;
-        assert_eq!(
-            parse_proxy_v2(&proxy_v2_header(&peer, v6(5), 443)).tlvs,
-            vec![(0xe0, b"app-lab".to_vec()), (0xe2, vec![1])]
-        );
-    }
-
-    #[cfg(feature = "daemon")]
-    #[test]
-    fn an_unregistered_node_is_written_as_the_unspecified_destination() {
-        let peer = peer("api", &[], v6(7));
-        let parsed = parse_proxy_v2(&proxy_v2_header(&peer, Ipv6Addr::UNSPECIFIED, 80));
-        assert_eq!(parsed.destination, Ipv6Addr::UNSPECIFIED);
-        assert_eq!(parsed.source, v6(7));
-    }
-
-    #[cfg(feature = "daemon")]
-    #[test]
-    fn a_tlv_value_never_reports_a_length_it_does_not_have() {
-        let mut out = Vec::new();
-        push_tlv(&mut out, PROXY_TLV_TAG, &[b'x'; PROXY_TLV_VALUE_MAX + 10]);
-        assert_eq!(out[0], PROXY_TLV_TAG);
-        assert_eq!(
-            u16::from_be_bytes([out[1], out[2]]) as usize,
-            PROXY_TLV_VALUE_MAX
-        );
-        assert_eq!(out.len(), PROXY_TLV_VALUE_MAX + 3);
-    }
-
-    #[test]
-    fn a_bad_endpoint_is_an_invalid_argument() {
-        let error = parse_endpoint("staging:80", "The local service address").expect_err("bad");
-        assert_eq!(error.code, ErrorCode::InvalidArgument);
-        assert!(!error.hint.is_empty());
-    }
-    /// A host that records the reachability reports a probe produces.
-    #[derive(Debug, Default)]
-    struct ProbeHost {
-        reports: Mutex<Vec<(Proto, u16, bool)>>,
-    }
-
-    impl ServiceHost for ProbeHost {
-        fn session(&self) -> Result<Arc<SessionLayer>, ErrorObject> {
-            Err(ErrorObject::new(
-                ErrorCode::Internal,
-                "the probe host has no session layer",
-            ))
-        }
-
-        fn resolve(&self, _target: &Target) -> Result<NodeId, ErrorObject> {
-            Err(ErrorObject::new(
-                ErrorCode::Internal,
-                "the probe host resolves nothing",
-            ))
-        }
-
-        fn publish(&self, _proto: Proto, _port: u16) {}
-
-        fn withdraw(&self, _proto: Proto, _port: u16) {}
-
-        fn report_service_health(&self, proto: Proto, port: u16, available: bool) {
-            self.reports
-                .lock()
-                .expect("reports")
-                .push((proto, port, available));
-        }
-    }
-
-    async fn wait_for_reports(host: &ProbeHost, wanted: usize) -> Vec<(Proto, u16, bool)> {
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
-        loop {
-            let reports = host.reports.lock().expect("reports").clone();
-            if reports.len() >= wanted {
-                return reports;
-            }
-            assert!(
-                tokio::time::Instant::now() < deadline,
-                "the probe produced {} of {wanted} reports",
-                reports.len()
-            );
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-    }
-
-    #[tokio::test]
-    async fn a_probe_reports_reachability_only_when_it_changes() {
-        let listener = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
-            .await
-            .expect("bind the local service");
-        let local = listener.local_addr().expect("address");
-        let host = Arc::new(ProbeHost::default());
-        let (shutdown, shutdown_rx) = watch::channel(false);
-        let probe = tokio::spawn(probe_loop(
-            host.clone(),
-            Proto::Tcp,
-            8000,
-            local.into(),
-            Duration::from_millis(20),
-            shutdown_rx,
-        ));
-
-        let reports = wait_for_reports(&host, 1).await;
-        assert_eq!(reports, vec![(Proto::Tcp, 8000, true)]);
-        // A steady service is not reported again on every interval.
-        tokio::time::sleep(Duration::from_millis(100)).await;
-        assert_eq!(host.reports.lock().expect("reports").len(), 1);
-
-        // The service disappears: the next probe reports it once.
-        drop(listener);
-        let reports = wait_for_reports(&host, 2).await;
-        assert_eq!(
-            reports,
-            vec![(Proto::Tcp, 8000, true), (Proto::Tcp, 8000, false)]
-        );
-        tokio::time::sleep(Duration::from_millis(100)).await;
-        assert_eq!(host.reports.lock().expect("reports").len(), 2);
-
-        shutdown.send_replace(true);
-        probe.abort();
-    }
-}
+mod tests;

@@ -43,7 +43,7 @@ const (
 	MaxNames             = 1024
 	MaxNameTargets       = 8
 	MaxUDPPayload        = 65507
-	MaxUDPFlows          = 256
+	MaxUDPFlows          = 1024
 	MaxRelayDatagram     = 1400
 	MaxRelayPayload      = 1350
 	MaxRelayTCPMessage   = MaxRelayDatagram
@@ -55,6 +55,18 @@ const (
 	MaxLockGrant         = 512
 	MaxLockMember        = 256
 	MaxLockAdmissionKey  = 96
+	GrantIDLen           = 16
+	MaxRevokedGrants     = 4096
+	MaxRevokedNodes      = 4096
+	MaxPolicyFileBytes   = 1 << 20
+	MaxPolicyRules       = 4096
+	MaxPolicyTests       = 4096
+	MaxSelectorsPerRule  = 64
+	MaxPortsPerRule      = 64
+	MaxRoutes            = 256
+	MaxPolicyRouteSource = 64
+	DefaultIngressMin    = 1024
+	DefaultIngressMax    = 65535
 	MaxMintTTLSecs       = 30 * 24 * 60 * 60
 	MaxMintUses          = 1024
 	MaxJSONDepth         = 32

@@ -431,7 +431,7 @@ fn build_authorization_body(
                 ErrorCode::InvalidArgument,
                 "The draft is missing a subjects array.",
             )
-            .with_hint("Provide at least one 64-hex vendor node public key in sorted order.")
+            .with_hint("Provide at least one 64-hex vendor node public key.")
         })?;
     let mut subjects = Vec::with_capacity(subjects_raw.len());
     for (index, item) in subjects_raw.iter().enumerate() {
@@ -444,6 +444,14 @@ fn build_authorization_body(
         })?;
         let key = decode_hex_array::<NODE_ID_LEN>(text, &format!("subjects[{index}]"))?;
         subjects.push(NodeId::from_bytes(key));
+    }
+    subjects.sort_unstable();
+    if subjects.windows(2).any(|pair| pair[0] == pair[1]) {
+        return Err(ErrorObject::new(
+            ErrorCode::InvalidArgument,
+            "The draft contains duplicate entries in subjects.",
+        )
+        .with_hint("Remove duplicate vendor node public keys from subjects."));
     }
 
     let services_raw = obj
@@ -550,6 +558,14 @@ fn build_authorization_body(
         };
         services.push(ServiceEntry { target, port });
     }
+    services.sort_unstable();
+    if services.windows(2).any(|pair| pair[0] == pair[1]) {
+        return Err(ErrorObject::new(
+            ErrorCode::InvalidArgument,
+            "The draft contains duplicate entries in services.",
+        )
+        .with_hint("Remove duplicate service target and port entries from services."));
+    }
 
     let max_streams_u64 = optional_u64(obj, "max_streams", u64::from(DEFAULT_MAX_STREAMS))?;
     let max_streams = u32::try_from(max_streams_u64)
@@ -632,13 +648,23 @@ pub enum AuthorizationState {
 }
 
 impl AuthorizationState {
-    /// Stable text representation for CLI and `--json` output.
+    /// Stable text representation for `--json` output.
     pub const fn as_str(self) -> &'static str {
         match self {
             AuthorizationState::BareBody => "bare_body",
             AuthorizationState::UnsignedSlots => "unsigned_slots",
             AuthorizationState::PartiallySigned => "partially_signed",
             AuthorizationState::FullySigned => "fully_signed",
+        }
+    }
+
+    /// Plain-language label for human-readable CLI output.
+    pub const fn human_label(self) -> &'static str {
+        match self {
+            AuthorizationState::BareBody => "unsigned body",
+            AuthorizationState::UnsignedSlots => "unsigned (empty slots)",
+            AuthorizationState::PartiallySigned => "partially signed",
+            AuthorizationState::FullySigned => "fully signed",
         }
     }
 }
@@ -659,11 +685,22 @@ pub enum SignatureSlotStatus {
 }
 
 impl SignatureSlotStatus {
-    /// Stable text representation for CLI and `--json` output.
+    /// Stable text representation for `--json` output.
     pub const fn as_str(self) -> &'static str {
         match self {
             SignatureSlotStatus::Empty => "empty",
             SignatureSlotStatus::Present => "present",
+            SignatureSlotStatus::Valid => "valid",
+            SignatureSlotStatus::Invalid => "invalid",
+            SignatureSlotStatus::Missing => "missing",
+        }
+    }
+
+    /// Plain-language label for human-readable CLI output.
+    pub const fn human_label(self) -> &'static str {
+        match self {
+            SignatureSlotStatus::Empty => "not signed",
+            SignatureSlotStatus::Present => "present (not verified)",
             SignatureSlotStatus::Valid => "valid",
             SignatureSlotStatus::Invalid => "invalid",
             SignatureSlotStatus::Missing => "missing",
@@ -687,13 +724,24 @@ pub enum RevocationKeyCheck {
 }
 
 impl RevocationKeyCheck {
-    /// Stable text representation for CLI and `--json` output.
+    /// Stable text representation for `--json` output.
     pub const fn as_str(self) -> &'static str {
         match self {
             RevocationKeyCheck::Unchecked => "unchecked",
             RevocationKeyCheck::Valid => "valid",
             RevocationKeyCheck::Invalid => "invalid",
             RevocationKeyCheck::RoleNotAllowed => "role_not_allowed",
+            RevocationKeyCheck::Missing => "missing",
+        }
+    }
+
+    /// Plain-language label for human-readable CLI output.
+    pub const fn human_label(self) -> &'static str {
+        match self {
+            RevocationKeyCheck::Unchecked => "not checked",
+            RevocationKeyCheck::Valid => "valid",
+            RevocationKeyCheck::Invalid => "invalid",
+            RevocationKeyCheck::RoleNotAllowed => "role not allowed",
             RevocationKeyCheck::Missing => "missing",
         }
     }
@@ -747,6 +795,144 @@ pub struct InspectReport {
     pub object: InspectedObject,
     /// True when no verification keys were supplied or all requested checks passed.
     pub verified_ok: bool,
+}
+
+impl InspectReport {
+    /// Builds a structured CLI error and recovery hint when signature verification fails.
+    pub fn verification_error(&self) -> Option<ErrorObject> {
+        if self.verified_ok {
+            return None;
+        }
+        match &self.object {
+            InspectedObject::Authorization(info) => Some(authorization_verification_error(info)),
+            InspectedObject::Revocation(info) => Some(revocation_verification_error(info)),
+        }
+    }
+}
+
+fn authorization_verification_error(info: &InspectedAuthorization) -> ErrorObject {
+    use SignatureSlotStatus::{Invalid, Missing};
+
+    match (info.customer_status, info.vendor_status) {
+        (Invalid, Invalid) => ErrorObject::new(
+            ErrorCode::InvalidArgument,
+            "Both customer and vendor signatures failed verification.",
+        )
+        .with_hint(
+            "Check that --customer-key and --vendor-key match the signing keys and that the file was not edited after signing. If needed, ask both sides to sign the agreed body again.",
+        ),
+        (Missing, Missing) => ErrorObject::new(
+            ErrorCode::InvalidArgument,
+            "Both customer and vendor signatures are missing.",
+        )
+        .with_hint(
+            "Have both sides sign the authorization body with `latchet cross-org sign`, or omit --customer-key and --vendor-key to inspect without verifying.",
+        ),
+        (Invalid, Missing) => ErrorObject::new(
+            ErrorCode::InvalidArgument,
+            "The customer signature failed verification and the vendor signature is missing.",
+        )
+        .with_hint(
+            "Check that --customer-key matches the customer's public key and that the file was not edited after signing, then have the vendor sign with `latchet cross-org sign --role vendor`.",
+        ),
+        (Missing, Invalid) => ErrorObject::new(
+            ErrorCode::InvalidArgument,
+            "The customer signature is missing and the vendor signature failed verification.",
+        )
+        .with_hint(
+            "Check that --vendor-key matches the vendor's public key and that the file was not edited after signing, then have the customer sign with `latchet cross-org sign --role customer`.",
+        ),
+        (Invalid, _) => ErrorObject::new(
+            ErrorCode::InvalidArgument,
+            "The customer signature failed verification.",
+        )
+        .with_hint(
+            "Check that --customer-key matches the customer's public key and that the file was not edited after signing. If needed, ask the customer to sign the agreed body again.",
+        ),
+        (_, Invalid) => ErrorObject::new(
+            ErrorCode::InvalidArgument,
+            "The vendor signature failed verification.",
+        )
+        .with_hint(
+            "Check that --vendor-key matches the vendor's public key and that the file was not edited after signing. If needed, ask the vendor to sign the agreed body again.",
+        ),
+        (Missing, _) => ErrorObject::new(
+            ErrorCode::InvalidArgument,
+            "The customer signature is missing.",
+        )
+        .with_hint(
+            "Have the customer sign this file with `latchet cross-org sign --role customer`, or omit --customer-key to inspect without verifying that slot.",
+        ),
+        (_, Missing) => ErrorObject::new(
+            ErrorCode::InvalidArgument,
+            "The vendor signature is missing.",
+        )
+        .with_hint(
+            "Have the vendor sign this file with `latchet cross-org sign --role vendor`, or omit --vendor-key to inspect without verifying that slot.",
+        ),
+        _ => ErrorObject::new(
+            ErrorCode::InvalidArgument,
+            "Authorization signature verification failed.",
+        )
+        .with_hint("Check the public keys passed with --customer-key and --vendor-key."),
+    }
+}
+
+fn revocation_verification_error(info: &InspectedRevocation) -> ErrorObject {
+    use RevocationKeyCheck::{Invalid, Missing, RoleNotAllowed};
+
+    if matches!(info.customer_check, Missing) || matches!(info.vendor_check, Missing) {
+        return ErrorObject::new(
+            ErrorCode::InvalidArgument,
+            "The revocation list has no signature.",
+        )
+        .with_hint(
+            "Sign the revocation list with `latchet cross-org revoke` before verifying it.",
+        );
+    }
+
+    match (info.customer_check, info.vendor_check) {
+        (RoleNotAllowed, Invalid) => ErrorObject::new(
+            ErrorCode::InvalidArgument,
+            "The revocation list was signed by the customer key (which may not revoke vendor subjects) and did not verify under the vendor key.",
+        )
+        .with_hint(
+            "Re-issue vendor-subject revocations with `latchet cross-org revoke --role vendor`, or pass the vendor key that signed this list with --vendor-key.",
+        ),
+        (RoleNotAllowed, _) => ErrorObject::new(
+            ErrorCode::InvalidArgument,
+            "The revocation list was signed by the customer key, but contains vendor-subject entries that only the vendor may revoke.",
+        )
+        .with_hint(
+            "Re-issue vendor-subject revocations with `latchet cross-org revoke --role vendor`, or revoke the whole authorization with the customer key.",
+        ),
+        (Invalid, Invalid) => ErrorObject::new(
+            ErrorCode::InvalidArgument,
+            "The revocation signature did not verify under either the customer or vendor key.",
+        )
+        .with_hint(
+            "Check that --customer-key and --vendor-key match the publisher's public key and that the .corev file was not modified.",
+        ),
+        (Invalid, _) => ErrorObject::new(
+            ErrorCode::InvalidArgument,
+            "The revocation signature did not verify under the customer key.",
+        )
+        .with_hint(
+            "Check that --customer-key matches the customer's public key, or pass --vendor-key if the vendor signed this revocation list.",
+        ),
+        (_, Invalid) => ErrorObject::new(
+            ErrorCode::InvalidArgument,
+            "The revocation signature did not verify under the vendor key.",
+        )
+        .with_hint(
+            "Check that --vendor-key matches the vendor's public key, or pass --customer-key if the customer signed this revocation list.",
+        ),
+        _ => ErrorObject::new(
+            ErrorCode::InvalidArgument,
+            "Revocation signature verification failed.",
+        )
+        .with_hint("Check the public keys passed with --customer-key and --vendor-key."),
+    }
 }
 
 /// Decodes a bare `.coa` body, partially signed `.coa`, fully signed `.coa`, or
@@ -1164,6 +1350,14 @@ fn parse_revocation_draft(draft_json: &str) -> Result<CrossOrgRevocation, ErrorO
             }
         };
         entries.push(entry);
+    }
+    entries.sort_unstable();
+    if entries.windows(2).any(|pair| pair[0] == pair[1]) {
+        return Err(ErrorObject::new(
+            ErrorCode::InvalidArgument,
+            "The revocation draft contains duplicate items in entries.",
+        )
+        .with_hint("Remove duplicate authorization ids or vendor subjects from entries."));
     }
 
     Ok(CrossOrgRevocation {
@@ -1933,7 +2127,7 @@ mod tests {
     }
 
     #[test]
-    fn draft_rejects_bad_hex_limits_validity_and_unsorted_lists() {
+    fn draft_rejects_bad_hex_limits_validity_and_duplicates() {
         let dir = temp_dir("draft-errors");
         let customer_net = NetworkId::from_bytes([0xAA; 16]);
         let vendor_net = NetworkId::from_bytes([0xBB; 16]);
@@ -1986,17 +2180,40 @@ mod tests {
         let err = draft_from_str(&bad_limit.to_string(), &out_file).expect_err("over max_streams");
         assert!(err.message.contains("max_streams"), "{}", err.message);
 
-        // Unsorted subjects.
-        let mut unsorted: Value = serde_json::from_str(&sample_draft_json(
+        // Duplicate subjects.
+        let mut dup_subjects: Value = serde_json::from_str(&sample_draft_json(
             &customer_net,
             &vendor_net,
             1_800_000_000,
             1_800_086_400,
         ))
         .unwrap();
-        unsorted["subjects"] = serde_json::json!(["22".repeat(32), "11".repeat(32)]);
-        let err = draft_from_str(&unsorted.to_string(), &out_file).expect_err("unsorted");
-        assert!(err.hint.contains("Sort"), "{}", err.hint);
+        dup_subjects["subjects"] =
+            serde_json::json!(["22".repeat(32), "11".repeat(32), "22".repeat(32)]);
+        let err =
+            draft_from_str(&dup_subjects.to_string(), &out_file).expect_err("duplicate subjects");
+        assert_eq!(err.code, ErrorCode::InvalidArgument);
+        assert!(err.message.contains("subjects"), "{}", err.message);
+        assert!(err.hint.contains("subjects"), "{}", err.hint);
+
+        // Duplicate services.
+        let mut dup_services: Value = serde_json::from_str(&sample_draft_json(
+            &customer_net,
+            &vendor_net,
+            1_800_000_000,
+            1_800_086_400,
+        ))
+        .unwrap();
+        dup_services["services"] = serde_json::json!([
+            {"kind": 2, "host": "api.internal", "port": 443},
+            {"kind": 1, "address": "10.20.0.5", "port": 5432},
+            {"address": "10.20.0.5", "port": 5432}
+        ]);
+        let err =
+            draft_from_str(&dup_services.to_string(), &out_file).expect_err("duplicate services");
+        assert_eq!(err.code, ErrorCode::InvalidArgument);
+        assert!(err.message.contains("services"), "{}", err.message);
+        assert!(err.hint.contains("services"), "{}", err.hint);
 
         // Version 0.
         let mut zero_ver: Value = serde_json::from_str(&sample_draft_json(
@@ -2009,6 +2226,182 @@ mod tests {
         zero_ver["version"] = serde_json::json!(0);
         let err = draft_from_str(&zero_ver.to_string(), &out_file).expect_err("version 0");
         assert!(err.hint.contains("1 or higher"), "{}", err.hint);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn draft_auto_sorts_subjects_and_mixed_services_canonically() {
+        let dir = temp_dir("draft-autosort");
+        let customer_net = NetworkId::from_bytes([0xAA; 16]);
+        let vendor_net = NetworkId::from_bytes([0xBB; 16]);
+
+        let sorted_json = serde_json::json!({
+            "authorization_id": "0a1b2c3d4e5f6a7b8c9d0e1f2a3b4c5d",
+            "version": 1,
+            "customer_network_id": customer_net.to_text(),
+            "vendor_network_id": vendor_net.to_text(),
+            "connector_vendor_key": "42".repeat(32),
+            "not_before": 1_800_000_000,
+            "not_after": 1_800_086_400,
+            "subjects": ["11".repeat(32), "22".repeat(32), "33".repeat(32)],
+            "services": [
+                {"kind": 1, "address": "10.20.0.5", "port": 80},
+                {"kind": 1, "address": "10.20.0.5", "port": 5432},
+                {"kind": 1, "address": "10.20.0.9", "port": 443},
+                {"kind": 2, "host": "api.internal", "port": 443},
+                {"kind": 2, "host": "db.internal", "port": 5432}
+            ],
+            "max_streams": 16,
+            "max_new_streams_per_sec": 8
+        })
+        .to_string();
+
+        let unsorted_json = serde_json::json!({
+            "authorization_id": "0a1b2c3d4e5f6a7b8c9d0e1f2a3b4c5d",
+            "version": 1,
+            "customer_network_id": customer_net.to_text(),
+            "vendor_network_id": vendor_net.to_text(),
+            "connector_vendor_key": "42".repeat(32),
+            "not_before": 1_800_000_000,
+            "not_after": 1_800_086_400,
+            "subjects": ["33".repeat(32), "11".repeat(32), "22".repeat(32)],
+            "services": [
+                {"kind": 2, "host": "db.internal", "port": 5432},
+                {"kind": 1, "address": "10.20.0.9", "port": 443},
+                {"kind": 2, "host": "api.internal", "port": 443},
+                {"kind": 1, "address": "10.20.0.5", "port": 5432},
+                {"kind": 1, "address": "10.20.0.5", "port": 80}
+            ],
+            "max_streams": 16,
+            "max_new_streams_per_sec": 8
+        })
+        .to_string();
+
+        let sorted_out = dir.join("sorted.coa");
+        let unsorted_out = dir.join("unsorted.coa");
+        draft_from_str(&sorted_json, &sorted_out).expect("sorted draft");
+        draft_from_str(&unsorted_json, &unsorted_out).expect("unsorted draft");
+
+        assert_eq!(
+            std::fs::read(&sorted_out).expect("read sorted"),
+            std::fs::read(&unsorted_out).expect("read unsorted"),
+            "unsorted authorization draft must produce identical canonical .coa bytes"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn revoke_draft_auto_sorts_mixed_entries_and_rejects_duplicates() {
+        let dir = temp_dir("revoke-autosort");
+        let vendor_key = dir.join("vak.pem");
+        keygen(&vendor_key).expect("vak");
+        let vendor_net = NetworkId::from_bytes([0xBB; 16]);
+
+        let auth_a = "0a1b2c3d4e5f6a7b8c9d0e1f2a3b4c5d";
+        let auth_b = "ff1b2c3d4e5f6a7b8c9d0e1f2a3b4c5d";
+        let subj_a = "11".repeat(32);
+        let subj_b = "22".repeat(32);
+
+        let sorted_draft_path = dir.join("sorted-rev.json");
+        std::fs::write(
+            &sorted_draft_path,
+            serde_json::json!({
+                "list_version": 4,
+                "network_id": vendor_net.to_text(),
+                "issued_at": 1_800_000_000,
+                "entries": [
+                    {"kind": 1, "authorization_id": auth_a},
+                    {"kind": 1, "authorization_id": auth_b},
+                    {"kind": 2, "subject": subj_a},
+                    {"kind": 2, "subject": subj_b}
+                ]
+            })
+            .to_string(),
+        )
+        .expect("write sorted rev draft");
+
+        let unsorted_draft_path = dir.join("unsorted-rev.json");
+        std::fs::write(
+            &unsorted_draft_path,
+            serde_json::json!({
+                "list_version": 4,
+                "network_id": vendor_net.to_text(),
+                "issued_at": 1_800_000_000,
+                "entries": [
+                    {"kind": 2, "subject": subj_b},
+                    {"kind": 1, "authorization_id": auth_b},
+                    {"kind": 2, "subject": subj_a},
+                    {"kind": 1, "authorization_id": auth_a}
+                ]
+            })
+            .to_string(),
+        )
+        .expect("write unsorted rev draft");
+
+        let sorted_out = dir.join("sorted.corev");
+        let unsorted_out = dir.join("unsorted.corev");
+        revoke(RevokeRequest {
+            key: &vendor_key,
+            role: Role::Vendor,
+            out: &sorted_out,
+            draft: Some(&sorted_draft_path),
+            list_version: None,
+            network_id: None,
+            authorization_ids: &[],
+            vendor_subjects: &[],
+        })
+        .expect("sorted revoke");
+        revoke(RevokeRequest {
+            key: &vendor_key,
+            role: Role::Vendor,
+            out: &unsorted_out,
+            draft: Some(&unsorted_draft_path),
+            list_version: None,
+            network_id: None,
+            authorization_ids: &[],
+            vendor_subjects: &[],
+        })
+        .expect("unsorted revoke");
+
+        assert_eq!(
+            std::fs::read(&sorted_out).expect("read sorted corev"),
+            std::fs::read(&unsorted_out).expect("read unsorted corev"),
+            "unsorted revocation draft must produce identical canonical .corev bytes"
+        );
+
+        // Duplicate entries must fail cleanly instead of being dropped silently.
+        let dup_draft_path = dir.join("dup-rev.json");
+        std::fs::write(
+            &dup_draft_path,
+            serde_json::json!({
+                "list_version": 4,
+                "network_id": vendor_net.to_text(),
+                "issued_at": 1_800_000_000,
+                "entries": [
+                    {"kind": 2, "subject": subj_a},
+                    {"kind": 1, "authorization_id": auth_a},
+                    {"subject": subj_a}
+                ]
+            })
+            .to_string(),
+        )
+        .expect("write dup rev draft");
+        let err = revoke(RevokeRequest {
+            key: &vendor_key,
+            role: Role::Vendor,
+            out: &dir.join("dup.corev"),
+            draft: Some(&dup_draft_path),
+            list_version: None,
+            network_id: None,
+            authorization_ids: &[],
+            vendor_subjects: &[],
+        })
+        .expect_err("duplicate revocation entries");
+        assert_eq!(err.code, ErrorCode::InvalidArgument);
+        assert!(err.message.contains("entries"), "{}", err.message);
+        assert!(err.hint.contains("entries"), "{}", err.hint);
 
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -2406,5 +2799,278 @@ mod tests {
         assert!(err.hint.contains("1..=256"), "{}", err.hint);
         assert!(err.hint.contains("1..=64"), "{}", err.hint);
         assert!(err.hint.contains("4096"), "{}", err.hint);
+    }
+
+    #[test]
+    fn enum_as_str_stays_stable_and_human_labels_are_plain_english() {
+        let auth_states = [
+            (AuthorizationState::BareBody, "bare_body", "unsigned body"),
+            (
+                AuthorizationState::UnsignedSlots,
+                "unsigned_slots",
+                "unsigned (empty slots)",
+            ),
+            (
+                AuthorizationState::PartiallySigned,
+                "partially_signed",
+                "partially signed",
+            ),
+            (
+                AuthorizationState::FullySigned,
+                "fully_signed",
+                "fully signed",
+            ),
+        ];
+        for (state, json_token, label) in auth_states {
+            assert_eq!(state.as_str(), json_token);
+            assert_eq!(state.human_label(), label);
+            assert!(!state.human_label().contains('_'));
+        }
+
+        let slot_statuses = [
+            (SignatureSlotStatus::Empty, "empty", "not signed"),
+            (
+                SignatureSlotStatus::Present,
+                "present",
+                "present (not verified)",
+            ),
+            (SignatureSlotStatus::Valid, "valid", "valid"),
+            (SignatureSlotStatus::Invalid, "invalid", "invalid"),
+            (SignatureSlotStatus::Missing, "missing", "missing"),
+        ];
+        for (status, json_token, label) in slot_statuses {
+            assert_eq!(status.as_str(), json_token);
+            assert_eq!(status.human_label(), label);
+            assert!(!status.human_label().contains('_'));
+        }
+
+        let rev_checks = [
+            (RevocationKeyCheck::Unchecked, "unchecked", "not checked"),
+            (RevocationKeyCheck::Valid, "valid", "valid"),
+            (RevocationKeyCheck::Invalid, "invalid", "invalid"),
+            (
+                RevocationKeyCheck::RoleNotAllowed,
+                "role_not_allowed",
+                "role not allowed",
+            ),
+            (RevocationKeyCheck::Missing, "missing", "missing"),
+        ];
+        for (check, json_token, label) in rev_checks {
+            assert_eq!(check.as_str(), json_token);
+            assert_eq!(check.human_label(), label);
+            assert!(!check.human_label().contains('_'));
+        }
+    }
+
+    #[test]
+    fn verification_error_covers_every_authorization_and_revocation_failure() {
+        let auth = CrossOrgAuthorization {
+            version: 1,
+            id: [0x11; 16],
+            customer_network_id: NetworkId::from_bytes([0x22; 16]),
+            vendor_network_id: NetworkId::from_bytes([0x33; 16]),
+            connector_vendor_key: NodeId::from_bytes([0x44; 32]),
+            not_before: 1_700_000_000,
+            not_after: 1_700_086_400,
+            max_streams: 64,
+            max_new_streams_per_sec: 50,
+            subjects: Vec::new(),
+            services: Vec::new(),
+        };
+        let make_auth_report = |customer_status, vendor_status, verified_ok| InspectReport {
+            object: InspectedObject::Authorization(InspectedAuthorization {
+                authorization: auth.clone(),
+                state: AuthorizationState::PartiallySigned,
+                customer_present: matches!(
+                    customer_status,
+                    SignatureSlotStatus::Present
+                        | SignatureSlotStatus::Valid
+                        | SignatureSlotStatus::Invalid
+                ),
+                vendor_present: matches!(
+                    vendor_status,
+                    SignatureSlotStatus::Present
+                        | SignatureSlotStatus::Valid
+                        | SignatureSlotStatus::Invalid
+                ),
+                customer_status,
+                vendor_status,
+            }),
+            verified_ok,
+        };
+
+        // Passing report produces no error.
+        assert!(
+            make_auth_report(SignatureSlotStatus::Valid, SignatureSlotStatus::Empty, true)
+                .verification_error()
+                .is_none()
+        );
+
+        let auth_cases = [
+            (
+                SignatureSlotStatus::Invalid,
+                SignatureSlotStatus::Invalid,
+                &["customer", "vendor", "failed"][..],
+                &["--customer-key", "--vendor-key"][..],
+            ),
+            (
+                SignatureSlotStatus::Missing,
+                SignatureSlotStatus::Missing,
+                &["customer", "vendor", "missing"][..],
+                &["latchet cross-org sign"][..],
+            ),
+            (
+                SignatureSlotStatus::Invalid,
+                SignatureSlotStatus::Missing,
+                &["customer", "failed", "vendor", "missing"][..],
+                &["--customer-key", "--role vendor"][..],
+            ),
+            (
+                SignatureSlotStatus::Missing,
+                SignatureSlotStatus::Invalid,
+                &["customer", "missing", "vendor", "failed"][..],
+                &["--vendor-key", "--role customer"][..],
+            ),
+            (
+                SignatureSlotStatus::Invalid,
+                SignatureSlotStatus::Valid,
+                &["customer", "failed"][..],
+                &["--customer-key"][..],
+            ),
+            (
+                SignatureSlotStatus::Valid,
+                SignatureSlotStatus::Invalid,
+                &["vendor", "failed"][..],
+                &["--vendor-key"][..],
+            ),
+            (
+                SignatureSlotStatus::Missing,
+                SignatureSlotStatus::Valid,
+                &["customer", "missing"][..],
+                &["--role customer", "--customer-key"][..],
+            ),
+            (
+                SignatureSlotStatus::Valid,
+                SignatureSlotStatus::Missing,
+                &["vendor", "missing"][..],
+                &["--role vendor", "--vendor-key"][..],
+            ),
+        ];
+        for (cust, vend, msg_parts, hint_parts) in auth_cases {
+            let err = make_auth_report(cust, vend, false)
+                .verification_error()
+                .expect("failed auth report must produce error");
+            assert_eq!(err.code, ErrorCode::InvalidArgument);
+            for part in msg_parts {
+                assert!(
+                    err.message.contains(part),
+                    "expected {part:?} in message: {}",
+                    err.message
+                );
+            }
+            for part in hint_parts {
+                assert!(
+                    err.hint.contains(part),
+                    "expected {part:?} in hint: {}",
+                    err.hint
+                );
+            }
+        }
+
+        let rev = CrossOrgRevocation {
+            list_version: 1,
+            network_id: NetworkId::from_bytes([0xAA; 16]),
+            issued_at: 1_700_000_000,
+            entries: vec![RevocationEntry::Authorization([0x11; 16])],
+        };
+        let make_rev_report =
+            |customer_check, vendor_check, signature_present, verified_ok| InspectReport {
+                object: InspectedObject::Revocation(InspectedRevocation {
+                    revocation: rev.clone(),
+                    signature_present,
+                    verified_by: if verified_ok && customer_check == RevocationKeyCheck::Valid {
+                        Some(Role::Customer)
+                    } else {
+                        None
+                    },
+                    customer_check,
+                    vendor_check,
+                }),
+                verified_ok,
+            };
+
+        assert!(make_rev_report(
+            RevocationKeyCheck::Valid,
+            RevocationKeyCheck::Unchecked,
+            true,
+            true
+        )
+        .verification_error()
+        .is_none());
+
+        let rev_cases = [
+            (
+                RevocationKeyCheck::Missing,
+                RevocationKeyCheck::Unchecked,
+                false,
+                &["no signature"][..],
+                &["latchet cross-org revoke"][..],
+            ),
+            (
+                RevocationKeyCheck::RoleNotAllowed,
+                RevocationKeyCheck::Unchecked,
+                true,
+                &["customer", "vendor-subject"][..],
+                &["--role vendor"][..],
+            ),
+            (
+                RevocationKeyCheck::RoleNotAllowed,
+                RevocationKeyCheck::Invalid,
+                true,
+                &["customer", "vendor"][..],
+                &["--role vendor", "--vendor-key"][..],
+            ),
+            (
+                RevocationKeyCheck::Invalid,
+                RevocationKeyCheck::Invalid,
+                true,
+                &["customer", "vendor"][..],
+                &["--customer-key", "--vendor-key"][..],
+            ),
+            (
+                RevocationKeyCheck::Invalid,
+                RevocationKeyCheck::Unchecked,
+                true,
+                &["customer"][..],
+                &["--customer-key", "--vendor-key"][..],
+            ),
+            (
+                RevocationKeyCheck::Unchecked,
+                RevocationKeyCheck::Invalid,
+                true,
+                &["vendor"][..],
+                &["--vendor-key", "--customer-key"][..],
+            ),
+        ];
+        for (cust, vend, present, msg_parts, hint_parts) in rev_cases {
+            let err = make_rev_report(cust, vend, present, false)
+                .verification_error()
+                .expect("failed revocation report must produce error");
+            assert_eq!(err.code, ErrorCode::InvalidArgument);
+            for part in msg_parts {
+                assert!(
+                    err.message.contains(part),
+                    "expected {part:?} in message: {}",
+                    err.message
+                );
+            }
+            for part in hint_parts {
+                assert!(
+                    err.hint.contains(part),
+                    "expected {part:?} in hint: {}",
+                    err.hint
+                );
+            }
+        }
     }
 }

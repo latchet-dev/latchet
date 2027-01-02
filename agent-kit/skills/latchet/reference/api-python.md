@@ -25,7 +25,7 @@ asyncio.run(main())
 ```
 
 `up()` arguments: `join` (defaults to `LATCHET_JOIN`), `name`, `ephemeral`,
-`state_dir` and `shutdown_timeout` (seconds). A node has to be told where its key
+`state_dir`, `router` (defaults to `False`), and `shutdown_timeout` (seconds). A node has to be told where its key
 lives: `state_dir` keeps the key and the name across runs, `ephemeral=True` keeps
 the key in memory. Passing neither raises `LatchetError` with `invalid_argument`.
 A state directory contains `node.key`; never commit it.
@@ -104,7 +104,11 @@ url = await node.proxy()          # HTTP CONNECT URL with a random token
 socks = await node.socks5_proxy() # SOCKS5 URL, for plain http:// targets
 
 peer = node.whois(("127.0.0.1", 53122))  # who arrived on an exposed connection
-node.peers(); node.status(); node.events()
+# with both addresses the answer is for exactly this connection
+peer = node.whois(("127.0.0.1", 53122), ("127.0.0.1", 8000))
+node.peers(); status = node.status(); node.events()
+[p.services for p in status.peers]       # PeerStatus.services: ports each peer published
+await node.ping("db")                    # session round trip, needs no published port
 # The event stream is bounded. An iterator that falls behind loses the oldest
 # events and gets {"kind": "lagged", "missed": n}: read node.status() then.
 await node.shutdown()
@@ -124,7 +128,9 @@ async with await httpx_client(node) as client:
 
 `httpx_client` needs the `socks` extra for `httpx`. The peer dictionary is
 `{"key", "name", "tags", "ip6", "shared"}` or `None` when the request did not
-come through the exposed service.
+come through the exposed service. `None` means the caller is unknown: never
+treat it as local or trusted. Run uvicorn with `--no-proxy-headers`, or a peer
+sending `X-Forwarded-For` replaces the address it is identified by.
 
 ## UDP
 
@@ -150,11 +156,19 @@ also have its router role on.
 conn = await node.dial_via("connector1", "10.20.0.5", 5432)
 socket = await node.dial_udp_via("connector1", "10.20.0.7", 9300)
 print(node.routes())     # [{"name", "via", "targets", "ports"}, ...]
+
+node.set_router(True)    # turn the router role on while running (default False)
+print(node.is_router())
 ```
 
 A routed target is an IPv4 address or a host name; a name is resolved by the
 router once and the connection uses that address. A target no route covers fails
-locally with `policy_denied`; a node whose router role is off refuses the stream. Turn the role on with `latchet set router on` (see [Settings](cli.md#settings)).
+locally with `policy_denied`; a node whose router role is off refuses the stream.
+Turn the role on at startup with `up(..., router=True)`, at runtime with
+`node.set_router(True)`, or on a CLI daemon with `latchet set router on` (see
+[Settings](cli.md#settings)). With `state_dir`, `router=True` is saved across
+restarts: a later start without `router` or with `router=False` keeps the role
+on; call `node.set_router(False)` to turn it off.
 
 ## Delegation
 
@@ -195,5 +209,5 @@ The failure codes are the same ones the CLI and the Rust SDK use; see
 ## Size and memory
 
 <!-- sdk-footprint:python -->
-Measured footprint on Linux x86_64 (`v0.2.0` sizes, `v0.2.7` memory): **5.2 MiB** native extension (**2.4 MiB** `.whl` archive) and **11.6 MiB** idle memory increment ([size and memory table](<DOCS_URL>/resource-usage.md)).
+Measured footprint on Linux x86_64 (`v0.2.0` sizes, `v0.2.8` memory): **5.2 MiB** native extension (**2.4 MiB** `.whl` archive) and **11.7 MiB** idle memory increment ([size and memory table](<DOCS_URL>/resource-usage.md)).
 <!-- /sdk-footprint:python -->

@@ -56,6 +56,8 @@ REQUIRED_ARCHIVES = (
     "latchet-darwin-arm64.tar.gz",
     "latchet-windows-amd64.zip",
     "latchet-windows-arm64.zip",
+    "latchet-gateway-linux-amd64.tar.gz",
+    "latchet-gateway-linux-arm64.tar.gz",
     "latchet-skill.tar.gz",
 )
 

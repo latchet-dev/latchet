@@ -169,6 +169,9 @@ fn the_binary_reports_no_tcp_listener_when_it_is_disabled() {
         OsString::from("--listen"),
         OsString::from("127.0.0.1:0"),
         OsString::from("--no-tcp"),
+        // Without effect, but older start commands have them.
+        OsString::from("--hellos-per-sec=5"),
+        OsString::from("--hellos-burst=5"),
         OsString::from("--key-file"),
         key_file.into_os_string(),
     ]);
@@ -273,4 +276,75 @@ fn the_binary_reports_clear_errors_for_missing_env_key_and_wildcard_advertise() 
         stderr.contains("--advertise") && stderr.contains("LATCHET_RELAY_ADVERTISE"),
         "expected actionable advertise error, got: {stderr}"
     );
+}
+
+fn serving_arguments(directory: &std::path::Path) -> Vec<OsString> {
+    let mut arguments: Vec<OsString> = ["run", "--server-key", SERVER_KEY, "--listen"]
+        .iter()
+        .map(OsString::from)
+        .collect();
+    arguments.push("127.0.0.1:0".into());
+    arguments.push("--key-file".into());
+    arguments.push(directory.join("relay.key").into_os_string());
+    arguments
+}
+
+#[test]
+fn the_binary_stops_cleanly_on_terminate() {
+    let directory = temporary_directory("terminate");
+    let mut relay = RelayProcess::spawn(&serving_arguments(&directory));
+    relay.read_startup();
+    let sent = Command::new("kill")
+        .arg(relay.child.id().to_string())
+        .status()
+        .expect("kill");
+    assert!(sent.success());
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    let status = loop {
+        if let Some(status) = relay.child.try_wait().expect("wait") {
+            break status;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the relay kept running"
+        );
+        thread::sleep(Duration::from_millis(20));
+    };
+    assert!(
+        status.success(),
+        "the relay was killed by the signal: {status}"
+    );
+    std::fs::remove_dir_all(&directory).ok();
+}
+
+#[test]
+fn running_out_of_descriptors_is_reported_and_does_not_spin() {
+    let directory = temporary_directory("descriptors");
+    let log = directory.join("log");
+    // A hard limit, so that the relay cannot raise it.
+    let child = Command::new("sh")
+        .args(["-c", "ulimit -n 48; exec \"$0\" \"$@\""])
+        .arg(env!("CARGO_BIN_EXE_latchet-relay"))
+        .args(serving_arguments(&directory))
+        .env("NO_COLOR", "1")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(std::fs::File::create(&log).expect("log file"))
+        .spawn()
+        .expect("start relay");
+    let mut relay = RelayProcess { child };
+    let lines = relay.read_startup();
+    let tcp = parse_address(line_value(&lines, "relay-tcp: "));
+    let held: Vec<_> = (0..64).map(|_| std::net::TcpStream::connect(tcp)).collect();
+    thread::sleep(Duration::from_secs(1));
+    let failures = std::fs::read_to_string(&log)
+        .expect("log")
+        .matches("accept failed")
+        .count();
+    assert!(
+        (1..=40).contains(&failures),
+        "{failures} accept failures were logged in one second"
+    );
+    drop(held);
+    std::fs::remove_dir_all(&directory).ok();
 }

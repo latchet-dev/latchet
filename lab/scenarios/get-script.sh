@@ -966,7 +966,7 @@ result=0
 output=$(printf '\n' | lab_compose exec -T systemd sh -c "$install_cmd" sh "$wan_base/real" 2>&1) || result=$?
 [ "$result" -ne 0 ]
 grep -Fq 'was written by an older Latchet' <<<"$output"
-grep -Fq 'Remove this node in the panel' <<<"$output"
+grep -Fq 'Remove this node from the network' <<<"$output"
 record 'An upgrade over state from an older release' "$output"
 not grep -Fq 'Timed out' <<<"$output"
 not grep -Fq 'state_corrupt' <<<"$output"

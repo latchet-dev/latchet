@@ -4,12 +4,17 @@ use std::collections::HashSet;
 use std::io;
 use std::net::SocketAddr;
 use std::pin::Pin;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::task::{Context, Poll};
+use std::task::{ready, Context, Poll};
 
+use latchet_core::cut::{carry, Carried, Undelivered};
 use smoltcp::iface::SocketHandle;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, DuplexStream, ReadBuf};
-use tokio::sync::{mpsc, Notify};
+use tokio::sync::{mpsc, Notify, OwnedSemaphorePermit};
+
+/// A datagram and its share of the bytes all flows may have waiting.
+pub(crate) type QueuedDatagram = (Vec<u8>, OwnedSemaphorePermit);
 
 /// Shared wakeup queue recording which TCP sockets and UDP associations have
 /// application-side work.
@@ -65,6 +70,15 @@ impl DirtyWake {
     }
 }
 
+/// What the stack tells a flow about its socket.
+#[derive(Default)]
+pub(crate) struct SocketState {
+    /// Set before the end of the stream when the application broke off.
+    pub(crate) cut: AtomicBool,
+    /// How many of the bytes written to the flow the application has.
+    pub(crate) received: AtomicU64,
+}
+
 /// One TCP connection terminated by the stack.
 ///
 /// The flow is an ordinary async byte stream: bytes written to it are sent to
@@ -76,6 +90,10 @@ pub struct TcpFlow {
     remote: SocketAddr,
     stream: DuplexStream,
     abort: mpsc::Sender<()>,
+    socket: Arc<SocketState>,
+    written: u64,
+    /// The application was told that everything was sent.
+    finished: bool,
     handle: SocketHandle,
     wake: Arc<DirtyWake>,
 }
@@ -86,6 +104,7 @@ impl TcpFlow {
         remote: SocketAddr,
         stream: DuplexStream,
         abort: mpsc::Sender<()>,
+        socket: Arc<SocketState>,
         handle: SocketHandle,
         wake: Arc<DirtyWake>,
     ) -> Self {
@@ -94,6 +113,9 @@ impl TcpFlow {
             remote,
             stream,
             abort,
+            socket,
+            written: 0,
+            finished: false,
             handle,
             wake,
         }
@@ -132,18 +154,22 @@ impl TcpFlow {
     }
 
     /// Copies both ways between the application and `stream` until both ends
-    /// are done. A stream that was [lost](crate::is_lost) resets the
-    /// application's connection. Drop the flow after the call.
+    /// are done. The application's connection is reset when `stream` broke off
+    /// before its end, or was [lost](crate::is_lost). Drop the flow after the
+    /// call.
     pub async fn bridge<S>(&mut self, stream: &mut S) -> io::Result<()>
     where
-        S: AsyncRead + AsyncWrite + Unpin,
+        S: Carried,
     {
         let reset = self.aborter();
-        let copied = tokio::io::copy_bidirectional(self, stream).await;
-        if copied.as_ref().is_err_and(crate::is_lost) {
+        let copied = carry(stream, self).await;
+        if copied
+            .as_ref()
+            .is_err_and(|error| !self.finished || crate::is_lost(error))
+        {
             reset();
         }
-        copied.map(drop)
+        copied
     }
 }
 
@@ -156,13 +182,29 @@ impl std::fmt::Debug for TcpFlow {
     }
 }
 
+impl Carried for TcpFlow {
+    fn undelivered(&mut self) -> Undelivered {
+        let received = self.socket.received.load(Ordering::Relaxed);
+        Undelivered::Bytes(self.written.saturating_sub(received))
+    }
+}
+
 impl AsyncRead for TcpFlow {
     fn poll_read(
         self: Pin<&mut Self>,
         cx: &mut Context<'_>,
         buf: &mut ReadBuf<'_>,
     ) -> Poll<io::Result<()>> {
-        Pin::new(&mut self.get_mut().stream).poll_read(cx, buf)
+        let this = self.get_mut();
+        let before = buf.filled().len();
+        let read = Pin::new(&mut this.stream).poll_read(cx, buf);
+        let ended = matches!(read, Poll::Ready(Ok(())))
+            && buf.filled().len() == before
+            && buf.remaining() > 0;
+        if ended && this.socket.cut.load(Ordering::Acquire) {
+            return Poll::Ready(Err(io::ErrorKind::ConnectionReset.into()));
+        }
+        read
     }
 }
 
@@ -172,7 +214,10 @@ impl AsyncWrite for TcpFlow {
         cx: &mut Context<'_>,
         buf: &[u8],
     ) -> Poll<io::Result<usize>> {
-        Pin::new(&mut self.get_mut().stream).poll_write(cx, buf)
+        let this = self.get_mut();
+        let written = ready!(Pin::new(&mut this.stream).poll_write(cx, buf))?;
+        this.written += written as u64;
+        Poll::Ready(Ok(written))
     }
 
     fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
@@ -180,7 +225,9 @@ impl AsyncWrite for TcpFlow {
     }
 
     fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        Pin::new(&mut self.get_mut().stream).poll_shutdown(cx)
+        let this = self.get_mut();
+        this.finished = true;
+        Pin::new(&mut this.stream).poll_shutdown(cx)
     }
 }
 
@@ -195,7 +242,7 @@ impl AsyncWrite for TcpFlow {
 pub struct UdpFlow {
     local: SocketAddr,
     remote: SocketAddr,
-    from_app: mpsc::Receiver<Vec<u8>>,
+    from_app: mpsc::Receiver<QueuedDatagram>,
     to_app: mpsc::Sender<Vec<u8>>,
     wake: Arc<DirtyWake>,
 }
@@ -204,7 +251,7 @@ impl UdpFlow {
     pub(crate) fn new(
         local: SocketAddr,
         remote: SocketAddr,
-        from_app: mpsc::Receiver<Vec<u8>>,
+        from_app: mpsc::Receiver<QueuedDatagram>,
         to_app: mpsc::Sender<Vec<u8>>,
         wake: Arc<DirtyWake>,
     ) -> Self {
@@ -232,12 +279,12 @@ impl UdpFlow {
     /// Returns `None` when the flow is gone: the stack dropped it after the
     /// idle timeout, or it shut down.
     pub async fn recv(&mut self) -> Option<Vec<u8>> {
-        self.from_app.recv().await
+        self.from_app.recv().await.map(|(datagram, _)| datagram)
     }
 
     /// Takes the next datagram the local application sent, if one is waiting.
     pub fn try_recv(&mut self) -> Option<Vec<u8>> {
-        self.from_app.try_recv().ok()
+        self.from_app.try_recv().ok().map(|(datagram, _)| datagram)
     }
 
     /// Writes one payload back to the local application that owns this flow.
@@ -287,13 +334,14 @@ pub(crate) async fn bridge(
     from_app: mpsc::Sender<Vec<u8>>,
     handle: SocketHandle,
     wake: Arc<DirtyWake>,
+    buffer: usize,
 ) {
     let (mut reader, mut writer) = tokio::io::split(stream);
     // The directions run side by side: an application that stopped reading may
     // be waiting for its own bytes to leave.
     let outbound = async {
         let from_app = from_app;
-        let mut buf = vec![0u8; 16 * 1024];
+        let mut buf = vec![0u8; buffer];
         while let Ok(n @ 1..) = reader.read(&mut buf).await {
             if from_app.send(buf[..n].to_vec()).await.is_err() {
                 break;

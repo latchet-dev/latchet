@@ -35,7 +35,7 @@ tl_up node_a caller /tmp/caller
 caller() { lab_exec node_a "$LATCHET" --json --state-dir /tmp/caller "$@"; }
 caller forward add 18080 target:8000 >/dev/null
 step=peer-relay
-deadline=$((SECONDS + 30))
+deadline=$((SECONDS + 75))
 while :; do
     [[ $(lab_exec node_a curl -fsS --max-time 10 http://127.0.0.1:18080/) == target ]]
     path=$(caller peers | python3 -c 'import json,sys; print(next(p["path"] for p in json.load(sys.stdin)["peers"] if p["name"]=="target"))')

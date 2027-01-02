@@ -68,12 +68,12 @@ TOPOLOGIES = [
     ("a", "proxy", "multiaddr"),
     ("a", "systemd", "uninstall up-guard"),
     ("ab", "",
-        "access-requests cli-diagnostics events-export hostile-server late-control-plane relay-e2e "
+        "access-requests cli-diagnostics events-export hostile-server late-control-plane nc relay-e2e "
         "relay-pool relay-session token-brand topology tun-avoid-docker tun-avoid-fakeip-dns tun-avoid-fakeip "
         "tun-avoid-routes tun-avoid-runtime-dns-listen tun-avoid-runtime tun-avoid-tailscale "
         "tun-conflicts tun-device-lost tun-fallback-proxy tun-ipv6-leak tun-leak-guard tun-no-dns "
         "tun-refused tun-resolver-fails tun-stale-rule tun-tailscale tun"),
-    ("ab", "node_a2", "lock-members release-upgrade tun-docker-bridge tun-docker-dns tun-ipv6 tun-traceroute"),
+    ("ab", "node_a2", "forward-lan lock-members release-upgrade tun-docker-bridge tun-docker-dns tun-ipv6 tun-traceroute"),
     ("ab", "node_a2 proxy", "local-proxy several-networks"),
     ("ab", "node_b2", "daemon-cli"),
     ("ab", "proxy", "local-proxy-pac"),
@@ -88,7 +88,7 @@ TOPOLOGIES = [
     ("abcdefjklmnop", "router_ni router_oi", "idle-probing"),
     ("abce", "node_a2", "router"),
     ("abce", "node_c2", "key-rotation"),
-    ("abd", "", "control-failover ingress tun-fakeip"),
+    ("abd", "", "control-failover exit-node-select ingress tun-fakeip"),
     ("abd", "node_a2", "udp-datagrams"),
     ("abde", "node_a2", "shutdown-delivery"),
     ("abde", "node_b2 proxy", "sdk-services"),
@@ -99,11 +99,12 @@ TOPOLOGIES = [
     ("abe", "node_b2", "expose-all"),
     ("ad", "",
         "direct-forged-liveness direct-upload-loss exit-icmp exit-traceroute full-tunnel "
-        "full-tunnel-ipv6 hole-punch mtu-partial-blackhole router-runtime"),
+        "full-tunnel-ipv6 hole-punch mtu-partial-blackhole route-change-upload "
+        "router-runtime"),
     ("ad", "node_a2", "node-sharing relay-dnat"),
     ("ad", "node_ds router_ds", "nat-asymmetric"),
-    ("ade", "", "pmtu-df policed-upload"),
-    ("ad", "node_standby", "peer-relay-policy peer-relay-selection"),
+    ("ade", "", "pmtu-df policed-upload whole-device-online"),
+    ("ad", "node_standby", "path-choice path-choice-lossy-relay path-choice-new-direct path-choice-stalled-relay path-choice-upload peer-relay-policy peer-relay-selection"),
     ("adj", "node_standby", "peer-relay-chain peer-relay-stall"),
     ("d", "systemd", "exit-node-service"),
     ("ae", "proxy", "proxy-protocol"),

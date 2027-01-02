@@ -181,6 +181,21 @@ class LabTest {
     }
 
     @Test
+    @Order(3)
+    fun closingAStreamThenItsSocketLeavesOtherConnectionsAlone() {
+        lab()
+        runBlocking {
+            val first = client.dial(echoTarget, echoPort, 1.minutes)
+            first.inputStream.close()
+            // The next connection gets the descriptor number just released.
+            client.dial(echoTarget, echoPort, 1.minutes).use { second ->
+                first.close()
+                assertEquals("still open", String(echoThrough(second, "still open".toByteArray())))
+            }
+        }
+    }
+
+    @Test
     @Order(4)
     fun unpublishedPortIsRefusedWithItsCode() {
         lab()
@@ -451,6 +466,57 @@ class LabTest {
                 }
                 local.close()
                 service.join(10_000)
+            }
+        }
+    }
+
+    /**
+     * A published service sends a few bytes and then ends or breaks off. The
+     * socket pair reads end of file both times.
+     */
+    @Test
+    @Order(10)
+    fun brokenConnectionIsNotAnEnd() {
+        lab()
+        runBlocking {
+            val overlayPort = envInt("LATCHET_CUT_PORT", 9416)
+            java.net.ServerSocket(0, 5, java.net.InetAddress.getByName("127.0.0.1")).use { local ->
+                thread(isDaemon = true) {
+                    runCatching {
+                        while (true) {
+                            val s = local.accept()
+                            thread(isDaemon = true) {
+                                s.use {
+                                    // The node probes a published service without sending a byte.
+                                    val how = it.getInputStream().read()
+                                    if (how < 0) return@use
+                                    it.getOutputStream().write("part".toByteArray())
+                                    // Break off only when the reader has the bytes.
+                                    it.getInputStream().read()
+                                    if (how == 'b'.code) it.setSoLinger(true, 0)
+                                }
+                            }
+                        }
+                    }
+                }
+                server.expose(overlayPort, "127.0.0.1:${local.localPort}")
+                for (how in listOf("e", "b")) {
+                    dialWithRetry(client, serverName(), overlayPort).use { socket ->
+                        socket.outputStream.write(how.toByteArray())
+                        val got = ByteArray(4)
+                        java.io.DataInputStream(socket.inputStream).readFully(got)
+                        assertEquals("part", String(got))
+                        socket.outputStream.write("k".toByteArray())
+                        if (how == "e") {
+                            assertEquals(-1, socket.inputStream.read())
+                        } else {
+                            repeat(2) {
+                                val failure = assertFailsWith<LatchetException> { socket.inputStream.readBytes() }
+                                assertEquals("peer_unreachable", failure.code)
+                            }
+                        }
+                    }
+                }
             }
         }
     }

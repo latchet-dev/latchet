@@ -184,8 +184,9 @@ pub fn system_start_command() -> String {
     }
     #[cfg(target_os = "macos")]
     {
-        // `latchet down` leaves the job loaded, and bootstrapping it again fails.
-        String::from("sudo launchctl kickstart system/com.latchet.daemon")
+        // Loaded or booted out: `up` starts the job either way, which no single
+        // launchctl command does.
+        String::from("sudo latchet up")
     }
     #[cfg(windows)]
     {
@@ -251,7 +252,7 @@ pub fn rejoin_hint(scope: Option<InstalledScope>, state_dir: &Path) -> String {
         None => format!("latchet login --state-dir {}", state_dir.display()),
     };
     format!(
-        "To sign in with your account at {}, run: {sign_in}. On a self-hosted network, get a join key from its administrator and run: {}",
+        "To sign in with your account at {}, run: {sign_in}. With a join key, run: {}",
         latchet_proto::naming::login_base(),
         join_key_command(scope, state_dir)
     )
@@ -320,7 +321,7 @@ pub fn user_start_command(service_installed: bool, state_dir: &Path) -> String {
     #[cfg(target_os = "macos")]
     {
         if service_installed {
-            return String::from("launchctl kickstart gui/$(id -u)/com.latchet.agent");
+            return String::from("latchet up");
         }
         format!("latchet up --state-dir {}", state_dir.display())
     }
@@ -493,134 +494,6 @@ pub fn check_state_dir_writable(state_dir: &Path) -> std::io::Result<()> {
             latchet_core::sys::create_private_dir(state_dir)
         }
         Err(error) => Err(error),
-    }
-}
-
-/// Attempts to start an installed system or per-user service non-interactively.
-///
-/// Returns `Ok(())` when the service manager accepted the start request, or
-/// `Err(reason)` when the caller lacks privileges or no service manager is
-/// available so the caller can show the manual start command instead.
-pub fn try_start_installed_service(scope: InstalledScope) -> Result<(), String> {
-    let timeout = std::time::Duration::from_secs(15);
-    #[cfg(all(unix, not(target_os = "macos")))]
-    {
-        let args: &[&str] = match scope {
-            InstalledScope::System => {
-                if !Path::new("/run/systemd/system").is_dir() {
-                    return Err(String::from("systemd is not running"));
-                }
-                &["--no-ask-password", "start", "latchet.service"]
-            }
-            InstalledScope::User => &["--user", "--no-ask-password", "start", "latchet.service"],
-        };
-        let result = super::tool::run_command_timeout("systemctl", args, timeout)?;
-        if result.success {
-            return Ok(());
-        }
-        let detail = String::from_utf8_lossy(&result.stderr).trim().to_owned();
-        if detail.is_empty() {
-            Err(result.status_text)
-        } else {
-            Err(detail)
-        }
-    }
-    #[cfg(target_os = "macos")]
-    {
-        match scope {
-            InstalledScope::System => {
-                if super::tool::run_command_timeout(
-                    "launchctl",
-                    &["kickstart", "system/com.latchet.daemon"],
-                    timeout,
-                )
-                .is_ok_and(|result| result.success)
-                {
-                    return Ok(());
-                }
-                let result = super::tool::run_command_timeout(
-                    "launchctl",
-                    &[
-                        "bootstrap",
-                        "system",
-                        "/Library/LaunchDaemons/com.latchet.daemon.plist",
-                    ],
-                    timeout,
-                )?;
-                if result.success {
-                    return Ok(());
-                }
-                let detail = String::from_utf8_lossy(&result.stderr).trim().to_owned();
-                if detail.is_empty() {
-                    Err(result.status_text)
-                } else {
-                    Err(detail)
-                }
-            }
-            InstalledScope::User => {
-                let id_out = super::tool::run_command_timeout(
-                    "id",
-                    &["-u"],
-                    std::time::Duration::from_secs(2),
-                )?;
-                if !id_out.success {
-                    return Err(String::from("could not determine user id"));
-                }
-                let uid_text = String::from_utf8_lossy(&id_out.stdout).trim().to_owned();
-                let uid: u32 = uid_text
-                    .parse()
-                    .map_err(|_| String::from("invalid user id"))?;
-                let target = format!("gui/{uid}/com.latchet.agent");
-                if super::tool::run_command_timeout("launchctl", &["kickstart", &target], timeout)
-                    .is_ok_and(|result| result.success)
-                {
-                    return Ok(());
-                }
-                let home = std::env::var_os("HOME")
-                    .filter(|v| !v.is_empty())
-                    .ok_or_else(|| String::from("HOME is not set"))?;
-                let plist =
-                    PathBuf::from(home).join("Library/LaunchAgents/com.latchet.agent.plist");
-                let plist_str = plist.to_string_lossy();
-                let domain = format!("gui/{uid}");
-                let result = super::tool::run_command_timeout(
-                    "launchctl",
-                    &["bootstrap", &domain, &plist_str],
-                    timeout,
-                )?;
-                if result.success {
-                    return Ok(());
-                }
-                let detail = String::from_utf8_lossy(&result.stderr).trim().to_owned();
-                if detail.is_empty() {
-                    Err(result.status_text)
-                } else {
-                    Err(detail)
-                }
-            }
-        }
-    }
-    #[cfg(windows)]
-    {
-        match scope {
-            InstalledScope::System => {
-                let result = super::tool::run_command_timeout(
-                    "schtasks",
-                    &["/Run", "/TN", "\\Latchet"],
-                    timeout,
-                )?;
-                if result.success {
-                    return Ok(());
-                }
-                let detail = String::from_utf8_lossy(&result.stderr).trim().to_owned();
-                if detail.is_empty() {
-                    Err(result.status_text)
-                } else {
-                    Err(detail)
-                }
-            }
-            InstalledScope::User => Err(String::from("no user service manager")),
-        }
     }
 }
 

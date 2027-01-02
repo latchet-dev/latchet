@@ -15,10 +15,7 @@
 //! session layer above it only ever sees `PeerConn` and never the path layer,
 //! so the path layer can change without touching stream handling.
 
-#[cfg(feature = "transport-probe")]
 pub(crate) mod bbr;
-#[cfg(not(feature = "transport-probe"))]
-mod bbr;
 pub mod udp;
 
 use std::collections::HashMap;
@@ -59,10 +56,17 @@ const IDLE_TIMEOUT: Duration = Duration::from_secs(300);
 const INBOUND_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 /// Maximum concurrent inbound QUIC handshakes accepted across all sources.
 const MAX_INFLIGHT_HANDSHAKES: usize = 64;
-/// Datagram receive buffer per connection.
-const DATAGRAM_RECV_BUFFER: usize = 256 * 1024;
-/// Datagram send buffer per connection.
-const DATAGRAM_SEND_BUFFER: usize = 256 * 1024;
+/// Datagram receive buffer per connection: what arrives while the task that
+/// reads it waits for its turn.
+const DATAGRAM_RECV_BUFFER: usize = DATAGRAM_SEND_BUFFER;
+/// Datagram send buffer per connection. Eight senders of HTTP/3 that burst at
+/// the same moment fill more than half of it; the session layer uses all of it
+/// only where the path empties it soon.
+pub(crate) const DATAGRAM_SEND_BUFFER: usize = if cfg!(feature = "packet-extension") {
+    128 * 1024
+} else {
+    1024 * 1024
+};
 /// Largest datagram the session layer may send, matching the socket limit.
 const MAX_DATAGRAM: usize = 2048;
 /// Receive window one stream may advertise. A large window keeps a single
@@ -76,10 +80,10 @@ const MAX_DATAGRAM: usize = 2048;
 /// packet lost across this window; the release closed the connection past
 /// 1024 pieces.
 ///
-/// This is what a new stream starts with. The patched quinn-proto widens it to
-/// half the window of the connection as the stream is read. A stream that nobody
-/// reads thus leaves room for the others, also when many peers share what the
-/// node has. A message of 256 KiB fits in the start with what goes before it.
+/// This is what a new stream starts with. The patched quinn-proto widens it, as
+/// the stream is read, to half of what the unread data of the other streams
+/// leaves of the connection's window. A message of 256 KiB fits in the start
+/// with what goes before it.
 const STREAM_RECEIVE_WINDOW: u64 = 320 * 1024;
 /// Connection-level receive window, shared by all streams of one connection.
 const CONNECTION_RECEIVE_WINDOW: u64 = 16 * 1024 * 1024;
@@ -104,14 +108,18 @@ const UNUSED_CONNECTION_WINDOW: u64 = 32 * 1024;
 ///
 /// What was announced to a peer cannot be taken back, so a connection keeps what
 /// it got, later ones get less, and each doubling of their number adds half of
-/// this again.
+/// this again, until the shares reach [`SMALLEST_SHARED_WINDOW`]. From there on
+/// each connection adds that much.
 const NODE_WINDOW_BUDGET: u64 = if crate::sys::MEMORY_FIRST {
     16 * 1024 * 1024
 } else {
     64 * 1024 * 1024
 };
+/// The smallest share of a connection in use. More than a stream starts with, so
+/// that one which is not read leaves room for the others.
+const SMALLEST_SHARED_WINDOW: u64 = 384 * 1024;
 /// The default send window of quinn.
-const CONNECTION_SEND_WINDOW: u64 = 10_000_000;
+pub(crate) const CONNECTION_SEND_WINDOW: u64 = 10_000_000;
 
 /// The window of each connection that sends while a node has this many of them,
 /// and the receive window of the last of this many. It moves in powers of two, so
@@ -124,7 +132,11 @@ pub(crate) fn shared_window(connections: usize, held: usize) -> u64 {
         CONNECTION_RECEIVE_WINDOW
     };
     let sharers = (connections.max(1) as u64).next_power_of_two();
-    let window = (NODE_WINDOW_BUDGET / sharers).min(largest);
+    let window = (NODE_WINDOW_BUDGET / sharers)
+        .min(largest)
+        .max(SMALLEST_SHARED_WINDOW);
+    // The smallest share is halved with the rest, which keeps a peer that still
+    // holds data of earlier connections at twice as much in all.
     (window >> held.min(63)).max(UNUSED_CONNECTION_WINDOW)
 }
 
@@ -326,6 +338,12 @@ mod tests {
             sockets_with_data, 1,
             "one source address must always reach the same socket of the group"
         );
+    }
+
+    #[test]
+    fn a_connection_in_use_has_room_beyond_one_stream() {
+        assert!(shared_window(4096, 0) > STREAM_RECEIVE_WINDOW);
+        assert_eq!(shared_window(4096, 1), shared_window(4096, 0) / 2);
     }
 
     #[test]
@@ -1519,18 +1537,18 @@ fn transport_config() -> Arc<quinn::TransportConfig> {
     // layer sends its own keepalive while streams are active.
     config.keep_alive_interval(None);
     let extension = cfg!(feature = "packet-extension");
-    let (rx, tx) = if extension {
-        (32 * 1024, 32 * 1024)
-    } else {
-        (DATAGRAM_RECV_BUFFER, DATAGRAM_SEND_BUFFER)
-    };
-    config.datagram_receive_buffer_size(Some(rx));
-    config.datagram_send_buffer_size(tx);
+    config.datagram_receive_buffer_size(Some(DATAGRAM_RECV_BUFFER));
+    config.datagram_send_buffer_size(DATAGRAM_SEND_BUFFER);
     // The session specification requires both endpoints to advertise room for
     // at least 1024 concurrent bidirectional streams; quinn's default of 100
     // would silently cap the peer. Unidirectional streams are never used, so
     // advertising zero avoids preallocating 100 unused stream slots per peer.
-    config.max_concurrent_bidi_streams(1024u32.into());
+    // More where memory allows, for every UDP association holds a stream and a
+    // full set of them must leave room for TCP and pings. quinn-proto keeps a
+    // slot for each in a hash table that doubles past 1792 entries, so 1536 costs
+    // what 1024 does. Only what the peer opens is bounded here, so a packet
+    // extension can stay at the minimum.
+    config.max_concurrent_bidi_streams(if extension { 1024u32 } else { 1536 }.into());
     config.max_concurrent_uni_streams(0u32.into());
     // The default windows (1.25 MiB per stream) cap a single stream on a path
     // with tens of milliseconds of round trip; the targets are measured over

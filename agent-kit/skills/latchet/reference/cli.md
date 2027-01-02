@@ -60,7 +60,8 @@ Foreground login takes the options of `latchet up`. Both modes accept
   confirmation page selects it and the person still confirms. A network the
   person cannot use is ignored and the page lets them choose.
 
-Without `--name` the node gets the name chosen in the browser. `latchet login`
+`--name` only fills in the name on the confirmation page; the node gets the
+name confirmed there. `latchet login`
 takes no `--join`, except to
 [add another network](#several-networks).
 
@@ -78,9 +79,9 @@ It stops with an error when:
 * the person refuses (`forbidden`);
 * the code runs out (`timeout`; run it again);
 * the service is rate limiting (`rate_limited`);
-* the server is self-hosted (`unsupported`; self-hosted servers use join keys).
+* the server has no sign-in page (`unsupported`; use a join key).
 
-For unattended hosts, containers, CI or self-hosted servers, set `LATCHET_JOIN`
+For unattended hosts, containers or CI, set `LATCHET_JOIN`
 and run `latchet up`:
 
 ```sh
@@ -95,10 +96,14 @@ connected, it prints the network it joined. If the daemon is waiting for
 `--join-file`, write the join key to that file. To sign in with a browser,
 stop the daemon with `latchet down` first. Run `latchet login` in the same
 state directory.
-When `--state-dir` and `LATCHET_STATE_DIR` are omitted and a system or per-user
-installation already exists on the machine, `latchet up` exits non-zero and
-points to that service instead of starting a second daemon; pass `--state-dir`
-explicitly if you want another daemon.
+When `--state-dir` and `LATCHET_STATE_DIR` are omitted and a registered system
+or per-user service is installed and stopped, bare `latchet up` starts that
+service and waits for the node to start (noting if the service is disabled at
+boot). If the installed service is already running, not logged in, or passed
+foreground-only flags (such as `--ephemeral`, `--config`, `--expose`,
+`--forward`, or `--join`), `latchet up` exits non-zero instead of starting a
+second daemon; pass `--state-dir` explicitly if you want a separate foreground
+daemon.
 
 From another terminal, use the same state directory to inspect or stop a CLI
 daemon (embedded SDK nodes run inside their host application without a
@@ -119,7 +124,7 @@ latchet peers --json --state-dir /tmp/state-api
 latchet services --json --state-dir /tmp/state-api
 latchet down --state-dir /tmp/state-api
 latchet logout --state-dir /tmp/state-api           # leave the network, then stop
-latchet update                                      # move this machine to the latest release
+latchet update [--dry-run]                          # move to the latest release (or preview)
 latchet uninstall                                   # remove service and binary, keep state
 latchet uninstall --purge --yes --json              # also log out and delete state/config
 ```
@@ -159,10 +164,19 @@ latchet logout --all                                # leave every network and st
 ```
 
 `--network` takes the network's suffix, or its ID when two networks have the
-same suffix. `status`, `peers`, `services`
-and `routes` show every network without it. Adding or removing with `expose`
-and `forward`, and `set exit-node`, use the network that was joined first,
-unless a forward names its target in full. The same goes for ports, forwards and
+same suffix. `status`, `peers`, `services`, `routes`, `exit-node list`,
+`admin stats`, and `request --list` show one section per network without it (`--json` keeps the
+first network's fields at the top level and includes every network under
+`networks`). `events` prefixes each line with `[<suffix>]` on a multi-network
+host and accepts `--network` to filter by one network before `--count` is
+applied. `policy explain` and `policy draft-check` accept `--network` and print
+`network: <suffix>` on a multi-network host; without `--network`, `policy
+explain` infers the network from a qualified `src` or `dst` name. `ping` and
+`nc` take the network from a full name; a short one is looked up in the network
+that was joined first unless `--network` names another. Adding or
+removing with `expose` and `forward`, submitting with `request`, and `set
+exit-node` use the network that was joined first unless `--network` or a full
+target name picks another. The same goes for ports, forwards and
 the router role from a config file, the environment or the flags of `up`: once
 the device has left that network they are not used, and the log says so. `logout` asks for `--network` or `--all`. A program that already sends UDP to
 a subnet of a network goes on sending when you leave it, and then in clear over
@@ -212,8 +226,9 @@ machine, the exit node carries what the proxy sends:
 
 An exit node carries what no network has a name or a route for. While it
 does, no other network gives routes to public addresses, but their names still
-lead to them, also names under public domains. When its network stops offering
-it, those routes are used again, and other public addresses go the ordinary way.
+lead to them, also names under public domains. With automatic selection, when its
+network stops offering it, those routes are used again, and other public
+addresses go the ordinary way. With a chosen exit node they stay blocked.
 
 Nodes of one network cannot reach another network through this device. Each
 network has its own node key and its own list of published ports. The operators
@@ -238,6 +253,11 @@ latchet set relay off                                 # stop peer-relay hosting 
 latchet set relay on                                  # re-enable peer-relay hosting
 latchet set tun on
 latchet set exit-node on                              # this machine's traffic through an exit node
+latchet set exit-node <peer>                          # pin this machine's traffic to one exit node
+latchet set exit-node auto                            # return to automatic exit node selection
+latchet set exit-node <peer> --network <suffix>       # use an exit node from another joined network
+latchet exit-node list                                # list approved exit nodes and their status
+latchet exit-node list --network <suffix>             # list approved exit nodes in another joined network
 latchet set gateway on
 latchet set local-proxy on                            # or off, or 127.0.0.1:<port>
 ```
@@ -258,7 +278,18 @@ started. With no daemon running, `latchet set` saves the setting for the next st
 
 `exit-node` sends the traffic of this machine that no more specific route claims
 through the router of an approved route to `0.0.0.0/0`. It is off until you turn
-it on, needs TUN mode, and works on Linux and macOS. While it is on, `latchet
+it on, needs TUN mode, and works on Linux, macOS and Windows. Pass `on` or `auto` for
+automatic selection (following policy order across approved exit routes), or pass
+a peer name or node ID to pin a specific exit node. When the device is in
+several networks, pass `--network <suffix>` (or network ID) to choose or list
+exit nodes from that network; the machine still uses at most one exit at a time.
+Run `latchet exit-node list` to see the approved exit nodes, whether each is
+online and forwarding, and which one is active or pinned. When a specific exit
+node is chosen, the daemon keeps the exit rules installed if that router goes
+offline, stops forwarding, or loses its route so public traffic is blocked
+instead of failing over or leaving directly (if TUN mode or socket marking
+fails at start, traffic goes out directly). `latchet
+proxy` also honors the chosen exit node. While `exit-node` is on, `latchet
 status` shows an `exit` line that names the router, or says why the exit node
 does not work. While it is off and such a route exists, `latchet routes` prints
 the command that turns it on. See
@@ -286,8 +317,8 @@ To start with a setting instead, pass the flag:
 latchet up --name connector1 --state-dir /tmp/connector1 --router
 ```
 
-Use `--gateway` to serve assigned public ingress entries on a self-hosted
-network, or `--ephemeral` to keep the node key in memory.
+Use `--gateway` to serve public ingress entries that the policy
+assigns to this node, or `--ephemeral` to keep the node key in memory.
 
 `up` runs in the foreground (run it under systemd, launchd, or a process
 manager). Non-TUN mode needs no root; `--tun` requires root on Linux and macOS
@@ -297,8 +328,8 @@ and opens the local proxy instead; `latchet status` says why. Pass `--dns` with 
 DNS answerer to the system, so every program resolves the network's names (`--dns=resolv-conf` where split DNS is unavailable,
 `--dns-listen <address>:<port>` for containers on the host; neither on Windows),
 `--tun-userspace` for the userspace packet stack (always used on Windows), and
-`--exit-node` (Linux and macOS) to send the traffic no more specific route claims
-through an approved exit route (see
+`--exit-node[=<peer>]` (Linux, macOS and Windows) to send the traffic no more specific route claims
+through an approved exit route, either automatically or pinned to `<peer>` (see
 [TUN, DNS and declarative node config](<DOCS_URL>/operator/node-networking.md) and
 [Recipe: send all of a machine's traffic through an exit node](recipe-full-tunnel-linux.md)).
 
@@ -306,7 +337,7 @@ Output of `latchet status --json`, trimmed to the fields explained below:
 
 ```json
 {
-  "version": "0.2.7",
+  "version": "0.2.9",
   "node": "<node-id>",
   "name": "api",
   "ip6": "fd66:7ced:345f:fe6f:c4bb:5270:641a:4b75",
@@ -392,7 +423,13 @@ a `notice` line. It is absent when there is nothing to say.
 `off`; `active` when this machine's traffic goes through `router`; `partial` when
 another VPN or proxy app takes some of it; `no_route` when no approved exit route
 names this node; `not_working` otherwise. `reason` says why for the last three.
-With `off`, `router` names the exit node this machine could use, if there is one.
+`exit_node.mode` is `"off"`, `"auto"`, or `"pinned"`, and when pinned,
+`exit_node.pinned_key` carries the pinned router's node ID while `exit_node.router`
+names it. With `off`, `router` names the exit node this machine could use, if
+there is one. While the exit node's routing is in place, `exit_node.dns` says
+who looks up names: `state` is `exit`, `partial`, `local` or `failing`, and
+`reason` explains all but `exit`. See
+[names](recipe-full-tunnel-linux.md#names-dns).
 
 `ready` is `true` once the node is registered and has the network's list of
 peers, which is when it can reach them. Check it instead of the state word.
@@ -453,14 +490,16 @@ On a client node:
 
 ```sh
 latchet forward add 18000 api:8000 --json
-latchet forward add --unix /tmp/latchet-api.sock api:8000 --json
+latchet forward add --unix /run/latchet/api.sock api:8000 --json
 latchet forward add 15432 --via connector1 10.20.0.5:5432
 latchet routes --json
 latchet proxy --json
 ```
 
 `--unix <path>` creates a mode-`0600` Unix stream socket (single target, no
-`--via`, not supported on Windows). Treat the URLs from `latchet proxy` as
+`--via`, not supported on Windows). The installed Linux system service has a
+private `/tmp`, so put the socket in `/run/latchet/`; a node you run yourself
+takes any directory it can write. Treat the URLs from `latchet proxy` as
 credentials; see [The proxy address](#the-proxy-address).
 
 When `api` names several replicas, each TCP connection picks an online,
@@ -468,7 +507,71 @@ permitted publisher of the requested port. A failed open can try up to three
 replicas in total. UDP keeps the same replica while it remains eligible.
 Check `replicas` in `latchet status --json` for the last successful choice.
 A node name takes precedence over a service name. Only an administrator
-can bind a name on a self-hosted server.
+can bind a service name.
+
+### Forwards for other machines on the local network
+
+A printer, or a program on a machine where Latchet cannot be installed, can use
+one service of the network through a node on its local network. Put an address of
+that node before the port:
+
+```sh
+latchet forward add 10.0.1.10:5432 db:5432
+latchet forward add 10.0.1.10:53 dns:53 --udp --from 10.0.1.20/32
+latchet forward add '[fd00::5]:5432' db:5432
+latchet forward del 10.0.1.10:5432
+```
+
+Machines that connect to `10.0.1.10:5432` use this node's access: the policy
+is checked for the node, and the other end sees the node, not the machine.
+
+- Without `--from`, only the subnet of the address can connect. `--from` replaces
+  that with the ranges given (repeatable, at most 16, of the same family as the
+  address). It is required for an address that is not private, or whose subnet is
+  that one address (`/32`, `/128`).
+- A member of the network with a route to the address through another router
+  counts as a machine of that local network and can use the forward, whatever the
+  policy lets it reach. Use `--from`, or keep the address out of the route.
+- The address must be one this machine has. `0.0.0.0`, `::`, link-local IPv6
+  (`fe80::/10`) and the node's own address inside the network are refused.
+- One source address can hold at most a quarter of a forward's connections or
+  UDP flows. A source that is not allowed is refused and logged.
+- If the address goes away (a new DHCP lease, another Wi-Fi), the daemon keeps
+  running, `forward list` says why the forward is not running, and it starts
+  again when the address is back. The default subnet follows the address.
+- `forward del`, an address that goes away and a subnet that no longer holds a
+  source also end the TCP connections and UDP flows that machine has open.
+  Forwards without an address keep open connections after `del`.
+- The same works in `--forward`, `LATCHET_FORWARD` and the config file (in
+  JSON, the `address` and `from` members). It cannot be combined with `--unix`.
+
+`--forward-bind` is different: it moves every forward without an address and
+limits no source. Use it only behind a firewall rule that does, as the
+Kubernetes operator does with a NetworkPolicy.
+
+### Direct TCP stream (`nc`)
+
+`latchet nc <host> <port>` pipes `stdin` and `stdout` directly to a peer's
+published TCP port over the running daemon without opening a local listening
+port, saving a forward, or enabling TUN mode. Errors always go to `stderr` so
+`stdout` carries only remote peer bytes. A `--user` service needs no root; with
+a system service, the control socket belongs to root (`0600`), so use
+`sudo latchet nc`.
+
+```sh
+# With a --user service
+ssh -o ProxyCommand='latchet nc %h %p' api
+
+# With a system service
+ssh -o ProxyCommand='sudo latchet nc %h %p' api
+```
+
+Or in `~/.ssh/config` (use `sudo latchet nc %h %p` with a system service):
+
+```text
+Host api
+    ProxyCommand latchet nc %h %p
+```
 
 ### Saved ports and forwards
 
@@ -480,7 +583,7 @@ it:
 
 ```sh
 latchet expose del 8000            # also: latchet expose del 9000 --udp, 47998-48000
-latchet forward del 18000          # also: --udp, a list or range, --unix /tmp/latchet-api.sock
+latchet forward del 18000          # also: --udp, a list or range, --unix /run/latchet/api.sock
 latchet expose                     # list the ports this node publishes
 latchet forward                    # list the forwards of this node
 ```
@@ -505,9 +608,10 @@ an error that names it and does not pick one. Remove the entry from the
 declaration, or start without it and run `expose del` or `forward del`.
 
 `latchet status` prints one `saved` line for each saved entry, and `status --json`
-has the same entries under `saved`. A saved forward whose peer is not visible
-yet is retried until it starts; a saved port or forward that cannot
-start for another reason is logged and kept.
+has the same entries under `saved`. A saved port or forward that cannot start,
+for example because its peer is not visible yet, is tried again until it does.
+Meanwhile `status` says `not running` with the reason, and `status --json` has it
+in `not_running`.
 
 ### Every TCP port at once
 
@@ -519,8 +623,8 @@ latchet expose del all
 `expose add all` publishes every TCP port of the machine, each forwarded to the
 same port of `127.0.0.1`. That includes services started later and services that
 listen only on `127.0.0.1` because they trust local users, such as a database
-without a password. The network policy still decides who may connect, and a new
-network's policy allows every node, so check the policy first.
+without a password. The network policy still decides who may connect, and it may
+allow every node, so check it first.
 
 - Nothing is published until you run it. It is saved like any other port and
   comes back at the next start; `expose del all` ends it.
@@ -704,11 +808,21 @@ status of requests this node already sent:
 
 ```sh
 latchet request db:5432 --reason "Read-only migration check" --json
+latchet request db:5432 --network beta-owl --reason "Read-only migration check" --json
 latchet request api.internal:443 --reason "Call billing API" --json
 latchet request syslog:514 --udp --reason "Ship audit logs" --json
 latchet request --list --json
+latchet request --list --network beta-owl --json
 latchet request --id <request-id> --json
 ```
+
+Pass `--network <network>` (by suffix or ID) when the device is in several
+networks to target a specific network when submitting or listing requests.
+Without `--network` on a multi-network host, `latchet request --list` prints
+one `network <suffix>` section per network (and in `--json` puts the first
+network's `requests` at the top level with every network under `networks`), and
+`latchet request --id <request-id>` labels the matching network in text and JSON
+output.
 
 A request never changes the active policy on its own. When an administrator
 approves a request, the server creates a policy proposal that still goes through
@@ -742,8 +856,11 @@ optional `decided_at`.
 ```sh
 latchet ping api --json
 latchet ping api -c 5
+latchet ping api --until-direct
+latchet ping api --timeout 2s
 latchet events --json
 latchet events --count 50 --json
+latchet events --network beta-owl --count 20
 latchet events --follow
 latchet doctor --json
 latchet doctor --json --connect api:8000
@@ -753,13 +870,23 @@ latchet doctor --report -
 ```
 
 `ping` sends one request by default; pass `-c N` (`--count N`) to repeat it `N`
-times, one second apart. With `--json`, the default single ping prints one JSON
-object and `-c N` prints one JSON object per line. `-c N` stops at the first
-request that fails. `ping` of a node that is offline fails with
-`peer_unreachable`, and `ping` of this node itself fails with `invalid_argument`.
+times, one second apart. Pass `--until-direct` to stop as soon as a reply
+arrives over a `direct` path; `--until-direct` defaults to 10 pings when `-c` is
+omitted and exits 1 with `timeout` if none of the pings is direct (Ctrl-C exits
+0). Pass `--timeout <DURATION>` (`ms`, `s`, or `m` suffix, such as `500ms`,
+`5s`, or `1m`) to bound each ping. In human output, when more than one ping
+runs, `ping` prints a trailing summary line
+(`N replies, rtt min/avg/max = min/avg/max ms`). With `--json`, the default
+single ping prints one JSON object and multi-ping runs print one JSON object per
+line with no summary line. Multi-ping runs stop at the first request that fails.
+`ping` of a node that is offline fails with `peer_unreachable`, and `ping` of
+this node itself fails with `invalid_argument`.
 
 In `events`, a connection has `direction`: `outbound` when this node opened it
-and `inbound` when the peer did.
+and `inbound` when the peer did. On a multi-network host, text output prefixes
+each event line with `[<suffix>]`, and `--network <network>` filters events on
+the daemon before applying `--count` while keeping `--follow` synchronized with
+the event stream.
 
 `latchet ping db --json`:
 
@@ -788,13 +915,15 @@ and `inbound` when the peer did.
 }
 ```
 
-Additional commands: `latchet admin stats --json` reads local daemon UDP drop
-counters; `latchet cross-org keygen`, `draft`, `inspect`, `sign`, and `revoke`
+Additional commands: `latchet admin stats [--network <network>] --json` reads
+local daemon UDP drop counters (on a multi-network host without `--network`, it
+prints one `network <suffix>` section per network, and `--json` includes every
+network under `networks`); `latchet cross-org keygen`, `draft`, `inspect`, `sign`, and `revoke`
 manage offline cross-organization authorization keys, bodies, signatures, and
 revocation lists. `keygen` never replaces an existing
 file (see
 [Recipe: cross-organization access through a connector](recipe-cross-org.md));
-`latchet audit verify` verifies an exported self-hosted approval log offline
+`latchet audit verify` verifies an exported approval log offline
 (see [Verify an approval log](<DOCS_URL>/audit.md)).
 
 ## Doctor
@@ -838,48 +967,61 @@ Inspect policy decisions and validate drafts locally against the running daemon'
 
 ```sh
 latchet policy explain <src> <dst> tcp:<port>          # human summary of verdict, publication, and reason
+latchet policy explain self db tcp:5432 --network beta-owl
 latchet policy explain self db tcp:5432 --json         # structured ExplainView JSON
 latchet policy draft-check latchet-policy.json --json  # validate draft, run self tests, and diff locally
+latchet policy draft-check latchet-policy.json --network beta-owl
 cat latchet-policy.json | latchet policy draft-check - --json
+latchet policy draft-check --offline latchet-policy.json --json                   # validate syntax and schema without a daemon
+latchet policy draft-check --offline --nodes nodes.json latchet-policy.json --json # also run self tests against fixture nodes
 ```
 
-Both commands are strictly read-only and advisory: they evaluate only what this node can observe from its local network map (peers and routes visible to this node). `latchet policy draft-check` exits 0 when `valid` is `true` and 1 when `valid` is `false`. It prints `widening: yes` only when it observes added local access, or a declared route or public ingress that affects this node and is not already in force. A declared route or public ingress that does not affect this node, or is already in force, prints `widening: unknown`. For an authoritative network-wide check, submit a proposal on the hosted service or run `latchet-server --data <dir> admin policy explain` on a self-hosted control host.
+On a multi-network host, pass `--network <network>` to select which network's
+map to evaluate; both `policy explain` and `policy draft-check` print
+`network: <suffix>` in text output and include a `network` object in `--json`.
+Without `--network`, `policy explain` infers the network from a qualified `src`
+or `dst` name (such as `db.beta-owl`) before falling back to the first network.
+
+Both commands are strictly read-only and advisory: they evaluate only what this node can observe from its local network map (peers and routes visible to this node). `latchet policy draft-check` exits 0 when `valid` is `true` and 1 when `valid` is `false`. Pass `--offline` to validate raw policy bytes without a running daemon; offline mode runs `latchet-policy` validation (including duplicate JSON keys, expired endpoints, and route self-routing, assuming the default endpoint listen port range `1024..=65535`), skips live netmap diffing, and reports `widening: unknown`. Add `--nodes <file>` (a JSON array of `{"name": "...", "tags": [...]}` objects) to also check `node:` selector existence, gateway `gateway` tags, compiled per-pair limits, and embedded self tests against the fixture nodes (without `--nodes`, those node-dependent checks are skipped; `shared:` destinations are treated as inactive shares since fixtures cannot describe shares). When connected to a daemon, it prints `widening: yes` only when it observes added local access, or a declared route or public ingress that affects this node and is not already in force. A declared route or public ingress that does not affect this node, or is already in force, prints `widening: unknown`. For an authoritative network-wide check, submit a proposal.
 
 ## Update
 
 ```sh
 latchet update                                      # to the latest release
-latchet update --version 0.2.7                      # to a given release
+latchet update --version 0.2.9                      # to a given release
+latchet update --dry-run [--json]                   # preview without updating
 ```
 
-It checks the signature of the release against the release keys in the program,
-then runs the installer of that release, which restarts the node. If the
-signature does not verify, nothing changes. The node keeps its identity, settings and published ports. When the latest
-release is already installed, nothing changes and the node keeps running. A
-system install needs root, so `sudo` may ask for your password; in a script, run
-the command as root.
+It checks the release signature against the built-in keys, then runs that
+release's installer, which restarts the node. If the signature fails or the
+latest release is already installed, nothing changes. The node keeps its
+identity, settings and published ports. A system install needs root, so `sudo`
+may prompt; in a script, run as root.
 
-Connections through the node end when it restarts. On Linux and macOS the update
-goes on even if your SSH session is one of them; connect again after a few
-seconds.
+`--dry-run` verifies the target release manifest and signature, fails like the
+update where this machine or release cannot update, and reports whether the
+update needs root (administrator rights on Windows) without changing anything.
 
-When the control plane knows a newer release, `latchet status` names it and
-prints the command (`update_available` in `--json`, absent when there is none).
+Connections end on restart. On Linux and macOS the update continues even over
+SSH; reconnect after a few seconds.
 
-Releases before 0.2.7 cannot be installed this way; use the installer for them.
+When a newer release exists, `latchet status` prints the update command
+(`update_available` in `--json`, omitted otherwise).
 
-Only an installation made by the installer can update itself. Anything else,
-such as a container, answers `unsupported`; pull the new image there.
+Releases before 0.2.7 need the installer directly. Only installer-made installs
+can self-update; others (such as containers) return `unsupported`.
 
 Output of `latchet update --json`:
 
 ```json
-{"from": "0.2.7", "to": "0.2.8", "updated": true}
+{"from": "0.2.8", "to": "0.2.9", "updated": true}
 ```
 
 `updated` is `false` when the latest release already runs, or when the installer
 failed; the command then exits with a non-zero status. What the installer prints
-goes to standard error.
+goes to standard error. With `--dry-run --json`, `updated` is `false` and the
+object adds `"dry_run": true`, `"would_update"`, `"scope"` (`"system"` or
+`"user"`) and `"needs_elevation"`.
 
 ## Uninstall
 

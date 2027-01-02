@@ -36,8 +36,7 @@ latchet request --list --json                      # check request status and ad
 Write the policy draft to `latchet-policy.json` (rules, tests with at least one
 `deny`, `endpoints: []`). On the hosted service (`https://app.latchet.dev`),
 submit it as a proposal via the REST API or hand it to the human to review in
-the panel's **Access** tab (see [Add Latchet to a project](reference/workflow.md#5-hand-the-draft-to-the-human);
-self-hosted commands are in its [Self-hosted](reference/workflow.md#self-hosted) section).
+the panel's **Access** tab (see [Add Latchet to a project](reference/workflow.md#5-hand-the-draft-to-the-human)).
 Any command accepts `--help`; every command has `--json`.
 
 ## Choose the setup
@@ -70,6 +69,7 @@ task below.
 | FastAPI, Express or Go service | [Recipe: a FastAPI or ASGI service on the network](reference/recipe-fastapi.md), [Recipe: an Express or Node.js HTTP service on the network](reference/recipe-express.md), [Recipe: a Go service on the network](reference/recipe-go.md) |
 | Publish or call an MCP server over the network | [Recipe: publish an MCP server inside the network](reference/recipe-mcp-server.md), [Recipe: reach an in-network MCP server from an MCP client](reference/recipe-mcp-client.md) |
 | Model endpoint, agent framework, database | [Recipe: call an OpenAI-compatible endpoint through the network](reference/recipe-openai-proxy.md), [Recipe: agent frameworks behind the loopback proxy](reference/recipe-agent-framework.md), [Recipe: reach a database through the network](reference/recipe-database.md) |
+| Pi Roam from another machine | [Recipe: use Pi Roam from another machine](reference/recipe-pi-roam.md) |
 | Containers, CI | [Recipe: a service in Docker Compose](reference/recipe-docker-compose.md), [Recipe: an ephemeral node in CI](reference/recipe-ci-ephemeral.md) |
 | One domain that is public outside and private inside; a name that follows a service | [Recipe: the same domain on the public internet and in the private network](reference/recipe-split-domain.md) |
 | Router, customer connector, cross-organization access | [Recipe: deploy a router node](reference/recipe-router.md), [Recipe: a customer-side connector](reference/recipe-customer-connector.md), [Recipe: cross-organization access through a connector](reference/recipe-cross-org.md) |
@@ -78,8 +78,8 @@ task below.
 | Put a private TCP or UDP service behind your own public reverse proxy | [Recipe: publish a private TCP or UDP service with your own nginx](<DOCS_URL>/reference/recipe-public-tcp-udp.md) |
 | Open a private service in the user's browser or proxy app | [Use private DNS in the user's browser or proxy app](reference/browser-access.md) |
 | Handle an error code | [Handling errors](reference/error-codes.md) |
-| Standby control plane (self-hosted server) | [Running a standby control plane](<DOCS_URL>/reference/cold-standby.md) |
 | All safety limits | [Guardrails](reference/guardrails.md) |
+| A self-hosted control server | [Commands on your own server](reference/workflow.md#self-hosted), [Running a standby control plane](<DOCS_URL>/reference/cold-standby.md) |
 
 ## Safety
 

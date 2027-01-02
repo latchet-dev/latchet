@@ -220,7 +220,7 @@ var defaults = map[string]struct{ message, hint string }{
 	},
 	CodeServerKeyChanged: {
 		"The server key does not match this node's pinned key.",
-		"Get a join key with the current server key and rejoin.",
+		"Try another network, as this one may inspect connections. If the server was set up again, use a new join key.",
 	},
 	CodeDiscoveryUnreachable: {
 		"Could not download the discovery document for the short join key.",
@@ -268,7 +268,7 @@ var defaults = map[string]struct{ message, hint string }{
 	},
 	CodeStateOld: {
 		"The node state was written by an older release of Latchet, which this one cannot read.",
-		"Remove this node in the panel or with latchet-server admin node remove, move the state directory away, then join again with an account login or a new join key.",
+		"Remove this node from the network, move the state directory away, then join again with an account login or a new join key.",
 	},
 	CodePermissionDenied: {
 		"The operation is not permitted on this system.",

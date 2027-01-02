@@ -266,13 +266,8 @@ impl Networks {
         self.changed();
     }
 
-    /// Says whether an exit node carries this machine's traffic. While one
-    /// does, no other network gets a route to public addresses.
-    pub fn set_exit_on(&self, on: bool) {
-        self.set_exit_use(if on { ExitUse::Offered } else { ExitUse::Off });
-    }
-
-    /// Says how the exit node carries this machine's traffic.
+    /// Says how the exit node carries this machine's traffic. While one does, no
+    /// other network gets a route to public addresses.
     pub fn set_exit_use(&self, exit_on: ExitUse) {
         let before = std::mem::replace(&mut self.write().exit_on, exit_on);
         if before != exit_on {
@@ -837,11 +832,27 @@ impl View {
     }
 
     /// The control server of the exit network when that network is away and
-    /// offered an exit node before.
-    pub fn exit_held(&self) -> Option<&str> {
+    /// offered an exit node before. A `pinned` exit node holds the traffic also
+    /// when the network had stopped offering it.
+    pub fn exit_held(&self, pinned: bool) -> Option<&str> {
         let entry = self.entries.get(self.exit)?;
-        let had = entry.member.saved.as_deref().is_some_and(|had| had.exit);
+        let saved = entry.member.saved.as_deref();
+        let had = saved.is_some_and(|had| had.exit || pinned);
         (entry.map.is_none() && had).then_some(entry.member.control_host.as_str())
+    }
+
+    /// True when the exit network currently has a network map.
+    pub fn exit_connected(&self) -> bool {
+        self.entries
+            .get(self.exit)
+            .is_some_and(|entry| entry.map.is_some())
+    }
+
+    /// The node of the exit network once it has a network map.
+    pub fn exit_node(&self) -> Option<Node> {
+        let entry = self.entries.get(self.exit)?;
+        entry.map.as_ref()?;
+        entry.member.node.clone()
     }
 
     /// True when a route of the exit network offers to carry everything.

@@ -405,7 +405,7 @@ dependencies = [
 
 [[package]]
 name = "latchet"
-version = "0.2.7"
+version = "0.2.9"
 dependencies = [
  "latchet-core",
  "latchet-proto",
@@ -414,7 +414,7 @@ dependencies = [
 
 [[package]]
 name = "latchet-audit"
-version = "0.2.7"
+version = "0.2.9"
 dependencies = [
  "base64",
  "hex",
@@ -424,7 +424,7 @@ dependencies = [
 
 [[package]]
 name = "latchet-cli"
-version = "0.2.7"
+version = "0.2.9"
 dependencies = [
  "base64",
  "clap",
@@ -432,8 +432,10 @@ dependencies = [
  "latchet",
  "latchet-audit",
  "latchet-core",
+ "latchet-policy",
  "latchet-proto",
  "latchet-relay-core",
+ "latchet-sys",
  "latchet-tun",
  "rcgen",
  "ring",
@@ -453,7 +455,7 @@ dependencies = [
 
 [[package]]
 name = "latchet-control"
-version = "0.2.7"
+version = "0.2.9"
 dependencies = [
  "hex",
  "latchet-core",
@@ -470,7 +472,7 @@ dependencies = [
 
 [[package]]
 name = "latchet-core"
-version = "0.2.7"
+version = "0.2.9"
 dependencies = [
  "base64",
  "bytes",
@@ -499,7 +501,7 @@ dependencies = [
 
 [[package]]
 name = "latchet-ffi"
-version = "0.2.7"
+version = "0.2.9"
 dependencies = [
  "if-addrs",
  "latchet",
@@ -516,8 +518,30 @@ dependencies = [
 ]
 
 [[package]]
+name = "latchet-gateway"
+version = "0.2.9"
+dependencies = [
+ "clap",
+ "hex",
+ "latchet",
+ "latchet-core",
+ "latchet-proto",
+ "ring",
+ "rustls",
+ "rustls-webpki",
+ "serde",
+ "serde_json",
+ "socket2",
+ "tokio",
+ "tokio-rustls",
+ "tracing",
+ "tracing-subscriber",
+ "zeroize",
+]
+
+[[package]]
 name = "latchet-k8s-operator"
-version = "0.2.7"
+version = "0.2.9"
 dependencies = [
  "base64",
  "clap",
@@ -539,7 +563,7 @@ dependencies = [
 
 [[package]]
 name = "latchet-policy"
-version = "0.2.7"
+version = "0.2.9"
 dependencies = [
  "latchet-proto",
  "serde",
@@ -548,7 +572,7 @@ dependencies = [
 
 [[package]]
 name = "latchet-proto"
-version = "0.2.7"
+version = "0.2.9"
 dependencies = [
  "base64",
  "hex",
@@ -561,7 +585,7 @@ dependencies = [
 
 [[package]]
 name = "latchet-relay"
-version = "0.2.7"
+version = "0.2.9"
 dependencies = [
  "clap",
  "hex",
@@ -582,7 +606,7 @@ dependencies = [
 
 [[package]]
 name = "latchet-relay-core"
-version = "0.2.7"
+version = "0.2.9"
 dependencies = [
  "latchet-proto",
  "ring",
@@ -592,7 +616,7 @@ dependencies = [
 
 [[package]]
 name = "latchet-server"
-version = "0.2.7"
+version = "0.2.9"
 dependencies = [
  "clap",
  "hex",
@@ -616,14 +640,14 @@ dependencies = [
 
 [[package]]
 name = "latchet-sys"
-version = "0.2.7"
+version = "0.2.9"
 dependencies = [
  "libc",
 ]
 
 [[package]]
 name = "latchet-tun"
-version = "0.2.7"
+version = "0.2.9"
 dependencies = [
  "latchet-core",
  "latchet-proto",
@@ -631,6 +655,7 @@ dependencies = [
  "serde",
  "serde_json",
  "smoltcp",
+ "socket2",
  "thiserror",
  "tokio",
  "tracing",

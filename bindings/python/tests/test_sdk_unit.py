@@ -8,7 +8,9 @@ from __future__ import annotations
 
 import ast
 import asyncio
+import inspect
 import pathlib
+import ssl
 import typing
 
 import pytest
@@ -30,6 +32,7 @@ PUBLIC_NAMES = [
     "Node",
     "PeerInfo",
     "PeerMiddleware",
+    "PeerService",
     "PeerStatus",
     "Status",
     "LatchetError",
@@ -54,6 +57,8 @@ def test_public_surface_is_exported():
     for name in PUBLIC_NAMES:
         assert hasattr(latchet, name), f"latchet.{name} is missing"
         assert name in latchet.__all__, f"latchet.{name} is missing from __all__"
+    assert hasattr(latchet.Node, "ping"), "latchet.Node.ping is missing"
+    assert hasattr(latchet.sync.Node, "ping"), "latchet.sync.Node.ping is missing"
     # The Rust SDK names the error type Error; Python code written against that
     # documentation must get the same class.
     assert latchet.Error is latchet.LatchetError
@@ -82,6 +87,10 @@ def test_stub_declares_the_public_classes():
         "class ConnReader",
         "class ConnWriter",
         "class PeerInfo",
+        "class PeerService",
+        "class PeerStatus",
+        "services: list[PeerService]",
+        "async def ping(",
         "class Status",
         "class LatchetError",
         "class UdpDatagram",
@@ -93,6 +102,8 @@ def test_stub_declares_the_public_classes():
         "async def dial_via(",
         "async def dial_udp_via(",
         "def routes(",
+        "def is_router(",
+        "def set_router(",
         "async def mint_child_key(",
         "async def revoke_child_key(",
         "UDP_MAX_PAYLOAD: int",
@@ -189,6 +200,43 @@ def test_asgi_middleware_puts_the_peer_in_state():
     assert result["state"]["latchet_peer"]["name"] == "client"
 
 
+@pytest.mark.parametrize(
+    "server, passed",
+    [
+        (("127.0.0.1", 8000), ("127.0.0.1", 8000)),
+        (["::1", 8000], ("::1", 8000)),
+        (("testserver", 80), None),
+        (("0.0.0.0", 8000), None),
+        (("::", 8000), None),
+        (("/run/app.sock", None), None),
+        (None, None),
+    ],
+)
+def test_asgi_middleware_passes_the_server_address(server, passed):
+    calls = []
+
+    class Recording:
+        def whois(self, address, local=None):
+            calls.append(local)
+            return _Peer("client")
+
+    scope = {"type": "http", "client": ("127.0.0.1", 53122), "server": server}
+    asyncio.run(_run_middleware(Recording(), scope))
+    assert calls == [passed]
+
+
+def test_asgi_middleware_still_takes_a_whois_of_one_address():
+    scope = {"type": "http", "client": ("127.0.0.1", 53122), "server": ("127.0.0.1", 8000)}
+    result = asyncio.run(_run_middleware(_Node(_Peer("client")), scope))
+    assert result["state"]["latchet_peer"]["name"] == "client"
+
+
+def test_the_nodes_take_the_local_address():
+    # The middleware decides by the signature, so both nodes have to show it.
+    for node in (latchet.Node, latchet.sync.Node):
+        assert "local" in inspect.signature(node.whois).parameters
+
+
 def test_asgi_middleware_custom_state_key():
     middleware = latchet.PeerMiddleware(lambda scope, receive, send: None, _Node(_Peer("x")), "peer")
     seen = {}
@@ -276,6 +324,25 @@ def test_httpx_client_accepts_the_blocking_node():
     asyncio.run(run())
 
 
+def test_httpx_client_applies_tls_and_pool_settings_to_the_proxies():
+    httpx = pytest.importorskip("httpx")
+    context = ssl.create_default_context()
+
+    async def run():
+        limits = httpx.Limits(max_connections=3)
+        client = await latchet.httpx_client(
+            _AsyncProxyNode(), verify=context, limits=limits
+        )
+        try:
+            for transport in client._mounts.values():
+                assert transport._pool._ssl_context is context
+                assert transport._pool._max_connections == 3
+        finally:
+            await client.aclose()
+
+    asyncio.run(run())
+
+
 def test_httpx_client_rejects_its_own_proxy_options():
     pytest.importorskip("httpx")
 
@@ -356,5 +423,16 @@ def test_sync_module_mirrors_the_api():
     ):
         assert hasattr(latchet.sync, name), f"latchet.sync.{name} is missing"
     assert callable(latchet.sync.up)
-    for method in ("dial_via", "dial_udp_via", "routes"):
+    for method in ("dial_via", "dial_udp_via", "routes", "is_router", "set_router"):
         assert hasattr(latchet.sync.Node, method), f"latchet.sync.Node.{method} is missing"
+    for method in ("is_router", "set_router"):
+        assert hasattr(latchet.Node, method), f"latchet.Node.{method} is missing"
+
+
+def test_up_accepts_router_keyword_argument():
+    with pytest.raises(latchet.LatchetError) as raised:
+        asyncio.run(latchet.up(join="not-a-join-token", ephemeral=True, router=True))
+    assert raised.value.code == "invalid_join_token"
+    with pytest.raises(latchet.LatchetError) as raised:
+        latchet.sync.up(join="not-a-join-token", ephemeral=True, router=True)
+    assert raised.value.code == "invalid_join_token"

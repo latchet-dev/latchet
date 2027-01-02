@@ -47,7 +47,17 @@ let node = latchet::Node::builder()
 node.set_router(false)?;   // refuse from the next request on
 ```
 
-Only the daemon and the Rust SDK can run a router node.
+The daemon and the Rust, Python, and Node.js SDKs can run a router node:
+
+- Rust: `.router(true)` on the builder; `node.set_router(false)?` to turn it off.
+- Python: `up(..., router=True)`; `node.set_router(False)` to turn it off.
+- Node.js: `up({ ..., router: true })`; `node.setRouter(false)` to turn it off.
+
+With a state directory, turning the router role on at start-up persists across
+restarts: omitting the option or passing `false` on a later start keeps the
+saved choice on. Call the runtime setter with `false` to turn it off and clear
+the saved preference. Go, C, Kotlin, and Swift cannot run a router node; run
+the daemon alongside a Go program if it needs a router.
 
 ## Write the route
 
@@ -124,7 +134,7 @@ latchet routes
 
 ## Exit routes
 
-A route whose targets contain `0.0.0.0/0` (or `::/0`) is an **exit route**: every
+A route whose targets contain `0.0.0.0/0` is an **exit route**: every
 node the `src` names can reach any public address through the router. It is a
 separate decision from reaching one customer network, and it deserves its own
 warning:
@@ -181,6 +191,25 @@ On a TUN node, IP and CIDR targets of the routes are installed as system routes,
 so ordinary applications reach them by address. With `--tun --dns`, routed host
 name targets also resolve through the local resolver; without `--dns`, reach
 host name targets through `--local-proxy` or `latchet proxy`.
+
+## Let a machine behind the router reach one service
+
+Routes lead from the network to the machines behind a router, not the other way.
+For a machine there that needs one service of the network, open a forward on the
+router to its local address:
+
+```sh
+latchet forward add 10.0.1.10:5432 db:5432   # run on the router
+```
+
+The machine connects to `10.0.1.10:5432` and uses the router's access, so the
+policy must let the router reach `db`.
+
+A member of the network with a route to `10.0.1.10` through another router
+counts as a machine of that local network: it can use the forward although the
+policy gives it no access to `db`. Name the machines with `--from`, or keep the
+address out of the route. See
+[Forwards for other machines](cli.md#forwards-for-other-machines-on-the-local-network).
 
 ## Verify
 

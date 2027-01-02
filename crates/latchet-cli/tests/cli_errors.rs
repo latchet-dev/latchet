@@ -663,3 +663,293 @@ fn completion_exits_cleanly_when_stdout_pipe_closes() {
         String::from_utf8_lossy(&output.stderr)
     );
 }
+
+#[test]
+fn a_closed_stdout_pipe_ends_a_command_without_a_panic_message() {
+    let mut child = Command::new(env!("CARGO_BIN_EXE_latchet"))
+        .arg("version")
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .expect("spawn latchet version");
+    drop(child.stdout.take());
+    let output = child.wait_with_output().expect("wait for child");
+    assert_eq!(
+        (
+            output.status.code(),
+            String::from_utf8_lossy(&output.stderr).as_ref()
+        ),
+        (Some(141), "")
+    );
+}
+
+#[test]
+fn cli_color_env_vars_and_json_behavior() {
+    let directory = support::TempDir::new("color-env");
+    let state_dir = directory.path().to_str().expect("path");
+
+    let run_with_env = |args: &[&str], envs: &[(&str, &str)]| {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_latchet"));
+        cmd.args(args)
+            .env_remove("NO_COLOR")
+            .env_remove("CLICOLOR")
+            .env_remove("CLICOLOR_FORCE");
+        for (k, v) in envs {
+            cmd.env(k, v);
+        }
+        let output = cmd.output().expect("run latchet");
+        (
+            String::from_utf8_lossy(&output.stdout).into_owned(),
+            String::from_utf8_lossy(&output.stderr).into_owned(),
+        )
+    };
+
+    // Piped (non-TTY) emits plain text with zero ANSI escapes.
+    let (_stdout, stderr) = run_with_env(&["status", "--state-dir", state_dir], &[]);
+    assert!(!stderr.contains("\x1b["), "piped stderr: {stderr}");
+
+    // CLICOLOR_FORCE=1 emits styled ANSI output on human errors even when piped.
+    let (_stdout, stderr) = run_with_env(
+        &["status", "--state-dir", state_dir],
+        &[("CLICOLOR_FORCE", "1")],
+    );
+    assert!(
+        stderr.contains("\x1b[1;31merror:\x1b[0m"),
+        "expected styled error prefix: {stderr}"
+    );
+    assert!(
+        stderr.contains("\x1b[2mcode: not_running\x1b[0m"),
+        "expected dim code metadata: {stderr}"
+    );
+
+    // NO_COLOR=1 overrides CLICOLOR_FORCE=1 and emits zero ANSI escapes.
+    let (_stdout, stderr) = run_with_env(
+        &["status", "--state-dir", state_dir],
+        &[("NO_COLOR", "1"), ("CLICOLOR_FORCE", "1")],
+    );
+    assert!(!stderr.contains("\x1b["), "NO_COLOR stderr: {stderr}");
+
+    // --json never emits ANSI escapes even when CLICOLOR_FORCE=1 is set.
+    let (stdout, stderr) = run_with_env(
+        &["status", "--json", "--state-dir", state_dir],
+        &[("CLICOLOR_FORCE", "1")],
+    );
+    assert!(!stdout.contains("\x1b["), "json stdout: {stdout}");
+    assert!(!stderr.contains("\x1b["), "json stderr: {stderr}");
+    let parsed: Value = serde_json::from_str(stdout.trim()).expect("valid json");
+    assert_eq!(parsed["code"], "not_running");
+
+    // `latchet completion` never emits ANSI escapes even when CLICOLOR_FORCE=1 is set.
+    let (stdout, stderr) = run_with_env(&["completion", "bash"], &[("CLICOLOR_FORCE", "1")]);
+    assert!(!stdout.contains("\x1b["), "completion stdout: {stdout}");
+    assert!(!stderr.contains("\x1b["), "completion stderr: {stderr}");
+
+    // `latchet doctor --report <path>` writes plain JSON to the file even with CLICOLOR_FORCE=1.
+    let report_path = directory.path().join("doctor-report.json");
+    let (stdout, _stderr) = run_with_env(
+        &[
+            "doctor",
+            "--state-dir",
+            state_dir,
+            "--report",
+            report_path.to_str().expect("report path"),
+        ],
+        &[("CLICOLOR_FORCE", "1")],
+    );
+    assert!(
+        stdout.contains("\x1b["),
+        "expected styled human doctor output with CLICOLOR_FORCE=1: {stdout}"
+    );
+    let saved = std::fs::read_to_string(&report_path).expect("read report file");
+    assert!(!saved.contains("\x1b["), "report file must be plain JSON");
+    let _: Value = serde_json::from_str(&saved).expect("report file is valid JSON");
+}
+
+#[test]
+fn cross_org_inspect_human_output_and_failure_hints_and_json_compat() {
+    let dir = support::TempDir::new("cross-org-inspect");
+    let root = dir.path();
+
+    let cak_pem = root.join("cak.pem");
+    let vak_pem = root.join("vak.pem");
+    let cak_pub = root.join("cak.pub");
+    let vak_pub = root.join("vak.pub");
+
+    let (code, stdout, stderr) = run(&[
+        "cross-org",
+        "keygen",
+        "--json",
+        "--out",
+        cak_pem.to_str().expect("cak.pem"),
+    ]);
+    assert_eq!(code, 0, "keygen cak stderr: {stderr}");
+    let cak_json: Value = serde_json::from_str(stdout.trim()).expect("cak keygen json");
+    std::fs::write(&cak_pub, cak_json["public_key"].as_str().expect("cak pub"))
+        .expect("write cak.pub");
+
+    let (code, stdout, stderr) = run(&[
+        "cross-org",
+        "keygen",
+        "--json",
+        "--out",
+        vak_pem.to_str().expect("vak.pem"),
+    ]);
+    assert_eq!(code, 0, "keygen vak stderr: {stderr}");
+    let vak_json: Value = serde_json::from_str(stdout.trim()).expect("vak keygen json");
+    std::fs::write(&vak_pub, vak_json["public_key"].as_str().expect("vak pub"))
+        .expect("write vak.pub");
+
+    let customer_net = latchet_proto::identity::NetworkId::from_bytes([0xAA; 16]).to_text();
+    let vendor_net = latchet_proto::identity::NetworkId::from_bytes([0xBB; 16]).to_text();
+    let draft_path = root.join("draft.json");
+    let draft_json = serde_json::json!({
+        "authorization_id": "0a1b2c3d4e5f6a7b8c9d0e1f2a3b4c5d",
+        "version": 1,
+        "customer_network_id": customer_net,
+        "vendor_network_id": vendor_net,
+        "connector_vendor_key": "44".repeat(32),
+        "not_before": 1_800_000_000u64,
+        "not_after": 1_800_086_400u64,
+        "subjects": ["11".repeat(32)],
+        "services": [{"address": "10.0.0.1", "port": 5432}],
+        "max_streams": 64,
+        "max_new_streams_per_sec": 50
+    });
+    std::fs::write(
+        &draft_path,
+        serde_json::to_string(&draft_json).expect("draft json"),
+    )
+    .expect("write draft.json");
+
+    let body_coa = root.join("body.coa");
+    let (code, _stdout, stderr) = run(&[
+        "cross-org",
+        "draft",
+        "--draft",
+        draft_path.to_str().expect("draft"),
+        "--out",
+        body_coa.to_str().expect("body.coa"),
+    ]);
+    assert_eq!(code, 0, "draft stderr: {stderr}");
+
+    let half_coa = root.join("half.coa");
+    let (code, _stdout, stderr) = run(&[
+        "cross-org",
+        "sign",
+        "--key",
+        cak_pem.to_str().expect("cak.pem"),
+        "--input",
+        body_coa.to_str().expect("body.coa"),
+        "--out",
+        half_coa.to_str().expect("half.coa"),
+        "--role",
+        "customer",
+    ]);
+    assert_eq!(code, 0, "sign half stderr: {stderr}");
+
+    // Human inspect on half-signed file with both keys fails with error: and hint: on stderr.
+    let (code, stdout, stderr) = run(&[
+        "cross-org",
+        "inspect",
+        "--input",
+        half_coa.to_str().expect("half.coa"),
+        "--customer-key",
+        cak_pub.to_str().expect("cak.pub"),
+        "--vendor-key",
+        vak_pub.to_str().expect("vak.pub"),
+    ]);
+    assert_eq!(code, 1, "expected failure when vendor signature is missing");
+    assert!(
+        stdout.contains("object: authorization (partially signed)"),
+        "{stdout}"
+    );
+    assert!(
+        stdout.contains("limits: 64 concurrent streams, 50 new streams/sec"),
+        "{stdout}"
+    );
+    assert!(stdout.contains("customer signature: valid"), "{stdout}");
+    assert!(stdout.contains("vendor signature: missing"), "{stdout}");
+    assert!(!stdout.contains("partially_signed"), "{stdout}");
+    assert!(!stdout.contains("max_streams"), "{stdout}");
+    assert!(
+        stderr.contains("error: The vendor signature is missing."),
+        "{stderr}"
+    );
+    assert!(stderr.contains("hint:"), "{stderr}");
+    assert!(stderr.contains("code: invalid_argument"), "{stderr}");
+
+    // --json preserves snake_case tokens, exits 1, and does not print stderr error summary.
+    let (code, stdout, stderr) = run(&[
+        "cross-org",
+        "inspect",
+        "--json",
+        "--input",
+        half_coa.to_str().expect("half.coa"),
+        "--customer-key",
+        cak_pub.to_str().expect("cak.pub"),
+        "--vendor-key",
+        vak_pub.to_str().expect("vak.pub"),
+    ]);
+    assert_eq!(code, 1);
+    assert!(
+        stderr.is_empty(),
+        "json mode must not emit print_error to stderr: {stderr}"
+    );
+    let parsed: Value = serde_json::from_str(stdout.trim()).expect("inspect json");
+    assert_eq!(parsed["ok"], false);
+    assert_eq!(parsed["state"], "partially_signed");
+    assert_eq!(parsed["signatures"]["customer"]["status"], "valid");
+    assert_eq!(parsed["signatures"]["vendor"]["status"], "missing");
+
+    // Revocation inspect with wrong key prints plain labels and stderr error/hint.
+    let rev_corev = root.join("rev.corev");
+    let (code, _stdout, stderr) = run(&[
+        "cross-org",
+        "revoke",
+        "--key",
+        vak_pem.to_str().expect("vak.pem"),
+        "--role",
+        "vendor",
+        "--out",
+        rev_corev.to_str().expect("rev.corev"),
+        "--list-version",
+        "1",
+        "--network-id",
+        &vendor_net,
+        "--authorization-id",
+        "0a1b2c3d4e5f6a7b8c9d0e1f2a3b4c5d",
+        "--vendor-subject",
+        &"11".repeat(32),
+    ]);
+    assert_eq!(code, 0, "revoke stderr: {stderr}");
+
+    let (code, stdout, stderr) = run(&[
+        "cross-org",
+        "inspect",
+        "--input",
+        rev_corev.to_str().expect("rev.corev"),
+        "--customer-key",
+        cak_pub.to_str().expect("cak.pub"),
+    ]);
+    assert_eq!(code, 1);
+    assert!(
+        stdout.contains("  - authorization 0a1b2c3d4e5f6a7b8c9d0e1f2a3b4c5d"),
+        "{stdout}"
+    );
+    assert!(
+        stdout.contains(&format!("  - vendor subject {}", "11".repeat(32))),
+        "{stdout}"
+    );
+    assert!(
+        stdout.contains("signature: invalid (customer: invalid, vendor: not checked)"),
+        "{stdout}"
+    );
+    assert!(!stdout.contains("kind 1"), "{stdout}");
+    assert!(!stdout.contains("kind 2"), "{stdout}");
+    assert!(!stdout.contains("vendor_subject"), "{stdout}");
+    assert!(
+        stderr.contains("error: The revocation signature did not verify under the customer key."),
+        "{stderr}"
+    );
+    assert!(stderr.contains("hint:"), "{stderr}");
+}

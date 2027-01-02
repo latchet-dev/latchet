@@ -640,6 +640,31 @@ JNIEXPORT void JNICALL Java_dev_latchet_Native_setPowerMode(JNIEnv *env, jclass 
     }
 }
 
+JNIEXPORT void JNICALL Java_dev_latchet_Native_networkChanged(JNIEnv *env, jclass cls, jlong node) {
+    (void)cls;
+    char *error = NULL;
+    int32_t status = latchet_network_changed((latchet_node)node, &error);
+    if (status != LATCHET_OK) {
+        throw_error(env, status, error);
+    }
+}
+
+JNIEXPORT void JNICALL Java_dev_latchet_Native_ping(JNIEnv *env, jclass cls, jlong node, jbyteArray target,
+                                                    jint timeout_ms) {
+    (void)cls;
+    char *target_c = take_cstr(env, target);
+    if (target_c == NULL) {
+        throw_memory(env);
+        return;
+    }
+    char *error = NULL;
+    int32_t status = latchet_ping((latchet_node)node, target_c, timeout_ms, &error);
+    free(target_c);
+    if (status != LATCHET_OK) {
+        throw_error(env, status, error);
+    }
+}
+
 JNIEXPORT jbyteArray JNICALL Java_dev_latchet_Native_mintChildKey(JNIEnv *env, jclass cls, jlong node,
                                                                   jbyteArray tags_json, jint ttl_secs,
                                                                   jint max_uses, jint timeout_ms) {
@@ -713,6 +738,15 @@ JNIEXPORT void JNICALL Java_dev_latchet_Native_streamWaitClosed(JNIEnv *env, jcl
     (void)cls;
     char *error = NULL;
     int32_t status = latchet_stream_wait_closed((latchet_stream)stream, timeout_ms, &error);
+    if (status != LATCHET_OK) {
+        throw_error(env, status, error);
+    }
+}
+
+JNIEXPORT void JNICALL Java_dev_latchet_Native_streamEnd(JNIEnv *env, jclass cls, jlong stream) {
+    (void)cls;
+    char *error = NULL;
+    int32_t status = latchet_stream_end((latchet_stream)stream, &error);
     if (status != LATCHET_OK) {
         throw_error(env, status, error);
     }

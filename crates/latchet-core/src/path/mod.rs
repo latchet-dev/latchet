@@ -5,6 +5,7 @@
 //! (direct once verified, the peer's home relay otherwise), and delivers inbound
 //! packets to QUIC by authenticated peer key.
 
+mod choice;
 pub mod direct;
 pub mod multihop;
 pub mod nat_lifetime;
@@ -14,7 +15,7 @@ pub mod relay_client;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, RwLock, Weak};
 use std::time::Duration;
 
@@ -166,6 +167,33 @@ pub struct PowerStatus {
 
 /// Answers whether the connection to a peer carries a flow.
 pub type FlowQuery = Arc<dyn Fn(&PeerKey) -> bool + Send + Sync>;
+
+/// How packets travel between this node and a peer.
+#[derive(Debug, Clone, PartialEq)]
+struct Route {
+    kind: PathKind,
+    /// The address of a direct path.
+    address: Option<EndpointAddr>,
+    /// The relay a route through two relays enters at.
+    entry: Option<RelayId>,
+    /// How often this node and the peer moved to another network.
+    moves: (u32, u32),
+    /// The way the peer's packets arrive, and the relay they come through if
+    /// that is a platform relay.
+    arrival: Option<(direct::Arrival, Option<RelayId>)>,
+}
+
+/// What changed about the route to a peer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RouteChange {
+    /// Packets to the peer take another route.
+    There,
+    /// Only the packets from the peer do.
+    Back,
+}
+
+/// Called when the route of a connected peer changed.
+pub type RouteHook = Arc<dyn Fn(&PeerKey, RouteChange) + Send + Sync>;
 
 /// Queries live QUIC RTT and loss/ACK counters for one peer connection.
 pub type QuicStatsQuery = Arc<dyn Fn(&PeerKey) -> Option<multihop::PeerQuicStats> + Send + Sync>;
@@ -366,8 +394,10 @@ impl EarlyDatagrams {
     }
 }
 
+/// One `peer_relay_wake` request: relay, peer, nonce, and whether the relay is in use.
+pub type PeerRelayWake = (NodeId, NodeId, Nonce, bool);
 /// Shared wake queue for `peer_relay_wake` requests.
-pub type PeerRelayWakeQueue = Arc<Mutex<Vec<(NodeId, NodeId, Nonce)>>>;
+pub type PeerRelayWakeQueue = Arc<Mutex<Vec<PeerRelayWake>>>;
 
 fn lock_unpoison<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
@@ -466,6 +496,12 @@ pub struct PathLayer {
     flows: RwLock<Option<FlowQuery>>,
     /// Queries QUIC RTT and loss/ACK counters for active multihop monitoring.
     quic_stats: RwLock<Option<QuicStatsQuery>>,
+    /// Tells the session layer that the route of a peer changed.
+    route_hook: RwLock<Option<RouteHook>>,
+    /// The route to each connected peer when it was last looked at.
+    routes: Mutex<HashMap<PeerKey, Route>>,
+    /// How often this node moved to another network.
+    moves: AtomicU32,
     /// Multihop selection state machine and per-flow counters.
     multihop: multihop::MultihopRouter,
     /// True when the applied map entitles the node and lists eligible offers.
@@ -581,6 +617,12 @@ enum Segmented {
     Drop,
     /// The kernel refused the burst; the packets are lost.
     Failed,
+}
+
+/// An unreachable address or an oversized probe says nothing about load.
+#[cfg(feature = "daemon")]
+fn send_congested(result: &io::Result<usize>) -> bool {
+    matches!(result, Err(error) if error.kind() == io::ErrorKind::WouldBlock)
 }
 
 fn segmented_outcome(result: &Result<usize, latchet_sys::UdpError>) -> Segmented {
@@ -789,6 +831,41 @@ impl PathLayer {
     }
 }
 
+/// The sending side the layer's own socket gets. The layer owns that socket, so
+/// a strong reference here would keep both, and the UDP socket, open for good.
+#[derive(Debug)]
+struct ToLayer(Weak<PathLayer>);
+
+impl Sender for ToLayer {
+    fn udp_payload_ceiling(&self, peer: PeerKey) -> Option<usize> {
+        self.0.upgrade()?.udp_payload_ceiling(peer)
+    }
+
+    fn send(&self, peer: PeerKey, datagram: &[u8]) {
+        if let Some(layer) = self.0.upgrade() {
+            layer.send(peer, datagram);
+        }
+    }
+
+    fn send_segmented(&self, peer: PeerKey, datagram: &[u8], segment_size: usize) {
+        if let Some(layer) = self.0.upgrade() {
+            layer.send_segmented(peer, datagram, segment_size);
+        }
+    }
+
+    fn connection_opened(&self, peer: PeerKey) {
+        if let Some(layer) = self.0.upgrade() {
+            layer.connection_opened(peer);
+        }
+    }
+
+    fn connection_closed(&self, peer: PeerKey) {
+        if let Some(layer) = self.0.upgrade() {
+            layer.connection_closed(peer);
+        }
+    }
+}
+
 impl Sender for PathLayer {
     fn udp_payload_ceiling(&self, peer: PeerKey) -> Option<usize> {
         if self.peer_relay_active.load(Ordering::Relaxed)
@@ -875,8 +952,6 @@ impl Sender for PathLayer {
                     SendCounters::add(&self.sends.direct_would_block, packets);
                 }
                 Segmented::Failed => {
-                    #[cfg(feature = "daemon")]
-                    self.note_own_send_congested();
                     SendCounters::add(&self.sends.direct_failed, packets);
                     self.note_direct_send_error(peer);
                 }
@@ -1055,6 +1130,9 @@ impl PathLayer {
             nat: Mutex::new(NatState::default()),
             flows: RwLock::new(None),
             quic_stats: RwLock::new(None),
+            route_hook: RwLock::new(None),
+            routes: Mutex::new(HashMap::new()),
+            moves: AtomicU32::new(0),
             multihop: multihop::MultihopRouter::new(),
             multihop_active_map: AtomicBool::new(false),
             multihop_has_flows: AtomicBool::new(false),
@@ -1086,7 +1164,11 @@ impl PathLayer {
             probe_transport,
         });
         let _ = layer.this.set(Arc::downgrade(&layer));
-        let peer_socket = PeerSocket::new(local_addr, layer.clone(), config.socket);
+        let peer_socket = PeerSocket::new(
+            local_addr,
+            Arc::new(ToLayer(Arc::downgrade(&layer))),
+            config.socket,
+        );
         layer
             .socket
             .set(peer_socket)
@@ -1108,6 +1190,92 @@ impl PathLayer {
     /// Installs the query that reports live QUIC RTT and loss/ACK counters per peer.
     pub fn set_quic_stats_query(&self, query: QuicStatsQuery) {
         *self.quic_stats.write().expect("quic stats query") = Some(query);
+    }
+
+    /// Installs what to call when the route of a connected peer changed.
+    pub fn set_route_hook(&self, hook: RouteHook) {
+        *self.route_hook.write().expect("route hook") = Some(hook);
+    }
+
+    /// Compares the routes of the connected peers with the last time. A peer
+    /// whose connection carries nothing is left for later: measuring a route
+    /// costs packets.
+    fn notice_routes(&self) {
+        let Some(hook) = self.route_hook.read().expect("route hook").clone() else {
+            return;
+        };
+        let flows = self.flows.read().expect("flow query").clone();
+        let peers: Vec<PeerKey> = lock_unpoison(&self.connected).keys().copied().collect();
+        let mut changed = Vec::new();
+        {
+            let now = std::time::Instant::now();
+            let routes: Vec<_> = peers
+                .iter()
+                .filter(|peer| flows.as_ref().is_none_or(|flows| flows(peer)))
+                .filter_map(|peer| Some((*peer, self.peer_route(*peer, now)?)))
+                .collect();
+            let connected = lock_unpoison(&self.connected);
+            let mut known = lock_unpoison(&self.routes);
+            known.retain(|peer, _| connected.contains_key(peer));
+            for (peer, mut route) in routes {
+                let Some(before) = known.get(&peer) else {
+                    known.insert(peer, route);
+                    continue;
+                };
+                route.arrival = route.arrival.or_else(|| before.arrival.clone());
+                let back = before.arrival.is_some() && before.arrival != route.arrival;
+                let there = Route {
+                    arrival: before.arrival.clone(),
+                    ..route.clone()
+                };
+                if there != *before {
+                    changed.push((peer, RouteChange::There));
+                } else if back {
+                    changed.push((peer, RouteChange::Back));
+                }
+                known.insert(peer, route);
+            }
+        }
+        for (peer, change) in changed {
+            hook(&peer, change);
+        }
+    }
+
+    /// The route of a peer, or `None` while there is none that works.
+    fn peer_route(&self, peer: PeerKey, now: std::time::Instant) -> Option<Route> {
+        let node = NodeId::from_slice(&peer).ok()?;
+        let kind = self.path_info(peer)?.kind;
+        let mut entry = None;
+        if let PathKind::Relay(id) | PathKind::RelayTcp(id) = &kind {
+            if !self
+                .relay_handle(id)
+                .is_some_and(|handle| handle.is_ready())
+            {
+                return None;
+            }
+            entry = lock_unpoison(&self.peers)
+                .get(&peer)
+                .and_then(|path| path.multihop.as_ref())
+                .map(|route| route.entry_relay.clone());
+        }
+        let (address, (arrival, moves)) = {
+            let mut direct = lock_unpoison(&self.direct);
+            let address = (kind == PathKind::Direct)
+                .then(|| direct.direct_datagram_target(node))
+                .flatten();
+            (address, direct.arrival(now, node))
+        };
+        let arrival = arrival.map(|way| {
+            let relay = (way == direct::Arrival::Relay).then(|| self.home_relay());
+            (way, relay.flatten())
+        });
+        Some(Route {
+            kind,
+            address,
+            entry,
+            moves: (self.moves.load(Ordering::Relaxed), moves),
+            arrival,
+        })
     }
 
     /// Snapshot of multihop selection and failover counters.
@@ -1213,6 +1381,11 @@ impl PathLayer {
                 .expect("direct path")
                 .note_direct_send_error(node);
         }
+    }
+
+    /// Whether a direct path to a peer works, also while another one is in use.
+    pub fn has_direct_path(&self, peer: NodeId) -> bool {
+        lock_unpoison(&self.direct).path_to(peer) == Some(PathKind::Direct)
     }
 
     /// What path is in use for one peer.
@@ -1323,9 +1496,6 @@ impl PathLayer {
             .map(|peer| *peer.key.as_bytes())
             .collect();
         let socket = self.socket();
-        for peer in &netmap.peers {
-            let _ = socket.register_peer(*peer.key.as_bytes());
-        }
         {
             let mut peers = self.peers.lock().expect("peer table");
             for peer in &netmap.peers {
@@ -1342,6 +1512,19 @@ impl PathLayer {
                 }
             }
             crate::shrink_map_if_sparse(&mut peers, 16);
+        }
+        // After the departed ones are released, so that a full table takes
+        // their replacements.
+        let refused = netmap
+            .peers
+            .iter()
+            .filter(|peer| socket.register_peer(*peer.key.as_bytes()).is_err())
+            .count();
+        if refused > 0 {
+            warn!(
+                refused,
+                "too many peers; some in the network map cannot be reached"
+            );
         }
         let paused = self.is_paused();
         if !paused {
@@ -1968,13 +2151,16 @@ impl PathLayer {
                                 self.dispatch_path_messages(out);
                                 return;
                             }
-                            if recv.payload.len() > DUAL_SEND_MAX_LEN {
-                                let out = {
-                                    let mut direct = self.direct.lock().expect("direct path");
+                            let out = {
+                                let mut direct = self.direct.lock().expect("direct path");
+                                direct.note_relayed(now, recv.src, direct::Arrival::Relay);
+                                if recv.payload.len() > DUAL_SEND_MAX_LEN {
                                     direct.on_relay_quic(now, recv.src)
-                                };
-                                self.dispatch_path_messages(out);
-                            }
+                                } else {
+                                    Vec::new()
+                                }
+                            };
+                            self.dispatch_path_messages(out);
                             let src_key = *recv.src.as_bytes();
                             match self.relay_handle(&id) {
                                 Some(handle) if handle.is_ready() => {
@@ -2216,9 +2402,12 @@ impl PathLayer {
 
     /// Re-evaluates the preferred relay and refreshes our candidates.
     async fn home_relay_loop(self: Arc<Self>, mut shutdown: watch::Receiver<bool>) {
-        let mut last_candidates = std::time::Instant::now() - CANDIDATE_REFRESH;
+        // None is due at once. An earlier time cannot be named on Windows
+        // right after boot.
+        let mut last_candidates: Option<std::time::Instant> = None;
         let mut next_direct_tick = std::time::Instant::now();
         let mut last_trim = std::time::Instant::now();
+        let mut restless = false;
         let mut monitor = match crate::sys::NetworkMonitor::open() {
             Ok(monitor) => Some(monitor),
             Err(error) => {
@@ -2245,6 +2434,7 @@ impl PathLayer {
             let tick_wait = if self.multihop_active_map.load(Ordering::Relaxed)
                 || self.multihop_has_flows.load(Ordering::Relaxed)
                 || self.peer_relay_fast_tick.load(Ordering::Relaxed)
+                || restless
             {
                 multihop::EVAL_INTERVAL
             } else {
@@ -2278,7 +2468,7 @@ impl PathLayer {
                 if let Some(monitor) = monitor.as_mut() {
                     monitor.discard_pending();
                 }
-                last_candidates = std::time::Instant::now();
+                last_candidates = Some(std::time::Instant::now());
                 // A new network comes up in steps: the address appears, then
                 // the routes, and only then do packets get through. Whatever
                 // was sent at the first step is often lost, so every further
@@ -2369,7 +2559,7 @@ impl PathLayer {
                 self.dispatch_path_messages(out);
                 if announce {
                     now = self.announce_network_change().await;
-                    last_candidates = now;
+                    last_candidates = Some(now);
                 }
                 #[cfg(feature = "daemon")]
                 if let Some(host) = self
@@ -2380,7 +2570,11 @@ impl PathLayer {
                 {
                     host.tick();
                 }
+            } else if restless {
+                let out = lock_unpoison(&self.direct).tick(now);
+                self.dispatch_path_messages(out);
             }
+            restless = lock_unpoison(&self.direct).restless();
             if self.multihop_active_map.load(Ordering::Relaxed)
                 || self.multihop_has_flows.load(Ordering::Relaxed)
             {
@@ -2391,8 +2585,9 @@ impl PathLayer {
             {
                 self.evaluate_peer_relay(now);
             }
-            if last_candidates.elapsed() >= CANDIDATE_REFRESH {
-                last_candidates = std::time::Instant::now();
+            self.notice_routes();
+            if last_candidates.is_none_or(|at| at.elapsed() >= CANDIDATE_REFRESH) {
+                last_candidates = Some(std::time::Instant::now());
                 self.refresh_candidates().await;
             }
             if last_trim.elapsed() >= HOME_RELAY_TICK {
@@ -2539,11 +2734,7 @@ impl PathLayer {
     }
 
     /// Installs the shared wake queue + notify channel used to forward `peer_relay_wake` requests.
-    pub fn set_peer_relay_wake_sink(
-        &self,
-        queue: Arc<Mutex<Vec<(NodeId, NodeId, Nonce)>>>,
-        notify: mpsc::Sender<()>,
-    ) {
+    pub fn set_peer_relay_wake_sink(&self, queue: PeerRelayWakeQueue, notify: mpsc::Sender<()>) {
         *self.peer_relay_wake.write().expect("peer relay wake") = Some((queue, notify));
     }
 
@@ -2723,6 +2914,19 @@ impl PathLayer {
         pr.mark_peer_unsupported(peer);
         self.peer_relay_active
             .store(pr.has_active_or_dual(), Ordering::Release);
+    }
+
+    /// The server refused a request to keep a peer on a relay that is in use.
+    pub fn on_peer_relay_server_cannot_keep(&self) {
+        let mut pr = self.lock_peer_relay();
+        pr.on_server_cannot_keep();
+        self.peer_relay_active
+            .store(pr.has_active_or_dual(), Ordering::Release);
+    }
+
+    /// The server did not wake `peer` for `relay` because of a limit.
+    pub fn on_peer_relay_wake_refused(&self, relay: NodeId, peer: NodeId) {
+        self.lock_peer_relay().on_wake_refused(relay, peer);
     }
 
     /// Immediately clears all hosted peer-relay sessions (e.g. on local `latchet set relay off`).
@@ -2979,7 +3183,7 @@ impl PathLayer {
 
     #[cfg(feature = "daemon")]
     fn note_own_udp_send(&self, result: &io::Result<usize>) {
-        if result.is_err() {
+        if send_congested(result) {
             self.note_own_send_congested();
         }
     }
@@ -3051,7 +3255,12 @@ impl PathLayer {
             } => {
                 let _ = self.send_via_platform_relay_id(&platform_relay, peer_relay, &bytes, false);
             }
-            peer_relay::ClientAction::ControlWake { relay, peer, nonce } => {
+            peer_relay::ClientAction::ControlWake {
+                relay,
+                peer,
+                nonce,
+                in_use,
+            } => {
                 if let Some((queue, notify)) = self
                     .peer_relay_wake
                     .read()
@@ -3059,15 +3268,29 @@ impl PathLayer {
                     .as_ref()
                 {
                     let mut q = queue.lock().expect("peer relay wake queue");
-                    if q.len() < 16 {
-                        q.push((relay, peer, nonce));
+                    let full = q.len() >= 16;
+                    if !full {
+                        q.push((relay, peer, nonce, in_use));
                     }
                     drop(q);
+                    if full {
+                        self.on_peer_relay_wake_refused(relay, peer);
+                    }
                     let _ = notify.try_send(());
                 }
             }
             peer_relay::ClientAction::DeliverQuic { from, payload } => {
+                if let Ok(peer) = NodeId::from_slice(&from) {
+                    lock_unpoison(&self.direct).note_relayed(
+                        std::time::Instant::now(),
+                        peer,
+                        direct::Arrival::PeerRelay,
+                    );
+                }
                 self.socket().deliver_owned(from, payload);
+            }
+            peer_relay::ClientAction::DirectDelivers { peer, heard } => {
+                lock_unpoison(&self.direct).on_delivered(std::time::Instant::now(), peer, heard);
             }
             peer_relay::ClientAction::DeliverCallme {
                 from,
@@ -3157,6 +3380,10 @@ impl PathLayer {
                 for inp in &mut inputs {
                     inp.direct_ready = matches!(direct.path_to(inp.peer), Some(PathKind::Direct));
                     inp.direct_rtt_ms = direct.rtt_ms(inp.peer).map(f64::from);
+                    if let Some((rtts, answers)) = direct.last_probes(inp.peer) {
+                        inp.direct_rtts = rtts;
+                        inp.direct_loss = answers.loss();
+                    }
                 }
             }
             if let Some(quic_query) = self
@@ -3168,8 +3395,8 @@ impl PathLayer {
                 let flows = self.flows.read().expect("flow query").clone();
                 for inp in &mut inputs {
                     inp.quic = quic_query(inp.peer.as_bytes());
-                    if inp.quic.is_some() && flows.as_ref().is_some_and(|f| !f(inp.peer.as_bytes()))
-                    {
+                    inp.idle = flows.as_ref().is_some_and(|f| !f(inp.peer.as_bytes()));
+                    if inp.quic.is_some() && inp.idle {
                         idle.push(inp.peer);
                     }
                 }
@@ -3272,6 +3499,9 @@ impl PathLayer {
         let hosts_changed = previous
             .as_ref()
             .is_some_and(|previous| previous.hosts != snapshot.hosts);
+        if route_changed {
+            self.moves.fetch_add(1, Ordering::Relaxed);
+        }
         if route_changed || reported {
             *self.changed_at.lock().expect("network change time") = Some(std::time::Instant::now());
         }
@@ -3838,10 +4068,12 @@ fn is_own_overlay(ip: IpAddr, own_ip6: Option<Ipv6Addr>) -> bool {
 }
 
 /// True for the address of a TUN adapter of ours, with its prefix length.
-fn is_tun_adapter(ip: IpAddr, prefix_len: u8) -> bool {
+pub(crate) fn is_tun_adapter(ip: IpAddr, prefix_len: u8) -> bool {
     match ip {
         IpAddr::V4(v4) => is_overlay_v4_interface(v4, prefix_len),
-        IpAddr::V6(v6) => is_overlay_v6_interface(v6, prefix_len),
+        IpAddr::V6(v6) => {
+            is_overlay_v6_interface(v6, prefix_len, crate::egress::several_networks())
+        }
     }
 }
 
@@ -3864,8 +4096,12 @@ const OVERLAY_V6_PREFIX_LEN: u8 = 48;
 /// local address with the network's /48. Another daemon on the same host, or
 /// this one before its map arrived, has one, and it is no direct path either.
 /// A LAN's unique local addresses come as /64 and stay candidates.
-fn is_overlay_v6_interface(ip: Ipv6Addr, prefix_len: u8) -> bool {
-    (ip.segments()[0] & 0xfe00) == 0xfc00 && prefix_len == OVERLAY_V6_PREFIX_LEN
+///
+/// One interface that carries several networks has each address as a /128.
+/// A LAN may hand out those too, so they count only with several networks.
+fn is_overlay_v6_interface(ip: Ipv6Addr, prefix_len: u8, several: bool) -> bool {
+    (ip.segments()[0] & 0xfe00) == 0xfc00
+        && (prefix_len == OVERLAY_V6_PREFIX_LEN || several && prefix_len == 128)
 }
 
 /// The adapter address inside each candidate block.
@@ -4208,10 +4444,22 @@ mod tests {
     #[test]
     fn overlay_ipv6_addresses_of_any_adapter_are_not_candidates() {
         let other: std::net::Ipv6Addr = "fdaa:b2e9:7684:358e::1".parse().unwrap();
-        assert!(super::is_overlay_v6_interface(other, 48));
-        assert!(!super::is_overlay_v6_interface(other, 64));
+        assert!(super::is_overlay_v6_interface(other, 48, false));
+        assert!(!super::is_overlay_v6_interface(other, 64, true));
+        assert!(super::is_overlay_v6_interface(other, 128, true));
+        assert!(!super::is_overlay_v6_interface(other, 128, false));
         let global: std::net::Ipv6Addr = "2001:db8::1".parse().unwrap();
-        assert!(!super::is_overlay_v6_interface(global, 48));
+        assert!(!super::is_overlay_v6_interface(global, 48, true));
+        assert!(!super::is_overlay_v6_interface(global, 128, true));
+    }
+
+    #[cfg(feature = "daemon")]
+    #[test]
+    fn only_a_full_send_buffer_counts_as_congestion() {
+        use std::io::{Error, ErrorKind};
+        assert!(super::send_congested(&Err(ErrorKind::WouldBlock.into())));
+        assert!(!super::send_congested(&Err(Error::other("no route"))));
+        assert!(!super::send_congested(&Ok(1)));
     }
 
     use crate::server_key::ServerKeyTrust;
@@ -4416,6 +4664,29 @@ mod tests {
             before.actions.same_channel(&after.actions),
             "a read that finished while pausing restarted the relay clients"
         );
+    }
+
+    #[tokio::test]
+    async fn a_closed_layer_frees_its_udp_socket() {
+        let layer = layer_with_candidates();
+        let (stop, shutdown) = tokio::sync::watch::channel(false);
+        layer.clone().start(shutdown);
+        layer.update_netmap(netmap_with_one_relay());
+        let connection = layer.socket().hold([7; 32]);
+        let udp = Arc::downgrade(&layer.udp);
+
+        stop.send_replace(true);
+        layer.close();
+        // A connection may outlive the node that made it.
+        drop(layer);
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            while udp.strong_count() > 0 {
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("the UDP socket is still open");
+        drop(connection);
     }
 
     #[tokio::test]
@@ -5437,6 +5708,83 @@ mod tests {
             udp_addr: None,
         };
         (handle, actions_rx, state_tx)
+    }
+
+    #[tokio::test]
+    async fn a_change_of_either_half_of_the_route_is_noticed() {
+        use super::relay_client::{RelayTransport, State};
+        use super::{
+            lock_unpoison,
+            RouteChange::{Back, There},
+        };
+        use std::sync::{atomic::Ordering, Mutex};
+        let layer = layer_with_candidates();
+        let (r1, r2) = (
+            RelayId::parse("r1").expect("id"),
+            RelayId::parse("r2").expect("id"),
+        );
+        let map = |home: &RelayId| {
+            let mut netmap = netmap_with_peer(Some(home.clone()));
+            let mut second = netmap.relays[0].clone();
+            second.id = r2.clone();
+            second.key = NodeId::from_bytes([0x22; 32]);
+            second.udp = vec![EndpointAddr::new(Ipv4Addr::LOCALHOST, 7302)];
+            netmap.relays.push(second);
+            netmap
+        };
+        let netmap = map(&r1);
+        let node = netmap.peers[0].key;
+        let peer = *node.as_bytes();
+        let mut states = Vec::new();
+        let relays = netmap.relays.clone();
+        layer.update_netmap(netmap);
+        for relay in relays {
+            let id = relay.id.clone();
+            let (handle, actions, state) = test_relay_handle(relay, 32, RelayTransport::Udp);
+            layer.relays.lock().expect("relays").insert(id, handle);
+            states.push((actions, state));
+        }
+        layer.connected.lock().expect("connected").insert(peer, 1);
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let hook = Arc::clone(&seen);
+        layer.set_route_hook(Arc::new(move |_, change| {
+            hook.lock().expect("seen").push(change);
+        }));
+        let look = || {
+            layer.notice_routes();
+            std::mem::take(&mut *seen.lock().expect("seen"))
+        };
+        let arrive = |by| {
+            let now = std::time::Instant::now();
+            lock_unpoison(&layer.direct).note_relayed(now, node, by);
+        };
+        layer.home.send_replace(Some(r1.clone()));
+        let _ = lock_unpoison(&layer.direct).on_peer_active(std::time::Instant::now(), node);
+        assert!(look().is_empty());
+        arrive(super::direct::Arrival::Relay);
+        assert!(look().is_empty(), "the first arrival is no change");
+
+        // The peer sends through our home relay, we through the peer's.
+        layer.home.send_replace(Some(r2.clone()));
+        assert_eq!(look(), [Back]);
+        layer.update_netmap(map(&r2));
+        assert_eq!(look(), [There]);
+        layer.moves.fetch_add(1, Ordering::Relaxed);
+        assert_eq!(look(), [There]);
+
+        // A session that is being set up again is no other route.
+        let ready = *states[1].1.borrow();
+        states[1].1.send_replace(State::Handshaking);
+        assert!(look().is_empty());
+        states[1].1.send_replace(ready);
+        assert!(look().is_empty());
+
+        // An idle connection is told when it is used again.
+        layer.set_flow_query(Arc::new(|_| false));
+        layer.update_netmap(map(&r1));
+        assert!(look().is_empty());
+        layer.set_flow_query(Arc::new(|_| true));
+        assert_eq!(look(), [There]);
     }
 
     #[tokio::test]

@@ -6,7 +6,7 @@ resolver = "2"
 [package]
 name = "latchet-node"
 description = "Node.js bindings for Latchet"
-version = "0.2.7"
+version = "0.2.9"
 edition = "2021"
 rust-version = "1.91"
 authors = ["Latchet contributors"]
@@ -20,7 +20,9 @@ publish = false
 crate-type = ["cdylib"]
 
 [features]
-default = []
+default = ["router"]
+# Enables serving routed VIA requests (up({ router: true }) and Node.setRouter).
+router = ["latchet/router"]
 # Enables the opt-in global allocation counter for memory lab runs; off in shipped packages.
 track-alloc = ["latchet/track-alloc"]
 

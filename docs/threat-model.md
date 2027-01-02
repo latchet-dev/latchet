@@ -44,11 +44,18 @@ an attacker gains by compromising one part of a deployment.
    exist only on a local Unix socket created with owner-only permissions. There
    is no path to those operations over the node control channel or SDK. The one
    bounded exception is child-token minting by a node that joined with a
-   delegable key: it can only create shorter lived, narrower identities inside a
-   scope a human set on its own key (section 6.2).
+   delegable key: it can only create narrower identities inside a scope a human
+   set on its own key (section 6.2).
 6. **Internet to gateway.** A public ingress listener is the only port Latchet
    opens to the internet, and it accepts only the source ranges in its policy
    entry. Anyone who can reach it is untrusted.
+7. **Device to MCU gateway.** A microcontroller reaches its gateway over TLS 1.3 on
+   the local network. Both sides pin each other's ECDSA P-256 public key; the
+   gateway accepts an unknown key only while a person has claim mode open, and only
+   into a pending list. Each device is a persistent child node whose Latchet key
+   the gateway holds, so the gateway, not the device, is the end of the encrypted
+   path into the network ([MCU gateway specification](spec/mcu-gateway.md); section
+   6.4).
 
 ## 3. A compromised control plane
 
@@ -134,6 +141,9 @@ Compromising a node that hosts peer relaying gives an attacker:
   duration, plus the ticket fields (`node`, `net`, `relay`, `exp`). It does NOT
   see platform ticket claims (`aud`, `mh`, `cp`), application plaintext, node
   names, tags, published ports, or policy rules.
+  Nodes that reach each other directly also measure a peer relay now and then,
+  and use it when it is clearly better, so it sees that such pairs exist and
+  when they talk, and it can attract their flows by answering probes quickly.
 - **Reduced peer-graph hiding for relayed flows.** Normally a compromised node
   learns only about peers that share a policy rule or route with it. When a
   peer relay forwards for two nodes `A` and `B` with which it has no policy
@@ -144,7 +154,8 @@ Compromising a node that hosts peer relaying gives an attacker:
   `latchet set relay off` and admin exclusion switches only narrow).
 - **Denial of service on its own relay path.** Dropping, delaying, reordering,
   or corrupting ciphertext, emitting spurious `PEER_GONE`, or refusing `AUTH`.
-  Clients detect stalls within 2 to 5 seconds (`clamp(max(2 s, 3 * srtt), 2 s, 5 s)`),
+  Clients notice within 2 to 5 seconds (`clamp(max(2 s, 3 * srtt), 2 s, 5 s)`)
+  that the peer acknowledges nothing, whatever else the relay sends,
   fail over automatically to direct UDP, another peer relay, or a platform relay,
   and place the host in exponential cooldown (30 s to 600 s).
 - **Misrouting within its session table.** Delivering a packet to the wrong
@@ -227,17 +238,20 @@ this way is bounded, for one peer and for all of them together:
 - **Data.** The QUIC receive window of a connection is 32 KiB until it carries a
   stream. The first four that do get 16 MiB each, the next four 8 MiB, the next
   eight 4 MiB and so on, so each time the number of such peers doubles, 32 MiB
-  is added. Data of a connection that ended counts until the application lets go
+  is added. No connection gets less than 384 KiB, so from the 129th on each one
+  adds that much: about 1.7 GiB with 4,096 of them. Data of a connection that ended counts until the application lets go
   of it: a peer with such connections gets half the window for each when it
   connects again, so at most twice as much in all. One stream takes at most half
-  the window of its connection, or 320 KiB where that is more.
+  of what the unread data of the other streams leaves of its connection's
+  window, or 320 KiB where that is more.
 - **What the data takes.** Every received datagram is copied into a buffer of
   its own, and data split by gaps is kept as separate pieces. A connection counts
   the buffers and the bookkeeping of all its streams. When they take more than
   twice its window and 96 KiB, it copies the data into exact-size buffers, and
   closes if that does not help. Between two counts the total can go half beyond
   that.
-- **Streams.** A peer can have 1024 streams open at once. A stream whose header
+- **Streams.** A peer can have 1536 streams open at once, 1024 to a node in a
+  mobile packet extension. A stream whose header
   is not complete after ten seconds is reset. At most 2048 streams of all peers
   together are being opened at a time; the others wait and take nothing beyond
   the window.
@@ -261,17 +275,22 @@ may mint child join keys through the control channel:
 - The scope is fixed before the node can use it: which tags a child may carry, the
   longest lifetime and the largest number of live children. The server checks
   every request against it, and the node cannot mint outside it.
-- A child token is always ephemeral, cannot delegate further, and never admits a
-  node that expires after the node that minted it. Removing the parent removes its
-  children and revokes unused child tokens, so removing a whole subtree is one
-  administrator action.
+- A child token cannot delegate further and never admits a node that expires
+  after the node that minted it. It is ephemeral unless the scope allows
+  persistent children; a persistent child token admits one node, and the
+  child's admission and removal are entries in the approval log. Removing the parent
+  removes its children and revokes unused child tokens, so removing a whole
+  subtree is one administrator action; one persistent child can also be removed
+  on its own.
 - The server shows a minted token only to the node that asked for it, and only
   once.
 
 Consequence: **a compromised delegating node can mint child identities inside its
 scope and leak their tokens.** Inside that scope the attacker gets the tags, the
 lifetime and the child count the human allowed, without further approval, and
-those children look like legitimate ones until the parent is removed. The attacker
+those children look like legitimate ones until the parent is removed. With a
+persistent scope the children also stay after the attacker is gone, until they
+are removed; the approval log lists every such child. The attacker
 cannot widen its own tags, mint a longer lived identity than the scope allows,
 re-delegate, or mint on a node without a delegable key. The mitigations are the
 scope itself, the child limit, the short lifetimes delegation is meant for, and
@@ -307,6 +326,62 @@ same control plane ([Sharing a node](spec/sharing.md)). What changes:
   (section 3). A node of a locked network refuses a map that names a node of
   another network.
 
+### 6.4 A compromised MCU gateway
+
+An MCU gateway ([specification](spec/mcu-gateway.md)) is a node that stands in for
+microcontrollers on its local network. It holds a delegable key with a
+persistent scope, holds the Latchet private key of every device's child node,
+and terminates each device's TLS session, so device traffic is plaintext
+inside the gateway process. An attacker who controls the gateway host or process
+can:
+
+- **Impersonate every device it serves.** It holds their node keys, so it can
+  open and accept streams as any of them, with their names, tags and policy
+  grants, while the devices themselves are offline or cut off.
+- **Read and change all their traffic.** What a device sends and receives
+  passes through the gateway in plaintext between the device link and the
+  device's Latchet session.
+- **Mint new persistent children** inside its scope, up to the child limit,
+  each recorded in the approval log.
+
+It cannot:
+
+- **Reach more than its devices' policy allows.** Each device is its own node
+  and the gateway enforces that node's compiled allow list; every other node
+  enforces its own. The gateway gains no right of its own over the devices'
+  destinations.
+- **Widen the scope.** Tags, the child limit and the persistent right were set
+  by a human on the gateway's key, and the server checks every mint against them.
+- **Survive removal.** Removing the gateway node removes all of its children and
+  revokes their unused tokens. Removing one child is final only while the gateway
+  itself can be trusted, because its scope lets it admit another child. If the
+  gateway is compromised, remove the gateway node.
+- **Act as another gateway's devices.** A device pins its own gateway's public key,
+  and a gateway accepts only the device keys a person approved on it.
+
+Treat a gateway like the devices it serves: run it on a host you control,
+give its key only the tags the devices need, keep the child limit close to the
+number of devices, and remove the gateway as soon as you suspect it.
+
+A machine [added by its address](operator/gateway.md#printers-cameras-and-other-machines) has no key at all. Two
+things follow besides the above:
+
+- **Its address is its identity.** Whoever answers at the address on the local
+  network, by taking it over or by redirecting its traffic, receives what
+  peers send to that machine's node and can answer for it. If the machine has a
+  forward, whoever connects from its address gets the access of its node to the
+  targets of its forwards. The gateway remembers the hardware address of the
+  first machine that used one and refuses another. That stops a machine that is
+  given the address later, not someone who copies both. The gateway sees only
+  the hardware address of the last hop: behind a router, or a Wi-Fi repeater that
+  uses its own, all machines look the same.
+- **The last part of the way is not encrypted by Latchet.** Traffic between the
+  gateway and the machine is as exposed as other traffic on that network.
+
+The gateway serves only addresses in its own subnets, never its own addresses,
+loopback or link-local ones. That guards against mistakes; a person with access
+to the gateway host can reach the local network anyway.
+
 ## 7. A compromised local process, SDK or host
 
 - **Same process as the SDK.** An attacker who can run code in the process
@@ -321,7 +396,9 @@ same control plane ([Sharing a node](spec/sharing.md)). What changes:
 - **TUN mode.** The TUN device delivers decrypted IP packets to the host
   network stack. Any local process that can read the interface, and anyone with
   root on that host, sees the traffic. TUN mode is a convenience for tools that
-  cannot import a library; it is not a way to protect a host from itself.
+  cannot import a library; it is not a way to protect a host from itself. The
+  device only carries traffic of the machine it runs on: what the host forwards
+  for another machine is dropped, unless the host masquerades it as its own.
 - **Local addresses.** The IPv4 addresses TUN mode gives to peer names exist only
   on this machine. No other node, the server or a relay sees them, and they carry
   no authority: a program that copies one to another machine reaches nothing or a
@@ -338,6 +415,19 @@ same control plane ([Sharing a node](spec/sharing.md)). What changes:
   or a TUN device, the node does not exit: it opens the local proxy on a loopback
   address and stays online. Policy applies the same way, the proxy accepts only
   loopback connections (section 12), and the node does not widen access by itself.
+- **Forwards opened to the local network.** `latchet forward add` with an
+  address of the machine lets other machines on that network use one target with
+  this node's identity and grants. They share it: the policy, the target's logs
+  and audit records see the node, not the machine. Nothing on the way
+  authenticates them beyond their source address, and the traffic between them
+  and the node is not encrypted by Latchet. Only the subnet of the address is
+  accepted unless other ranges are named, so on a network you do not control
+  (the same address on another Wi-Fi) name the machines with `--from`, or do not
+  open the forward. `--forward-bind` sets no source limit.
+  A member of the network that has a route to that address through another router
+  counts as a machine of that local network: its connections arrive from the
+  router, so it can use the forward although the policy gives it no access to the
+  target. Name the machines with `--from`, or keep the address out of the route.
 - **What a compromised local process cannot do**: change policy, create join
   keys, create public ingress entries or remove nodes. Those operations exist
   only on the control plane's administration interface (the authenticated panel
@@ -565,7 +655,14 @@ under the network suffix that nobody owns is answered with "no such name" and ne
 reaches the host's resolver, so a typo of a private DNS name does not leak to the public
 DNS. Names outside the answerer's domains keep using the host's resolver, which is
 outside Latchet's trust boundary: a hostile or misconfigured host resolver sees
-everything the host resolves, and Latchet does not change that.
+everything the host resolves, and Latchet does not change that. An exit node is the exception: while it is
+on and looks up names, every other public name goes to it. Whoever runs the exit
+node, and its network, sees those names and decides what the addresses are; the
+node drops special-use addresses, its own, and private ones unless an approved
+subnet route leads to them through that exit node. Nothing is validated with
+DNSSEC. The exit node in turn answers only the sources of its exit routes and
+drops the same addresses, so they do not learn the private addresses of its
+network from names.
 
 A custom name the node cannot see is not in its map and adds no routing domain, so
 the node resolves it through its own resolver like any other name. Which names a

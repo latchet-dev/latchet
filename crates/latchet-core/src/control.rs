@@ -44,7 +44,7 @@ use tracing::{debug, warn};
 use crate::netmap_view::{MapView, ResyncReason, ViewOutcome};
 use crate::pace::Pace;
 use crate::proxy::{ProxySettings, TargetAddr};
-use crate::server_key::{self, ServerKeyTrust};
+use crate::server_key::{self, NextServerKey, ServerKeyTrust};
 use crate::tls::{self, Identity};
 
 /// Deadline for the TCP connection to one control endpoint.
@@ -747,11 +747,13 @@ impl ControlHandle {
         tags: Vec<Tag>,
         ttl_secs: u64,
         max_uses: u32,
+        persistent: bool,
     ) -> Result<MintChildKeyResult, ErrorObject> {
         let params = MintChildKeyParams {
             tags,
             ttl: ttl_secs,
             max_uses,
+            persistent,
         };
         let result = self.request(Method::MintChildKey, &params).await?;
         serde_json::from_str(result.get()).map_err(|_| {
@@ -825,6 +827,18 @@ impl ControlHandle {
                 true
             }
         });
+    }
+
+    /// Asks for a whole network map without waiting for the answer.
+    pub(crate) fn resync(&self) {
+        let (reply, _) = oneshot::channel();
+        if let Ok(params) = serde_json::value::to_raw_value(&empty_params()) {
+            let _ = self.commands.try_send(Command::Request {
+                method: Method::NetmapResync,
+                params,
+                reply,
+            });
+        }
     }
 
     pub(crate) async fn request_raw(
@@ -975,6 +989,7 @@ pub(crate) fn encode_peer_relay_wake_nonce_params(
     relay: NodeId,
     peer: NodeId,
     nonce: latchet_proto::relay::Nonce,
+    in_use: bool,
 ) -> Result<Box<RawValue>, ErrorObject> {
     let mut json = String::with_capacity(180);
     json.push_str("{\"relay\":\"");
@@ -983,7 +998,7 @@ pub(crate) fn encode_peer_relay_wake_nonce_params(
     push_hex(&mut json, peer.as_bytes());
     json.push_str("\",\"nonce\":\"");
     push_hex(&mut json, &nonce);
-    json.push_str("\"}");
+    json.push_str(if in_use { "\",\"in_use\":true}" } else { "\"}" });
     raw_json_params(json)
 }
 
@@ -1023,6 +1038,8 @@ async fn wait_for_logout(
 pub struct ControlClient {
     config: ControlConfig,
     registered_once: bool,
+    /// Whether the current or last connection registered.
+    registered_now: bool,
     /// The lock proof, taken from the config and sent once.
     lock_proof: Option<RegisterLock>,
     /// Canonical ordered control endpoints; index 0 is the primary endpoint.
@@ -1061,6 +1078,7 @@ impl ControlClient {
         Self {
             config,
             registered_once: false,
+            registered_now: false,
             lock_proof,
             endpoints,
             sticky,
@@ -1258,7 +1276,7 @@ impl ControlClient {
                         }
                         continue;
                     }
-                    attempt = if self.registered_once {
+                    attempt = if self.registered_now {
                         1
                     } else {
                         attempt.saturating_add(1)
@@ -1292,12 +1310,12 @@ impl ControlClient {
 
     /// Whether a server with another key ends this client.
     ///
-    /// In several networks, another one can have a hand in where a name or an
-    /// address leads, also of a server this node never reached before. It would
-    /// end the membership here with it, so the node goes on trying and says why
-    /// it is not connected. A node that is only joining has nothing to lose.
+    /// A Wi-Fi or company network that inspects connections, or another network
+    /// of this device, can answer for the server for a while. So a node that has
+    /// joined goes on trying and says why it is not connected. A node that is
+    /// only joining has nothing to lose.
     fn key_change_is_final(&self) -> bool {
-        self.config.join_secret.is_some() || !crate::egress::several_networks()
+        self.config.join_secret.is_some()
     }
 
     /// Reports the reconnect delay and waits it out.
@@ -1337,6 +1355,7 @@ impl ControlClient {
         paused: &mut watch::Receiver<bool>,
         staged: Option<StagedPrimary>,
     ) -> Result<Attempt, ConnectionError> {
+        self.registered_now = false;
         if *paused.borrow_and_update() {
             return Ok(Attempt::Paused);
         }
@@ -1464,13 +1483,18 @@ impl ControlClient {
         {
             Ok(raw) => serde_json::from_str(raw.get()).map_err(|_| ConnectionError::Protocol)?,
             Err(error) => {
-                if is_permanent(error.code) {
+                // The key is used up for this client, so the next attempt would
+                // hear that the node is unknown instead of this reason.
+                let no_room =
+                    error.code == ErrorCode::ResourceLimit && params.join_secret.is_some();
+                if is_permanent(error.code) || no_room {
                     return Ok(Attempt::Permanent(error));
                 }
                 if error.code == ErrorCode::RateLimited {
                     // The key is not what was refused. Without it the next
                     // attempt would be told that the node is unknown.
                     self.config.join_secret = params.join_secret;
+                    self.lock_proof = params.lock;
                     // Every retry inside the server's window is refused too, so
                     // a start can wait out its whole deadline here; without a
                     // line at the default level that wait is silent.
@@ -1484,6 +1508,7 @@ impl ControlClient {
             }
         };
         self.registered_once = true;
+        self.registered_now = true;
         if let Some(list) = result.control_endpoint_list() {
             self.apply_server_endpoints(list);
         }
@@ -2367,7 +2392,7 @@ pub(crate) fn server_key_changed() -> ErrorObject {
         "The server presented a key this node does not trust, so the network has rotated its server key.",
     )
     .with_hint(
-        "Ask the network administrator for a new join key that carries the current server key.",
+        "Try another network, as this one may inspect connections. If the server was set up again, use a new join key.",
     )
 }
 
@@ -2589,8 +2614,17 @@ async fn authenticate(
 /// opens a control connection, waits for registration, sends logout, and clears
 /// the local registration only when the server confirms or reports the identity
 /// as already removed. A transport failure leaves the registration untouched.
+/// The connection goes through the outbound proxy the environment names.
 pub async fn logout_saved(
     location: &crate::state::StateLocation,
+) -> Result<SavedLogout, ErrorObject> {
+    logout_saved_through(location, crate::node::proxy_settings(None, None)?).await
+}
+
+/// [logout_saved] through the proxy a node was configured with.
+pub(crate) async fn logout_saved_through(
+    location: &crate::state::StateLocation,
+    proxy: Option<ProxySettings>,
 ) -> Result<SavedLogout, ErrorObject> {
     let Some(saved) = crate::state::load(location)? else {
         return Ok(SavedLogout::Nothing);
@@ -2598,7 +2632,16 @@ pub async fn logout_saved(
     let identity = crate::state::load_or_create_identity(location)?;
     let mut endpoints = saved.endpoints()?;
     let endpoint = endpoints.remove(0);
-    let config = ControlConfig::from_saved(endpoint, endpoints, saved.server_key, identity);
+    let next =
+        crate::state::server_key_next_for(location, Some(saved.server_key), saved.server_key)?.map(
+            |record| NextServerKey {
+                key: record.key,
+                at: record.at,
+            },
+        );
+    let config = ControlConfig::from_saved(endpoint, endpoints, saved.server_key, identity)
+        .with_server_keys(ServerKeyTrust::new(saved.server_key, next))
+        .with_proxy(proxy.map(Arc::new));
     let (sender, mut events) = mpsc::channel(8);
     let handle = ControlClient::new(config).spawn(sender);
     let registered = tokio::time::timeout(Duration::from_secs(20), async {
@@ -2611,6 +2654,11 @@ pub async fn logout_saved(
                     return Ok(false)
                 }
                 Some(ControlEvent::State(ControlState::Failed(error))) => return Err(error),
+                // Retrying does not end while another key answers.
+                Some(ControlEvent::State(ControlState::Reconnecting {
+                    code: Some(ErrorCode::ServerKeyChanged),
+                    ..
+                })) => return Err(server_key_changed()),
                 Some(_) => {}
                 None => return Err(unavailable()),
             }
@@ -2770,4 +2818,4 @@ pub fn hostname() -> String {
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

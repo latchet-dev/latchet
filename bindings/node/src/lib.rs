@@ -71,6 +71,24 @@ fn argument_error(message: &str, hint: &str) -> Error {
     )
 }
 
+/// A connection that broke off reports why, as the other SDKs do.
+fn read_error(ack: &latchet::SendAck, error: std::io::Error) -> Error {
+    let (code, message, hint) = match ack.error_code() {
+        None => return io_error("read from the stream", error),
+        Some(code @ latchet::ErrorCode::PolicyDenied) => (
+            code,
+            "The permission for this connection was withdrawn.",
+            "Ask an administrator to allow this access in the network policy.",
+        ),
+        Some(_) => (
+            latchet::ErrorCode::PeerUnreachable,
+            "The connection broke off before the peer finished sending.",
+            "Treat what arrived as incomplete and connect again.",
+        ),
+    };
+    protocol_error(&latchet::Error::new(code, message).with_hint(hint))
+}
+
 fn io_error(action: &str, error: std::io::Error) -> Error {
     protocol_error(
         &latchet::Error::new(
@@ -121,6 +139,8 @@ pub struct NodeOptions {
     pub state_dir: Option<String>,
     /// How long shutdown() waits for in-flight data, in milliseconds.
     pub shutdown_timeout_ms: Option<f64>,
+    /// Serve routed requests to external targets when the network policy approves routes through this node.
+    pub router: Option<bool>,
 }
 
 #[napi(object)]
@@ -145,6 +165,16 @@ pub struct PeerObject {
 }
 
 #[napi(object)]
+pub struct PeerServiceObject {
+    /// Transport protocol: "tcp" or "udp".
+    pub proto: String,
+    /// Published port number, 1..65535.
+    pub port: u16,
+    /// Whether the peer's local health probe currently reaches the service, when reported.
+    pub available: Option<bool>,
+}
+
+#[napi(object)]
 pub struct PeerStatusObject {
     pub peer: PeerObject,
     pub online: bool,
@@ -152,6 +182,8 @@ pub struct PeerStatusObject {
     /// "direct", "relay:<id>", "relay-tcp:<id>", "peer-relay:<id>", "peer-relay-chained:<id>", or absent without a path.
     pub path: Option<String>,
     pub rtt_ms: Option<u32>,
+    /// Ports the peer published to the network, in netmap order.
+    pub services: Vec<PeerServiceObject>,
 }
 
 #[napi(object)]
@@ -436,6 +468,15 @@ fn peer_status_object(status: PeerStatus) -> PeerStatusObject {
         paused: status.paused,
         path: status.path.as_ref().map(|path| path.kind.to_string()),
         rtt_ms: status.path.as_ref().and_then(|path| path.rtt_ms),
+        services: status
+            .services
+            .into_iter()
+            .map(|service| PeerServiceObject {
+                proto: service.proto.as_str().to_owned(),
+                port: service.port,
+                available: service.available,
+            })
+            .collect(),
     }
 }
 
@@ -505,6 +546,9 @@ impl NativeNode {
         }
         if let Some(timeout) = shutdown_timeout {
             builder = builder.shutdown_timeout(timeout);
+        }
+        if options.router == Some(true) {
+            builder = builder.router(true);
         }
         let node = builder
             .build()
@@ -613,24 +657,33 @@ impl NativeNode {
 
     /// Maps a local source address of an exposed connection back to the peer.
     #[napi]
-    pub fn whois(&self, host: String, port: u16) -> napi::Result<PeerObject> {
-        if port == 0 {
-            return Err(port_error(port));
+    pub fn whois(
+        &self,
+        host: String,
+        port: u16,
+        local_host: Option<String>,
+        local_port: Option<u16>,
+    ) -> napi::Result<PeerObject> {
+        let parse = |host: String, port: u16| -> napi::Result<SocketAddr> {
+            if port == 0 {
+                return Err(port_error(port));
+            }
+            host.parse::<std::net::IpAddr>()
+                .map(|ip| SocketAddr::new(ip, port))
+                .or_else(|_| format!("{host}:{port}").parse())
+                .map_err(|_| {
+                    argument_error(
+                        &format!("{host}:{port} is not a usable address."),
+                        "Pass the source address the local service saw, for example 127.0.0.1 and 53122.",
+                    )
+                })
+        };
+        let address = parse(host, port)?;
+        let peer = match local_host.zip(local_port) {
+            Some((host, port)) => self.node.whois_on(address, parse(host, port)?),
+            None => self.node.whois(address),
         }
-        let address: SocketAddr = host
-            .parse::<std::net::IpAddr>()
-            .map(|ip| SocketAddr::new(ip, port))
-            .or_else(|_| format!("{host}:{port}").parse())
-            .map_err(|_| {
-                argument_error(
-                    &format!("{host}:{port} is not a usable address."),
-                    "Pass the source address the local service saw, for example 127.0.0.1 and 53122.",
-                )
-            })?;
-        let peer = self
-            .node
-            .whois(address)
-            .map_err(|error| protocol_error(&error))?;
+        .map_err(|error| protocol_error(&error))?;
         Ok(peer_object(&peer))
     }
 
@@ -730,6 +783,20 @@ impl NativeNode {
             .collect()
     }
 
+    /// True when this node currently has the router role enabled.
+    #[napi]
+    pub fn is_router(&self) -> bool {
+        self.node.is_router()
+    }
+
+    /// Switches the router role on or off while the node runs.
+    #[napi]
+    pub fn set_router(&self, enabled: bool) -> napi::Result<()> {
+        self.node
+            .set_router(enabled)
+            .map_err(|error| protocol_error(&error))
+    }
+
     /// The peers this node can see, in network map order.
     #[napi]
     pub fn peers(&self) -> Vec<PeerObject> {
@@ -788,6 +855,15 @@ impl NativeNode {
     #[napi]
     pub fn status(&self) -> NodeStatusObject {
         status_object(self.node.status())
+    }
+
+    /// Round trips a small encrypted message to another member.
+    #[napi]
+    pub async fn ping(&self, target: String) -> napi::Result<()> {
+        self.node
+            .ping(Target::from(target))
+            .await
+            .map_err(|error| protocol_error(&error))
     }
 
     /// A snapshot of UDP drops since the node started.
@@ -925,6 +1001,7 @@ impl NativeStream {
     ) -> napi::Result<PromiseRaw<'env, Option<BufferSlice<'env>>>> {
         let reader = Arc::clone(&self.reader);
         let mut closed = self.closed.subscribe();
+        let ack = self.ack.clone();
         env.spawn_future_with_callback(
             async move {
                 if *closed.borrow() {
@@ -957,7 +1034,7 @@ impl NativeStream {
                     }
                     Err(error) => {
                         *guard = None;
-                        Err(io_error("read from the stream", error))
+                        Err(read_error(&ack, error))
                     }
                 }
             },

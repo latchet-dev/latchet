@@ -33,9 +33,11 @@ commit message line `SDK-BUDGET-APPROVED: <reason>`; CI enforces this via
   `rustls`), the control channel and the TCP relay channel TLS 1.3
   (`tokio-rustls`), identities and signatures Ed25519, relay cookies
   HMAC-SHA256, all through `ring`; the post-quantum hybrid key exchange comes
-  from its TLS provider. Random numbers come from the operating system. TLS
-  peers are pinned to their expected public key: no WebPKI, no TLS 1.2 and no
-  0-RTT.
+  from its TLS provider. The one exception is the MCU gateway's device link
+  ([docs/spec/mcu-gateway.md](docs/spec/mcu-gateway.md)), which uses ECDSA P-256
+  through `rustls` and `ring` because microcontrollers support it; nothing else
+  uses it. Random numbers come from the operating system. TLS peers are pinned
+  to their expected public key: no WebPKI, no TLS 1.2 and no 0-RTT.
 - Applying policy, creating ingress endpoints and join keys, and removing
   nodes exist only on the server's local admin socket. Do not add an
   equivalent to the SDKs, the node side of the CLI or the control channel.
@@ -146,7 +148,9 @@ Python 3.11 or newer, `shellcheck` and `gitleaks`;
 | `cargo test -p latchet-tun` | run the device-independent TUN packet stack tests |
 | `make lint-public` | content lint, shellcheck and the secret scan |
 | `make licenses` | the license split |
-| `make script-self-tests` | run offline self-tests for `scripts/publish-r2.sh`, `scripts/xwin.sh` and `lab/lib/summarize.py` |
+| `make site-browser` | build `target/site/` if missing, serve it locally and run `site/tests/browser-checks.mjs` (`PLAYWRIGHT_CORE`, `AXE_CORE`, `BROWSER_CHANNEL` and `SITE_BROWSER_PORT` override the browser tools and port) |
+| `make mcu-device` | test the C client for microcontrollers, also with sanitizers; downloads mbedTLS unless `MBEDTLS_DIR` is set |
+| `make script-self-tests` | run offline self-tests for `scripts/publish-r2.sh`, `scripts/gen-pkg-manifests.py`, `scripts/xwin.sh`, `scripts/ci-scope.sh` and `lab/lib/summarize.py` |
 | `sh scripts/test-verify-release.sh` | run offline unit tests for `scripts/go-module-version.sh` and `scripts/verify-release.sh` |
 | `python3 scripts/test-api-examples.py` | verify hosted API examples keep `LATCHET_API_TOKEN` out of CLI arguments |
 | `python3 scripts/test-install-examples.py` | validate Compose YAML in install guides with `docker compose` and Node.js source installs with `npm` |

@@ -31,6 +31,16 @@ func TestParse(t *testing.T) {
 	}
 }
 
+func TestEscapedCredentials(t *testing.T) {
+	p, err := Parse("http://CORP%5Cuser:p%40ss%%4z@@proxy:3128", "")
+	if err != nil || p.user != `CORP\user` || p.password != "p@ss%%4z@" {
+		t.Fatalf("%+v, %v", p, err)
+	}
+	if p, err = Parse("http://"+strings.Repeat("%41", 255)+"@proxy:3128", ""); err != nil || len(p.user) != 255 {
+		t.Fatalf("%+v, %v", p, err)
+	}
+}
+
 func TestBypass(t *testing.T) {
 	p, err := Parse("http://proxy:3128", "exact.test, .suffix.test,*.star.test,192.0.2.0/24,[2001:db8::]/32,port.test:8443,::1")
 	if err != nil {

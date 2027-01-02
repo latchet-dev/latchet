@@ -72,6 +72,10 @@ pub enum EngineAction {
     },
 }
 
+/// How long a session of a peer relay has to be without a connection before it
+/// gives up its place to another node.
+const UNUSED_SESSION_MS: u64 = 60_000;
+
 /// Outcome of handling one inbound relay message, including any evicted sessions
 /// whose transport queues the caller may need to close.
 #[derive(Debug)]
@@ -238,7 +242,7 @@ impl<O> ForwardEngine<O> {
         ) {
             return EngineOutcome::nothing();
         }
-        let Some((cookie_source, observed, preauth_key, chained_peer)) = source_context(key) else {
+        let Some(source) = source_context(key) else {
             return EngineOutcome::nothing();
         };
 
@@ -251,17 +255,8 @@ impl<O> ForwardEngine<O> {
         }
 
         if self.sessions.get(&key).is_some() {
-            let (action, [ev0, ev1]) = self.handle_session_message(
-                key,
-                cookie_source,
-                observed,
-                preauth_key,
-                chained_peer,
-                buffer,
-                now_ms,
-                unix_secs,
-                make_outbound,
-            );
+            let (action, [ev0, ev1]) =
+                self.handle_session_message(key, source, buffer, now_ms, unix_secs, make_outbound);
             outcome.action = action;
             outcome.evicted[0] = ev0;
             outcome.evicted[1] = ev1;
@@ -277,73 +272,32 @@ impl<O> ForwardEngine<O> {
 
         match type_byte {
             RELAY_HELLO => {
-                let Ok(RelayMessage::Hello(hello)) = RelayMessage::decode(buffer) else {
-                    return outcome;
-                };
-                if chained_peer.is_some_and(|peer| hello.node != peer) {
-                    return outcome;
-                }
-                let challenge = self
-                    .auth
-                    .challenge_for(cookie_source, observed, hello, unix_secs);
-                outcome.action = encode_reply(RelayMessage::Challenge(challenge));
+                outcome.action = self.handle_hello(source, buffer, unix_secs);
                 outcome
             }
             RELAY_AUTH => {
-                let Ok(RelayMessage::Auth(auth)) = RelayMessage::decode(buffer) else {
-                    return outcome;
-                };
-                if chained_peer.is_some_and(|peer| auth.node != peer) {
-                    return outcome;
-                }
-                if !self.auth.cookie_proven_for(cookie_source, &auth, unix_secs) {
-                    outcome.action = auth_error(auth.nonce, AuthErrCode::BadCookie);
-                    return outcome;
-                }
-                let Some(entry) = self.preauth.entry(preauth_key, now_ms) else {
-                    self.dropped_rate_limit = self.dropped_rate_limit.saturating_add(1);
-                    return outcome;
-                };
-                if !entry.take_datagram(now_ms) || !entry.auth_allowed(now_ms) {
-                    self.dropped_rate_limit = self.dropped_rate_limit.saturating_add(1);
-                    return outcome;
-                }
-                match self.auth.verify_after_cookie(&auth, unix_secs) {
-                    Ok(grant) => {
-                        let (action, [ev0, ev1]) = self.insert_session(
-                            key,
-                            grant,
-                            auth.nonce,
-                            observed,
-                            now_ms,
-                            make_outbound(),
-                        );
-                        outcome.action = action;
-                        outcome.evicted[0] = ev0;
-                        outcome.evicted[1] = ev1;
-                        outcome
-                    }
-                    Err(code) => {
-                        if code != AuthErrCode::BadCookie {
-                            entry.record_auth_failure(now_ms);
-                        }
-                        outcome.action = auth_error(auth.nonce, code);
-                        outcome
-                    }
-                }
+                let (action, [ev0, ev1]) = self.handle_auth(
+                    AuthMode::PreAuth,
+                    key,
+                    source,
+                    buffer,
+                    now_ms,
+                    unix_secs,
+                    make_outbound,
+                );
+                outcome.action = action;
+                outcome.evicted[0] = ev0;
+                outcome.evicted[1] = ev1;
+                outcome
             }
             _ => outcome,
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn handle_session_message(
         &mut self,
         key: SourceKey,
-        cookie_source: CookieSource,
-        observed: EndpointAddr,
-        preauth_key: PreAuthSourceKey,
-        chained_peer: Option<NodeId>,
+        source: SourceContext,
         buffer: &mut [u8],
         now_ms: u64,
         unix_secs: u64,
@@ -369,69 +323,94 @@ impl<O> ForwardEngine<O> {
                 (
                     encode_reply(RelayMessage::KeepaliveAck(KeepaliveAck {
                         nonce,
-                        observed_addr: observed,
+                        observed_addr: source.observed,
                     })),
                     [None, None],
                 )
             }
-            RELAY_HELLO => {
-                let Ok(RelayMessage::Hello(hello)) = RelayMessage::decode(buffer) else {
-                    return (EngineAction::Nothing, [None, None]);
-                };
-                if chained_peer.is_some_and(|peer| hello.node != peer) {
-                    return (EngineAction::Nothing, [None, None]);
-                }
-                (
-                    encode_reply(RelayMessage::Challenge(self.auth.challenge_for(
-                        cookie_source,
-                        observed,
-                        hello,
-                        unix_secs,
-                    ))),
-                    [None, None],
-                )
-            }
-            RELAY_AUTH => {
-                let Ok(RelayMessage::Auth(auth)) = RelayMessage::decode(buffer) else {
-                    return (EngineAction::Nothing, [None, None]);
-                };
-                if chained_peer.is_some_and(|peer| auth.node != peer) {
-                    return (EngineAction::Nothing, [None, None]);
-                }
-                if !self.auth.cookie_proven_for(cookie_source, &auth, unix_secs) {
-                    return (auth_error(auth.nonce, AuthErrCode::BadCookie), [None, None]);
-                }
-                let Some(entry) = self.preauth.entry(preauth_key, now_ms) else {
-                    self.dropped_rate_limit = self.dropped_rate_limit.saturating_add(1);
-                    return (EngineAction::Nothing, [None, None]);
-                };
-                if !entry.auth_allowed(now_ms)
+            RELAY_HELLO => (self.handle_hello(source, buffer, unix_secs), [None, None]),
+            RELAY_AUTH => self.handle_auth(
+                AuthMode::ReAuth,
+                key,
+                source,
+                buffer,
+                now_ms,
+                unix_secs,
+                make_outbound,
+            ),
+            _ => (EngineAction::Nothing, [None, None]),
+        }
+    }
+
+    fn handle_hello(&self, source: SourceContext, buffer: &[u8], unix_secs: u64) -> EngineAction {
+        let Ok(RelayMessage::Hello(hello)) = RelayMessage::decode(buffer) else {
+            return EngineAction::Nothing;
+        };
+        if source.chained_peer.is_some_and(|peer| hello.node != peer) {
+            return EngineAction::Nothing;
+        }
+        let challenge =
+            self.auth
+                .challenge_for(source.cookie_source, source.observed, hello, unix_secs);
+        encode_reply(RelayMessage::Challenge(challenge))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn handle_auth(
+        &mut self,
+        mode: AuthMode,
+        key: SourceKey,
+        source: SourceContext,
+        buffer: &[u8],
+        now_ms: u64,
+        unix_secs: u64,
+        make_outbound: impl FnOnce() -> O,
+    ) -> (EngineAction, [Option<Box<Session<O>>>; 2]) {
+        let Ok(RelayMessage::Auth(auth)) = RelayMessage::decode(buffer) else {
+            return (EngineAction::Nothing, [None, None]);
+        };
+        if source.chained_peer.is_some_and(|peer| auth.node != peer) {
+            return (EngineAction::Nothing, [None, None]);
+        }
+        if !self
+            .auth
+            .cookie_proven_for(source.cookie_source, &auth, unix_secs)
+        {
+            return (auth_error(auth.nonce, AuthErrCode::BadCookie), [None, None]);
+        }
+        let Some(entry) = self.preauth.entry(source.preauth_key, now_ms) else {
+            self.dropped_rate_limit = self.dropped_rate_limit.saturating_add(1);
+            return (EngineAction::Nothing, [None, None]);
+        };
+        let rate_limited = match mode {
+            AuthMode::PreAuth => !entry.take_datagram(now_ms) || !entry.auth_allowed(now_ms),
+            AuthMode::ReAuth => {
+                !entry.auth_allowed(now_ms)
                     || !self
                         .sessions
                         .get_mut(&key)
                         .is_some_and(|session| session.rates_mut().allow_auth(now_ms))
-                {
-                    self.dropped_rate_limit = self.dropped_rate_limit.saturating_add(1);
-                    return (EngineAction::Nothing, [None, None]);
-                }
-                match self.auth.verify_after_cookie(&auth, unix_secs) {
-                    Ok(grant) => self.insert_session(
-                        key,
-                        grant,
-                        auth.nonce,
-                        observed,
-                        now_ms,
-                        make_outbound(),
-                    ),
-                    Err(code) => {
-                        if code != AuthErrCode::BadCookie {
-                            entry.record_auth_failure(now_ms);
-                        }
-                        (auth_error(auth.nonce, code), [None, None])
-                    }
-                }
             }
-            _ => (EngineAction::Nothing, [None, None]),
+        };
+        if rate_limited {
+            self.dropped_rate_limit = self.dropped_rate_limit.saturating_add(1);
+            return (EngineAction::Nothing, [None, None]);
+        }
+        match self.auth.verify_after_cookie(&auth, unix_secs) {
+            Ok(grant) => self.insert_session(
+                key,
+                grant,
+                auth.nonce,
+                source.observed,
+                now_ms,
+                make_outbound(),
+            ),
+            Err(code) => {
+                if code != AuthErrCode::BadCookie {
+                    entry.record_auth_failure(now_ms);
+                }
+                (auth_error(auth.nonce, code), [None, None])
+            }
         }
     }
 
@@ -450,6 +429,8 @@ impl<O> ForwardEngine<O> {
             return (EngineAction::Nothing, [None, None]);
         }
         let payload_len = payload.len() as u64;
+        // QUIC sets this bit; probes and the other messages of a path do not.
+        let carries = payload.first().is_some_and(|&first| first >= 0x40);
         let (node, net) = {
             let Some(session) = self.sessions.get_mut(&key) else {
                 return (EngineAction::Nothing, [None, None]);
@@ -491,6 +472,13 @@ impl<O> ForwardEngine<O> {
         if self.sessions.get(&dst_key).is_none() {
             return (self.peer_gone(key, dst, nonce, now_ms), [None, None]);
         }
+        if carries {
+            for end in [&key, &dst_key] {
+                if let Some(session) = self.sessions.get_mut(end) {
+                    session.carry(now_ms);
+                }
+            }
+        }
 
         // Rewrite SEND header into RECV header in place without copying the payload.
         let frame = &mut buffer[NONCE_LEN..];
@@ -528,6 +516,18 @@ impl<O> ForwardEngine<O> {
                 return (self.auth_ok(grant.node, nonce, observed), [None, None]);
             }
         }
+        // The few places of a peer relay would fill up with nodes that only
+        // measure it.
+        let known = self.sessions.key_of(grant.net, grant.node).is_some()
+            || self.sessions.get(&key).is_some();
+        let unused = if self.forbid_chained_to_chained
+            && !known
+            && self.sessions.len() >= self.limits.max_sessions
+        {
+            self.sessions.remove_unused(now_ms, UNUSED_SESSION_MS)
+        } else {
+            None
+        };
         let live_in_net = self.sessions.count_in_net(grant.net)
             - usize::from(
                 self.sessions.key_of(grant.net, grant.node).is_some()
@@ -537,7 +537,10 @@ impl<O> ForwardEngine<O> {
                         .is_some_and(|session| session.net() == grant.net),
             );
         if !self.networks.allow_session(grant.net, live_in_net, now_ms) {
-            return (auth_error(nonce, AuthErrCode::RateLimited), [None, None]);
+            return (
+                auth_error(nonce, AuthErrCode::RateLimited),
+                [unused.map(Box::new), None],
+            );
         }
         let mut session = Session::new(
             grant.node,
@@ -550,7 +553,10 @@ impl<O> ForwardEngine<O> {
         session.set_multihop(grant.mh, grant.cp);
         match self.sessions.insert(key, session) {
             Inserted::Full => (auth_error(nonce, AuthErrCode::RateLimited), [None, None]),
-            Inserted::Ok(removed) => (self.auth_ok(grant.node, nonce, observed), removed),
+            Inserted::Ok([roamed, displaced]) => (
+                self.auth_ok(grant.node, nonce, observed),
+                [roamed.or(unused.map(Box::new)), displaced],
+            ),
         }
     }
 
@@ -590,29 +596,41 @@ impl<O> ForwardEngine<O> {
     }
 }
 
-fn source_context(
-    key: SourceKey,
-) -> Option<(CookieSource, EndpointAddr, PreAuthSourceKey, Option<NodeId>)> {
+#[derive(Clone, Copy)]
+enum AuthMode {
+    PreAuth,
+    ReAuth,
+}
+
+#[derive(Clone, Copy)]
+struct SourceContext {
+    cookie_source: CookieSource,
+    observed: EndpointAddr,
+    preauth_key: PreAuthSourceKey,
+    chained_peer: Option<NodeId>,
+}
+
+fn source_context(key: SourceKey) -> Option<SourceContext> {
     match key {
         SourceKey::Udp(addr) | SourceKey::Tcp(addr) => {
             let canonical = canonical_sockaddr(addr);
             let observed = EndpointAddr::from_socket_addr(canonical)?;
-            Some((
-                CookieSource::Address(observed),
+            Some(SourceContext {
+                cookie_source: CookieSource::Address(observed),
                 observed,
-                PreAuthSourceKey::from(canonical.ip()),
-                None,
-            ))
+                preauth_key: PreAuthSourceKey::from(canonical.ip()),
+                chained_peer: None,
+            })
         }
-        SourceKey::ViaPlatformRelay { relay, peer } => Some((
-            CookieSource::Chained {
+        SourceKey::ViaPlatformRelay { relay, peer } => Some(SourceContext {
+            cookie_source: CookieSource::Chained {
                 platform_relay: relay,
                 peer,
             },
-            EndpointAddr::unspecified(),
-            PreAuthSourceKey::PlatformPeer(peer),
-            Some(peer),
-        )),
+            observed: EndpointAddr::unspecified(),
+            preauth_key: PreAuthSourceKey::PlatformPeer(peer),
+            chained_peer: Some(peer),
+        }),
     }
 }
 
@@ -660,6 +678,18 @@ mod tests {
         relay_id: NodeId,
         key: SourceKey,
     ) -> Vec<u8> {
+        auth_client_at(engine, server, client, net, relay_id, key, 20)
+    }
+
+    fn auth_client_at(
+        engine: &mut ForwardEngine<()>,
+        server: &Ed25519KeyPair,
+        client: &Ed25519KeyPair,
+        net: NetworkId,
+        relay_id: NodeId,
+        key: SourceKey,
+        now_ms: u64,
+    ) -> Vec<u8> {
         let mut hello = RelayMessage::Hello(Hello {
             nonce: [1; 16],
             node: nid(client),
@@ -667,7 +697,7 @@ mod tests {
         .encode()
         .unwrap();
         let EngineAction::Reply(ch_bytes) = engine
-            .handle_in_place(key, &mut hello, 10, NOW, || ())
+            .handle_in_place(key, &mut hello, now_ms - 10, NOW, || ())
             .action
         else {
             panic!("expected CHALLENGE");
@@ -698,7 +728,7 @@ mod tests {
         .unwrap();
         let sent = auth.clone();
         let EngineAction::Reply(ok_bytes) = engine
-            .handle_in_place(key, &mut auth, 20, NOW, || ())
+            .handle_in_place(key, &mut auth, now_ms, NOW, || ())
             .action
         else {
             panic!("expected AUTH_OK");
@@ -708,6 +738,59 @@ mod tests {
             RelayMessage::AuthOk(_)
         ));
         sent
+    }
+
+    #[test]
+    fn a_full_peer_relay_gives_an_unused_place_to_a_new_node() {
+        let server = kp(0x51);
+        let net = NetworkId::from_bytes([0x31; 16]);
+        let relay_id = nid(&kp(0x52));
+        let mut limits = ForwardLimits::peer_relay_default();
+        limits.max_sessions = 3;
+        limits.network_max_sessions = 3;
+        let mut engine = ForwardEngine::<()>::new_peer_relay(
+            vec![nid(&server)],
+            net,
+            relay_id,
+            &[0x52; 32],
+            limits,
+        )
+        .unwrap();
+        let key = |i: u8| SourceKey::Udp(SocketAddr::from((Ipv4Addr::new(198, 51, 100, i), 40001)));
+        for i in 1..=3 {
+            auth_client(&mut engine, &server, &kp(0x60 + i), net, relay_id, key(i));
+        }
+        let mut send = |from: u8, to: u8, first: u8| {
+            let mut message = RelayMessage::Send(RelaySend {
+                nonce: [3; 16],
+                dst: nid(&kp(0x60 + to)),
+                payload: vec![first; 64],
+            })
+            .encode()
+            .unwrap();
+            engine
+                .handle_in_place(key(from), &mut message, 50_000, NOW, || ())
+                .action
+        };
+        assert!(matches!(
+            send(1, 2, 0x40),
+            EngineAction::ForwardSlice { .. }
+        ));
+        assert!(matches!(
+            send(3, 2, 0x01),
+            EngineAction::ForwardSlice { .. }
+        ));
+        auth_client_at(
+            &mut engine,
+            &server,
+            &kp(0x64),
+            net,
+            relay_id,
+            key(4),
+            61_000,
+        );
+        let stays = |i: u8| engine.sessions().get(&key(i)).is_some();
+        assert!(stays(1) && stays(2) && !stays(3) && stays(4));
     }
 
     #[test]
@@ -846,5 +929,436 @@ mod tests {
                 .action,
             EngineAction::Nothing
         ));
+    }
+
+    fn build_auth_packet(
+        server: &Ed25519KeyPair,
+        client: &Ed25519KeyPair,
+        net: NetworkId,
+        relay_id: NodeId,
+        nonce: Nonce,
+        cookie: [u8; 16],
+        signer_override: Option<&Ed25519KeyPair>,
+    ) -> Vec<u8> {
+        let payload = PeerRelayTicketPayload::new(nid(client), net, relay_id, NOW + 1800)
+            .encode()
+            .unwrap();
+        let ticket_sig = sign(
+            signer_override.unwrap_or(server),
+            &peer_relay_ticket_signing_input(&payload),
+        );
+        let node_sig = sign(
+            client,
+            &latchet_proto::relay::auth_signing_input(&cookie, relay_id, nonce),
+        );
+        RelayMessage::Auth(Auth {
+            nonce,
+            node: nid(client),
+            cookie,
+            ticket_payload: payload,
+            ticket_sig,
+            node_sig,
+        })
+        .encode()
+        .unwrap()
+    }
+
+    fn fetch_cookie(
+        engine: &mut ForwardEngine<()>,
+        key: SourceKey,
+        node: NodeId,
+        nonce: Nonce,
+        now_ms: u64,
+    ) -> latchet_proto::relay::Challenge {
+        let mut hello = RelayMessage::Hello(Hello { nonce, node }).encode().unwrap();
+        let EngineAction::Reply(ch_bytes) = engine
+            .handle_in_place(key, &mut hello, now_ms, NOW, || ())
+            .action
+        else {
+            panic!("expected CHALLENGE");
+        };
+        let RelayMessage::Challenge(ch) = RelayMessage::decode(&ch_bytes).unwrap() else {
+            panic!("expected Challenge");
+        };
+        ch
+    }
+
+    #[test]
+    fn preauth_and_reauth_hello_return_challenges_and_drop_malformed() {
+        let server = kp(0x51);
+        let client = kp(0x61);
+        let net = NetworkId::from_bytes([0x31; 16]);
+        let relay_id = nid(&kp(0x52));
+        let mut engine = ForwardEngine::<()>::new_peer_relay(
+            vec![nid(&server)],
+            net,
+            relay_id,
+            &[0x52; 32],
+            ForwardLimits::peer_relay_default(),
+        )
+        .unwrap();
+        let addr = SocketAddr::from((Ipv4Addr::new(198, 51, 100, 10), 40010));
+        let key = SourceKey::Udp(addr);
+        let expected_observed = EndpointAddr::from_socket_addr(addr).unwrap();
+
+        // Pre-auth malformed HELLO is dropped silently.
+        let mut bad_hello = vec![RELAY_HELLO, 0x01];
+        assert!(matches!(
+            engine
+                .handle_in_place(key, &mut bad_hello, 5, NOW, || ())
+                .action,
+            EngineAction::Nothing
+        ));
+
+        // Pre-auth valid HELLO returns Challenge with observed UDP endpoint.
+        let pre_ch = fetch_cookie(&mut engine, key, nid(&client), [0x11; 16], 10);
+        assert_eq!(pre_ch.nonce, [0x11; 16]);
+        assert_eq!(pre_ch.observed_addr, expected_observed);
+
+        // Authenticate the session, then verify re-auth HELLO still returns Challenge.
+        auth_client(&mut engine, &server, &client, net, relay_id, key);
+        let re_ch = fetch_cookie(&mut engine, key, nid(&client), [0x22; 16], 30);
+        assert_eq!(re_ch.nonce, [0x22; 16]);
+        assert_eq!(re_ch.observed_addr, expected_observed);
+
+        // Re-auth malformed HELLO is dropped silently.
+        let mut bad_re_hello = vec![RELAY_HELLO, 0x02];
+        assert!(matches!(
+            engine
+                .handle_in_place(key, &mut bad_re_hello, 35, NOW, || ())
+                .action,
+            EngineAction::Nothing
+        ));
+    }
+
+    #[test]
+    fn bad_cookie_returns_err_without_recording_auth_failure_in_preauth_and_reauth() {
+        let server = kp(0x51);
+        let client = kp(0x61);
+        let net = NetworkId::from_bytes([0x31; 16]);
+        let relay_id = nid(&kp(0x52));
+        let limits = ForwardLimits {
+            auth_failures_per_minute: 2,
+            ..ForwardLimits::peer_relay_default()
+        };
+        let mut engine = ForwardEngine::<()>::new_peer_relay(
+            vec![nid(&server)],
+            net,
+            relay_id,
+            &[0x52; 32],
+            limits,
+        )
+        .unwrap();
+        let key = SourceKey::Udp(SocketAddr::from((Ipv4Addr::new(198, 51, 100, 11), 40011)));
+
+        // Pre-auth BadCookie responses exceed auth_failures_per_minute without locking out AUTH.
+        for i in 0..4u8 {
+            let nonce = [0x30 + i; 16];
+            let mut bad_auth =
+                build_auth_packet(&server, &client, net, relay_id, nonce, [0xff; 16], None);
+            let EngineAction::Reply(reply) = engine
+                .handle_in_place(key, &mut bad_auth, 10 + u64::from(i), NOW, || ())
+                .action
+            else {
+                panic!("expected BadCookie reply in pre-auth");
+            };
+            assert!(matches!(
+                RelayMessage::decode(&reply).unwrap(),
+                RelayMessage::AuthErr(AuthErr {
+                    nonce: n,
+                    code: AuthErrCode::BadCookie,
+                }) if n == nonce
+            ));
+        }
+
+        // Valid pre-auth AUTH still succeeds because BadCookie did not count as an auth failure.
+        auth_client(&mut engine, &server, &client, net, relay_id, key);
+
+        // Re-auth BadCookie returns AuthErrCode::BadCookie and does not lock out valid re-auth.
+        for i in 0..4u8 {
+            let nonce = [0x40 + i; 16];
+            let mut bad_auth =
+                build_auth_packet(&server, &client, net, relay_id, nonce, [0xee; 16], None);
+            let EngineAction::Reply(reply) = engine
+                .handle_in_place(key, &mut bad_auth, 40 + u64::from(i), NOW, || ())
+                .action
+            else {
+                panic!("expected BadCookie reply in re-auth");
+            };
+            assert!(matches!(
+                RelayMessage::decode(&reply).unwrap(),
+                RelayMessage::AuthErr(AuthErr {
+                    nonce: n,
+                    code: AuthErrCode::BadCookie,
+                }) if n == nonce
+            ));
+        }
+
+        let ch = fetch_cookie(&mut engine, key, nid(&client), [0x50; 16], 50);
+        let mut valid_reauth =
+            build_auth_packet(&server, &client, net, relay_id, [0x51; 16], ch.cookie, None);
+        let EngineAction::Reply(ok) = engine
+            .handle_in_place(key, &mut valid_reauth, 55, NOW, || ())
+            .action
+        else {
+            panic!("expected AuthOk after BadCookie attempts");
+        };
+        assert!(matches!(
+            RelayMessage::decode(&ok).unwrap(),
+            RelayMessage::AuthOk(_)
+        ));
+    }
+
+    #[test]
+    fn chained_peer_mismatch_is_dropped_for_hello_and_auth_in_preauth_and_reauth() {
+        let server = kp(0x51);
+        let client_a = kp(0x61);
+        let client_b = kp(0x62);
+        let net = NetworkId::from_bytes([0x31; 16]);
+        let relay_id = nid(&kp(0x52));
+        let platform_relay = NodeId::from_bytes([0x99; 32]);
+        let mut engine = ForwardEngine::<()>::new_peer_relay(
+            vec![nid(&server)],
+            net,
+            relay_id,
+            &[0x52; 32],
+            ForwardLimits::peer_relay_default(),
+        )
+        .unwrap();
+
+        let key_b = SourceKey::ViaPlatformRelay {
+            relay: platform_relay,
+            peer: nid(&client_b),
+        };
+
+        // Pre-auth spoofed HELLO and AUTH (claiming client_a over client_b's chained key) drop silently.
+        let mut spoof_hello = RelayMessage::Hello(Hello {
+            nonce: [0x61; 16],
+            node: nid(&client_a),
+        })
+        .encode()
+        .unwrap();
+        assert!(matches!(
+            engine
+                .handle_in_place(key_b, &mut spoof_hello, 10, NOW, || ())
+                .action,
+            EngineAction::Nothing
+        ));
+
+        let mut spoof_auth =
+            build_auth_packet(&server, &client_a, net, relay_id, [0x62; 16], [0; 16], None);
+        assert!(matches!(
+            engine
+                .handle_in_place(key_b, &mut spoof_auth, 15, NOW, || ())
+                .action,
+            EngineAction::Nothing
+        ));
+
+        // Authenticate client_b, then verify re-auth spoofed HELLO and AUTH also drop silently.
+        auth_client(&mut engine, &server, &client_b, net, relay_id, key_b);
+
+        let mut spoof_re_hello = RelayMessage::Hello(Hello {
+            nonce: [0x63; 16],
+            node: nid(&client_a),
+        })
+        .encode()
+        .unwrap();
+        assert!(matches!(
+            engine
+                .handle_in_place(key_b, &mut spoof_re_hello, 30, NOW, || ())
+                .action,
+            EngineAction::Nothing
+        ));
+
+        let mut spoof_re_auth =
+            build_auth_packet(&server, &client_a, net, relay_id, [0x64; 16], [0; 16], None);
+        assert!(matches!(
+            engine
+                .handle_in_place(key_b, &mut spoof_re_auth, 35, NOW, || ())
+                .action,
+            EngineAction::Nothing
+        ));
+    }
+
+    #[test]
+    fn auth_failure_backoff_blocks_preauth_and_reauth_until_window_rolls() {
+        let server = kp(0x51);
+        let wrong_server = kp(0x5f);
+        let client_pre = kp(0x61);
+        let client_re = kp(0x62);
+        let net = NetworkId::from_bytes([0x31; 16]);
+        let relay_id = nid(&kp(0x52));
+        let limits = ForwardLimits {
+            auth_failures_per_minute: 2,
+            ..ForwardLimits::peer_relay_default()
+        };
+        let mut engine = ForwardEngine::<()>::new_peer_relay(
+            vec![nid(&server)],
+            net,
+            relay_id,
+            &[0x52; 32],
+            limits,
+        )
+        .unwrap();
+
+        // Pre-auth backoff path.
+        let key_pre = SourceKey::Udp(SocketAddr::from((Ipv4Addr::new(198, 51, 100, 20), 40020)));
+        let ch_pre = fetch_cookie(&mut engine, key_pre, nid(&client_pre), [0x70; 16], 10);
+        for i in 0..2u8 {
+            let mut invalid_auth = build_auth_packet(
+                &server,
+                &client_pre,
+                net,
+                relay_id,
+                [0x71 + i; 16],
+                ch_pre.cookie,
+                Some(&wrong_server),
+            );
+            let EngineAction::Reply(reply) = engine
+                .handle_in_place(key_pre, &mut invalid_auth, 20 + u64::from(i), NOW, || ())
+                .action
+            else {
+                panic!("expected AuthErr for invalid ticket signature");
+            };
+            assert!(matches!(
+                RelayMessage::decode(&reply).unwrap(),
+                RelayMessage::AuthErr(AuthErr { code, .. }) if code != AuthErrCode::BadCookie
+            ));
+        }
+        let drops_before = engine.stats().dropped_rate_limit;
+        let mut valid_blocked = build_auth_packet(
+            &server,
+            &client_pre,
+            net,
+            relay_id,
+            [0x73; 16],
+            ch_pre.cookie,
+            None,
+        );
+        assert!(matches!(
+            engine
+                .handle_in_place(key_pre, &mut valid_blocked, 30, NOW, || ())
+                .action,
+            EngineAction::Nothing
+        ));
+        assert_eq!(engine.stats().dropped_rate_limit, drops_before + 1);
+
+        // After the 60s failure window rolls over, valid pre-auth AUTH succeeds.
+        let mut valid_after_window = build_auth_packet(
+            &server,
+            &client_pre,
+            net,
+            relay_id,
+            [0x74; 16],
+            ch_pre.cookie,
+            None,
+        );
+        let EngineAction::Reply(ok_bytes) = engine
+            .handle_in_place(key_pre, &mut valid_after_window, 60_050, NOW, || ())
+            .action
+        else {
+            panic!("expected AuthOk after failure window rollover");
+        };
+        assert!(matches!(
+            RelayMessage::decode(&ok_bytes).unwrap(),
+            RelayMessage::AuthOk(_)
+        ));
+
+        // Re-auth backoff path.
+        let key_re = SourceKey::Udp(SocketAddr::from((Ipv4Addr::new(198, 51, 100, 21), 40021)));
+        auth_client(&mut engine, &server, &client_re, net, relay_id, key_re);
+        let ch_re = fetch_cookie(&mut engine, key_re, nid(&client_re), [0x80; 16], 100);
+        for i in 0..2u8 {
+            let mut invalid_reauth = build_auth_packet(
+                &server,
+                &client_re,
+                net,
+                relay_id,
+                [0x81 + i; 16],
+                ch_re.cookie,
+                Some(&wrong_server),
+            );
+            let EngineAction::Reply(reply) = engine
+                .handle_in_place(key_re, &mut invalid_reauth, 110 + u64::from(i), NOW, || ())
+                .action
+            else {
+                panic!("expected AuthErr for invalid re-auth ticket signature");
+            };
+            assert!(matches!(
+                RelayMessage::decode(&reply).unwrap(),
+                RelayMessage::AuthErr(AuthErr { code, .. }) if code != AuthErrCode::BadCookie
+            ));
+        }
+        let drops_before_re = engine.stats().dropped_rate_limit;
+        let mut blocked_reauth = build_auth_packet(
+            &server,
+            &client_re,
+            net,
+            relay_id,
+            [0x83; 16],
+            ch_re.cookie,
+            None,
+        );
+        assert!(matches!(
+            engine
+                .handle_in_place(key_re, &mut blocked_reauth, 120, NOW, || ())
+                .action,
+            EngineAction::Nothing
+        ));
+        assert_eq!(engine.stats().dropped_rate_limit, drops_before_re + 1);
+    }
+
+    #[test]
+    fn expired_session_eviction_is_preserved_across_preauth_hello_and_auth() {
+        let server = kp(0x51);
+        let client = kp(0x61);
+        let net = NetworkId::from_bytes([0x31; 16]);
+        let relay_id = nid(&kp(0x52));
+        let mut engine = ForwardEngine::<()>::new_peer_relay(
+            vec![nid(&server)],
+            net,
+            relay_id,
+            &[0x52; 32],
+            ForwardLimits::peer_relay_default(),
+        )
+        .unwrap();
+        let key = SourceKey::Udp(SocketAddr::from((Ipv4Addr::new(198, 51, 100, 30), 40030)));
+
+        auth_client(&mut engine, &server, &client, net, relay_id, key);
+        let expired_ms = SESSION_EXPIRY_SECS * 1000 + 100;
+
+        // First packet after session expiry (HELLO) evicts expired session in evicted[2].
+        let mut hello = RelayMessage::Hello(Hello {
+            nonce: [0x90; 16],
+            node: nid(&client),
+        })
+        .encode()
+        .unwrap();
+        let hello_outcome = engine.handle_in_place(key, &mut hello, expired_ms, NOW, || ());
+        assert!(hello_outcome.evicted[2].is_some());
+        let EngineAction::Reply(ch_bytes) = hello_outcome.action else {
+            panic!("expected CHALLENGE after expired session eviction");
+        };
+        let RelayMessage::Challenge(ch) = RelayMessage::decode(&ch_bytes).unwrap() else {
+            panic!("expected Challenge");
+        };
+
+        // Re-authenticate, expire again, and send AUTH directly: evicted[2] must still be populated.
+        let mut auth =
+            build_auth_packet(&server, &client, net, relay_id, [0x91; 16], ch.cookie, None);
+        let EngineAction::Reply(_) = engine
+            .handle_in_place(key, &mut auth, expired_ms + 10, NOW, || ())
+            .action
+        else {
+            panic!("expected AUTH_OK");
+        };
+
+        let expired_ms_2 = expired_ms + SESSION_EXPIRY_SECS * 1000 + 100;
+        let mut auth_after_expiry =
+            build_auth_packet(&server, &client, net, relay_id, [0x92; 16], ch.cookie, None);
+        let auth_outcome =
+            engine.handle_in_place(key, &mut auth_after_expiry, expired_ms_2, NOW, || ());
+        assert!(auth_outcome.evicted[2].is_some());
+        assert!(matches!(auth_outcome.action, EngineAction::Reply(_)));
     }
 }

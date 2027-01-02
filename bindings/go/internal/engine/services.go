@@ -22,7 +22,8 @@ const (
 	probeTimeout       = 2 * time.Second
 	resolveTimeout     = 3 * time.Second
 	maxExposed         = 1024
-	forwardConnections = 256
+	sourceAttempts     = 8
+	forwardConnections = 1024
 	maxWhois           = 4096
 	maxEndpointText    = 128
 	copyBuffer         = 64 << 10
@@ -73,43 +74,156 @@ type halfCloser interface {
 
 var copyBuffers = sync.Pool{New: func() any { return new([copyBuffer]byte) }}
 
-type onlyReader struct{ io.Reader }
-
-type onlyWriter struct{ io.Writer }
-
 // drainTime is how long a stopping node still hands over data it has already
 // acknowledged to the peer.
 const drainTime = time.Second
 
-// splice carries bytes both ways until both directions are over. A direction
-// that breaks ends the other one too.
-func (n *Node) splice(a, b halfCloser) {
+// A broken connection is reset once nothing has moved for quiet and no bytes are
+// known to wait, because a reset discards what the other side has not read yet.
+// Past largeCopy bytes that takes three times as long: a peer that reads slowly
+// says so only once per eighth of its window. breakLimit is the longest it is
+// kept, however slow the reader is.
+const (
+	quiet      = time.Second
+	largeCopy  = 320 << 10
+	breakLimit = 2 * time.Minute
+)
+
+// closeSide closes a connection. Its other end gets an error unless it was told
+// that nothing more follows, or it would take what it has for the whole.
+func closeSide(c halfCloser, told bool) {
+	if !told {
+		switch c := c.(type) {
+		case interface{ Reset() }:
+			c.Reset()
+		case interface{ SetLinger(int) error }:
+			_ = c.SetLinger(0)
+		}
+	}
+	c.Close()
+}
+
+// side is one end of a splice.
+type side struct {
+	halfCloser
+	// told is set once the end knows that nothing more follows.
+	told atomic.Bool
+	// taken counts the bytes written to it.
+	taken   atomic.Int64
+	writing atomic.Bool
+	// failed is set when a write took the error of a socket with it, so that
+	// reads see an ordinary end.
+	failed atomic.Bool
+	// lost is set when the side takes nothing any more, whatever its socket says.
+	lost atomic.Bool
+}
+
+func (s *side) Write(p []byte) (int, error) {
+	s.writing.Store(true)
+	n, err := s.halfCloser.Write(p)
+	if err != nil {
+		s.lost.Store(true)
+	}
+	if socket := new(net.OpError); errors.As(err, &socket) && !errors.Is(err, syscall.EPIPE) {
+		s.failed.Store(true)
+	}
+	s.writing.Store(false)
+	s.taken.Add(int64(n))
+	return n, err
+}
+
+// brokeOff reports whether the end of what the side sent is a break after all.
+func (s *side) brokeOff() bool {
+	if s.writing.Load() {
+		// A write that fails has just returned, or returns now.
+		time.Sleep(5 * time.Millisecond)
+	}
+	return s.failed.Load()
+}
+
+// undelivered returns how many of the bytes written to the side wait for its
+// reader, as far as that is known, and a number that changes while others are on
+// their way.
+func (s *side) undelivered() (waiting, moved int64) {
+	if s.lost.Load() {
+		return 0, 0
+	}
+	switch c := s.halfCloser.(type) {
+	case interface{ Moved() int64 }:
+		return 0, c.Moved()
+	case syscall.Conn:
+		if raw, err := c.SyscallConn(); err == nil {
+			return unacknowledged(raw), 0
+		}
+	}
+	return 0, 0
+}
+
+// splice carries bytes both ways until both directions are over. When one breaks
+// off, the other still hands over what there is, and both end once that has
+// arrived. A stopping node ends both after drain.
+func (n *Node) splice(first, second halfCloser, drain time.Duration) {
+	a, b := &side{halfCloser: first}, &side{halfCloser: second}
 	var broken sync.Once
+	ended := make(chan struct{})
 	end := func() {
 		broken.Do(func() {
-			a.Close()
-			b.Close()
+			close(ended)
+			closeSide(first, a.told.Load())
+			closeSide(second, b.told.Load())
 		})
 	}
 	// A side that neither reads nor sends blocks both directions, so neither
 	// would notice that access was withdrawn or that the node is stopping.
-	for _, side := range []halfCloser{a, b} {
-		if stream, ok := side.(interface{ OnRevoked(func()) }); ok {
+	for _, c := range []halfCloser{first, second} {
+		if stream, ok := c.(interface{ OnRevoked(func()) }); ok {
 			stream.OnRevoked(end)
 		}
 	}
-	defer context.AfterFunc(n.ctx, func() { time.AfterFunc(drainTime, end) })()
-	pump := func(to, from halfCloser) {
+	defer context.AfterFunc(n.ctx, func() { time.AfterFunc(drain, end) })()
+	settle := func() {
+		before := [4]int64{-1}
+		for limit := time.Now().Add(breakLimit); time.Now().Before(limit); {
+			waitingA, movedA := a.undelivered()
+			waitingB, movedB := b.undelivered()
+			now := [4]int64{a.taken.Load(), b.taken.Load(), movedA, movedB}
+			if now == before && waitingA+waitingB == 0 {
+				return
+			}
+			before = now
+			wait := quiet
+			if max(now[0], now[1]) > largeCopy {
+				wait *= 3
+			}
+			select {
+			case <-ended:
+				return
+			case <-n.ctx.Done():
+				return
+			case <-time.After(wait):
+			}
+		}
+	}
+	pump := func(to, from *side) {
 		buffer := copyBuffers.Get().(*[copyBuffer]byte)
 		defer copyBuffers.Put(buffer)
 		// Hiding the other methods keeps the pooled buffer in use.
-		_, err := io.CopyBuffer(onlyWriter{to}, onlyReader{from}, buffer[:])
+		_, err := io.CopyBuffer(struct{ io.Writer }{to}, struct{ io.Reader }{from}, buffer[:])
+		if err != nil && !to.lost.Load() {
+			from.lost.Store(true)
+		}
+		if err == nil && from.brokeOff() {
+			err = syscall.ECONNRESET
+		}
 		if err == nil {
-			err = to.CloseWrite()
+			if err = to.CloseWrite(); err == nil {
+				to.told.Store(true)
+			}
 		}
 		if err != nil {
+			settle()
 			end()
-		} else if peer, ok := from.(interface{ OnBroken(func()) }); ok {
+		} else if peer, ok := from.halfCloser.(interface{ OnBroken(func()) }); ok {
 			// The peer finished sending, so no read notices when it goes away.
 			// Without this a silent service would keep its connection for good.
 			peer.OnBroken(end)
@@ -122,8 +236,8 @@ func (n *Node) splice(a, b halfCloser) {
 	}()
 	pump(b, a)
 	<-done
-	a.Close()
-	b.Close()
+	first.Close()
+	second.Close()
 }
 
 // parseLocal checks the address of a local service.
@@ -218,7 +332,57 @@ type backendConn struct {
 
 func (c *backendConn) Close() error {
 	c.release()
-	return c.TCPConn.Close()
+	err := c.TCPConn.Close()
+	sources.release(c)
+	return err
+}
+
+// sources are the local addresses in use by the connections to exposed
+// services. The system can give connections to two services the same one, and a
+// service asks by that address who is connected. It therefore stands for one
+// connection only, among all nodes of the process.
+var sources = sourceTable{held: map[string]*backendConn{}}
+
+type sourceTable struct {
+	mu   sync.Mutex
+	held map[string]*backendConn
+}
+
+func (t *sourceTable) claim(c *backendConn) bool {
+	key := addressKey(c.LocalAddr())
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if t.held[key] != nil {
+		return false
+	}
+	t.held[key] = c
+	return true
+}
+
+func (t *sourceTable) release(c *backendConn) {
+	key := addressKey(c.LocalAddr())
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if t.held[key] == c {
+		delete(t.held, key)
+	}
+}
+
+// dialBackend connects until the local address belongs to no other connection.
+func dialBackend(dial func() (*net.TCPConn, error), release func()) (*backendConn, error) {
+	for range sourceAttempts {
+		conn, err := dial()
+		if err != nil {
+			return nil, err
+		}
+		backend := &backendConn{conn, release}
+		if sources.claim(backend) {
+			return backend, nil
+		}
+		// Open until the end, or the system could hand out the same address again.
+		defer conn.Close()
+	}
+	return nil, errFull
 }
 
 var errFull = errors.New("too many connections")
@@ -246,12 +410,12 @@ func (n *Node) Expose(ctx context.Context, port uint16, local string) (io.Closer
 			release()
 			return nil, errFull
 		}
-		conn, err := dialLocal(ctx, address)
+		conn, err := dialBackend(func() (*net.TCPConn, error) { return dialLocal(ctx, address) }, release)
 		if err != nil {
 			release()
 			return nil, err
 		}
-		return &backendConn{conn, release}, nil
+		return conn, nil
 	})
 	if err != nil {
 		return nil, err
@@ -282,8 +446,8 @@ func (n *Node) serveExposed(listener *Listener) {
 				n.forget(source)
 				release()
 			})
-			n.remember(source, in.Peer)
-			n.splice(in.Stream, backend)
+			n.remember(source, addressKey(backend.RemoteAddr()), in.Peer)
+			n.splice(in.Stream, backend, drainTime)
 		}) {
 			in.Stream.Close()
 			backend.Close()
@@ -318,13 +482,23 @@ func (n *Node) probe(ctx context.Context, s service, address string) {
 
 func addressKey(addr net.Addr) string {
 	if tcp, ok := addr.(*net.TCPAddr); ok {
-		address := tcp.AddrPort()
-		return netip.AddrPortFrom(address.Addr().Unmap(), address.Port()).String()
+		return canonical(tcp.AddrPort())
 	}
 	return addr.String()
 }
 
-func (n *Node) remember(source string, peer *wire.Peer) {
+func canonical(address netip.AddrPort) string {
+	return netip.AddrPortFrom(address.Addr().Unmap(), address.Port()).String()
+}
+
+// forwarded is the peer behind one local connection and the address that
+// connection was made to.
+type forwarded struct {
+	peer *wire.Peer
+	to   string
+}
+
+func (n *Node) remember(source, to string, peer *wire.Peer) {
 	n.mu.Lock()
 	defer n.mu.Unlock()
 	if len(n.whois) >= maxWhois {
@@ -333,7 +507,7 @@ func (n *Node) remember(source string, peer *wire.Peer) {
 			break
 		}
 	}
-	n.whois[source] = peer
+	n.whois[source] = forwarded{peer, to}
 }
 
 func (n *Node) forget(source string) {
@@ -343,11 +517,13 @@ func (n *Node) forget(source string) {
 }
 
 // Whois tells which member is behind a connection an exposed service accepted.
-func (n *Node) Whois(source netip.AddrPort) (*wire.Peer, *wire.Error) {
+// A valid local, the address the service accepted it on, has to match as well.
+func (n *Node) Whois(source, local netip.AddrPort) (*wire.Peer, *wire.Error) {
 	n.mu.Lock()
-	peer := n.whois[netip.AddrPortFrom(source.Addr().Unmap(), source.Port()).String()]
+	entry := n.whois[canonical(source)]
 	n.mu.Unlock()
-	if peer == nil {
+	peer := entry.peer
+	if peer == nil || local.IsValid() && canonical(local) != entry.to {
 		return nil, wire.Errorf(wire.CodeNotFound, "No network peer is using the local address %s.", source).
 			WithHint("Pass the local peer address accepted by your service; whois only tracks connections forwarded through an exposed TCP service.")
 	}
@@ -370,7 +546,9 @@ func (l *localListener) Close() error {
 }
 
 // serveLocal runs a loopback listener with a bound on its connections.
-func (n *Node) serveLocal(listener net.Listener, limit int, serve func(*net.TCPConn)) (*localListener, *wire.Error) {
+// serve calls stop before it hands the connection to splice, which ends it by
+// itself.
+func (n *Node) serveLocal(listener net.Listener, limit int, serve func(conn *net.TCPConn, stop func() bool)) (*localListener, *wire.Error) {
 	l := &localListener{Listener: listener, node: n}
 	places := make(chan struct{}, limit)
 	accept := func() {
@@ -394,8 +572,10 @@ func (n *Node) serveLocal(listener net.Listener, limit int, serve func(*net.TCPC
 				defer func() { <-places }()
 				defer conn.Close()
 				// A stopping node does not wait for local programs.
-				defer context.AfterFunc(n.ctx, func() { conn.Close() })()
-				serve(conn.(*net.TCPConn))
+				local := conn.(*net.TCPConn)
+				stop := context.AfterFunc(n.ctx, func() { closeSide(local, false) })
+				defer stop()
+				serve(local, stop)
 			}) {
 				conn.Close()
 				<-places
@@ -420,12 +600,17 @@ func (n *Node) Forward(localPort uint16, target string, port uint16) (io.Closer,
 		}
 		return nil, 0, wire.Errorf(wire.CodeIoError, "Could not bind the local forward address: %v.", err)
 	}
-	l, failure := n.serveLocal(listener, forwardConnections, func(local *net.TCPConn) {
+	l, failure := n.serveLocal(listener, forwardConnections, func(local *net.TCPConn, stop func() bool) {
 		stream, err := n.Dial(n.ctx, target, port)
 		if err != nil {
+			closeSide(local, false)
 			return
 		}
-		n.splice(local, stream)
+		if stop() {
+			n.splice(local, stream, 0)
+		} else {
+			stream.Close()
+		}
 	})
 	if failure != nil {
 		return nil, 0, failure

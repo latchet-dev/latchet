@@ -6,6 +6,7 @@ import (
 	"bufio"
 	"context"
 	"encoding/base64"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
@@ -101,6 +102,7 @@ func Parse(url, noProxy string) (*Proxy, error) {
 	if at := strings.LastIndexByte(rest, '@'); at >= 0 {
 		p.auth = true
 		p.user, p.password, _ = strings.Cut(rest[:at], ":")
+		p.user, p.password = unescape(p.user), unescape(p.password)
 		rest = rest[at+1:]
 		if len(p.user) > maxCredential || len(p.password) > maxCredential {
 			return nil, badURL("the proxy user name or password is too long")
@@ -127,6 +129,23 @@ func Parse(url, noProxy string) (*Proxy, error) {
 		p.bypass = append(p.bypass, entry)
 	}
 	return p, nil
+}
+
+// unescape decodes the %XX escapes of a user name or password, as curl does. A
+// '%' that starts no escape stays, so a password written without escapes keeps
+// working.
+func unescape(text string) string {
+	parts := strings.Split(text, "%")
+	for i := 1; i < len(parts); i++ {
+		if len(parts[i]) >= 2 {
+			if b, err := hex.DecodeString(parts[i][:2]); err == nil {
+				parts[i] = string(b) + parts[i][2:]
+				continue
+			}
+		}
+		parts[i] = "%" + parts[i]
+	}
+	return strings.Join(parts, "")
 }
 
 func parseBypass(text string) (bypass, error) {

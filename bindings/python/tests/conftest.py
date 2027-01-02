@@ -41,6 +41,9 @@ PORT_UDP_RUST_CLIENT = 9112
 PORT_UDP_RUST_ECHO = 9113
 PORT_UDP_CLOSE = 9114
 PORT_UDP_PENDING = 9115
+PORT_CUT = 9116
+PORT_DROP = 9117
+PORT_KEPT = 9118
 
 
 def _wait_for_file(path: pathlib.Path, timeout: float) -> bool:

@@ -7,6 +7,8 @@
 
 #[cfg(feature = "router")]
 use std::net::IpAddr;
+#[cfg(feature = "daemon")]
+use std::net::Ipv4Addr;
 use std::net::SocketAddr;
 
 use latchet_proto::policy::Proto;
@@ -73,11 +75,12 @@ impl Drop for OwnPort {
     }
 }
 
-/// True while this process listens on the port for its own user, on whichever
-/// address.
+/// True while this process listens on the port for its own user where
+/// publishing every port leads, 127.0.0.1. A listener on another address
+/// leaves the port there to whoever else serves it.
 #[cfg(feature = "daemon")]
 pub(crate) fn is_own(proto: Proto, port: u16) -> bool {
-    any(proto, port, |_| true)
+    is_own_at(proto, Ipv4Addr::LOCALHOST.into(), port)
 }
 
 /// True while such a listener takes connections to this address of the host.
@@ -124,6 +127,15 @@ mod tests {
             drop(own);
         }
         drop(first);
+    }
+
+    #[test]
+    fn a_listener_on_another_address_leaves_the_loopback_port_alone() {
+        let lan = OwnPort::claim(Proto::Tcp, on("192.0.2.1", 3));
+        assert!(!is_own(Proto::Tcp, 3));
+        let _local = OwnPort::claim(Proto::Tcp, on("127.0.0.1", 3));
+        assert!(is_own(Proto::Tcp, 3));
+        drop(lan);
     }
 
     #[test]

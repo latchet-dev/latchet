@@ -40,9 +40,9 @@ pub mod parity {
 pub use error::PolicyError;
 pub use explain::{explain, explain_with_publication};
 pub use model::{
-    CompiledIngress, CompiledPolicy, CompiledRoute, IngressChange, IngressSummary, NodeAllow,
-    NodeInfo, ObservedAccess, PolicyDiff, PolicyLimits, PolicyWarning, ReachEntry, ReachSet,
-    RouteChange, RouteExplain, RouteSummary, Validation, WarningKind, GATEWAY_TAG,
+    node_names, CompiledIngress, CompiledPolicy, CompiledRoute, IngressChange, IngressSummary,
+    NodeAllow, NodeInfo, ObservedAccess, PolicyDiff, PolicyLimits, PolicyWarning, ReachEntry,
+    ReachSet, RouteChange, RouteExplain, RouteSummary, Validation, WarningKind, GATEWAY_TAG,
 };
 pub use suggest::suggest;
-pub use validate::{validate_apply, validate_draft};
+pub use validate::{validate_apply, validate_apply_without_nodes, validate_draft};

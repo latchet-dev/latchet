@@ -274,6 +274,10 @@ func ffiStreamWaitClosed(id uint64, timeoutMS int32) *Error {
 	return nil
 }
 
+// ffiStreamEnd has nothing to add here: a read of this node's own stream
+// already fails when the connection broke off.
+func ffiStreamEnd(uint64) *Error { return nil }
+
 func ffiStreamClose(id uint64) *Error {
 	takeHandle[*session.Stream](id)
 	return nil
@@ -521,12 +525,17 @@ func ffiWhois(id uint64, address string) (string, *Error) {
 	if failure != nil {
 		return "", failure
 	}
-	source, err := netip.ParseAddrPort(address)
+	first, second, both := strings.Cut(address, " ")
+	source, err := netip.ParseAddrPort(first)
+	var local netip.AddrPort
+	if err == nil && both {
+		local, err = netip.ParseAddrPort(second)
+	}
 	if err != nil {
 		return "", invalidArgument("The address is not an IP:PORT address.",
 			"Pass the source address the local service saw, for example 127.0.0.1:53122.")
 	}
-	peer, missing := node.Whois(source)
+	peer, missing := node.Whois(source, local)
 	if missing != nil {
 		return "", fromWire(missing)
 	}
@@ -630,6 +639,17 @@ func ffiRevokeChildKey(id uint64, keyID string, timeoutMS int32) *Error {
 	}
 	_, failure = within(timeoutMS, defaultTimeout, "Revoking a child join key", func(ctx context.Context) (struct{}, *wire.Error) {
 		return struct{}{}, node.RevokeChildKey(ctx, keyID)
+	})
+	return failure
+}
+
+func ffiPing(id uint64, target string, timeoutMS int32) *Error {
+	node, failure := nodeOf(id)
+	if failure != nil {
+		return failure
+	}
+	_, failure = within(timeoutMS, defaultTimeout, "Pinging the member", func(ctx context.Context) (struct{}, *wire.Error) {
+		return struct{}{}, node.Ping(ctx, target)
 	})
 	return failure
 }

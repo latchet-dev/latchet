@@ -25,8 +25,7 @@ assigned name from `node.name()`. In a locked network, a collision fails with
 inspect and stop it through `node.status()`, `node.peers()`, and
 `node.shutdown()` rather than the CLI.
 
-A node that joined a self-hosted network with a join key carrying the `gateway`
-tag can serve public ingress with `.gateway(true)`.
+A node that joined with a join key carrying the `gateway` tag can serve public ingress with `.gateway(true)`.
 
 ## Serve and connect
 
@@ -96,7 +95,10 @@ node.name();                  // Option<String>
 node.network();               // Option<NetworkInfo>
 node.peers();                 // Vec<PeerInfo> { key, name, tags, ip6, shared }
 node.status();                // Status { state, node_id, name, ip6, network, map_version, peers }
+node.status().peers[0].services.clone(); // PeerStatus::services: the ports it published
 node.whois(source_addr)?;     // peer behind a local address of an exposed stream
+// with both addresses the answer is for exactly this connection
+node.whois_on(source_addr, local_addr)?;
 latchet::version();           // product version string
 latchet::commit();            // short build commit
 node.ping("db").await?;       // session round trip
@@ -118,6 +120,9 @@ Call `node.set_power_mode(latchet::PowerMode::Background)`,
 control and data traffic until resumed (`Silent` pauses control and emits zero
 packets until switched back).
 
+On a host that reports network changes only to the application, call
+`node.network_changed()` so the node connects again at once.
+
 The SDK's structs and enums are `#[non_exhaustive]`: match with a wildcard arm.
 
 ## Routes
@@ -133,7 +138,10 @@ node.set_router(true)?;   // switch the role on or off while the node runs
 ```
 
 A routed target is an IPv4 address or a host name, resolved once by the router.
-Build a router node with `.router(true)`. See [Recipe: deploy a router node](recipe-router.md).
+Build a router node with `.router(true)`. With a state directory, `.router(true)`
+is saved across restarts: a later start without `.router(true)` or with
+`.router(false)` keeps the role on; call `node.set_router(false)` to turn it off.
+See [Recipe: deploy a router node](recipe-router.md).
 
 ## Delegation
 
@@ -163,7 +171,7 @@ and `hint: String`. Match on `code` (`code.as_str()`); see
 ## Size and memory
 
 <!-- sdk-footprint:rust -->
-Measured footprint on Linux x86_64 (`v0.2.0` sizes, `v0.2.7` memory): **6.7 MiB** binary size increment by default (**3.7 MiB** after adding the settings below to `Cargo.toml`) and **4.4 MiB** idle memory increment ([size and memory table](../resource-usage.md)).
+Measured footprint on Linux x86_64 (`v0.2.0` sizes, `v0.2.8` memory): **6.7 MiB** binary size increment by default (**3.7 MiB** after adding the settings below to `Cargo.toml`) and **4.4 MiB** idle memory increment ([size and memory table](../resource-usage.md)).
 
 Cargo does not inherit `[profile.release]` from dependencies. Adding this block to your application's `Cargo.toml` brings the Linux x86_64 increment down to **3.7 MiB**:
 

@@ -30,21 +30,23 @@ import (
 )
 
 var (
-	name     = flag.String("name", "", "name to join with")
-	stateDir = flag.String("state-dir", "", "keep the identity here; empty means an ephemeral node")
-	target   = flag.String("target", "", "member, or address behind a router, to reach")
-	router   = flag.String("router", "", "router to go through")
-	port     = flag.Uint("port", 0, "port to serve or to reach")
-	udpPort  = flag.Uint("udp-port", 0, "UDP port to echo on, in serve mode")
-	total    = flag.Int64("bytes", 65536, "payload size of a transfer")
-	wantPath = flag.String("path", "", "wait for this path to the target before the transfer")
-	upload   = flag.Bool("upload", false, "send only; the other side has to discard")
-	sink     = flag.Bool("sink", false, "in serve mode, count what arrives instead of echoing it")
-	count    = flag.Int("count", 20, "datagrams of each size")
-	sizes    = flag.String("sizes", "64", "datagram payload sizes, separated by commas")
-	timeout  = flag.Duration("timeout", 60*time.Second, "limit for one operation")
-	seconds  = flag.Int("seconds", 1200, "how long to run in serve, hold and via mode")
-	every    = flag.Duration("every", 200*time.Millisecond, "pause between rounds in hold and via mode")
+	name        = flag.String("name", "", "name to join with")
+	stateDir    = flag.String("state-dir", "", "keep the identity here; empty means an ephemeral node")
+	target      = flag.String("target", "", "member, or address behind a router, to reach")
+	router      = flag.String("router", "", "router to go through")
+	port        = flag.Uint("port", 0, "port to serve or to reach")
+	udpPort     = flag.Uint("udp-port", 0, "UDP port to echo on, in serve mode")
+	total       = flag.Int64("bytes", 65536, "payload size of a transfer")
+	wantPath    = flag.String("path", "", "wait for this path to the target before the transfer")
+	upload      = flag.Bool("upload", false, "send only; the other side has to discard")
+	sink        = flag.Bool("sink", false, "in serve mode, count what arrives instead of echoing it")
+	count       = flag.Int("count", 20, "datagrams of each size")
+	sizes       = flag.String("sizes", "64", "datagram payload sizes, separated by commas")
+	timeout     = flag.Duration("timeout", 60*time.Second, "limit for one operation")
+	delay       = flag.Duration("delay", 0, "wait after joining before dialling")
+	seconds     = flag.Int("seconds", 1200, "how long to run in serve, hold and via mode")
+	every       = flag.Duration("every", 200*time.Millisecond, "pause between rounds in hold and via mode")
+	redialEvery = flag.Duration("redial-every", 0, "in hold mode, keep retrying redial at this interval instead of exiting")
 )
 
 var output sync.Mutex
@@ -98,6 +100,19 @@ func run(mode string) error {
 	}
 	assigned, _ := node.Name()
 	emit("up", row{"name": assigned, "version": latchet.Version(), "up_ms": time.Since(begin).Milliseconds()})
+	if evCh, evErr := node.Events(ctx); evErr == nil {
+		go func() {
+			for ev := range evCh {
+				if ev.Kind == "netmap_rejected" {
+					code := ""
+					if ev.Code != nil {
+						code = *ev.Code
+					}
+					emit("netmap_rejected", row{"code": code, "error": ev.Message})
+				}
+			}
+		}()
+	}
 	switch mode {
 	case "serve":
 		err = serve(ctx, node)
@@ -231,6 +246,15 @@ func pathTo(node *latchet.Node, member string) string {
 }
 
 func dial(ctx context.Context, node *latchet.Node) error {
+	if *delay > 0 {
+		timer := time.NewTimer(*delay)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return ctx.Err()
+		case <-timer.C:
+		}
+	}
 	if *wantPath != "" {
 		// A path is only tried while something is using it.
 		warm, err := open(ctx, node)
@@ -321,14 +345,23 @@ func hold(ctx context.Context, node *latchet.Node) error {
 		case <-time.After(*every):
 		}
 	}
-	again, err := open(ctx, node)
-	if err != nil {
-		emit("redial", problem(err))
-		return nil
+	for {
+		again, err := open(ctx, node)
+		if err != nil {
+			emit("redial", problem(err))
+		} else {
+			again.Close()
+			emit("redial", nil)
+		}
+		if *redialEvery <= 0 {
+			return nil
+		}
+		select {
+		case <-ctx.Done():
+			return nil
+		case <-time.After(*redialEvery):
+		}
 	}
-	again.Close()
-	emit("redial", nil)
-	return nil
 }
 
 func datagrams(ctx context.Context, node *latchet.Node) error {
@@ -376,7 +409,9 @@ func via(ctx context.Context, node *latchet.Node) error {
 		fields := row{}
 		conn, err := open(ctx, node)
 		if err == nil {
-			_ = conn.SetDeadline(time.Now().Add(*timeout))
+			// A router can stop in the middle of a connection; the next one
+			// is what shows the standby.
+			_ = conn.SetDeadline(time.Now().Add(min(*timeout, 2*time.Second)))
 			var read int
 			if read, err = conn.Read(buffer); err == nil {
 				fields["answer"] = strings.TrimSpace(string(buffer[:read]))

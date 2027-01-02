@@ -1,8 +1,9 @@
 // Browser checks for the built site. Usage:
 //   PLAYWRIGHT_CORE=/path/to/playwright-core/index.mjs [AXE_CORE=/path/to/axe.min.js] [BROWSER_CHANNEL=msedge] \
-//     node site/tests/browser-checks.mjs [BASE_URL]
-// Serve a build first: scripts/check-site-urls.py --serve 4412
-// Not part of `make check` (it needs a browser); run it after changing the site shell.
+//     make site-browser
+// Or serve a build directly with `scripts/check-site-urls.py --serve 4412` and run
+// `node site/tests/browser-checks.mjs [BASE_URL]`. Not part of `make check` (it needs a browser);
+// CI runs it in the `site-browser` job.
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 
@@ -101,6 +102,100 @@ await check('search button passes label-content-name-mismatch on desktop routes'
       p + ': ' + results.violations.map((v) => v.id + ': ' + v.nodes.map((n) => n.html).join(', ')).join('; ')
     );
     await c.close();
+  }
+});
+
+await check('wide tables are wrapped in a keyboard-focusable scroll region on mobile and desktop', async () => {
+  const routes = [
+    ['/reference/firewall-ports', 'Scrollable table'],
+    ['/zh/reference/firewall-ports', '\u53ef\u6eda\u52a8\u8868\u683c'],
+  ];
+  for (const viewport of [
+    { width: 390, height: 844 },
+    { width: 1440, height: 900 },
+  ]) {
+    for (const [path, expectedLabel] of routes) {
+      const c = await context({ viewport, locale: 'en-US' });
+      const page = await c.newPage();
+      await page.goto(base + path, { waitUntil: 'networkidle' });
+      await page.addScriptTag({ content: axeSource });
+      const results = await page.evaluate(() =>
+        window.axe.run(document, { runOnly: ['scrollable-region-focusable'] })
+      );
+      assert.equal(
+        results.violations.length,
+        0,
+        `${path} (${viewport.width}x${viewport.height}): ` +
+          results.violations.map((v) => v.id + ': ' + v.nodes.map((n) => n.html).join(', ')).join('; ')
+      );
+      const tableMeta = await page.evaluate(() =>
+        [...document.querySelectorAll('.sl-markdown-content table')].map((table) => {
+          const wrapper = table.parentElement;
+          const tableStyle = getComputedStyle(table);
+          return {
+            wrapped: Boolean(wrapper && wrapper.matches('div.table-scroll')),
+            tabindex: wrapper?.getAttribute('tabindex'),
+            role: wrapper?.getAttribute('role'),
+            ariaLabel: wrapper?.getAttribute('aria-label'),
+            display: tableStyle.display,
+            overflowX: tableStyle.overflowX,
+            overflowY: tableStyle.overflowY,
+          };
+        })
+      );
+      assert.ok(tableMeta.length >= 2, `${path}: expected at least 2 tables`);
+      for (const meta of tableMeta) {
+        assert.equal(meta.wrapped, true, path);
+        assert.equal(meta.tabindex, '0', path);
+        assert.equal(meta.role, 'group', path);
+        assert.equal(meta.ariaLabel, expectedLabel, path);
+        assert.equal(meta.display, 'table', path);
+        assert.equal(meta.overflowX, 'visible', path);
+        assert.equal(meta.overflowY, 'visible', path);
+      }
+      if (viewport.width === 390) {
+        // Tab from the heading link directly preceding the first table so :focus-visible activates naturally.
+        const precedingLink = page.locator('.sl-markdown-content .sl-heading-wrapper a').first();
+        await precedingLink.focus();
+        await page.keyboard.press('Tab');
+        const wrapper = page.locator('.sl-markdown-content .table-scroll').first();
+        await page.keyboard.press('ArrowRight');
+        await page.waitForFunction(
+          () => (document.querySelector('.sl-markdown-content .table-scroll')?.scrollLeft ?? 0) > 0,
+          undefined,
+          { timeout: 2000 }
+        );
+        const state = await wrapper.evaluate((el) => {
+          const style = getComputedStyle(el);
+          const rect = el.getBoundingClientRect();
+          const header = document.querySelector('header.header');
+          const headerBottom = header ? header.getBoundingClientRect().bottom : 0;
+          return {
+            active: document.activeElement === el,
+            scrollWidth: el.scrollWidth,
+            clientWidth: el.clientWidth,
+            scrollLeft: el.scrollLeft,
+            outlineWidth: style.outlineWidth,
+            outlineStyle: style.outlineStyle,
+            top: rect.top,
+            headerBottom,
+          };
+        });
+        assert.equal(state.active, true, `${path}: Tab should focus the table scroll wrapper`);
+        assert.ok(state.scrollWidth > state.clientWidth, `${path}: table should overflow at 390px`);
+        assert.ok(
+          state.scrollLeft > 0,
+          `${path}: ArrowRight should scroll table horizontally (scrollLeft=${state.scrollLeft})`
+        );
+        assert.equal(state.outlineWidth, '2px', `${path}: focus outline should be 2px`);
+        assert.equal(state.outlineStyle, 'solid', `${path}: focus outline should be solid`);
+        assert.ok(
+          state.top >= state.headerBottom,
+          `${path}: focused table top (${state.top}) should not be obscured by sticky header (${state.headerBottom})`
+        );
+      }
+      await c.close();
+    }
   }
 });
 
@@ -216,7 +311,7 @@ await check('copy and view actions are present', async () => {
   assert.equal(await page.locator('.doc-actions a').getAttribute('href'), '/spec/relay.md');
   assert.equal(await page.locator('.doc-actions button[data-copy-md]').getAttribute('data-copy-md'), '/spec/relay.md');
   await page.goto(base + '/');
-  assert.equal(await page.locator('.doc-actions a').getAttribute('href'), '/llms.txt');
+  assert.equal(await page.locator('.doc-actions a').getAttribute('href'), '/index.md');
   await c.close();
 });
 

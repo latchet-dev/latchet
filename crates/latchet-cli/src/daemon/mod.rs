@@ -11,6 +11,7 @@
 //! stops the TUN bridge and logs the node out.
 
 mod access;
+pub mod exit_dns;
 mod host;
 pub mod local_proxy;
 mod machine;
@@ -23,8 +24,9 @@ pub mod settings;
 mod test_panic;
 pub mod view;
 
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::future::Future;
+use std::net::{IpAddr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -35,6 +37,7 @@ use serde_json::{json, Value};
 use tokio::sync::{mpsc, watch};
 use tokio::task::JoinHandle;
 
+use latchet_core::lan::{Interfaces, IpNet, NotAttached, Sources};
 use latchet_core::node::{ConnectionState, Node, NodeConfig, NodeEvent, Target};
 use latchet_core::services::{ExposeOptions, LocalTarget};
 use latchet_core::state::StateLocation;
@@ -51,9 +54,9 @@ pub(crate) use crate::daemon::host::{forget_offline, log_out_offline};
 use crate::daemon::host::{has_ended, Ended, Host};
 use crate::daemon::protocol::{check_port_list, Method};
 use crate::daemon::publications::{
-    Exposed, Forwarded, Publications, StagedExpose, UdpExposed, UdpForwardSocket,
+    Exposed, Forwarded, Listener, Publications, StagedExpose, UdpExposed, UdpForwardSocket,
 };
-use crate::daemon::server::{decode, Handler, HandlerFuture};
+use crate::daemon::server::{decode, BoxedStream, Handler, HandlerFuture, StreamHandlerFuture};
 use crate::daemon::view::{
     doctor_snapshot, peer_views, route_views, services_view, status_view, AccessRequestItemView,
     AccessRequestSubmitView, AccessRequestsView, ControlView, DialCheckView, EventView, EventsView,
@@ -128,7 +131,7 @@ pub struct UpOptions {
     pub bypass_mark: Option<u32>,
     /// Send the traffic no more specific route claims through the exit node a
     /// route offers, and keep doing so at the next start. Needs the TUN device.
-    pub exit_node: bool,
+    pub exit_node: Option<settings::ExitNodeStart>,
     /// Optional declarative config file watched for live reloads.
     pub config_file: Option<PathBuf>,
     /// Static declarative entries from CLI flags and environment variables.
@@ -276,10 +279,25 @@ pub async fn up(options: &UpOptions) -> Result<(), ErrorObject> {
     let mut fallback = None;
     let mut failed_change = None;
     let mut require_tun = false;
+    // One listener for the whole process: a signal that arrives while a
+    // session starts or restarts must not be lost.
+    let (stop_tx, stop_rx) = watch::channel(false);
+    tokio::spawn(async move {
+        crate::sys::signal::shutdown().await;
+        let _ = stop_tx.send(true);
+    });
     loop {
         let required = std::mem::take(&mut require_tun);
-        match run_session(options, failed_change.take(), required, &mut secret_sync).await {
+        let session = run_session(
+            options,
+            failed_change.take(),
+            required,
+            &mut secret_sync,
+            &stop_rx,
+        );
+        match session.await {
             Ok(SessionEnd::Stopped) => return Ok(()),
+            Ok(SessionEnd::Restart(_)) if *stop_rx.borrow() => return Ok(()),
             Ok(SessionEnd::Restart(restart)) => {
                 require_tun = restart.require_tun;
                 fallback = restart.previous;
@@ -370,6 +388,7 @@ async fn run_session(
     failed_change: Option<ErrorObject>,
     require_tun: bool,
     secret_sync: &mut Option<SecretSync>,
+    stop_rx: &watch::Receiver<bool>,
 ) -> Result<SessionEnd, ErrorObject> {
     if options.state_secret.is_some() && options.ephemeral {
         return Err(ErrorObject::new(
@@ -388,7 +407,8 @@ async fn run_session(
         }
         None => (None, DeclarativeConfig::default()),
     };
-    let initial_desired = DeclarativeConfig::merge(&options.static_config, &initial_file_cfg)?;
+    let initial_desired = DeclarativeConfig::merge(&options.static_config, &initial_file_cfg)?
+        .with_usual_bind(options.forward_bind)?;
     let declared = settings::startup_declarations(options, &initial_desired);
     let state_dir = options.state_dir.clone();
     if protocol::Client::connect(&state_dir).await.is_ok() {
@@ -504,29 +524,33 @@ async fn run_session(
                 }
             })?
     };
-    let flagged_exit = options.exit_node;
-    let mut merged = settings::with_saved(options, &saved);
-    let further_exit = found.as_ref().is_some_and(|found| found.exit_on);
-    merged.exit_node |= further_exit;
+    let flagged_exit = options.exit_node.clone();
+    let (merged, next_saved_pref) = resolve_startup_exit(options, &saved, found.as_ref());
     let options = &merged;
-    if flagged_exit {
-        if !options.tun {
-            return Err(settings::exit_node_needs_tun());
+    if let Some(ref flagged) = flagged_exit {
+        if flagged.is_enabled() {
+            if !options.tun {
+                return Err(settings::exit_node_needs_tun());
+            }
+            mark_for_exit()?;
         }
-        mark_for_exit()?;
-        // The option does not say whose exit node. Once the chosen one is gone,
-        // no other network takes its place by itself.
-        let none = found
-            .as_ref()
-            .is_some_and(|found| found.exit == Some(NO_EXIT));
-        if !options.ephemeral && !saved.exit_node && !further_exit && !none {
-            saved.exit_node = true;
-            latchet_core::state::save_preferences(
-                &StateLocation::directory(options.state_dir.clone()),
-                &saved,
-            )?;
+        if !options.ephemeral {
+            if let Some(pref) = next_saved_pref {
+                if saved.exit_node_preference() != pref {
+                    saved.set_exit_node_preference(pref);
+                    latchet_core::state::save_preferences(
+                        &StateLocation::directory(options.state_dir.clone()),
+                        &saved,
+                    )?;
+                }
+            }
         }
-    } else if options.exit_node && options.tun {
+    } else if options
+        .exit_node
+        .as_ref()
+        .is_some_and(settings::ExitNodeStart::is_enabled)
+        && options.tun
+    {
         // A saved setting does not keep the node offline: it runs without the
         // exit node, and status says why.
         if let Err(error) = mark_for_exit() {
@@ -556,6 +580,15 @@ async fn run_session(
     let socket_address = listener.address();
     let started_unix = unix_now();
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
+    let (signalled, forward) = (stop_rx.clone(), shutdown_tx.clone());
+    tokio::spawn(async move {
+        tokio::select! {
+            _ = wait_shutdown(signalled) => {
+                let _ = forward.send(true);
+            }
+            _ = forward.closed() => {}
+        }
+    });
     let waiting = WaitingStatus::new(
         state_dir.clone(),
         socket_address.clone(),
@@ -680,7 +713,14 @@ async fn run_session(
                 return Err(error);
             }
         }
-        match Node::start(config).await {
+        let started = tokio::select! {
+            started = Node::start(config) => started,
+            _ = wait_shutdown(shutdown_rx.clone()) => {
+                stop_before_ready(&phase_tx, &shutdown_tx, serve).await;
+                return Ok(SessionEnd::Stopped);
+            }
+        };
+        match started {
             Ok(node) => {
                 // The settings were read before the network was known.
                 let former = if options.ephemeral {
@@ -767,7 +807,26 @@ async fn run_session(
     // TUN mode needs nothing from the node but its names: every address it
     // hands out comes from the local block. When it cannot run, the daemon
     // stays up and the local proxy carries the applications.
-    let exit = Arc::new(tun_bridge::exit::ExitSwitch::new(options.exit_node));
+    let initial_exit_mode = match options.exit_node.as_ref() {
+        None | Some(settings::ExitNodeStart::Explicit(settings::ExitNodeArg::Off)) => {
+            tun_bridge::exit::ExitMode::Off
+        }
+        Some(
+            settings::ExitNodeStart::Keep
+            | settings::ExitNodeStart::Explicit(settings::ExitNodeArg::Auto),
+        ) => tun_bridge::exit::ExitMode::Auto,
+        Some(settings::ExitNodeStart::Explicit(settings::ExitNodeArg::Peer(raw))) => {
+            match latchet_proto::identity::NodeId::from_hex(raw) {
+                Ok(key) => tun_bridge::exit::ExitMode::Pinned(key),
+                Err(_) => tun_bridge::exit::ExitMode::PinnedName(raw.clone()),
+            }
+        }
+    };
+    let exit = Arc::new(tun_bridge::exit::ExitSwitch::new_for_daemon(
+        initial_exit_mode,
+        (!options.ephemeral).then(|| state_dir.clone()),
+        node.clone(),
+    ));
     let tun_settings = options.tun.then(|| tun_bridge::TunSettings {
         dns: tun_bridge::DnsSettings {
             enabled: options.dns,
@@ -792,7 +851,15 @@ async fn run_session(
             Networks::new(vec![member], None)
         }
     };
-    networks.set_exit_on(options.exit_node && options.tun);
+    networks.set_exit_use(
+        exit.exit_use(
+            options
+                .exit_node
+                .as_ref()
+                .is_some_and(settings::ExitNodeStart::is_enabled)
+                && options.tun,
+        ),
+    );
     let carrying = Arc::downgrade(&networks);
     latchet_core::egress::set_carrier(Box::new(move |address| {
         carrying.upgrade()?.view().carrier(address)
@@ -873,10 +940,12 @@ async fn run_session(
                 Arc::clone(&machine),
                 networks,
             );
-            if let Err(error) = state
-                .bring_up(&initial_desired, !options.ephemeral, secret_sync)
-                .await
-            {
+            let brought_up = tokio::select! {
+                result = state.bring_up(&initial_desired, !options.ephemeral, secret_sync) => result,
+                // Stopping: the session below ends at once and cleans up.
+                _ = wait_shutdown(shutdown_rx.clone()) => Ok(()),
+            };
+            if let Err(error) = brought_up {
                 stop_before_ready(&phase_tx, &shutdown_tx, serve).await;
                 access_task.stop().await;
                 let _ = node.shutdown().await;
@@ -914,7 +983,6 @@ async fn run_session(
             std::future::pending().await
         };
         tokio::select! {
-            _ = crate::sys::signal::shutdown() => {}
             _ = waiting => {}
             error = over => {
                 removed_reason = Some(error);
@@ -1170,7 +1238,6 @@ async fn wait_for_join_file(
             last_logged = Some(Instant::now());
         }
         tokio::select! {
-            _ = crate::sys::signal::shutdown() => return JoinResolution::Shutdown,
             changed = shutdown_rx.changed() => {
                 if changed.is_err() || *shutdown_rx.borrow() {
                     return JoinResolution::Shutdown;
@@ -1210,7 +1277,6 @@ async fn wait_for_control_plane(
         // The probe is inside the select too: a stop request that arrives
         // during a probe must not be lost between two waits.
         let error = tokio::select! {
-            _ = crate::sys::signal::shutdown() => return false,
             changed = shutdown_rx.changed() => {
                 if changed.is_err() || *shutdown_rx.borrow() {
                     return false;
@@ -1233,7 +1299,6 @@ async fn wait_for_control_plane(
         let delay = control_wait_delay(attempt);
         attempt = attempt.saturating_add(1);
         tokio::select! {
-            _ = crate::sys::signal::shutdown() => return false,
             changed = shutdown_rx.changed() => {
                 if changed.is_err() || *shutdown_rx.borrow() {
                     return false;
@@ -1289,9 +1354,9 @@ fn forward_key_of(view: &ForwardView) -> Option<ForwardKey> {
     }
     let port = view.local.rsplit_once(':')?.1.parse().ok()?;
     Some(if view.udp {
-        ForwardKey::Udp(port)
+        ForwardKey::Udp(view.address, port)
     } else {
-        ForwardKey::Tcp(port)
+        ForwardKey::Tcp(view.address, port)
     })
 }
 
@@ -1301,6 +1366,11 @@ fn forward_hint_target(view: &ForwardView) -> String {
         return format!("--unix {}", view.local);
     }
     let port = view.local.rsplit_once(':').map_or("", |(_, port)| port);
+    let port = if view.address.is_some() {
+        view.local.as_str()
+    } else {
+        port
+    };
     if view.udp {
         format!("{port} --udp")
     } else {
@@ -1308,10 +1378,11 @@ fn forward_hint_target(view: &ForwardView) -> String {
     }
 }
 
-/// Tries the saved forwards that are not up yet once a second.
+/// Once a second, tries the saved forwards that are not up and follows the
+/// machine's addresses for the forwards other machines reach.
 ///
 /// A forward needs its peer in the network map, which may arrive after the
-/// daemon starts; the task ends when none is waiting any more.
+/// daemon starts, and its address, which DHCP or another Wi-Fi can take away.
 fn spawn_saved_forwards(
     state: DaemonState,
     mut shutdown_rx: watch::Receiver<bool>,
@@ -1320,6 +1391,9 @@ fn spawn_saved_forwards(
         drop(state.inner.restoring.lock().await);
         let mut interval = tokio::time::interval(CONFIG_POLL_INTERVAL);
         interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        // Whether any forward names an address; without one nothing is read.
+        let mut lan = false;
+        let mut retries: HashMap<(String, u16), Backoff> = HashMap::new();
         loop {
             tokio::select! {
                 changed = shutdown_rx.changed() => {
@@ -1328,9 +1402,18 @@ fn spawn_saved_forwards(
                     }
                 }
                 _ = interval.tick() => {
+                    let here = lan.then(|| state.addresses());
                     let waiting: Vec<ForwardView> = {
-                        let publications = state.inner.publications.lock().expect("publications");
+                        let mut publications = state.inner.publications.lock().expect("publications");
+                        if let Some(here) = &here {
+                            let here = here.as_ref().ok();
+                            publications.follow_addresses(
+                                here.map(|here| |address| here.subnets(address)),
+                            );
+                        }
                         let running = publications.forward_views();
+                        lan = publications.has_lan_forwards()
+                            || publications.saved().forward.iter().any(|v| v.address.is_some());
                         publications
                             .saved()
                             .forward
@@ -1340,19 +1423,96 @@ fn spawn_saved_forwards(
                                     v.local == view.local && v.udp == view.udp && v.unix == view.unix
                                 })
                             })
+                            // One whose address is still away waits for it.
+                            .filter(|view| {
+                                !here.as_ref().is_some_and(|here| {
+                                    here.as_ref().is_ok_and(|here| here.away(view.address))
+                                })
+                            })
                             .cloned()
                             .collect()
                     };
-                    if waiting.is_empty() {
-                        return;
-                    }
                     for view in &waiting {
                         let _ = state.restore_forward(view).await;
+                    }
+                    if !state.inner.node.status().state.is_registered() {
+                        continue;
+                    }
+                    let unpublished: Vec<ExposeView> = {
+                        let publications = state.inner.publications.lock().expect("publications");
+                        let saved = publications.saved().expose.iter();
+                        saved
+                            .filter(|view| {
+                                let proto = proto_of(&view.proto);
+                                publications
+                                    .existing_expose(proto, view.overlay_port)
+                                    .is_none()
+                            })
+                            .cloned()
+                            .collect()
+                    };
+                    for view in &unpublished {
+                        let key = (view.proto.clone(), view.overlay_port);
+                        if retries.entry(key).or_default().due() {
+                            let _ = state.restore_expose(view).await;
+                        }
                     }
                 }
             }
         }
     })
+}
+
+/// Doubles the wait between tries, up to a minute.
+#[derive(Default)]
+struct Backoff {
+    next: Option<Instant>,
+    wait: Duration,
+}
+
+impl Backoff {
+    /// True when it is time for another try, which it then counts.
+    fn due(&mut self) -> bool {
+        let now = Instant::now();
+        if self.next.is_some_and(|next| now < next) {
+            return false;
+        }
+        self.wait = (self.wait * 2).clamp(Duration::from_secs(1), Duration::from_secs(60));
+        self.next = Some(now + self.wait);
+        true
+    }
+}
+
+/// The addresses of the machine as read once, and this node's tunnel.
+struct Addresses {
+    interfaces: Interfaces,
+    tun: Option<String>,
+    ip6: Option<std::net::Ipv6Addr>,
+}
+
+impl Addresses {
+    /// The subnets of an address that other machines reach.
+    fn subnets(&self, address: IpAddr) -> Result<Vec<IpNet>, ErrorObject> {
+        self.interfaces
+            .subnets_of(address, self.tun.as_deref(), self.ip6)
+            .map_err(|why| match why {
+                NotAttached::NotHere => ErrorObject::new(
+                    ErrorCode::InvalidArgument,
+                    format!("This machine does not have the address {address} now."),
+                )
+                .with_hint("Name an address this machine has on the local network."),
+                NotAttached::Tunnel => ErrorObject::new(
+                    ErrorCode::InvalidArgument,
+                    format!("{address} is this node's address inside the network, not on the local network."),
+                )
+                .with_hint("Members of the network use latchet expose. For machines without Latchet, name the local network address."),
+            })
+    }
+
+    /// True for an address that other machines reach and no interface has.
+    fn away(&self, address: Option<IpAddr>) -> bool {
+        address.is_some_and(|address| !address.is_loopback() && !self.interfaces.has(address))
+    }
 }
 
 fn spawn_config_reconciler(
@@ -1361,6 +1521,7 @@ fn spawn_config_reconciler(
     static_config: DeclarativeConfig,
     mut last_hash: Option<[u8; 32]>,
     mut current_desired: DeclarativeConfig,
+    set_relay: impl Fn(bool) + Send + 'static,
     mut shutdown_rx: watch::Receiver<bool>,
 ) -> JoinHandle<()> {
     tokio::spawn(async move {
@@ -1368,6 +1529,7 @@ fn spawn_config_reconciler(
         let mut interval = tokio::time::interval(CONFIG_POLL_INTERVAL);
         interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         interval.tick().await;
+        let mut expose_retry = Backoff::default();
         loop {
             tokio::select! {
                 changed = shutdown_rx.changed() => {
@@ -1386,6 +1548,7 @@ fn spawn_config_reconciler(
                                         .map_err(|e| ErrorObject::new(ErrorCode::InvalidArgument, format!("{}: {e}", path.display())))
                                         .and_then(|text| config::parse_config_text(&path.display().to_string(), text))
                                         .and_then(|file_cfg| DeclarativeConfig::merge(&static_config, &file_cfg))
+                                        .and_then(|next| next.with_usual_bind(state.inner.machine.forward_bind))
                                     {
                                         Ok(next) => {
                                             last_hash = Some(hash);
@@ -1404,14 +1567,20 @@ fn spawn_config_reconciler(
                             }
                         }
                     }
-                    let has_pending_forwards = {
+                    let (has_pending_forwards, has_pending_exposes) = {
                         let pubs = state.inner.publications.lock().expect("publications");
-                        current_desired
-                            .forwards
-                            .iter()
-                            .any(|spec| !pubs.has_declarative_forward(spec))
+                        let mut forwards = current_desired.forwards.iter();
+                        let mut exposes = current_desired.exposes.iter();
+                        (
+                            forwards.any(|spec| !pubs.has_declarative_forward(spec)),
+                            exposes.any(|spec| !pubs.has_declarative_expose(spec)),
+                        )
                     };
-                    if config_changed || has_pending_forwards {
+                    // A port the server refuses is not asked for every second.
+                    let exposes_due = has_pending_exposes
+                        && state.inner.node.status().state.is_registered()
+                        && expose_retry.due();
+                    if config_changed || has_pending_forwards || exposes_due {
                         if let Err(error) = state.reconcile_declarative(&current_desired, false).await {
                             tracing::warn!(error = %error.message, "declarative config reconciliation reported an error");
                         } else if config_changed {
@@ -1421,6 +1590,10 @@ fn spawn_config_reconciler(
                                 "reloaded declarative node configuration"
                             );
                         }
+                    }
+                    if config_changed {
+                        // The file speaks for the machine, not for one network.
+                        set_relay(state.inner.node.peer_relay_offer_host());
                     }
                 }
             }
@@ -1567,6 +1740,7 @@ impl WaitingStatus {
             update_available: None,
             ready: false,
             map_version: 0,
+            netmap_rejected: None,
             peers: 0,
             shared_peers: 0,
             published: 0,
@@ -1583,6 +1757,7 @@ impl WaitingStatus {
             peer_relay: None,
             exit_node: None,
             inactive: Vec::new(),
+            removed: Vec::new(),
         }
     }
 
@@ -1688,22 +1863,20 @@ impl<H: Handler + Clone> Handler for SwitchableHandler<H> {
                             })
                         }
                         Method::LocalProxy => return value(LocalProxyView::default()),
-                        Method::DialCheck => {
-                            return Err(ErrorObject::new(
-                                ErrorCode::ControlUnavailable,
-                                "The daemon is still connecting to the control plane.",
-                            )
-                            .with_hint(
-                                "Wait for the control check to pass, inspect the daemon log, and retry.",
-                            ));
-                        }
+                        Method::DialCheck => return Err(still_connecting()),
                         Method::Down => return waiting.stop(),
                         Method::Networks => return Ok(json!([])),
                         _ => {
                             // Keep operational calls waiting while Node::start initializes
                             // DaemonState so callers polling daemon.sock never race registration.
-                            if rx.changed().await.is_err() {
-                                return Err(ErrorObject::from_code(ErrorCode::NotRunning));
+                            // Not for ever: each waiting call holds one of the
+                            // socket's slots, which status and down need too.
+                            match tokio::time::timeout(START_WAIT, rx.changed()).await {
+                                Ok(Ok(())) => {}
+                                Ok(Err(_)) => {
+                                    return Err(ErrorObject::from_code(ErrorCode::NotRunning))
+                                }
+                                Err(_) => return Err(still_connecting()),
                             }
                         }
                     },
@@ -1711,6 +1884,35 @@ impl<H: Handler + Clone> Handler for SwitchableHandler<H> {
             }
         })
     }
+
+    fn handle_stream(&self, method: Method, params: Value) -> StreamHandlerFuture {
+        let mut rx = self.phase.clone();
+        Box::pin(async move {
+            let current = rx.borrow_and_update().clone();
+            match current {
+                HandlerPhase::Running(state) => state.handle_stream(method, params).await,
+                HandlerPhase::Stopped => Err(ErrorObject::from_code(ErrorCode::NotRunning)),
+                HandlerPhase::Waiting(_) => Err(ErrorObject::new(
+                    ErrorCode::ControlUnavailable,
+                    "The daemon is waiting for a join key before starting the node.",
+                )
+                .with_hint("Provide the join key or wait for the Secret to be mounted.")),
+                HandlerPhase::Starting(_) => Err(still_connecting()),
+            }
+        })
+    }
+}
+
+/// How long a call waits for a daemon that is starting. Below the time the
+/// command line waits for an answer.
+const START_WAIT: Duration = Duration::from_secs(30);
+
+fn still_connecting() -> ErrorObject {
+    ErrorObject::new(
+        ErrorCode::ControlUnavailable,
+        "The daemon is still connecting to the control plane.",
+    )
+    .with_hint("Wait for the control check to pass, inspect the daemon log, and retry.")
 }
 
 /// A UDP service is addressed by IP: a datagram flow keeps one socket to one
@@ -1895,6 +2097,8 @@ fn peer_name(node: &Node, peer: latchet_proto::identity::NodeId) -> Option<Strin
 #[derive(Default)]
 pub struct EventBus {
     buffer: Mutex<EventBuffer>,
+    /// Why each network's newest map was refused.
+    rejected: Mutex<HashMap<NetworkId, ErrorObject>>,
 }
 
 #[derive(Default)]
@@ -1904,6 +2108,22 @@ struct EventBuffer {
 }
 
 impl EventBus {
+    fn set_rejected(&self, network: NetworkId, error: Option<ErrorObject>) {
+        let mut rejected = self.rejected.lock().expect("rejected maps");
+        match error {
+            Some(error) => rejected.insert(network, error),
+            None => rejected.remove(&network),
+        };
+    }
+
+    fn rejected(&self, network: NetworkId) -> Option<ErrorObject> {
+        self.rejected
+            .lock()
+            .expect("rejected maps")
+            .get(&network)
+            .cloned()
+    }
+
     fn push(&self, mut event: EventView) {
         let mut buffer = self.buffer.lock().expect("event buffer");
         buffer.next_seq += 1;
@@ -1915,17 +2135,34 @@ impl EventBus {
     }
 
     /// Returns the events after `after`, or the most recent ones when it is 0.
-    fn query(&self, after: u64, limit: usize) -> EventsView {
+    ///
+    /// When `network` is set, only events belonging to that network id are
+    /// returned before `limit` is applied, while `last_seq` still tracks the
+    /// daemon bus so `--follow` polling stays synchronized.
+    fn query(&self, after: u64, limit: usize, network: Option<&str>) -> EventsView {
         let buffer = self.buffer.lock().expect("event buffer");
         let limit = limit.clamp(1, EVENT_MAX);
+        let matches_network = |event: &&EventView| match network {
+            Some(id) => event.network.as_deref() == Some(id),
+            None => true,
+        };
         let events: Vec<EventView> = if after == 0 {
-            let skip = buffer.items.len().saturating_sub(limit);
-            buffer.items.iter().skip(skip).cloned().collect()
+            let mut matched: Vec<EventView> = buffer
+                .items
+                .iter()
+                .rev()
+                .filter(matches_network)
+                .take(limit)
+                .cloned()
+                .collect();
+            matched.reverse();
+            matched
         } else {
             buffer
                 .items
                 .iter()
                 .filter(|event| event.seq > after)
+                .filter(matches_network)
                 .take(limit)
                 .cloned()
                 .collect()
@@ -2007,6 +2244,8 @@ fn spawn_event_pump(
                     message: None,
                     network: Some(id.clone()),
                 }),
+                NodeEvent::NetmapRejected(error) => bus.set_rejected(network, Some(error)),
+                NodeEvent::NetmapApplied { .. } => bus.set_rejected(network, None),
                 NodeEvent::Ingress(ingress) => bus.push(EventView {
                     seq: 0,
                     ts: ingress.ts,
@@ -2072,6 +2311,8 @@ struct StateInner {
     /// Held while saved and declared ports come up beside the running
     /// network, so that what follows them does not start one twice.
     restoring: Arc<tokio::sync::Mutex<()>>,
+    /// Held while the proxy is started.
+    proxying: tokio::sync::Mutex<()>,
     egress_proxy: bool,
     machine: Arc<Machine>,
 }
@@ -2131,8 +2372,13 @@ impl DaemonState {
                 networks,
                 peer_relay_host: slot.expect("daemon peer-relay host installed"),
                 state_dir,
-                publications: Mutex::new(Publications::default()),
+                publications: Mutex::new({
+                    let mut publications = Publications::default();
+                    publications.unsaved = !machine.persist;
+                    publications
+                }),
                 restoring: Arc::default(),
+                proxying: Default::default(),
                 egress_proxy,
                 machine,
             }),
@@ -2205,10 +2451,19 @@ impl DaemonState {
             )
         };
         view.replicas = self.inner.node.chosen_replicas();
+        view.netmap_rejected = self.inner.machine.bus.rejected(self.inner.network);
         view.access = self.inner.machine.access.view();
         view.peer_relay =
             view::peer_relay_view(&self.inner.node, self.inner.node.peer_relay_offer_host());
         view
+    }
+
+    /// Relays for the other nodes of this network, or stops it.
+    fn set_relay(&self, on: bool) {
+        if self.inner.node.peer_relay_offer_host() != on {
+            self.inner.peer_relay_host.set_local_enabled(on);
+            self.inner.node.set_peer_relay_offer_host(on);
+        }
     }
 
     /// Reconciles active declarative publications and router consent to `desired`.
@@ -2262,10 +2517,7 @@ impl DaemonState {
                 None => None,
             };
             if let Some(on) = relay {
-                if self.inner.node.peer_relay_offer_host() != on {
-                    self.inner.peer_relay_host.set_local_enabled(on);
-                    self.inner.node.set_peer_relay_offer_host(on);
-                }
+                self.set_relay(on);
             }
         }
 
@@ -2281,15 +2533,31 @@ impl DaemonState {
                 if strict_expose {
                     return Err(error);
                 }
-                tracing::warn!(
-                    proto = spec.proto.as_str(),
-                    port = spec.overlay_port,
-                    error = %error.message,
-                    "could not apply declarative expose"
-                );
+                let view = ExposeView {
+                    proto: spec.proto.as_str().to_owned(),
+                    overlay_port: spec.overlay_port,
+                    local: spec.target.clone(),
+                    proxy_protocol: spec.proxy_protocol,
+                    not_running: None,
+                };
+                let news = self
+                    .inner
+                    .publications
+                    .lock()
+                    .expect("publications")
+                    .note_expose_down(view, Some(spec.clone()), &error.message);
+                if news {
+                    tracing::warn!(
+                        proto = spec.proto.as_str(),
+                        port = spec.overlay_port,
+                        error = %error.message,
+                        "could not apply declarative expose"
+                    );
+                }
             }
         }
 
+        let here = std::cell::OnceCell::new();
         for spec in &desired.forwards {
             let already = {
                 let publications = self.inner.publications.lock().expect("publications");
@@ -2298,11 +2566,25 @@ impl DaemonState {
             if already {
                 continue;
             }
+            // One that waits for its address is not tried until it is back.
+            let waiting = self.declared_down(spec).filter(|view| {
+                let publications = self.inner.publications.lock().expect("publications");
+                publications.is_down(&view.local, view.udp)
+            });
+            if let Some(view) = waiting {
+                let here = here.get_or_init(|| self.addresses());
+                if here.as_ref().is_ok_and(|here| here.away(view.address)) {
+                    continue;
+                }
+            }
             if let Err(error) = self.apply_declarative_forward(spec).await {
-                tracing::warn!(
-                    error = %error.message,
-                    "declarative forward pending until target is reachable"
-                );
+                let news = self.declared_down(spec).is_none_or(|view| {
+                    let mut publications = self.inner.publications.lock().expect("publications");
+                    publications.note_down(view, Some(spec.clone()), &error.message)
+                });
+                if news {
+                    tracing::warn!(error = %error.message, "a declared forward is not up yet");
+                }
             }
         }
 
@@ -2321,6 +2603,7 @@ impl DaemonState {
                         spec.target.clone(),
                         ExposeOptions {
                             proxy_protocol: spec.proxy_protocol,
+                            ..ExposeOptions::default()
                         },
                     )
                     .await?;
@@ -2352,33 +2635,6 @@ impl DaemonState {
         spec: &DeclarativeForward,
     ) -> Result<(), ErrorObject> {
         let forward = match (&spec.key, &spec.target) {
-            (ForwardKey::Tcp(local_port), ForwardTarget::Peer { node, port }) => {
-                let listen =
-                    std::net::SocketAddr::new(self.inner.machine.forward_bind, *local_port);
-                let handle = self
-                    .inner
-                    .node
-                    .forward_tcp(listen.to_string(), Target::from(node.clone()), *port)
-                    .await?;
-                let local = handle.local_addr();
-                Forwarded::tcp(handle, local, node.clone(), *port).with_declarative(spec.clone())
-            }
-            (ForwardKey::Udp(local_port), ForwardTarget::Peer { node, port }) => {
-                let peer = self.inner.node.resolve(&Target::from(node.clone()))?;
-                let local = std::net::SocketAddr::new(self.inner.machine.forward_bind, *local_port);
-                let listener = UdpForwardSocket::bind(local).await?;
-                let view = ForwardView {
-                    local: local.to_string(),
-                    node: node.clone(),
-                    port: *port,
-                    via: None,
-                    target: None,
-                    unix: false,
-                    udp: true,
-                };
-                Forwarded::udp(listener, self.inner.node.clone(), peer, &view)
-                    .with_declarative(spec.clone())
-            }
             (ForwardKey::Unix(path), ForwardTarget::Peer { node, port }) => {
                 let handle = self
                     .inner
@@ -2386,24 +2642,22 @@ impl DaemonState {
                     .forward_unix(path.clone(), Target::from(node.clone()), *port)
                     .await?;
                 Forwarded::unix(handle, path.display().to_string(), node.clone(), *port)
-                    .with_declarative(spec.clone())
             }
-            (ForwardKey::Tcp(local_port), ForwardTarget::Via { router, host, port }) => {
-                let listen =
-                    std::net::SocketAddr::new(self.inner.machine.forward_bind, *local_port);
-                let handle = self
-                    .inner
-                    .node
-                    .forward_tcp_via(
-                        listen.to_string(),
-                        Target::from(router.clone()),
-                        host,
-                        *port,
-                    )
-                    .await?;
-                let local = handle.local_addr();
-                Forwarded::via(handle, local, router.clone(), host.clone(), *port)
-                    .with_declarative(spec.clone())
+            (ForwardKey::Tcp(address, local_port), target) => {
+                let listener = self.listener(*address, *local_port, &spec.from)?;
+                match target {
+                    ForwardTarget::Peer { node, port } => {
+                        self.tcp_forward(listener, node, *port).await?
+                    }
+                    ForwardTarget::Via { router, host, port } => {
+                        self.via_forward(listener, router, host, *port).await?
+                    }
+                }
+            }
+            (ForwardKey::Udp(address, local_port), ForwardTarget::Peer { node, port }) => {
+                let listener = self.listener(*address, *local_port, &spec.from)?;
+                let peer = self.inner.node.resolve(&Target::from(node.clone()))?;
+                self.udp_forward(listener, peer, node, *port).await?
             }
             _ => {
                 return Err(ErrorObject::new(
@@ -2413,7 +2667,130 @@ impl DaemonState {
             }
         };
         let mut publications = self.inner.publications.lock().expect("publications");
-        publications.add_declarative_forward(forward)
+        publications.add_forward(forward.with_declarative(spec.clone()))
+    }
+
+    /// How a declared forward with an address shows while it waits.
+    fn declared_down(&self, spec: &DeclarativeForward) -> Option<ForwardView> {
+        let (address, port, udp) = match spec.key {
+            ForwardKey::Tcp(address, port) => (address?, port, false),
+            ForwardKey::Udp(address, port) => (address?, port, true),
+            ForwardKey::Unix(_) => return None,
+        };
+        let (node, remote, via, target) = match &spec.target {
+            ForwardTarget::Peer { node, port } => (node, *port, None, None),
+            ForwardTarget::Via { router, host, port } => {
+                (router, *port, Some(router.clone()), Some(host.clone()))
+            }
+        };
+        Some(ForwardView {
+            via,
+            target,
+            address: Some(address),
+            from: spec.from.iter().map(IpNet::to_string).collect(),
+            ..loopback_forward(address, port, node, remote, udp)
+        })
+    }
+
+    /// What a forward with an address needs to know about this machine.
+    fn addresses(&self) -> std::io::Result<Addresses> {
+        Ok(Addresses {
+            interfaces: Interfaces::read()?,
+            tun: self.inner.machine.access.tun_device(),
+            ip6: self.inner.node.netmap().map(|map| map.self_node.ip6),
+        })
+    }
+
+    /// The address a command names; none for the usual one.
+    fn named(&self, address: Option<IpAddr>) -> Option<IpAddr> {
+        config::named_address(address, self.inner.machine.forward_bind)
+    }
+
+    /// Where a forward listens: the named address, or the usual one.
+    fn listener(
+        &self,
+        address: Option<IpAddr>,
+        port: u16,
+        from: &[IpNet],
+    ) -> Result<Listener, ErrorObject> {
+        let local = SocketAddr::new(address.unwrap_or(self.inner.machine.forward_bind), port);
+        // A request that did not pass the command line gets the same rules.
+        let address_checked = address.map(config::listen_address).transpose()?;
+        let sources = match address_checked.filter(|address| !address.is_loopback()) {
+            Some(address) => {
+                let here = self.addresses().map_err(|error| {
+                    ErrorObject::new(
+                        ErrorCode::IoError,
+                        format!("The addresses of this machine could not be read: {error}."),
+                    )
+                    .with_hint("Try again.")
+                })?;
+                let allowed = config::allowed_sources(address, here.subnets(address)?, from)?;
+                Some(Sources::new(local, allowed))
+            }
+            None => None,
+        };
+        Ok(Listener {
+            local,
+            address,
+            from: from.to_vec(),
+            sources,
+        })
+    }
+
+    async fn tcp_forward(
+        &self,
+        listener: Listener,
+        node: &str,
+        port: u16,
+    ) -> Result<Forwarded, ErrorObject> {
+        let target = Target::from(node.to_owned());
+        let handle = self
+            .inner
+            .node
+            .forward_tcp_from(listener.local, target, port, listener.sources.clone())
+            .await?;
+        let local = handle.local_addr();
+        Ok(Forwarded::tcp(handle, local, node.to_owned(), port).with_listener(listener))
+    }
+
+    async fn via_forward(
+        &self,
+        listener: Listener,
+        router: &str,
+        host: &str,
+        port: u16,
+    ) -> Result<Forwarded, ErrorObject> {
+        let target = Target::from(router.to_owned());
+        let handle = self
+            .inner
+            .node
+            .forward_tcp_via_from(listener.local, target, host, port, listener.sources.clone())
+            .await?;
+        let local = handle.local_addr();
+        Ok(
+            Forwarded::via(handle, local, router.to_owned(), host.to_owned(), port)
+                .with_listener(listener),
+        )
+    }
+
+    async fn udp_forward(
+        &self,
+        listener: Listener,
+        peer: latchet_proto::identity::NodeId,
+        node: &str,
+        port: u16,
+    ) -> Result<Forwarded, ErrorObject> {
+        let socket = UdpForwardSocket::bind(listener.local).await?;
+        Ok(Forwarded::udp(
+            socket,
+            self.inner.node.clone(),
+            peer,
+            &listener,
+            node.to_owned(),
+            port,
+        )
+        .with_listener(listener))
     }
 }
 
@@ -2483,9 +2860,10 @@ impl DaemonState {
                 self.unexpose(params)
             }
             Method::Forward => {
-                let params: ForwardParams = decode(params)?;
+                let mut params: ForwardParams = decode(params)?;
+                params.address = self.named(params.address);
                 let same = requested_forward(&params, self.inner.machine.forward_bind)
-                    .filter(|view| self.has_forward(view));
+                    .and_then(|view| self.same_forward(&view));
                 if let Some(view) = same {
                     return already_there(&view);
                 }
@@ -2495,6 +2873,7 @@ impl DaemonState {
             }
             Method::ForwardPorts => {
                 let mut params: ForwardPortsParams = decode(params)?;
+                params.address = self.named(params.address);
                 check_port_list(
                     &params
                         .ports
@@ -2506,9 +2885,18 @@ impl DaemonState {
                 let mut answer = Vec::new();
                 let mut missing = Vec::new();
                 for pair in std::mem::take(&mut params.ports) {
-                    let view =
-                        loopback_forward(bind, pair.local, &params.node, pair.remote, params.udp);
-                    if self.has_forward(&view) {
+                    let view = asked_forward(
+                        loopback_forward(
+                            params.address.unwrap_or(bind),
+                            pair.local,
+                            &params.node,
+                            pair.remote,
+                            params.udp,
+                        ),
+                        params.address,
+                        &params.from,
+                    );
+                    if let Some(view) = self.same_forward(&view) {
                         answer.push(already_there(&view)?);
                     } else {
                         missing.push(pair);
@@ -2525,19 +2913,21 @@ impl DaemonState {
                 value(answer)
             }
             Method::ForwardVia => {
-                let params: ForwardViaParams = decode(params)?;
+                let mut params: ForwardViaParams = decode(params)?;
+                params.address = self.named(params.address);
                 let same = ForwardView {
                     via: Some(params.node.clone()),
                     target: Some(params.host.clone()),
                     ..loopback_forward(
-                        self.inner.machine.forward_bind,
+                        params.address.unwrap_or(self.inner.machine.forward_bind),
                         params.local_port,
                         &params.node,
                         params.port,
                         false,
                     )
                 };
-                if self.has_forward(&same) {
+                let same = asked_forward(same, params.address, &params.from);
+                if let Some(same) = self.same_forward(&same) {
                     return already_there(&same);
                 }
                 let view = self.forward_via(params).await?;
@@ -2561,6 +2951,7 @@ impl DaemonState {
             Method::Status
             | Method::Doctor
             | Method::Events
+            | Method::ExitNodes
             | Method::Set
             | Method::Settings
             | Method::LocalProxy
@@ -2572,6 +2963,10 @@ impl DaemonState {
                 let params: DialCheckParams = decode(params)?;
                 self.dial_check(params).await
             }
+            Method::Dial => Err(ErrorObject::new(
+                ErrorCode::Unsupported,
+                "The dial method requires a streaming daemon connection.",
+            )),
             Method::PolicyExplain => {
                 let params: PolicyExplainParams = decode(params)?;
                 let publications = self.inner.publications.lock().expect("publications");
@@ -2601,9 +2996,9 @@ impl DaemonState {
         publications.has_same_expose(view)
     }
 
-    fn has_forward(&self, view: &ForwardView) -> bool {
+    fn same_forward(&self, view: &ForwardView) -> Option<ForwardView> {
         let publications = self.inner.publications.lock().expect("publications");
-        publications.has_same_forward(view)
+        publications.same_forward(view)
     }
 
     /// Saves ports a command published, so the next start restores them.
@@ -2632,16 +3027,27 @@ impl DaemonState {
 
     /// Saves forwards a command started, like [`DaemonState::remember_exposes`].
     fn remember_forwards(&self, views: &[ForwardView]) -> Result<(), ErrorObject> {
-        if !self.inner.machine.persist {
-            return Ok(());
-        }
         let mut publications = self.inner.publications.lock().expect("publications");
         let mut next = publications.saved().clone();
         for view in views {
             next.remove_forward(&view.local, view.udp, view.unix);
         }
-        next.forward.extend(views.iter().cloned());
-        if let Err(error) = next.store(&self.inner.state_dir) {
+        // A node without saved state still remembers a forward with an address,
+        // so that it starts again when the address comes back.
+        let persist = self.inner.machine.persist;
+        let kept = views
+            .iter()
+            .filter(|view| persist || view.address.is_some());
+        next.forward.extend(kept.map(|view| ForwardView {
+            // What holds now, not what was asked for.
+            sources: Vec::new(),
+            ..view.clone()
+        }));
+        let stored = match persist {
+            true => next.store(&self.inner.state_dir),
+            false => Ok(()),
+        };
+        if let Err(error) = stored {
             for view in views {
                 let _ = publications.remove_forward(&view.local, view.udp, view.unix);
             }
@@ -2733,14 +3139,7 @@ impl DaemonState {
             (Some(path), true) if !params.udp => (vec![path.clone()], false, true),
             (None, false) => {
                 check_port_list(&params.ports)?;
-                let locals = params
-                    .ports
-                    .iter()
-                    .map(|port| {
-                        std::net::SocketAddr::new(self.inner.machine.forward_bind, *port)
-                            .to_string()
-                    })
-                    .collect();
+                let locals = params.locals(self.inner.machine.forward_bind);
                 (locals, params.udp, false)
             }
             _ => {
@@ -2766,6 +3165,8 @@ impl DaemonState {
             .collect();
         for local in &locals {
             let _ = publications.remove_forward(local, udp, unix);
+            // A saved entry that does not run has only its reason to drop.
+            publications.clear_down(local, udp);
         }
         let mut next = publications.saved().clone();
         for local in &locals {
@@ -2780,7 +3181,8 @@ impl DaemonState {
 
     /// Reads the ports and forwards that commands saved at an earlier run.
     fn load_saved(&self) -> Result<(), ErrorObject> {
-        let saved = saved::SavedPublications::load(&self.inner.state_dir)?;
+        let mut saved = saved::SavedPublications::load(&self.inner.state_dir)?;
+        saved.follow_bind(self.inner.machine.forward_bind);
         *self
             .inner
             .publications
@@ -2835,8 +3237,8 @@ impl DaemonState {
 
     /// Starts what [load_saved](Self::load_saved) found and `declared` does
     /// not name. An entry that cannot come up now (a busy local port, a service
-    /// name that does not resolve) is logged and kept; forwards are tried
-    /// again until they work.
+    /// name that does not resolve) is logged and kept, and tried again until
+    /// it works.
     async fn restore_saved(&self, declared: &DeclarativeConfig) -> Result<(), ErrorObject> {
         let saved = {
             let mut publications = self.inner.publications.lock().expect("publications");
@@ -2862,29 +3264,13 @@ impl DaemonState {
             {
                 continue;
             }
-            let params = ExposeParams {
-                port: view.overlay_port,
-                as_port: None,
-                target: Some(view.local.clone()),
-                proto: Some(view.proto.clone()),
-                proxy_protocol: view.proxy_protocol,
-            };
-            if let Err(error) = self.expose(params).await {
+            if let Err(error) = self.restore_expose(view).await {
                 tracing::warn!(
                     proto = view.proto,
                     port = view.overlay_port,
                     error = %error.message,
-                    "could not restore a saved published port"
+                    "a saved published port is not up yet; trying again"
                 );
-            } else {
-                // Taken back while the server was asked: it does not stay open.
-                let mut publications = self.inner.publications.lock().expect("publications");
-                if !publications
-                    .saved()
-                    .has_expose(&view.proto, view.overlay_port)
-                {
-                    let _ = publications.remove_expose(proto_of(&view.proto), view.overlay_port);
-                }
             }
         }
         for view in &saved.forward {
@@ -2899,6 +3285,36 @@ impl DaemonState {
                     error = %error.message,
                     "a saved forward is not up yet; trying again"
                 );
+            }
+        }
+        Ok(())
+    }
+
+    /// Publishes one saved port, and records why when it cannot.
+    async fn restore_expose(&self, view: &ExposeView) -> Result<(), ErrorObject> {
+        let params = ExposeParams {
+            port: view.overlay_port,
+            as_port: None,
+            target: Some(view.local.clone()),
+            proto: Some(view.proto.clone()),
+            proxy_protocol: view.proxy_protocol,
+        };
+        let started = self.expose(params).await;
+        // Taken back while the server was asked: it does not stay open.
+        let mut publications = self.inner.publications.lock().expect("publications");
+        let kept = publications
+            .saved()
+            .has_expose(&view.proto, view.overlay_port);
+        match started {
+            Ok(_) if !kept => {
+                let _ = publications.remove_expose(proto_of(&view.proto), view.overlay_port);
+            }
+            Ok(_) => {}
+            Err(error) => {
+                if kept {
+                    publications.note_expose_down(view.clone(), None, &error.message);
+                }
+                return Err(error);
             }
         }
         Ok(())
@@ -2927,14 +3343,16 @@ impl DaemonState {
                     )
                 })
         };
-        if let Some(host) = &view.target {
+        let started = if let Some(host) = &view.target {
             let params = ForwardViaParams {
                 local_port: local_port()?,
                 node: view.node.clone(),
                 host: host.clone(),
                 port: view.port,
+                address: view.address,
+                from: view.from.clone(),
             };
-            self.forward_via(params).await?;
+            self.forward_via(params).await.map(drop)
         } else {
             let params = ForwardParams {
                 local_port: if view.unix { None } else { Some(local_port()?) },
@@ -2942,9 +3360,21 @@ impl DaemonState {
                 port: view.port,
                 unix: view.unix.then(|| view.local.clone()),
                 udp: view.udp,
+                address: view.address,
+                from: view.from.clone(),
             };
-            self.forward(params).await?;
+            self.forward(params).await.map(drop)
+        };
+        if let Err(error) = &started {
+            let mut publications = self.inner.publications.lock().expect("publications");
+            if publications
+                .saved()
+                .has_forward(&view.local, view.udp, view.unix)
+            {
+                publications.note_down(view.clone(), None, &error.message);
+            }
         }
+        started?;
         // Taken back while the port was opened: it does not stay open.
         let mut publications = self.inner.publications.lock().expect("publications");
         if !publications
@@ -3016,11 +3446,15 @@ impl DaemonState {
             let del_arg = if unix {
                 format!("--unix {local}")
             } else {
-                let port = local.rsplit_once(':').map_or(local, |(_, p)| p);
+                let bind = self.inner.machine.forward_bind;
+                let port = match local.parse::<SocketAddr>() {
+                    Ok(at) if at.ip() == bind => at.port().to_string(),
+                    _ => local.to_owned(),
+                };
                 if udp {
                     format!("{port} --udp")
                 } else {
-                    port.to_owned()
+                    port
                 }
             };
             return Err(ErrorObject::new(
@@ -3065,6 +3499,7 @@ impl DaemonState {
                     overlay_port,
                     local: local.to_string(),
                     proxy_protocol: false,
+                    not_running: None,
                 }
             }
             "tcp" => {
@@ -3077,6 +3512,7 @@ impl DaemonState {
                         target.clone(),
                         ExposeOptions {
                             proxy_protocol: params.proxy_protocol,
+                            ..ExposeOptions::default()
                         },
                     )
                     .await?;
@@ -3089,6 +3525,7 @@ impl DaemonState {
                     overlay_port,
                     local: local.to_string(),
                     proxy_protocol: params.proxy_protocol,
+                    not_running: None,
                 }
             }
             other => {
@@ -3162,7 +3599,14 @@ impl DaemonState {
             let handle = self
                 .inner
                 .node
-                .expose_tcp_with_options(port, target, ExposeOptions { proxy_protocol })
+                .expose_tcp_with_options(
+                    port,
+                    target,
+                    ExposeOptions {
+                        proxy_protocol,
+                        ..ExposeOptions::default()
+                    },
+                )
                 .await?;
             Ok(StagedExpose::Tcp(Exposed::new(handle, port, local)))
         }
@@ -3189,8 +3633,11 @@ impl DaemonState {
             .collect();
         let node = params.node.as_str();
         let udp = params.udp;
+        let from = config::lan_sources(params.address, &params.from)?;
+        let (address, from) = (params.address, &from);
         let staged = stage_all(&locals, |local| {
-            self.stage_forward(local, remote_of[&local], node, peer, udp)
+            let listener = self.listener(address, local, from);
+            self.stage_forward(listener, remote_of[&local], node, peer, udp)
         })
         .await?;
         let views: Vec<ForwardView> = staged.iter().map(Forwarded::view).collect();
@@ -3203,99 +3650,49 @@ impl DaemonState {
 
     async fn stage_forward(
         &self,
-        local_port: u16,
+        listener: Result<Listener, ErrorObject>,
         remote_port: u16,
         node: &str,
         peer: latchet_proto::identity::NodeId,
         udp: bool,
     ) -> Result<Forwarded, ErrorObject> {
-        let local = std::net::SocketAddr::new(self.inner.machine.forward_bind, local_port);
-        self.check_forward_not_duplicate(&local.to_string(), udp, false)?;
+        let listener = listener?;
+        self.check_forward_not_duplicate(&listener.local.to_string(), udp, false)?;
         if udp {
-            let listener = UdpForwardSocket::bind(local).await?;
-            let view = ForwardView {
-                local: local.to_string(),
-                node: node.to_owned(),
-                port: remote_port,
-                via: None,
-                target: None,
-                unix: false,
-                udp: true,
-            };
-            Ok(Forwarded::udp(
-                listener,
-                self.inner.node.clone(),
-                peer,
-                &view,
-            ))
+            self.udp_forward(listener, peer, node, remote_port).await
         } else {
-            let handle = self
-                .inner
-                .node
-                .forward_tcp(
-                    local.to_string(),
-                    Target::from(node.to_owned()),
-                    remote_port,
-                )
-                .await?;
-            let local = handle.local_addr();
-            Ok(Forwarded::tcp(handle, local, node.to_owned(), remote_port))
+            self.tcp_forward(listener, node, remote_port).await
         }
     }
 
     async fn forward(&self, params: ForwardParams) -> Result<ForwardView, ErrorObject> {
         let endpoint = forward_endpoint(params.local_port, params.unix, params.udp)?;
+        let from = config::lan_sources(params.address, &params.from)?;
         let peer = self
             .inner
             .node
             .resolve(&Target::from(params.node.clone()))?;
-        match endpoint {
-            ForwardEndpoint::Tcp(local_port) => {
-                let listen = std::net::SocketAddr::new(self.inner.machine.forward_bind, local_port);
-                self.check_forward_not_duplicate(&listen.to_string(), false, false)?;
-                let handle = self
-                    .inner
-                    .node
-                    .forward_tcp(
-                        listen.to_string(),
-                        Target::from(params.node.clone()),
-                        params.port,
-                    )
-                    .await?;
-                let local = handle.local_addr();
-                let view = ForwardView {
-                    local: local.to_string(),
-                    node: params.node.clone(),
-                    port: params.port,
-                    via: None,
-                    target: None,
-                    unix: false,
-                    udp: false,
-                };
-                {
-                    let mut publications = self.inner.publications.lock().expect("publications");
-                    publications.add_forward(handle, local, params.node, params.port)?;
-                }
-                Ok(view)
+        let forward = match endpoint {
+            ForwardEndpoint::Tcp(port) => {
+                let listener = self.listener(params.address, port, &from)?;
+                self.check_forward_not_duplicate(&listener.local.to_string(), false, false)?;
+                self.tcp_forward(listener, &params.node, params.port)
+                    .await?
             }
-            ForwardEndpoint::Udp(local_port) => {
-                let local = std::net::SocketAddr::new(self.inner.machine.forward_bind, local_port);
-                self.check_forward_not_duplicate(&local.to_string(), true, false)?;
-                let listener = UdpForwardSocket::bind(local).await?;
-                let view = ForwardView {
-                    local: local.to_string(),
-                    node: params.node,
-                    port: params.port,
-                    via: None,
-                    target: None,
-                    unix: false,
-                    udp: true,
-                };
-                let mut publications = self.inner.publications.lock().expect("publications");
-                publications.add_udp_forward(listener, self.inner.node.clone(), peer, &view)?;
-                Ok(view)
+            ForwardEndpoint::Udp(port) => {
+                let listener = self.listener(params.address, port, &from)?;
+                self.check_forward_not_duplicate(&listener.local.to_string(), true, false)?;
+                self.udp_forward(listener, peer, &params.node, params.port)
+                    .await?
             }
             ForwardEndpoint::Unix(path) => {
+                if params.address.is_some() {
+                    return Err(ErrorObject::new(
+                        ErrorCode::InvalidArgument,
+                        "A Unix socket forward has no address.",
+                    )
+                    .with_hint("Leave out the address, or use a port instead of --unix."));
+                }
                 let local = path.display().to_string();
                 self.check_forward_not_duplicate(&local, false, true)?;
                 let handle = self
@@ -3303,51 +3700,26 @@ impl DaemonState {
                     .node
                     .forward_unix(path.clone(), Target::from(params.node.clone()), params.port)
                     .await?;
-                let view = ForwardView {
-                    local: local.clone(),
-                    node: params.node.clone(),
-                    port: params.port,
-                    via: None,
-                    target: None,
-                    unix: true,
-                    udp: false,
-                };
-                {
-                    let mut publications = self.inner.publications.lock().expect("publications");
-                    publications.add_unix_forward(handle, local, params.node, params.port)?;
-                }
-                Ok(view)
+                Forwarded::unix(handle, local, params.node, params.port)
             }
-        }
+        };
+        self.keep_forward(forward)
     }
 
     async fn forward_via(&self, params: ForwardViaParams) -> Result<ForwardView, ErrorObject> {
-        let listen = std::net::SocketAddr::new(self.inner.machine.forward_bind, params.local_port);
-        self.check_forward_not_duplicate(&listen.to_string(), false, false)?;
-        let handle = self
-            .inner
-            .node
-            .forward_tcp_via(
-                listen.to_string(),
-                Target::from(params.node.clone()),
-                &params.host,
-                params.port,
-            )
+        let from = config::lan_sources(params.address, &params.from)?;
+        let listener = self.listener(params.address, params.local_port, &from)?;
+        self.check_forward_not_duplicate(&listener.local.to_string(), false, false)?;
+        let forward = self
+            .via_forward(listener, &params.node, &params.host, params.port)
             .await?;
-        let local = handle.local_addr();
-        let view = ForwardView {
-            local: local.to_string(),
-            node: params.node.clone(),
-            port: params.port,
-            via: Some(params.node.clone()),
-            target: Some(params.host.clone()),
-            unix: false,
-            udp: false,
-        };
-        {
-            let mut publications = self.inner.publications.lock().expect("publications");
-            publications.add_forward_via(handle, local, params.node, params.host, params.port)?;
-        }
+        self.keep_forward(forward)
+    }
+
+    fn keep_forward(&self, forward: Forwarded) -> Result<ForwardView, ErrorObject> {
+        let view = forward.view();
+        let mut publications = self.inner.publications.lock().expect("publications");
+        publications.add_forward(forward)?;
         Ok(view)
     }
 
@@ -3357,6 +3729,8 @@ impl DaemonState {
     /// working at once.
     async fn proxy(&self, params: ProxyParams) -> Result<Value, ErrorObject> {
         let rotating = params.new;
+        // Two first calls at once would each start a proxy.
+        let _one_at_a_time = self.inner.proxying.lock().await;
         let port = {
             let mut publications = self.inner.publications.lock().expect("publications");
             if !rotating {
@@ -3367,22 +3741,20 @@ impl DaemonState {
             // Dropping the running proxy closes its tunnels and its port.
             publications.take_proxy().map(|proxy| proxy.port())
         };
-        let port = match port {
-            Some(port) => port,
-            None if self.inner.machine.persist => saved::SavedProxy::load(&self.inner.state_dir)?
-                .map(|saved| saved.port)
-                .unwrap_or(0),
-            None => 0,
+        let saved = match self.inner.machine.persist {
+            true => saved::SavedProxy::load(&self.inner.state_dir)?,
+            false => None,
         };
-        let token = latchet_core::services::new_proxy_token()?;
+        let port = port.or(saved.as_ref().map(|saved| saved.port)).unwrap_or(0);
+        // Only `--new` changes the token that programs already have.
+        let token = match saved {
+            Some(saved) if !rotating => Some(saved.token),
+            _ if rotating => Some(latchet_core::services::new_proxy_token()?),
+            _ => None,
+        };
         let mut attempts = 0;
         let proxy = loop {
-            match self
-                .inner
-                .node
-                .proxy_with(port, rotating.then(|| token.clone()))
-                .await
-            {
+            match self.inner.node.proxy_with(port, token.clone()).await {
                 Ok(proxy) => break proxy,
                 // The port of the proxy that was just dropped may take a moment to free.
                 Err(_) if rotating && attempts < 20 => {
@@ -3421,6 +3793,19 @@ impl DaemonState {
     }
 
     async fn ping(&self, params: PingParams) -> Result<Value, ErrorObject> {
+        let timeout = match params.timeout_ms {
+            Some(0) => {
+                return Err(ErrorObject::new(
+                    ErrorCode::InvalidArgument,
+                    "Ping timeout must be greater than zero.",
+                )
+                .with_hint(
+                    "Pass a positive duration, for example --timeout 5s or --timeout 500ms.",
+                ));
+            }
+            Some(ms) => Some(Duration::from_millis(ms)),
+            None => None,
+        };
         let target = Target::from(params.node.clone());
         // A peer that joined moments ago may not be in this node's map yet: the
         // map reaches the daemon through the push path, after the peer's own
@@ -3444,7 +3829,14 @@ impl DaemonState {
             .with_hint("Ping another node. latchet peers lists them."));
         }
         let started = Instant::now();
-        if let Err(error) = self.inner.node.ping(peer).await {
+        let first = match timeout {
+            Some(limit) => match tokio::time::timeout(limit, self.inner.node.ping(peer)).await {
+                Ok(result) => result,
+                Err(_) => Err(ping_timeout_error(&params.node, limit)),
+            },
+            None => self.inner.node.ping(peer).await,
+        };
+        if let Err(error) = first {
             let offline = self
                 .inner
                 .node
@@ -3458,9 +3850,23 @@ impl DaemonState {
         // The first ping may have opened the connection; the second one tells
         // how long a message takes there and back.
         let connected_ms = started.elapsed().as_millis() as u64;
-        let started = Instant::now();
-        let elapsed_ms = match self.inner.node.ping(peer).await {
-            Ok(()) => started.elapsed().as_millis() as u64,
+        let second_started = Instant::now();
+        let second = match timeout {
+            Some(limit) => {
+                let remaining = limit.saturating_sub(started.elapsed());
+                if remaining.is_zero() {
+                    Err(ping_timeout_error(&params.node, limit))
+                } else {
+                    match tokio::time::timeout(remaining, self.inner.node.ping(peer)).await {
+                        Ok(result) => result,
+                        Err(_) => Err(ping_timeout_error(&params.node, limit)),
+                    }
+                }
+            }
+            None => self.inner.node.ping(peer).await,
+        };
+        let elapsed_ms = match second {
+            Ok(()) => second_started.elapsed().as_millis() as u64,
             Err(_) => connected_ms,
         };
         let status = self.inner.node.status();
@@ -3608,7 +4014,7 @@ impl DaemonState {
                 return Err(error)
             }
             Ok(Err(error)) => (
-                dial_result(error.code).to_owned(),
+                dial_result(&error).to_owned(),
                 Some(error.code.as_str().to_owned()),
             ),
             Err(_) => ("unreachable".to_owned(), Some("timeout".to_owned())),
@@ -3622,10 +4028,51 @@ impl DaemonState {
             elapsed_ms: started.elapsed().as_millis() as u64,
         })
     }
+
+    async fn dial_stream(&self, params: DialParams) -> Result<(Value, BoxedStream), ErrorObject> {
+        if params.port == 0 {
+            return Err(ErrorObject::new(
+                ErrorCode::InvalidArgument,
+                "Port 0 is not a valid port.",
+            )
+            .with_hint("Use a port from 1 to 65535."));
+        }
+        let host = params.node.trim();
+        if host.is_empty() {
+            return Err(ErrorObject::new(
+                ErrorCode::InvalidName,
+                "The target host cannot be empty.",
+            )
+            .with_hint("Specify a peer name, custom name, or node ID."));
+        }
+        let target = Target::from(host.to_owned());
+        let stream = self
+            .inner
+            .node
+            .dial_tcp_target(&target, params.port)
+            .await?;
+        let peer = stream.peer().to_hex();
+        Ok((
+            json!({
+                "connected": true,
+                "peer": peer,
+                "port": params.port,
+            }),
+            Box::new(stream),
+        ))
+    }
 }
 
-fn dial_result(code: ErrorCode) -> &'static str {
-    match code {
+fn dial_result(error: &ErrorObject) -> &'static str {
+    // An expired signature has the code of a default denial and another remedy.
+    let text = error.message.to_ascii_lowercase();
+    if error.code == ErrorCode::PolicyDenied
+        && (text.contains("signed network policy expired")
+            || text.contains("network-lock membership"))
+    {
+        return "lock_expired";
+    }
+    match error.code {
         ErrorCode::PolicyDenied => "policy_denied",
         ErrorCode::PortNotPublished => "port_not_published",
         ErrorCode::ServiceUnavailable => "service_unavailable",
@@ -3689,13 +4136,25 @@ struct UnexposeParams {
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct UnforwardParams {
-    /// Local loopback ports to stop forwarding.
+    /// Local ports to stop forwarding.
     #[serde(default)]
     ports: Vec<u16>,
+    /// The address the forwards listen on, when it is not the usual one.
+    address: Option<IpAddr>,
     /// Local Unix socket path to stop forwarding.
     unix: Option<String>,
     #[serde(default)]
     udp: bool,
+}
+
+impl UnforwardParams {
+    fn locals(&self, bind: IpAddr) -> Vec<String> {
+        let address = self.address.unwrap_or(bind);
+        self.ports
+            .iter()
+            .map(|port| SocketAddr::new(address, *port).to_string())
+            .collect()
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -3726,6 +4185,9 @@ struct ForwardPortsParams {
     ports: Vec<PortPair>,
     #[serde(default)]
     udp: bool,
+    address: Option<IpAddr>,
+    #[serde(default)]
+    from: Vec<String>,
 }
 
 /// The answer to an add that repeats what is already in place.
@@ -3747,6 +4209,7 @@ fn exposed_view(udp: bool, port: u16, target: &str, proxy_protocol: bool) -> Opt
         overlay_port: port,
         local,
         proxy_protocol,
+        not_running: None,
     })
 }
 
@@ -3795,17 +4258,38 @@ fn loopback_forward(
         target: None,
         unix: false,
         udp,
+        address: None,
+        from: Vec::new(),
+        sources: Vec::new(),
+        not_running: None,
+    }
+}
+
+/// The view a running forward would have for this address and these ranges.
+fn asked_forward(view: ForwardView, address: Option<IpAddr>, from: &[String]) -> ForwardView {
+    let from = from.iter().map(|text| match text.parse::<IpNet>() {
+        Ok(net) => net.to_string(),
+        Err(_) => text.clone(),
+    });
+    ForwardView {
+        address,
+        from: from.collect(),
+        ..view
     }
 }
 
 fn requested_forward(params: &ForwardParams, bind: std::net::IpAddr) -> Option<ForwardView> {
     match (params.local_port, &params.unix) {
-        (Some(local), None) => Some(loopback_forward(
-            bind,
-            local,
-            &params.node,
-            params.port,
-            params.udp,
+        (Some(local), None) => Some(asked_forward(
+            loopback_forward(
+                params.address.unwrap_or(bind),
+                local,
+                &params.node,
+                params.port,
+                params.udp,
+            ),
+            params.address,
+            &params.from,
         )),
         (None, Some(path)) if !params.udp => Some(ForwardView {
             local: path.clone(),
@@ -3815,6 +4299,10 @@ fn requested_forward(params: &ForwardParams, bind: std::net::IpAddr) -> Option<F
             target: None,
             unix: true,
             udp: false,
+            address: None,
+            from: Vec::new(),
+            sources: Vec::new(),
+            not_running: None,
         }),
         _ => None,
     }
@@ -3862,6 +4350,11 @@ struct ForwardParams {
     unix: Option<String>,
     #[serde(default)]
     udp: bool,
+    /// Address to listen on; the usual one when absent.
+    address: Option<IpAddr>,
+    /// Ranges that may connect to an address other machines reach.
+    #[serde(default)]
+    from: Vec<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -3873,6 +4366,9 @@ struct ForwardViaParams {
     /// External target: an IPv4 address or a host name.
     host: String,
     port: u16,
+    address: Option<IpAddr>,
+    #[serde(default)]
+    from: Vec<String>,
 }
 
 /// The local endpoint one forward request asks for.
@@ -3923,10 +4419,26 @@ fn forward_endpoint(
     }
 }
 
+fn ping_timeout_error(node: &str, timeout: Duration) -> ErrorObject {
+    let ms = timeout.as_millis();
+    let label = if ms.is_multiple_of(1_000) {
+        format!("{}s", ms / 1_000)
+    } else {
+        format!("{ms}ms")
+    };
+    ErrorObject::new(
+        ErrorCode::Timeout,
+        format!("{node} did not answer within {label}."),
+    )
+    .with_hint("Increase --timeout or check that the peer is reachable with latchet peers.")
+}
+
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct PingParams {
     node: String,
+    #[serde(default)]
+    timeout_ms: Option<u64>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -3953,6 +4465,13 @@ struct DialCheckParams {
     port: u16,
     #[serde(default = "default_proto")]
     proto: String,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct DialParams {
+    node: String,
+    port: u16,
 }
 
 fn default_proto() -> String {
@@ -4024,6 +4543,59 @@ where
             }
         }
     }
+}
+
+/// Merges CLI `--exit-node` with saved preferences (root and further networks)
+/// and returns the effective `UpOptions` plus any preference update to save to
+/// root `node-config.json`.
+fn resolve_startup_exit(
+    options: &UpOptions,
+    saved: &latchet_core::state::NodePreferences,
+    found: Option<&host::Found>,
+) -> (UpOptions, Option<latchet_core::state::ExitNodePreference>) {
+    let mut merged = settings::with_saved(options, saved);
+    let further_exit = found.is_some_and(|found| found.exit_on);
+    if further_exit && matches!(merged.exit_node, None | Some(settings::ExitNodeStart::Keep)) {
+        merged.exit_node = Some(settings::ExitNodeStart::Explicit(
+            match found.and_then(|found| found.exit_peer) {
+                Some(key) => settings::ExitNodeArg::Peer(key.to_hex()),
+                None => settings::ExitNodeArg::Auto,
+            },
+        ));
+    }
+    if merged.exit_node == Some(settings::ExitNodeStart::Keep) {
+        merged.exit_node = Some(settings::ExitNodeStart::Explicit(
+            settings::ExitNodeArg::Auto,
+        ));
+    }
+    // The option does not say whose exit node. Once the chosen one is gone,
+    // no other network takes its place by itself.
+    let none = found.is_some_and(|found| found.exit == Some(NO_EXIT));
+    let next_pref = if !further_exit && !none {
+        options
+            .exit_node
+            .as_ref()
+            .and_then(|flagged| match flagged {
+                settings::ExitNodeStart::Keep => saved
+                    .exit_node_preference()
+                    .is_off()
+                    .then_some(latchet_core::state::ExitNodePreference::Auto),
+                settings::ExitNodeStart::Explicit(settings::ExitNodeArg::Off) => {
+                    Some(latchet_core::state::ExitNodePreference::Off)
+                }
+                settings::ExitNodeStart::Explicit(settings::ExitNodeArg::Auto) => {
+                    Some(latchet_core::state::ExitNodePreference::Auto)
+                }
+                settings::ExitNodeStart::Explicit(settings::ExitNodeArg::Peer(raw)) => {
+                    latchet_proto::identity::NodeId::from_hex(raw)
+                        .ok()
+                        .map(latchet_core::state::ExitNodePreference::Pinned)
+                }
+            })
+    } else {
+        None
+    };
+    (merged, next_pref)
 }
 
 #[cfg(test)]
@@ -4269,6 +4841,7 @@ mod tests {
             update_available: None,
             ready: false,
             map_version: 0,
+            netmap_rejected: None,
             peers: 0,
             shared_peers: 0,
             published: 0,
@@ -4285,6 +4858,7 @@ mod tests {
             peer_relay: None,
             exit_node: None,
             inactive: Vec::new(),
+            removed: Vec::new(),
         };
         let state_dir = Path::new("/tmp/state");
         let unjoined = started_lines(&status, state_dir);
@@ -4507,6 +5081,63 @@ mod tests {
     }
 
     #[test]
+    fn event_bus_filters_by_network_before_limit_and_preserves_last_seq() {
+        let bus = EventBus::default();
+        let make = |name: &str, net: &str| EventView {
+            seq: 0,
+            ts: 100,
+            kind: String::from("connection"),
+            node: None,
+            name: Some(name.to_owned()),
+            proto: String::from("tcp"),
+            port: Some(5432),
+            result: String::from("allowed"),
+            direction: Some(String::from("outbound")),
+            ingress: None,
+            source: None,
+            message: None,
+            network: Some(net.to_owned()),
+        };
+
+        // Interleave events across two networks; net-1 has the latest seq (6).
+        bus.push(make("a1", "net-1")); // seq 1
+        bus.push(make("b1", "net-2")); // seq 2
+        bus.push(make("a2", "net-1")); // seq 3
+        bus.push(make("b2", "net-2")); // seq 4
+        bus.push(make("b3", "net-2")); // seq 5
+        bus.push(make("a3", "net-1")); // seq 6
+
+        // Requesting count=2 for net-2 must return the last 2 net-2 events in ascending order,
+        // while keeping last_seq anchored to the shared bus (6).
+        let page = bus.query(0, 2, Some("net-2"));
+        assert_eq!(page.last_seq, 6);
+        let names: Vec<&str> = page
+            .events
+            .iter()
+            .filter_map(|e| e.name.as_deref())
+            .collect();
+        assert_eq!(names, vec!["b2", "b3"]);
+
+        // Pushing another net-1 event advances last_seq without returning stale net-2 events.
+        bus.push(make("a4", "net-1")); // seq 7
+        let follow_empty = bus.query(page.last_seq, 10, Some("net-2"));
+        assert!(follow_empty.events.is_empty());
+        assert_eq!(follow_empty.last_seq, 7);
+
+        // Pushing a net-2 event after seq 7 is returned cleanly on the next poll.
+        bus.push(make("b4", "net-2")); // seq 8
+        let follow_next = bus.query(follow_empty.last_seq, 10, Some("net-2"));
+        assert_eq!(follow_next.last_seq, 8);
+        assert_eq!(follow_next.events.len(), 1);
+        assert_eq!(follow_next.events[0].name.as_deref(), Some("b4"));
+
+        // Unfiltered queries for other clients are completely unaffected.
+        let all = bus.query(0, 10, None);
+        assert_eq!(all.events.len(), 8);
+        assert_eq!(all.last_seq, 8);
+    }
+
+    #[test]
     fn set_tun_on_fails_when_the_node_started_without_the_device() {
         let mut access = view::AccessView {
             mode: String::from("local-proxy"),
@@ -4538,5 +5169,134 @@ mod tests {
             ping_error("db", false, timeout.clone()).message,
             timeout.message
         );
+    }
+
+    #[test]
+    fn bare_exit_node_flag_keeps_saved_choice_for_root_and_further_networks() {
+        let key_root = latchet_proto::identity::NodeId::from_bytes([0x11; 32]);
+        let key_further = latchet_proto::identity::NodeId::from_bytes([0x22; 32]);
+        let base = UpOptions {
+            join: None,
+            join_file: None,
+            name: None,
+            hostname: None,
+            tun: true,
+            dns: false,
+            dns_resolv_conf: false,
+            dns_listen: None,
+            local_proxy: None,
+            tun_userspace: false,
+            ephemeral: false,
+            state_dir: PathBuf::from("/tmp/latchet-test"),
+            json: false,
+            gateway: false,
+            router: false,
+            router_cidrs: None,
+            cross_org_dir: None,
+            bypass_mark: None,
+            exit_node: Some(settings::ExitNodeStart::Keep),
+            config_file: None,
+            static_config: DeclarativeConfig::default(),
+            state_secret: None,
+            state_secret_namespace: None,
+            forward_bind: std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
+            status_configmap: None,
+            status_configmap_namespace: None,
+        };
+
+        // 1. Root network has a saved pinned exit: bare --exit-node keeps it
+        //    and does not overwrite node-config.json with Auto.
+        let mut saved_pinned = latchet_core::state::NodePreferences::default();
+        saved_pinned
+            .set_exit_node_preference(latchet_core::state::ExitNodePreference::Pinned(key_root));
+        let (merged, next_pref) = resolve_startup_exit(&base, &saved_pinned, None);
+        assert_eq!(
+            merged.exit_node,
+            Some(settings::ExitNodeStart::Explicit(
+                settings::ExitNodeArg::Peer(key_root.to_hex())
+            ))
+        );
+        assert_eq!(next_pref, None);
+
+        // 2. Further network has a saved pinned exit (root is off): bare
+        //    --exit-node keeps the further network's pinned choice and does
+        //    not touch root node-config.json.
+        let saved_off = latchet_core::state::NodePreferences::default();
+        let found_further = host::Found::for_exit_test(
+            Some(NetworkId::from_bytes([0xaa; 16])),
+            true,
+            Some(key_further),
+        );
+        let (merged, next_pref) = resolve_startup_exit(&base, &saved_off, Some(&found_further));
+        assert_eq!(
+            merged.exit_node,
+            Some(settings::ExitNodeStart::Explicit(
+                settings::ExitNodeArg::Peer(key_further.to_hex())
+            ))
+        );
+        assert_eq!(next_pref, None);
+
+        // 3. No saved exit anywhere: bare --exit-node enables Auto and saves Auto.
+        let (merged, next_pref) = resolve_startup_exit(&base, &saved_off, None);
+        assert_eq!(
+            merged.exit_node,
+            Some(settings::ExitNodeStart::Explicit(
+                settings::ExitNodeArg::Auto
+            ))
+        );
+        assert_eq!(
+            next_pref,
+            Some(latchet_core::state::ExitNodePreference::Auto)
+        );
+
+        // 4. Explicit --exit-node=auto overrides a saved pinned choice.
+        let mut explicit_auto = base.clone();
+        explicit_auto.exit_node = Some(settings::ExitNodeStart::Explicit(
+            settings::ExitNodeArg::Auto,
+        ));
+        let (merged, next_pref) = resolve_startup_exit(&explicit_auto, &saved_pinned, None);
+        assert_eq!(
+            merged.exit_node,
+            Some(settings::ExitNodeStart::Explicit(
+                settings::ExitNodeArg::Auto
+            ))
+        );
+        assert_eq!(
+            next_pref,
+            Some(latchet_core::state::ExitNodePreference::Auto)
+        );
+    }
+
+    #[test]
+    fn ping_params_decodes_with_and_without_timeout_ms() {
+        let legacy: PingParams =
+            serde_json::from_value(json!({ "node": "db" })).expect("legacy ping params");
+        assert_eq!(legacy.node, "db");
+        assert_eq!(legacy.timeout_ms, None);
+
+        let with_timeout: PingParams =
+            serde_json::from_value(json!({ "node": "db", "timeout_ms": 5000 }))
+                .expect("ping params with timeout");
+        assert_eq!(with_timeout.node, "db");
+        assert_eq!(with_timeout.timeout_ms, Some(5000));
+
+        let err = serde_json::from_value::<PingParams>(json!({ "node": "db", "extra": 1 }))
+            .expect_err("unknown fields must still be rejected");
+        assert!(err.to_string().contains("unknown field"));
+    }
+
+    #[test]
+    fn ping_timeout_error_routes_through_ping_error() {
+        let timeout = ping_timeout_error("db", Duration::from_secs(5));
+        assert_eq!(timeout.code, ErrorCode::Timeout);
+        assert!(timeout.message.contains("db"));
+        assert!(timeout.message.contains("5s"));
+
+        let online = ping_error("db", false, timeout.clone());
+        assert_eq!(online.code, ErrorCode::Timeout);
+
+        let offline = ping_error("db", true, timeout);
+        assert_eq!(offline.code, ErrorCode::PeerUnreachable);
+        assert!(offline.message.contains("offline"));
     }
 }

@@ -9,7 +9,7 @@
 use std::collections::BTreeSet;
 #[cfg(feature = "daemon")]
 use std::net::Ipv6Addr;
-use std::net::{Ipv4Addr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 #[cfg(feature = "daemon")]
 use std::path::PathBuf;
 #[cfg(feature = "daemon")]
@@ -410,7 +410,7 @@ async fn local_echo() -> (SocketAddr, oneshot::Receiver<SocketAddr>) {
 async fn wait_for_whois(services: &Services, addr: SocketAddr) -> PeerInfo {
     let deadline = tokio::time::Instant::now() + STEP;
     loop {
-        if let Ok(peer) = services.whois(addr) {
+        if let Ok(peer) = services.whois(addr, None) {
             return peer;
         }
         if tokio::time::Instant::now() >= deadline {
@@ -547,6 +547,21 @@ async fn expose_forwards_to_a_local_service_and_whois_names_the_peer() {
     );
     assert_eq!(handle.port(), 80);
     assert_eq!(handle.local(), LocalTarget::Addr(local));
+
+    let both = services.whois(source, Some(local)).expect("both ends");
+    assert_eq!(both.key, pair.b.id());
+    // What a dual stack listener sees.
+    let IpAddr::V4(plain) = source.ip() else {
+        panic!("the local service is reached over IPv4");
+    };
+    let mapped = SocketAddr::new(plain.to_ipv6_mapped().into(), source.port());
+    let both = services.whois(mapped, None).expect("a mapped source");
+    assert_eq!(both.key, pair.b.id());
+    let other = SocketAddr::new(local.ip(), local.port() ^ 1);
+    let error = services
+        .whois(source, Some(other))
+        .expect_err("another local address");
+    assert_eq!(error.code, ErrorCode::NotFound);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -555,7 +570,7 @@ async fn an_unknown_local_address_is_reported_as_not_found() {
     let host = FakeHost::new(&pair.a);
     let services = host.services();
     let unknown: SocketAddr = "127.0.0.1:9".parse().expect("address");
-    let error = services.whois(unknown).expect_err("unknown address");
+    let error = services.whois(unknown, None).expect_err("unknown address");
     assert_eq!(error.code, ErrorCode::NotFound);
     assert!(!error.hint.is_empty());
 }
@@ -580,6 +595,52 @@ async fn dropping_an_expose_handle_unpublishes_the_port() {
     assert_eq!(handle.port(), 81);
     drop(handle);
     assert!(!host.is_published(Proto::Tcp, 81));
+}
+
+#[cfg(feature = "daemon")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn closing_an_expose_handle_ends_open_connections_only_when_asked() {
+    let pair = start_pair(
+        NodePlan::new("api").allow_in(vec![tcp(81)]),
+        NodePlan::new("client")
+            .allow_out(vec![tcp(81)])
+            .peer_services(vec![service(Proto::Tcp, 81)]),
+    )
+    .await;
+    let services = FakeHost::new(&pair.a).services();
+    for cut_on_close in [false, true] {
+        let backend = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let options = ExposeOptions {
+            cut_on_close,
+            ..ExposeOptions::default()
+        };
+        let listener = pair.a.layer.listen_tcp(81).expect("listen");
+        let local = backend.local_addr().unwrap();
+        let handle = services.expose_tcp_options(listener, 81, local, options);
+        let dial = pair.b.layer.dial_tcp(pair.a.id(), 81);
+        let mut stream = timeout(STEP, dial).await.unwrap().expect("dial");
+        stream.write_all(b"before").await.unwrap();
+        // The first connection may be the reachability probe.
+        let mut buffer = [0u8; 6];
+        let mut machine = loop {
+            let (mut machine, _) = timeout(STEP, backend.accept()).await.unwrap().unwrap();
+            if machine.read_exact(&mut buffer).await.is_ok() {
+                break machine;
+            }
+        };
+        timeout(STEP, handle.closed()).await.unwrap();
+        if cut_on_close {
+            let end = timeout(STEP, stream.read(&mut buffer)).await.unwrap();
+            assert!(end.is_err(), "the peer sees a cut, not a clean end");
+            let end = timeout(STEP, machine.read(&mut buffer)).await.unwrap();
+            assert!(end.is_err(), "the service sees a cut, not a clean end");
+        } else {
+            machine.write_all(b"after!").await.unwrap();
+            let read = timeout(STEP, stream.read_exact(&mut buffer)).await.unwrap();
+            read.unwrap();
+            assert_eq!(&buffer, b"after!");
+        }
+    }
 }
 
 /// Reads one PROXY protocol version 2 header from a local connection.
@@ -665,6 +726,7 @@ async fn an_exposed_service_receives_the_proxy_header_before_the_first_byte() {
         local,
         ExposeOptions {
             proxy_protocol: true,
+            ..ExposeOptions::default()
         },
     );
     assert!(handle.options().proxy_protocol);
@@ -734,6 +796,190 @@ async fn forward_carries_a_local_connection_into_the_network() {
     let mut echoed = vec![0u8; "through the network".len()];
     client.read_exact(&mut echoed).await.expect("read the echo");
     assert_eq!(echoed, b"through the network");
+    echo.abort();
+}
+
+/// An end of file says that everything was sent. A side that broke off did not
+/// say that, so the other one gets an error, after what was sent before.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_connection_that_broke_off_does_not_look_finished() {
+    let pair = start_pair(
+        NodePlan::new("local")
+            .allow_out(vec![tcp(8003)])
+            .peer_services(vec![service(Proto::Tcp, 8003)]),
+        NodePlan::new("api").allow_in(vec![tcp(8003)]),
+    )
+    .await;
+    let backend = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let listener = pair.b.layer.listen_tcp(8003).expect("listen");
+    let api = FakeHost::new(&pair.b).services();
+    let _published = api.expose_tcp(listener, 8003, backend.local_addr().unwrap());
+    let local = FakeHost::new(&pair.a).services();
+    let any = "127.0.0.1:0".parse().unwrap();
+    let forward = local.forward_tcp(any, pair.b.id(), 8003).await.unwrap();
+    let proxy = local.proxy().await.expect("proxy");
+    let token = token_from_url(proxy.http_url());
+
+    for through_proxy in [false, true] {
+        let connect = async || {
+            if !through_proxy {
+                return tokio::net::TcpStream::connect(forward.local_addr())
+                    .await
+                    .unwrap();
+            }
+            let mut client = tokio::net::TcpStream::connect((Ipv4Addr::LOCALHOST, proxy.port()))
+                .await
+                .unwrap();
+            assert_eq!(socks5_authenticate(&mut client, &token, &token).await, 0);
+            assert_eq!(socks5_connect(&mut client, "api", 8003).await, 0);
+            client
+        };
+        // The first connection may be the reachability probe.
+        let accept = async || loop {
+            let (mut service, _) = timeout(STEP, backend.accept()).await.unwrap().unwrap();
+            let mut request = [0u8; 7];
+            if service.read_exact(&mut request).await.is_ok() {
+                break service;
+            }
+        };
+        for (service_breaks, orderly) in [(true, false), (false, false), (true, true)] {
+            let mut client = connect().await;
+            client.write_all(b"request").await.unwrap();
+            let mut service = accept().await;
+            let (mut breaks, mut stays) = if service_breaks {
+                (service, client)
+            } else {
+                service.write_all(b"ready").await.unwrap();
+                client.read_exact(&mut [0u8; 5]).await.unwrap();
+                (client, service)
+            };
+            breaks.write_all(b"half").await.unwrap();
+            if !orderly {
+                if std::env::consts::OS == "windows" {
+                    // There a reset takes what was not read yet with it.
+                    tokio::time::sleep(Duration::from_millis(200)).await;
+                }
+                breaks.set_zero_linger().unwrap();
+            }
+            drop(breaks);
+            let mut got = Vec::new();
+            let end = timeout(STEP, stays.read_to_end(&mut got)).await.unwrap();
+            let case = (through_proxy, service_breaks, orderly);
+            assert_eq!(got, b"half", "{case:?}");
+            assert_eq!(end.is_ok(), orderly, "{case:?}: {end:?}");
+        }
+    }
+}
+
+/// What one side wrote before it ended arrives: the last words of a client that
+/// takes no more of an answer, and an answer that is still on its way to a slow
+/// reader when the service breaks off.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn what_was_written_before_the_end_arrives() {
+    let pair = start_pair(
+        NodePlan::new("local")
+            .allow_out(vec![tcp(8004)])
+            .peer_services(vec![service(Proto::Tcp, 8004)]),
+        NodePlan::new("api").allow_in(vec![tcp(8004)]),
+    )
+    .await;
+    let backend = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let listener = pair.b.layer.listen_tcp(8004).expect("listen");
+    let api = FakeHost::new(&pair.b).services();
+    let _published = api.expose_tcp(listener, 8004, backend.local_addr().unwrap());
+    let connect = async || {
+        let dialed = pair.a.layer.dial_tcp(pair.b.id(), 8004).await;
+        let mut client = dialed.expect("dial");
+        client.write_all(b"request").await.unwrap();
+        // The first connection may be the reachability probe.
+        loop {
+            let (mut service, _) = timeout(STEP, backend.accept()).await.unwrap().unwrap();
+            let mut request = [0u8; 7];
+            if service.read_exact(&mut request).await.is_ok() {
+                break (client, service);
+            }
+        }
+    };
+
+    for _ in 0..5 {
+        let (mut client, service) = connect().await;
+        let (mut read, mut write) = service.into_split();
+        let answer =
+            tokio::spawn(async move { while write.write_all(&[7; 4096]).await.is_ok() {} });
+        client.read_exact(&mut [0; 65536]).await.unwrap();
+        client.write_all(b"last words").await.unwrap();
+        drop(client);
+        let mut got = [0; 10];
+        let read = timeout(STEP, read.read_exact(&mut got)).await.unwrap();
+        read.expect("the last words");
+        assert_eq!(&got, b"last words");
+        answer.abort();
+    }
+
+    const SIZE: usize = 5_000_000;
+    let (mut client, mut service) = connect().await;
+    let answer = tokio::spawn(async move {
+        service.write_all(&vec![7; SIZE]).await.unwrap();
+        // A reset discards what the system has not passed on to the node yet.
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        service.set_zero_linger().unwrap();
+    });
+    let (mut got, mut buffer) = (0, vec![0; 32 * 1024]);
+    let end = loop {
+        tokio::time::sleep(Duration::from_millis(15)).await;
+        match client.read(&mut buffer).await {
+            Ok(0) => break Ok(()),
+            Ok(count) => got += count,
+            Err(error) => break Err(error.kind()),
+        }
+    };
+    assert_eq!(
+        (got, end),
+        (SIZE, Err(std::io::ErrorKind::ConnectionAborted))
+    );
+    answer.await.unwrap();
+}
+
+#[cfg(feature = "daemon")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_source_that_loses_a_forward_has_its_connections_closed() {
+    use latchet_core::lan::{IpNet, Sources};
+
+    let pair = start_pair(
+        NodePlan::new("local")
+            .allow_out(vec![tcp(8002)])
+            .peer_services(vec![service(Proto::Tcp, 8002)]),
+        NodePlan::new("api").allow_in(vec![tcp(8002)]),
+    )
+    .await;
+    let echo = spawn_echo(pair.b.layer.clone(), 8002);
+    let host = FakeHost::new(&pair.a);
+    let services = host.services();
+    let loopback: IpNet = "127.0.0.0/8".parse().expect("range");
+    let listen = "127.0.0.1:0".parse().expect("address");
+    let sources = Sources::new(listen, vec![loopback]);
+    let handle = services
+        .forward_tcp_from(listen, pair.b.id(), 8002, Some(sources.clone()))
+        .await
+        .expect("forward");
+
+    // A removed forward sets no range; a changed one may not hold the source.
+    let elsewhere: IpNet = "192.0.2.0/24".parse().expect("range");
+    for now in [Vec::new(), vec![elsewhere]] {
+        sources.set(vec![loopback]);
+        let mut client = timeout(STEP, tokio::net::TcpStream::connect(handle.local_addr()))
+            .await
+            .expect("connect timed out")
+            .expect("connect");
+        client.write_all(b"open").await.expect("write");
+        let mut echoed = [0u8; 4];
+        client.read_exact(&mut echoed).await.expect("read the echo");
+        sources.set(now);
+        let read = timeout(STEP, client.read(&mut echoed))
+            .await
+            .expect("the connection stayed open");
+        assert!(matches!(read, Ok(0) | Err(_)), "{read:?}");
+    }
     echo.abort();
 }
 

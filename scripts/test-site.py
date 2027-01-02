@@ -7,6 +7,7 @@ skipped when the site has not been built; scripts/site.sh runs this file again
 after a build.
 """
 
+from html.parser import HTMLParser
 import importlib.util
 import json
 import os
@@ -38,6 +39,40 @@ def front(path):
         text = handle.read()
     block = FRONT.match(text)[1]
     return {k: json.loads(v) for k, v in (line.split(": ", 1) for line in block.splitlines())}
+
+
+class _TextLangScanner(HTMLParser):
+    VOID = frozenset(
+        {"area", "base", "br", "col", "embed", "hr", "img", "input", "link", "meta", "param", "source", "track", "wbr"}
+    )
+
+    def __init__(self):
+        super().__init__()
+        self.stack = []
+        self.nodes = []
+
+    def handle_starttag(self, tag, attrs):
+        if tag in self.VOID:
+            return
+        lang = dict(attrs).get("lang")
+        inherited = lang if lang is not None else (self.stack[-1][1] if self.stack else None)
+        self.stack.append((tag, inherited))
+
+    def handle_endtag(self, tag):
+        for i in range(len(self.stack) - 1, -1, -1):
+            if self.stack[i][0] == tag:
+                del self.stack[i:]
+                break
+
+    def handle_data(self, data):
+        text = data.strip()
+        if not text:
+            return
+        tags = {t for t, _ in self.stack}
+        if tags & {"script", "style", "option"}:
+            return
+        lang = self.stack[-1][1] if self.stack else None
+        self.nodes.append((text, lang))
 
 
 def run_sync(**kwargs):
@@ -161,13 +196,14 @@ class SyncTests(unittest.TestCase):
         by_label = {g["label"]: g for g in self.config["sidebar"]}
         reference = by_label["Reference"]
         self.assertEqual([g["label"] for g in reference["items"]], ["SDK", "CLI", "Recipes", "Guides"])
-        self.assertEqual(sum(len(g["items"]) for g in reference["items"]), 36)
+        self.assertEqual(sum(len(g["items"]) for g in reference["items"]), 37)
         self.assertIn("reference/firewall-ports", {i["slug"] for i in reference["items"][3]["items"]})
         self.assertEqual(reference["translations"]["zh-CN"], "\u53c2\u8003")
         self.assertEqual(reference["items"][2]["translations"]["zh-CN"], "\u793a\u4f8b")
         self.assertIn("Full text", by_label)
         operate = {i["slug"] for i in by_label["Operate"]["items"]}
-        self.assertLessEqual({"reference/cold-standby", "reference/recipe-public-tcp-udp"}, operate)
+        self.assertIn("reference/recipe-public-tcp-udp", operate)
+        self.assertIn("reference/cold-standby", {i["slug"] for i in by_label["Self-hosted"]["items"]})
         for group in reference["items"]:
             self.assertTrue(all(i["slug"].startswith("reference/") or i["slug"] in ("resource-usage", "c-abi", "troubleshooting") for i in group["items"]))
 
@@ -299,7 +335,7 @@ class SyncTests(unittest.TestCase):
         self.assertEqual(found, [])
 
     def test_ui_defines_async_state_strings_for_every_locale(self):
-        required = ("copied", "copy_failed", "search_loading", "search_error", "search_retry")
+        required = ("copied", "copy_failed", "search_loading", "search_error", "search_retry", "table_scroll")
         for locale in ("en",) + sync.LOCALES:
             strings = self.config["ui"][locale]
             for key in required:
@@ -311,10 +347,18 @@ class SyncTests(unittest.TestCase):
         data = front(path)
         self.assertNotIn("mdSource", data)
         self.assertIs(data["pagefind"], False)
+        self.assertIs(data["tableOfContents"], False)
         with open(path, encoding="utf-8") as handle:
             body = handle.read()
         for target in ("(/)", "(/zh)", "(/quickstart)", "(/zh/quickstart)"):
             self.assertIn(target, body)
+        zh_open = f'<section lang="{sync.LANG_TAGS["zh"]}">'
+        self.assertIn(zh_open, body)
+        self.assertIn("<h2>\u9875\u9762\u672a\u627e\u5230</h2>", body)
+        self.assertIn("</section>", body)
+        zh_section = body[body.index(zh_open) : body.index("</section>")]
+        self.assertIn("(/zh)", zh_section)
+        self.assertIn("(/zh/quickstart)", zh_section)
         self.assertFalse(os.path.exists(os.path.join(self.site, ".generated", "raw", "404.md")))
         with open(os.path.join(self.site, ".generated", "manifest.json"), encoding="utf-8") as handle:
             manifest = json.load(handle)
@@ -398,6 +442,12 @@ class BuiltSiteTests(unittest.TestCase):
         self.assertIn("/zh/quickstart<", sitemap)
         self.assertIn("/troubleshooting<", sitemap)
 
+    def test_robots_names_the_sitemap(self):
+        with open(os.path.join(DIST, "robots.txt"), encoding="utf-8") as handle:
+            robots = handle.read()
+        url = robots.split("Sitemap: ")[1].strip()
+        self.assertTrue(os.path.isfile(os.path.join(DIST, url.rsplit("/", 1)[1])), url)
+
     def test_shipped_files_pass_the_post_build_checks(self):
         with open(os.path.join(sync.ROOT, "site", ".generated", "manifest.json"), encoding="utf-8") as handle:
             manifest = json.load(handle)
@@ -411,8 +461,45 @@ class BuiltSiteTests(unittest.TestCase):
         self.assertNotIn('data-copy-md="', page)
         self.assertNotIn("data-lang-redirect", page)
         self.assertNotIn("location.replace", page)
+        self.assertNotIn("<starlight-toc", page)
+        self.assertNotIn("<mobile-starlight-toc", page)
         for href in ('href="/"', 'href="/zh"', 'href="/quickstart"', 'href="/zh/quickstart"'):
             self.assertIn(href, page)
+        scanner = _TextLangScanner()
+        scanner.feed(page)
+        cjk = re.compile(r"[\u3400-\u9fff]")
+        zh_nodes = [(text, lang) for text, lang in scanner.nodes if cjk.search(text)]
+        self.assertTrue(zh_nodes, "expected Chinese text nodes in 404.html")
+        for text, lang in zh_nodes:
+            self.assertEqual(lang, sync.LANG_TAGS["zh"], f"unexpected lang {lang!r} for {text!r}")
+
+    def test_markdown_tables_are_wrapped_in_focusable_scroll_regions(self):
+        for rel, locale in (("reference/firewall-ports", "en"), ("zh/reference/firewall-ports", "zh")):
+            page = self.page(rel)
+            expected = (
+                '<div class="table-scroll" tabindex="0" role="group" aria-label="'
+                + sync.UI[locale]["table_scroll"]
+                + '"><table>'
+            )
+            table_count = page.count("<table>")
+            self.assertGreaterEqual(table_count, 2, rel)
+            self.assertEqual(page.count(expected), table_count, rel)
+        bare = []
+        for path, rel in postbuild.walk_files(DIST):
+            if rel.startswith(("pagefind/", "_astro/")) or ("." in os.path.basename(rel) and not rel.endswith(".html")):
+                continue
+            text = postbuild.read(path)
+            if "<table" not in text:
+                continue
+            locale = "zh" if rel == "zh/index.html" or rel.startswith("zh/") else "en"
+            expected = (
+                '<div class="table-scroll" tabindex="0" role="group" aria-label="'
+                + sync.UI[locale]["table_scroll"]
+                + '"><table>'
+            )
+            if text.count("<table>") != text.count(expected):
+                bare.append(rel)
+        self.assertEqual(bare, [], "unwrapped tables found in: " + ", ".join(bare))
 
 
 class ExternalScanTests(unittest.TestCase):

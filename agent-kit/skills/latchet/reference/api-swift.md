@@ -127,7 +127,11 @@ let name = try await node.name()       // assigned node name (may carry a -2 suf
 let status = try await node.status()   // state, node id, name, ip6, peers with path and rtt
 try await node.peers()
 let routes = try await node.routes()   // [RouteInfo] { name, via, targets, ports, standby }
+status.peers.map(\.services)           // PeerStatus.services: the ports each peer published
+try await node.ping("db")              // session round trip, needs no published port
 try await node.whois("127.0.0.1:51234")   // the member behind a connection an exposed service saw
+// with both addresses the answer is for exactly this connection
+try await node.whois("127.0.0.1:51234", local: "127.0.0.1:8000")
 Latchet.version
 Latchet.commit
 
@@ -187,5 +191,5 @@ Windows and watchOS are not supported.
 ## Size and memory
 
 <!-- sdk-footprint:swift -->
-Measured footprint (`v0.2.0` sizes, `v0.2.7` memory): **3.7 MiB** static app increment on `ios-arm64` (4.2 MiB on `macos-arm64`, 4.8 MiB on Linux x86_64) and **0.3 MiB** idle `phys_footprint` increment in iOS simulator (6.8 MiB `VmRSS` on Linux; [size and memory table](<DOCS_URL>/resource-usage.md)).
+Measured footprint (`v0.2.0` sizes, `v0.2.8` memory): **3.7 MiB** static app increment on `ios-arm64` (4.2 MiB on `macos-arm64`, 4.8 MiB on Linux x86_64) and **0.3 MiB** idle `phys_footprint` increment in iOS simulator (7.5 MiB `VmRSS` on Linux; [size and memory table](<DOCS_URL>/resource-usage.md)).
 <!-- /sdk-footprint:swift -->

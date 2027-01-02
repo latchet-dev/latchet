@@ -1,0 +1,198 @@
+# Install, upgrade and uninstall on real macOS and Windows machines, with the
+# installers pointed at a release built in the run. The scripts change the
+# system they run on, so they run on hosted machines only. Also here: what no
+# other workflow runs on a push, clippy and the Swift package tests on macOS.
+# Kept apart from platform-integration, which it would make much longer.
+name: installer-real
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - packaging/**
+      - scripts/get.sh
+      - scripts/get.ps1
+      - scripts/install*
+      - crates/latchet-cli/**
+      - .github/workflows/installer-real.yml
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  server-linux:
+    name: Static Linux control server for WSL
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: dtolnay/rust-toolchain@62b06d8e4ae0728df1020d4e7e75e9a881fca394 # 1.91.0
+        with:
+          targets: x86_64-unknown-linux-musl
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          cache-on-failure: true
+      - name: Build
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends musl-tools
+          cargo build --locked --release --target x86_64-unknown-linux-musl -p latchet-server
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: latchet-server-musl
+          path: target/x86_64-unknown-linux-musl/release/latchet-server
+          retention-days: 1
+
+  windows:
+    name: Windows installer
+    needs: server-linux
+    runs-on: windows-2022
+    timeout-minutes: 45
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: dtolnay/rust-toolchain@62b06d8e4ae0728df1020d4e7e75e9a881fca394 # 1.91.0
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          cache-on-failure: true
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: latchet-server-musl
+          path: ${{ runner.temp }}/server
+      - uses: Vampire/setup-wsl@4c48163d9f981914dd8caa0fc335fe19cca5bff4 # v7.2.0
+        with:
+          distribution: Alpine-3.22
+          wsl-version: 1
+      - name: Build the CLI twice, the second time with a later version number
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/bin"
+          cargo build --locked -p latchet-cli
+          cp target/debug/latchet.exe "$RUNNER_TEMP/bin/old.exe"
+          sed -i '/^\[workspace.package\]/,/^version/ s/^version = .*/version = "0.2.99"/' Cargo.toml
+          cargo build -p latchet-cli
+          cp target/debug/latchet.exe "$RUNNER_TEMP/bin/new.exe"
+          git checkout Cargo.toml Cargo.lock
+      - name: "0. Release server and control server"
+        id: setup
+        run: scripts/installer-check-windows.ps1 setup "$env:RUNNER_TEMP\bin\old.exe" "$env:RUNNER_TEMP\bin\new.exe" "$env:RUNNER_TEMP\server\latchet-server"
+      - name: "a. PATH with an unexpanded entry survives install and uninstall"
+        if: ${{ !cancelled() && steps.setup.outcome == 'success' }}
+        run: scripts/installer-check-windows.ps1 a
+        timeout-minutes: 8
+      - name: "b. Upgrade while the task waits between restarts"
+        if: ${{ !cancelled() && steps.setup.outcome == 'success' }}
+        run: scripts/installer-check-windows.ps1 b
+        timeout-minutes: 10
+      - name: "c. Upgrade that fails after the stop"
+        if: ${{ !cancelled() && steps.setup.outcome == 'success' }}
+        run: scripts/installer-check-windows.ps1 c
+        timeout-minutes: 8
+      - name: "d. Per-user upgrade with the control server down"
+        if: ${{ !cancelled() && steps.setup.outcome == 'success' }}
+        run: scripts/installer-check-windows.ps1 d
+        timeout-minutes: 8
+      - name: "e. Reinstall with a key after uninstall"
+        if: ${{ !cancelled() && steps.setup.outcome == 'success' }}
+        run: scripts/installer-check-windows.ps1 e
+        timeout-minutes: 8
+      - name: "f. Nothing is left after uninstall"
+        if: ${{ !cancelled() && steps.setup.outcome == 'success' }}
+        run: scripts/installer-check-windows.ps1 f
+        timeout-minutes: 8
+      - name: "g. Install and upgrade started from PowerShell 7"
+        if: ${{ !cancelled() && steps.setup.outcome == 'success' }}
+        run: scripts/installer-check-windows.ps1 g
+        timeout-minutes: 8
+
+  macos:
+    name: macOS installer
+    # Needs sudo without a password, so only hosted machines.
+    runs-on: macos-15-intel
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: dtolnay/rust-toolchain@62b06d8e4ae0728df1020d4e7e75e9a881fca394 # 1.91.0
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          cache-on-failure: true
+      - name: Build the control server, and the CLI twice with two version numbers
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/bin"
+          cargo build --locked -p latchet-cli -p latchet-server
+          cp target/debug/latchet "$RUNNER_TEMP/bin/old"
+          cp target/debug/latchet-server "$RUNNER_TEMP/bin/server"
+          sed -i '' '/^\[workspace.package\]/,/^version/ s/^version = .*/version = "0.2.99"/' Cargo.toml
+          cargo build -p latchet-cli
+          cp target/debug/latchet "$RUNNER_TEMP/bin/new"
+          git checkout Cargo.toml Cargo.lock
+      - name: "0. Release server and control server"
+        id: setup
+        run: scripts/installer-check-macos.sh setup "$RUNNER_TEMP/bin/old" "$RUNNER_TEMP/bin/new" "$RUNNER_TEMP/bin/server"
+      - name: "a. Run the installer again, then upgrade"
+        if: ${{ !cancelled() && steps.setup.outcome == 'success' }}
+        run: scripts/installer-check-macos.sh a
+        timeout-minutes: 8
+      - name: "b. Upgrade that fails after the service stopped"
+        if: ${{ !cancelled() && steps.setup.outcome == 'success' }}
+        run: scripts/installer-check-macos.sh b
+        timeout-minutes: 8
+      - name: "c. First install with a bad join key"
+        if: ${{ !cancelled() && steps.setup.outcome == 'success' }}
+        run: scripts/installer-check-macos.sh c
+        timeout-minutes: 8
+      - name: "d. /usr/local/bin is missing"
+        if: ${{ !cancelled() && steps.setup.outcome == 'success' }}
+        run: scripts/installer-check-macos.sh d
+        timeout-minutes: 8
+      - name: "e. Uninstall without the plist"
+        if: ${{ !cancelled() && steps.setup.outcome == 'success' }}
+        run: scripts/installer-check-macos.sh e
+        timeout-minutes: 8
+      - name: "f. Nothing is left after uninstall"
+        if: ${{ !cancelled() && steps.setup.outcome == 'success' }}
+        run: scripts/installer-check-macos.sh f
+        timeout-minutes: 8
+      - name: "h. A removed exit route comes back"
+        if: ${{ !cancelled() && steps.setup.outcome == 'success' }}
+        run: scripts/installer-check-macos.sh h
+        timeout-minutes: 8
+
+  macos-cli:
+    name: macOS clippy of the CLI
+    runs-on: macos-15
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: dtolnay/rust-toolchain@62b06d8e4ae0728df1020d4e7e75e9a881fca394 # 1.91.0
+        with:
+          components: clippy
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          cache-on-failure: true
+      - name: "g1. cargo clippy -p latchet-cli"
+        run: cargo clippy --locked -p latchet-cli --all-targets -- -D warnings
+
+  macos-swift:
+    name: macOS Swift package tests
+    runs-on: macos-15
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - name: Install the pinned toolchain and the Apple targets
+        run: scripts/apple-toolchain.sh
+      - name: "g3. swift test, with the backup exclusion test"
+        working-directory: bindings/swift
+        run: |
+          set -euo pipefail
+          ./build.sh
+          swift test --scratch-path "$RUNNER_TEMP/spm-system" -Xlinker "-L$PWD/lib/macos-arm64" 2>&1 | tee "$RUNNER_TEMP/swift.log"
+          grep -E "testTheStateDirectoryIsLeftOutOfBackups.*passed" "$RUNNER_TEMP/swift.log"

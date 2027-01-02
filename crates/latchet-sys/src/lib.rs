@@ -19,6 +19,8 @@
 
 #[cfg(target_os = "linux")]
 mod linux;
+#[cfg(any(unix, windows))]
+mod lookup;
 #[cfg(unix)]
 mod netwatch;
 #[cfg(not(target_os = "linux"))]
@@ -29,10 +31,24 @@ pub use linux::*;
 #[cfg(not(target_os = "linux"))]
 pub use portable::*;
 
+#[cfg(any(unix, windows))]
+pub use lookup::lookup_ipv4;
 #[cfg(unix)]
 pub use netwatch::{drain_network_monitor, open_network_monitor};
 
 use std::net::SocketAddr;
+
+/// True when this process was started with the hangup signal ignored.
+#[cfg(unix)]
+pub fn hangup_ignored() -> bool {
+    // SAFETY: an all-zero sigaction is a valid value to be written over, and
+    // with no new action the call only reads the current one into it.
+    unsafe {
+        let mut current: libc::sigaction = std::mem::zeroed();
+        libc::sigaction(libc::SIGHUP, std::ptr::null(), &mut current) == 0
+            && current.sa_sigaction == libc::SIG_IGN
+    }
+}
 
 /// Takes an exclusive, nonblocking lock until the file is closed.
 pub fn try_lock_exclusive(file: &std::fs::File) -> Result<(), std::fs::TryLockError> {
@@ -55,6 +71,76 @@ pub fn try_lock_exclusive(file: &std::fs::File) -> Result<(), std::fs::TryLockEr
         } else {
             std::fs::TryLockError::Error(error)
         })
+    }
+}
+
+/// Bytes written to a TCP socket that its other end has not acknowledged.
+///
+/// 0 also where the system does not tell, and once the connection is closed.
+#[cfg(unix)]
+pub fn unacknowledged(socket: RawSocket) -> u64 {
+    #[allow(unused_mut)]
+    let mut bytes: libc::c_int = 0;
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    // SAFETY: the caller owns the socket for the duration of the call, and the
+    // kernel writes one c_int to the pointer.
+    unsafe {
+        libc::ioctl(socket, libc::TIOCOUTQ, &mut bytes);
+    }
+    #[cfg(target_vendor = "apple")]
+    // SAFETY: as above; the option is one c_int, which is the length given.
+    unsafe {
+        let mut length = std::mem::size_of_val(&bytes) as libc::socklen_t;
+        libc::getsockopt(
+            socket,
+            libc::SOL_SOCKET,
+            libc::SO_NWRITE,
+            (&mut bytes as *mut libc::c_int).cast(),
+            &mut length,
+        );
+    }
+    // Linux goes on counting what a reset connection never delivered.
+    if bytes != 0 && closed(socket) {
+        return 0;
+    }
+    u64::try_from(bytes).unwrap_or(0)
+}
+
+/// Whether the TCP connection is gone. Asked by its state, because reading the
+/// socket error would take it from whoever reads or writes next.
+#[cfg(unix)]
+fn closed(socket: RawSocket) -> bool {
+    // Both systems start their answer with the state.
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    let (option, closed) = (libc::TCP_INFO, 7);
+    #[cfg(target_vendor = "apple")]
+    let (option, closed) = (libc::TCP_CONNECTION_INFO, 0);
+    #[cfg(any(target_os = "linux", target_os = "android", target_vendor = "apple"))]
+    {
+        let mut state = 0u8;
+        let mut length: libc::socklen_t = 1;
+        // SAFETY: the caller owns the socket for the duration of the call, and
+        // the kernel writes at most the one byte given as the length.
+        let result = unsafe {
+            libc::getsockopt(
+                socket,
+                libc::IPPROTO_TCP,
+                option,
+                (&mut state as *mut u8).cast(),
+                &mut length,
+            )
+        };
+        // Apple refuses the question about a connection that it has dropped.
+        if result == 0 {
+            state == closed
+        } else {
+            cfg!(target_vendor = "apple")
+        }
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "android", target_vendor = "apple")))]
+    {
+        let _ = socket;
+        false
     }
 }
 
@@ -167,5 +253,34 @@ mod host_name_tests {
         let name = super::host_name().expect("a host name");
         assert!(!name.is_empty());
         assert!(!name.contains('\0'));
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod unacknowledged_tests {
+    use std::io::{Read, Write};
+    use std::net::{Shutdown, TcpListener, TcpStream};
+    use std::os::fd::AsRawFd;
+    use std::time::Duration;
+
+    #[test]
+    fn nothing_waits_on_a_connection_that_was_reset() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let mut server = listener.accept().unwrap().0;
+        // The client has sent everything, and reads nothing.
+        client.shutdown(Shutdown::Write).unwrap();
+        assert_eq!(server.read(&mut [0]).unwrap(), 0);
+        server.set_nonblocking(true).unwrap();
+        while server.write(&[7; 4096]).is_ok() {}
+        server.shutdown(Shutdown::Write).unwrap();
+        assert!(super::unacknowledged(server.as_raw_fd()) > 0);
+        // Closing with unread bytes resets the connection.
+        client.peek(&mut [0]).unwrap();
+        drop(client);
+        std::thread::sleep(Duration::from_millis(200));
+        assert_eq!(super::unacknowledged(server.as_raw_fd()), 0);
+        // The error is still there for whoever uses the socket next.
+        assert!(server.take_error().unwrap().is_some());
     }
 }

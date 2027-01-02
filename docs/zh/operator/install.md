@@ -1,4 +1,4 @@
-<!-- source-sha256: c9c2a900e5e22dbb894925d9cc017d4644bd08df7ec1cdb495f2e7183f958f3e -->
+<!-- source-sha256: 48b2848bf7510e09894ccdee113119ca444a2a9dc831dbff174f55e3ce8614bf -->
 # 安装 Latchet 节点
 
 把 Linux、macOS 或 Windows 机器接入你的网络。CI、容器和没人守着的机器，用[加入密钥](#用加入密钥无人值守安装)代替浏览器确认。
@@ -31,6 +31,8 @@ curl -fsSL https://get.latchet.dev | sh
 sudo latchet status
 ```
 
+托管的新网络没有任何访问规则，接入的机器之间还不能互相访问。如果是你自己的电脑，在浏览器里确认时勾选**可以访问所有节点**。其他情况到网络的**访问**页添加规则，见[策略编写指南](../reference/policy-guide.md)。
+
 安装脚本已经托管了后台服务，装完后不需要再运行 `latchet up`。检测到已有系统安装或 `--user` 安装时，不带 `--state-dir` 运行 `latchet up` 会直接拒绝启动第二个守护进程，而 `latchet status`、`latchet login` 等客户端命令会自动使用对应服务的状态目录（`/var/lib/latchet` 或 `~/.latchet`）；确实需要额外起一个前台守护进程时，请显式传入 `--state-dir <dir>`。
 
 支持 x64 和 ARM64。Linux 还支持 RISC-V 64 位，要求 glibc 2.34 或更新（Ubuntu 22.04、Debian 12 及以后）。没有 systemd 的 Linux 上，守护进程在后台运行，重启机器后不会自己再启动；安装脚本会打印启动它的命令。
@@ -50,7 +52,7 @@ RHEL 及其衍生系统的 `sudo` 不在 `/usr/local/bin` 里找命令。在这�
 | `--gateway` | 允许这个节点在 1024 以下的端口提供公网入口。 |
 | `--ephemeral` | 节点身份只留在内存里，配合临时加入密钥使用。 |
 | `--network <network>` | 在确认页预先选中这个网络。面板里复制的安装命令自带它。 |
-| `--version <version>` | 安装指定版本（如 `0.2.7` 或 `v0.2.7`），不装最新版。 |
+| `--version <version>` | 安装指定版本（如 `0.2.9` 或 `v0.2.9`），不装最新版。 |
 | `-h`, `--help` | 列出所有选项。 |
 
 用 `--user` 安装时，节点在你登录时启动：Linux 上是 systemd 用户服务，macOS 上是 LaunchAgent。Linux 没有用户级 systemd 的话，节点在后台运行，重启后不会自动再启动。安装脚本不会开启 lingering，所以你最后一个会话结束时，用户服务也会停。安装脚本把 `latchet` 放到 `~/.local/bin`，不会自动改你的 shell 配置文件；如果 `~/.local/bin` 还没在 `PATH` 里，照着安装脚本最后打印的命令执行一次（比如 `echo 'export PATH="$HOME/.local/bin:$PATH"' >> ~/.profile`）再重开终端，或者直接用 `~/.local/bin/latchet` 调用。
@@ -103,7 +105,7 @@ Windows 上，`-Tun`、`-Router` 和 `-LocalProxy` 打开的是同样的设置�
 节点可以用三种方式让本机程序访问网络：
 
 - **HTTP 代理**（`--local-proxy`）：不需要 root，不改系统 DNS。浏览器直接打开私有域名，其余流量照旧。`curl`、`git` 可以用 `latchet local-proxy --env` 接入。见[在浏览器、curl 和 git 里使用私有域名](local-proxy.md)。
-- **端口转发**：不需要 root，不改系统设置。`latchet forward add 18000 api:8000` 把一个服务转到本机端口。
+- **端口转发与 `nc`**：不改系统设置，使用 `--user` 用户服务时不需要 root。`latchet forward add 18000 api:8000` 把一个服务转到本机端口。如果只想按需转发单个 TCP 流（如 SSH）而不监听本机端口，用 `latchet nc`：`ssh -o ProxyCommand='latchet nc %h %p' api`（系统服务的控制套接字属于 root，需用 `sudo latchet nc`）。
 - **TUN**（`--tun`）：需要 root，Windows 上需要管理员权限。节点会添加网卡、路由和 DNS 设置，所有程序都能直接用节点名访问其他节点，包括 `ping` 和 `ssh`，不读代理设置的程序也一样。支持 Linux、macOS 和 Windows。见 [TUN DNS 集成](node-networking.md#tun-dns-integration)。
 
 用 SDK 的程序不需要以上任何一种。
@@ -154,7 +156,7 @@ $env:LATCHET_JOIN = [System.Net.NetworkCredential]::new('', (Read-Host 'Join key
 | `-LocalProxy` | 开启本机 HTTP 代理。 |
 | `-Tun` | 开启 TUN，所有程序都能直接用节点名访问其他节点，例如 `ping <node-name>`。需要管理员权限，所以装到整台电脑，不能和 `-User`、`-Ephemeral` 一起用。 |
 | `-NoTun` | 首次安装时不开启 TUN。之后要关闭 TUN，运行 `latchet set tun off`。 |
-| `-Version <version>` | 安装指定版本（如 `0.2.7` 或 `v0.2.7`），不装最新版。未指定时回退读取环境变量 `LATCHET_VERSION`。 |
+| `-Version <version>` | 安装指定版本（如 `0.2.9` 或 `v0.2.9`），不装最新版。未指定时回退读取环境变量 `LATCHET_VERSION`。 |
 
 `-LocalProxy` 配合 `-User`（且不带 `-Ephemeral`）安装、本机又没有其他系统代理时，Latchet 会设置当前用户的自动代理 URL（PAC）。浏览器直接可用，不需要管理员权限。系统安装（SYSTEM 身份）和 `-Ephemeral` 节点不改代理设置，只打印 PAC 地址。要让当前 PowerShell 里的 `curl` 或 `git` 也走代理，运行 `latchet local-proxy --env | Invoke-Expression`。
 
@@ -331,7 +333,7 @@ Docker 重启容器时会重建它的网络命名空间，所以重启 `latchet`
 
 ## 只装命令行工具
 
-只要 `latchet` 这个程序，不要后台服务，也不走浏览器登录（例如接入你自己的服务器），就自己下载压缩包：
+只要 `latchet` 这个程序，不要后台服务，也不走浏览器登录，就自己下载压缩包：
 
 ~~~sh
 curl -fsSLO https://get.latchet.dev/<version>/latchet-linux-amd64.tar.gz
@@ -379,7 +381,7 @@ latchet uninstall --purge --yes --json
 
 * **默认会删**：`latchet` 二进制和后台自启服务（systemd unit 及 drop-in、launchd plist、或 Windows 计划任务和启动脚本）。同时恢复被改过的系统代理并清理 TUN 残留的 DNS/路由改动。符号链接和非 Latchet 安装的文件一律不动。
 * **默认保留（仅 `--purge` 删除）**：状态目录（`/var/lib/latchet`、`~/.latchet`、`%ProgramData%\Latchet\state` 或 `%LOCALAPPDATA%\Latchet\state`）和 `/etc/latchet`。
-* **始终不动**：应用代码和数据、其他服务、非 Latchet 文件，以及服务器上的节点记录（在 <https://app.latchet.dev> 面板的 **Nodes** 标签页删除；自建服务端用 `latchet-server --data /var/lib/latchet admin node remove <node-name>` 删除）。
+* **始终不动**：应用代码和数据、其他服务、非 Latchet 文件，以及服务器上的节点记录（在 <https://app.latchet.dev> 面板的 **节点**页删除）。
 
 ### 手动卸载（兜底）
 
@@ -391,3 +393,12 @@ latchet uninstall --purge --yes --json
 * **macOS（`--user`）**：运行 `launchctl bootout "gui/$(id -u)/com.latchet.agent" 2>/dev/null || true`，删掉 `~/Library/LaunchAgents/com.latchet.agent.plist`、`~/.local/bin/latchet`，需要彻底清理时再删 `~/.latchet`。
 * **Windows（系统安装，管理员 PowerShell）**：运行 `Stop-ScheduledTask -TaskName Latchet -ErrorAction SilentlyContinue; Unregister-ScheduledTask -TaskName Latchet -Confirm:$false -ErrorAction SilentlyContinue`，停掉运行中的 `latchet` 进程，清理备注匹配 `latchet*: managed rule*` 的 NRPT 规则和 `%SystemRoot%\System32\drivers\etc\hosts` 里的 `# latchet*: managed host names` 标记块，再删掉 `%ProgramFiles%\Latchet`；要连节点身份一起清除，再删掉 `%ProgramData%\Latchet`。
 * **Windows（`-User`）**：停掉运行中的 `%LOCALAPPDATA%\Latchet\latchet.exe` 进程，如浏览器自动代理仍指向 `http://127.0.0.1:7378/latchet/proxy.pac` 则将其恢复，再删掉 `%LOCALAPPDATA%\Latchet`（若要保留节点身份则留下其中的 `state` 子目录）。
+
+## 自建服务器
+
+你自己的服务器没有登录页。先在服务器上创建加入密钥，再按[无人值守安装](#用加入密钥无人值守安装)来装。卸载节点后，在服务器上删除它的记录：
+
+```sh
+latchet-server --data /var/lib/latchet admin key create
+latchet-server --data /var/lib/latchet admin node remove <node-name>
+```

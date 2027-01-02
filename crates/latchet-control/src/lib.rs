@@ -107,11 +107,12 @@ pub mod limits {
     /// Sustained spacing of `set_endpoints` and of `set_services` requests on
     /// one connection, once the burst is used.
     pub const SET_PUBLICATION_INTERVAL: Duration = Duration::from_secs(1);
-    /// `mint_child_key` requests one connection may send at once: as many
-    /// children as a delegation scope may ever hold live, so an orchestrator
-    /// can fill its whole allowance without waiting.
+    /// `mint_child_key` requests one node may send at once: as many children
+    /// as a delegation scope may ever hold live, so an orchestrator can fill
+    /// its whole allowance without waiting.
     pub const MINT_CHILD_KEY_BURST: u32 = latchet_proto::limits::MAX_DELEGATED_CHILDREN;
-    /// Sustained spacing of `mint_child_key` requests once the burst is used.
+    /// Sustained spacing of `mint_child_key` and `revoke_child_key` requests
+    /// per node once the burst is used.
     pub const MINT_CHILD_KEY_INTERVAL: Duration = Duration::from_secs(1);
     /// Minimum spacing between two `set_peer_relay` requests on one connection.
     pub const SET_PEER_RELAY_INTERVAL: Duration = Duration::from_secs(1);
@@ -606,6 +607,9 @@ impl PeerFilter for AcceptAnyKey {
     }
 }
 
+/// How long a close waits for a peer that may never read it.
+const SHUTDOWN_WAIT: Duration = Duration::from_secs(5);
+
 /// One active registered control session tracked per node key.
 #[derive(Debug, Clone)]
 pub(crate) struct ActiveSession {
@@ -627,8 +631,11 @@ pub struct ControlServer<H: Handler> {
     next_session_id: AtomicU64,
     registration_attempts: Arc<std::sync::Mutex<HashMap<IpAddr, (u32, Instant)>>>,
     node_reconnects: Arc<std::sync::Mutex<HashMap<NodeKey, (u32, Instant)>>>,
+    /// Per-node `mint_child_key` and `revoke_child_key` rate limiters.
+    delegation_limits: Arc<std::sync::Mutex<session::DelegationLimitMap>>,
     /// Registers per source address the handler answered "not current" for.
     current_misses: Arc<std::sync::Mutex<HashMap<IpAddr, (u32, Instant)>>>,
+    current_lookups: Arc<session::Lookups>,
 }
 
 impl<H: Handler> ControlServer<H> {
@@ -649,7 +656,11 @@ impl<H: Handler> ControlServer<H> {
             next_session_id: AtomicU64::new(0),
             registration_attempts: Arc::new(std::sync::Mutex::new(HashMap::new())),
             node_reconnects: Arc::new(std::sync::Mutex::new(HashMap::new())),
+            delegation_limits: Arc::new(std::sync::Mutex::new(session::DelegationLimitMap::new(
+                Instant::now(),
+            ))),
             current_misses: Arc::new(std::sync::Mutex::new(HashMap::new())),
+            current_lookups: Arc::default(),
         }
     }
 
@@ -809,13 +820,14 @@ impl<H: Handler> ControlServer<H> {
         // under the ALPN.
         if tls.get_ref().1.alpn_protocol() != Some(naming::CONTROL_ALPN) {
             let mut tls = tls;
-            let _ = tls.shutdown().await;
+            let _ = tokio::time::timeout(SHUTDOWN_WAIT, tls.shutdown()).await;
             return Err(session::ConnectionError::NoAlpn);
         }
         debug!(node = %session::short_key(&key), %peer, "control connection accepted");
 
         let session_id = self.next_session_id.fetch_add(1, Ordering::Relaxed) + 1;
         let mut session = session::Session::new(session_id, key, peer, tls);
+        session.idle_timeout = self.config.idle_timeout;
         session.stages.accepted = accepted;
         session.stages.handshake = Some(accepted.elapsed());
         let result = self.run_session(&mut session, &mut pending).await;
@@ -837,7 +849,7 @@ impl<H: Handler> ControlServer<H> {
             }
         }
         // Send close_notify so a well behaved peer sees a clean shutdown.
-        let _ = session.tls.shutdown().await;
+        let _ = tokio::time::timeout(SHUTDOWN_WAIT, session.tls.shutdown()).await;
         self.handler.disconnected(key, session.counted).await;
         result
     }

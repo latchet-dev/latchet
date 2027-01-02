@@ -1,6 +1,6 @@
 {
   "service": "Open WebUI",
-  "summary": "Self-hosted chat UI and OpenAI-compatible API in front of one or more model servers.",
+  "summary": "Chat UI and OpenAI-compatible API in front of one or more model servers.",
   "listening_ports": [
     {
       "port": 8080,

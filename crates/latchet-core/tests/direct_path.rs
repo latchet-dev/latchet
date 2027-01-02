@@ -540,7 +540,12 @@ fn direct_path_falls_back_to_the_relay_after_silence() {
     assert_eq!(me.state.path_to(peer.id), Some(PathKind::Direct));
 
     // Silence for the dead-path window sends the traffic back to the relay.
-    let _ = me.state.tick(now + ms(1000) + DIRECT_DEAD_AFTER);
+    // Two probes that go unanswered confirm it.
+    let mut at = now + ms(1500);
+    while at < now + ms(1000) + DIRECT_DEAD_AFTER {
+        at += ms(250);
+        let _ = me.state.tick(at);
+    }
     assert_ne!(me.state.path_to(peer.id), Some(PathKind::Direct));
     assert_eq!(path_label(&me.state, peer.id), "relay:r1");
 }
@@ -754,6 +759,106 @@ fn callme_is_only_accepted_through_the_relay() {
 }
 
 #[test]
+fn another_local_address_is_no_network_change() {
+    let (mut me, peer, t0) = connected_with_direct_path(false);
+    me.state.set_local_candidates(
+        t0 + ms(100),
+        vec![host("192.0.2.10:4000"), host("172.17.0.1:4000")],
+    );
+    assert_eq!(path_label(&me.state, peer.id), "direct");
+}
+
+/// Connects `me` to `count` peers on direct paths and returns them.
+fn many_direct_peers(me: &mut Node, now: Instant, count: u8) -> Vec<Node> {
+    let peers: Vec<Node> = (0..count)
+        .map(|n| Node::new(n + 10, &format!("198.51.100.{}:5000", n + 10)))
+        .collect();
+    let entries = peers
+        .iter()
+        .enumerate()
+        .map(|(n, peer)| {
+            let own = Endpoint {
+                addr: peer.addr,
+                kind: EndpointKind::Host,
+            };
+            peer_entry(n, peer, &[own], Some("r1"))
+        })
+        .collect();
+    let map = netmap(me, entries);
+    me.state.on_netmap(now, &map);
+    me.state
+        .set_local_candidates(now, vec![host("192.0.2.10:4000")]);
+    for (n, peer) in peers.iter().enumerate() {
+        // Slowly enough for the limits on probes.
+        let at = now + ms(100 * n as u64);
+        let out = me.state.on_peer_active(at, peer.id);
+        let pong = answer_ping(peer, &ping_to(&out, peer.addr), me.addr);
+        me.state.on_path_datagram(at + ms(1), peer.addr, &pong);
+        assert_eq!(path_label(&me.state, peer.id), "direct", "peer {n}");
+    }
+    peers
+}
+
+#[test]
+fn a_nat_with_a_port_for_each_peer_does_not_disturb_the_direct_paths() {
+    let t0 = Instant::now();
+    let mut me = Node::new(1, "192.0.2.10:4000");
+    let peers = many_direct_peers(&mut me, t0, 12);
+    me.state
+        .set_observed_ips(t0 + ms(1_300), ["203.0.113.9".parse().expect("address")]);
+    let (mut probes, mut changes) = (0, 0);
+    for second in 2..32 {
+        let at = t0 + ms(1000 * second);
+        let out = me.state.tick(at);
+        for (n, peer) in peers.iter().enumerate() {
+            let Some(probe) = out.iter().find_map(|out| match out {
+                Outbound::Direct { to, datagram } if *to == peer.addr => Some(datagram),
+                _ => None,
+            }) else {
+                continue;
+            };
+            probes += 1;
+            let seen = address(&format!("203.0.113.9:{}", 20_000 + n));
+            let pong = answer_ping(peer, probe, seen);
+            me.state.on_path_datagram(at + ms(1), peer.addr, &pong);
+        }
+        changes += usize::from(me.state.take_local_change().is_some());
+        for peer in &peers {
+            assert_eq!(path_label(&me.state, peer.id), "direct", "{second} s");
+        }
+    }
+    assert!(probes <= 12 * 7, "{probes} probes in 30 s");
+    // Each address is new once; later ones do not take turns.
+    assert!(changes <= 8, "published {changes} times");
+}
+
+#[test]
+fn idle_direct_paths_to_many_peers_stay() {
+    let t0 = Instant::now();
+    let mut me = Node::new(1, "192.0.2.10:4000");
+    let peers = many_direct_peers(&mut me, t0, 200);
+    for second in 20..60 {
+        let at = t0 + ms(1000 * second);
+        let out = me.state.tick(at);
+        for peer in &peers {
+            for out in &out {
+                if let Outbound::Direct { to, datagram } = out {
+                    if *to == peer.addr {
+                        let pong = answer_ping(peer, datagram, me.addr);
+                        me.state.on_path_datagram(at + ms(1), peer.addr, &pong);
+                    }
+                }
+            }
+        }
+    }
+    let direct = peers
+        .iter()
+        .filter(|peer| path_label(&me.state, peer.id) == "direct")
+        .count();
+    assert_eq!(direct, peers.len());
+}
+
+#[test]
 fn roaming_resets_probes_and_asks_peers_to_probe_again() {
     let mut me = Node::new(1, "192.0.2.10:4000");
     let peer = Node::new(2, "198.51.100.20:5000");
@@ -775,8 +880,17 @@ fn roaming_resets_probes_and_asks_peers_to_probe_again() {
     let stale_probe = ping_to(&outbounds, peer.addr);
     let stale_pong = answer_ping(&peer, &stale_probe, address("203.0.113.9:4000"));
 
+    let at = later + ms(10);
+    let outbounds = me
+        .state
+        .network_changed(at, vec![host("192.0.2.99:4000")], &[]);
+    assert_eq!(
+        direct_targets(&outbounds),
+        vec![peer.addr],
+        "probes restart immediately"
+    );
     me.state.set_local_candidates(
-        later + ms(10),
+        at,
         vec![host("192.0.2.99:4000"), reflexive("203.0.113.9:4000")],
     );
     let change = me.state.take_local_change().expect("local change");
@@ -785,13 +899,12 @@ fn roaming_resets_probes_and_asks_peers_to_probe_again() {
         vec![reflexive("203.0.113.9:4000"), host("192.0.2.99:4000")]
     );
 
-    // Probes restart immediately and every active peer is asked again.
+    // Every active peer is asked again.
     let outbounds = me.state.tick(later + ms(10));
     assert!(
         has_relay_callme(&outbounds),
         "a CALLME follows a roaming change"
     );
-    assert_eq!(direct_targets(&outbounds), vec![peer.addr]);
 
     // Probes from the previous address can no longer be answered.
     let before = me.state.stats().dropped_unexpected;

@@ -3,7 +3,7 @@
 
 Module: `latchet.dev/latchet` (Apache-2.0). `v0.2.3` and older need Go 1.21 and
 cgo; later releases need Go 1.24 and build [with or without cgo](#builds).
-Install per [Installing an SDK](install-sdk.md) with `go get latchet.dev/latchet@v0.2.7`.
+Install per [Installing an SDK](install-sdk.md) with `go get latchet.dev/latchet@v0.2.9`.
 
 ## Join
 
@@ -30,7 +30,7 @@ defer node.Close()
 | `StateDir` | the directory that keeps `node.key` across runs |
 | `Name` | requested on the first registration |
 | `Ephemeral` | keep the key in memory and write nothing to disk |
-| `Gateway` | serve the public ingress entries a self-hosted network assigns to a gateway node |
+| `Gateway` | serve the public ingress entries that the policy assigns to this node |
 | `Timeout` | default deadline for control calls |
 | `ShutdownTimeout` | how long `Close` waits for peers to acknowledge in-flight data (default 2 s) |
 
@@ -163,10 +163,13 @@ disconnecting child nodes that already joined.
 ## Observe
 
 ```go
-status, err := node.Status()   // state, node id, name, ip6, peers, map version
+status, err := node.Status()   // state, node id, name, ip6, peers (with Services), map version
 peers, err := node.Peers()
 name, err := node.Name()
+err = node.Ping(ctx, "db")              // session round trip, needs no published port
 peer, err := node.Whois(localAddress)   // caller behind an exposed connection
+// with both addresses the answer is for exactly this connection
+peer, err = node.WhoisOn(conn.RemoteAddr().String(), conn.LocalAddr().String())
 version := latchet.Version()
 commit := latchet.Commit()
 
@@ -216,8 +219,6 @@ The FreeBSD build is compiled in CI, but no test runs on FreeBSD.
 
 A build without cgo has these differences:
 
-- It refuses a [locked network](../spec/lock.md): `Up` fails with `unsupported`,
-  for a join key of a locked network and for a state directory that was used in one.
 - Packet mode (`-tags latchet_packet`) fails with `unsupported`.
 - It cannot be [shared into another network](../spec/sharing.md). It can
   reach a node that another network shares with its own.
@@ -227,5 +228,5 @@ A build without cgo has these differences:
 ## Size and memory
 
 <!-- sdk-footprint:go -->
-Measured footprint on Linux amd64 (`v0.2.0` sizes, `v0.2.7` memory): **6.8 MiB** binary increment by default (**6.2 MiB** with `go build -ldflags="-s -w"`; 8.1 MiB / 5.6 MiB stripped on macOS arm64) and **6.4 MiB** idle memory increment ([size and memory table](../resource-usage.md)).
+Measured footprint on Linux amd64 (`v0.2.0` sizes, `v0.2.8` memory): **6.8 MiB** binary increment by default (**6.2 MiB** with `go build -ldflags="-s -w"`; 8.1 MiB / 5.6 MiB stripped on macOS arm64) and **6.6 MiB** idle memory increment ([size and memory table](../resource-usage.md)).
 <!-- /sdk-footprint:go -->

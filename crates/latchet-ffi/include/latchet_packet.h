@@ -194,6 +194,43 @@ int32_t latchet_packet_input(latchet_packet handle, const uint8_t * bytes, size_
 int32_t latchet_packet_detach(latchet_packet handle, char ** out_error);
 
 /*
+ * Resets active, pending, and deferred-SYN TCP connections matching any of
+ * the given CIDR prefixes and waits until the TCP RST packets have been
+ * written through the write callback (or the bounded reset timeout expires).
+ *
+ * Call this before withdrawing routes from the host's virtual interface so
+ * local applications receive resets while the previous tunnel interface is
+ * still active.
+ *
+ * The write callback must not call this function: it would wait for itself.
+ * Such a call is refused with an error without blocking.
+ *
+ * Safety:
+ *
+ * When count is non-zero, routes must point to count readable,
+ * NUL-terminated UTF-8 CIDR strings (each at most 64 KiB). out_error must
+ * be null or writable for one string pointer.
+ */
+int32_t latchet_packet_reset_routes(latchet_packet handle, const char * const * routes, size_t count, char ** out_error);
+
+/*
+ * Resets all active, pending, and deferred-SYN TCP connections on the
+ * interface and waits until the TCP RST packets have been written through the
+ * write callback (or the bounded reset timeout expires).
+ *
+ * Call this before closing the host's virtual interface on disconnect so local
+ * applications receive resets while the tunnel interface is still active.
+ *
+ * The write callback must not call this function: it would wait for itself.
+ * Such a call is refused with an error without blocking.
+ *
+ * Safety:
+ *
+ * out_error must be null or writable for one string pointer.
+ */
+int32_t latchet_packet_reset_all(latchet_packet handle, char ** out_error);
+
+/*
  * Waits for a map change or a three-second status heartbeat.
  * Call on a worker thread with the last map version seen by the host.
  * On return, read status and apply the packet configuration if it changed.
@@ -282,6 +319,9 @@ int32_t latchet_packet_set_exit(latchet_packet handle, const char * router, char
  * latchet_packet_set_exit: a node key, or null to let the library choose
  * among the exit routers of that network. A change closes the existing
  * default-route connections. Read the configuration again afterwards.
+ *
+ * While one is on and able to, it also looks up the names that the resolver of
+ * the interface would otherwise refuse.
  *
  * Safety:
  *

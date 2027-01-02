@@ -109,6 +109,23 @@ impl OperatorConfig {
         }
         Ok(())
     }
+
+    /// Requires an explicit non-default cluster name in operator token mode when
+    /// sidecars or Connectors are enabled so two clusters on one network do not
+    /// share or renew each other's keys.
+    pub fn validate_workload_cluster_name(
+        &self,
+        cloud_mode: bool,
+        connectors_enabled: bool,
+        inject_enabled: bool,
+    ) -> Result<(), String> {
+        if cloud_mode && (connectors_enabled || inject_enabled) && self.cluster_name == "default" {
+            return Err(
+                "set an explicit --cluster-name (other than \"default\") in operator token mode when Connectors or sidecar injection are enabled, so two clusters on one network do not renew each other's keys".to_owned(),
+            );
+        }
+        Ok(())
+    }
 }
 
 /// Which workflow a managed Kubernetes Service uses.
@@ -130,11 +147,6 @@ impl ProxyMode {
             ProxyMode::LoadBalancer => "loadbalancer",
             ProxyMode::Egress => "egress",
         }
-    }
-
-    /// True when this proxy publishes cluster ports into the private network.
-    pub const fn is_ingress_to_cluster(self) -> bool {
-        matches!(self, ProxyMode::Expose | ProxyMode::LoadBalancer)
     }
 }
 
@@ -230,6 +242,8 @@ pub struct K8sServicePort {
     pub port: u16,
     /// Explicit numeric `targetPort`, if set as an integer.
     pub target_port: Option<u16>,
+    /// `targetPort` is the name of a container port.
+    pub target_port_named: bool,
 }
 
 /// Result of classifying a Kubernetes `Service`.
@@ -357,7 +371,10 @@ impl K8sService {
                             .and_then(Value::as_u64)
                             .and_then(|v| u16::try_from(v).ok())
                             .filter(|&p| p > 0);
+                        let target_port_named =
+                            item.get("targetPort").is_some_and(Value::is_string);
                         Some(K8sServicePort {
+                            target_port_named,
                             name,
                             protocol,
                             port,
@@ -554,6 +571,10 @@ impl K8sService {
 
         let registration_hostname =
             registration_hostname(cluster_name, &self.namespace, &self.name);
+        let headless = self
+            .cluster_ip
+            .as_deref()
+            .is_some_and(|ip| ip.eq_ignore_ascii_case("none"));
 
         match mode {
             ProxyMode::Expose | ProxyMode::LoadBalancer => {
@@ -579,12 +600,26 @@ impl K8sService {
                             ),
                         };
                     }
+                    // The name of a headless Service resolves to its Pods, so
+                    // nothing maps the Service port to the one they listen on.
+                    if headless && sp.target_port_named {
+                        return ServiceDisposition::Invalid {
+                            reason: format!(
+                                "Service {}/{} is headless and port {} has a named targetPort. Use the port number.",
+                                self.namespace, self.name, sp.port
+                            ),
+                        };
+                    }
+                    let target_port = match sp.target_port {
+                        Some(target) if headless => target,
+                        _ => sp.port,
+                    };
                     ports.push(ServicePortPlan {
                         name: sp.name.clone(),
                         proto,
                         service_port: sp.port,
                         proxy_listen_port: sp.port,
-                        target_port: sp.port,
+                        target_port,
                     });
                 }
                 ServiceDisposition::Manage(Box::new(ServicePlan {
@@ -1191,5 +1226,38 @@ mod tests {
         let (fqdn, port2) = parse_egress_target("db.latchet.internal:5432").unwrap();
         assert_eq!(fqdn, "db.latchet.internal");
         assert_eq!(port2, Some(5432));
+    }
+
+    #[test]
+    fn token_mode_requires_explicit_cluster_name_for_sidecars_and_connectors() {
+        let mut cfg = OperatorConfig {
+            cluster_name: "default".into(),
+            proxy_namespace: "latchet-system".into(),
+            watch_namespace: None,
+            proxy_image: "ghcr.io/latchet-dev/latchet:test".into(),
+            proxy_image_pull_policy: "IfNotPresent".into(),
+            proxy_cpu_request: "25m".into(),
+            proxy_memory_request: "32Mi".into(),
+            proxy_memory_limit: "256Mi".into(),
+            resync_seconds: 30,
+            manage_network_policies: true,
+        };
+        // Static mode or Service-only token mode still accepts "default".
+        assert!(cfg
+            .validate_workload_cluster_name(false, true, true)
+            .is_ok());
+        assert!(cfg
+            .validate_workload_cluster_name(true, false, false)
+            .is_ok());
+        // Token mode with sidecars or Connectors rejects "default".
+        assert!(cfg
+            .validate_workload_cluster_name(true, true, false)
+            .is_err());
+        assert!(cfg
+            .validate_workload_cluster_name(true, false, true)
+            .is_err());
+        // Explicit cluster name passes.
+        cfg.cluster_name = "prod-eu".into();
+        assert!(cfg.validate_workload_cluster_name(true, true, true).is_ok());
     }
 }

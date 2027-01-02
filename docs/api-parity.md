@@ -10,12 +10,13 @@ says which of these interfaces are stable.
 | Feature | Rust | Python | Node.js | Go and C ABI | Kotlin | Swift | CLI |
 | --- | --- | --- | --- | --- | --- | --- | --- |
 | Publish or reach a member over TCP | Yes | Yes | Yes | Yes | Yes | Yes | Yes, through local port helpers |
-| UDP to a member | Yes | Yes | Yes | Yes | Yes | Yes | Publish a UDP port |
+| UDP to a member | Yes | Yes | Yes | Yes | Yes | Yes | Yes, through local port helpers |
 | TCP through a router | Yes | Yes | Yes | Yes | Yes | Yes | Yes |
 | UDP through a router | Yes | Yes | Yes | Yes | Yes | Yes | Through the SOCKS5 proxy |
-| Serve as a router | Yes | No | No | No | No | No | Yes |
-| Switch the router role while running | Yes, `set_router` | No | No | No | No | No | Yes, `latchet set router` |
+| Serve as a router | Yes | Yes | Yes | No | No | No | Yes |
+| Switch the router role while running | Yes, `set_router` | Yes, `set_router` | Yes, `setRouter` | No | No | No | Yes, `latchet set router` |
 | Foreground, background and silent power modes | Yes | No | No | Yes | Yes | Yes | No |
+| Report a host network change | Yes | No | No | C ABI only | Yes | No | No |
 | Mint and revoke a child join key within a delegated scope | Yes | Yes | Yes | Yes | Yes | Yes | No |
 | Stream connection events | Yes | Yes | Yes | Yes | Yes | Yes | Yes |
 | Several ports in one command | No | No | No | No | No | No | Yes |
@@ -38,7 +39,7 @@ its own style, so `dial_via` is `dialVia` in Node.js, Kotlin and Swift and `Dial
 | Reach a target through a router | `dial_via` | `dial_via` | `dialVia` | `DialVia` | `dialVia` | `dialVia` | `latchet_dial_via` |
 | Publish a local service | `expose` | `expose` | `expose` | `Expose` | `expose` | `expose` | `latchet_expose` |
 | Forward a local port | `forward` | `forward` | `forward` | `Forward` | `forward` | `forward` | `latchet_forward` |
-| Start the loopback proxy | `proxy` | `proxy`, `socks5_proxy` | `proxy` | `Proxy`, `ProxyURLs` | `proxy` | `proxy` | `latchet_proxy` |
+| Start the loopback proxy | `proxy` | `proxy`, `socks5_proxy` | `proxy`, `socks5Proxy` | `Proxy`, `ProxyURLs` | `proxy` | `proxy` | `latchet_proxy` |
 | Publish a UDP port | `bind_udp` | `bind_udp` | `bindUdp` | `BindUDP` | `bindUdp` | `bindUdp` | `latchet_bind_udp` |
 | Open a UDP association | `dial_udp` | `dial_udp` | `dialUdp` | `DialUDP` | `dialUdp` | `dialUdp` | `latchet_dial_udp` |
 | UDP through a router | `dial_udp_via` | `dial_udp_via` | `dialUdpVia` | `DialUDPVia` | `dialUdpVia` | `dialUdpVia` | `latchet_dial_udp_via` |
@@ -48,15 +49,20 @@ its own style, so `dial_via` is `dialVia` in Node.js, Kotlin and Swift and `Dial
 | Assigned node name | `name` | `name` | `name` | `Name` | `name` | `name` | in `latchet_status_json` |
 | Visible members | `peers` | `peers` | `peers` | `Peers` | `peers` | `peers` | in `latchet_status_json` |
 | Routes this node may use | `routes` | `routes` | `routes` | `Routes` | `routes` | `routes` | `latchet_routes_json` |
+| Switch the router role | `set_router` | `set_router` | `setRouter` | not available | not available | not available | not available |
+| Check router role | `is_router` | `is_router` | `isRouter` | not available | not available | not available | not available |
 | Mint a child join key (structured) | `mint_child_key` | `mint_child_key` | `mintChildKey` | `MintChildKey` | `mintChildKey` | `mintChildKey` | `latchet_mint_child_key` |
 | Mint a child join key (token only) | `mint_join_token` | `mint_join_token` | `mintJoinToken` | `MintJoinToken` | `mintJoinToken` | `mintJoinToken` | `latchet_mint_join_token` |
 | Revoke an unused child join key | `revoke_child_key` | `revoke_child_key` | `revokeChildKey` | `RevokeChildKey` | `revokeChildKey` | `revokeChildKey` | `latchet_revoke_child_key` |
 | Set power mode | `set_power_mode` | not available | not available | `SetPowerMode` | `setPowerMode` | `setPowerMode` | `latchet_set_power_mode` |
+| Report a network change | `network_changed` | not available | not available | not available | `networkChanged` | not available | `latchet_network_changed` |
+| Check that a member answers | `ping` | `ping` | `ping` | `Ping` | `ping` | `ping` | `latchet_ping` |
+| Ports a member published | `PeerStatus::services` | `PeerStatus.services` | `PeerStatus.services` | `PeerStatus.Services` | `PeerStatus.services` | `PeerStatus.services` | in `latchet_status_json` |
 | Event stream | `events` | `events` | `events` | `Events` | `events`, `nativeEvents` | `events`, `nativeEvents` | `latchet_events_subscribe`, `latchet_events_next`, `latchet_events_close` |
 
 The options that start a node also share their names: the join key (`join_token`
 in Rust and C, `join` in Python and Node.js, `JoinToken` in Go, `joinKey` in Kotlin and Swift), `name`,
-`state_dir` (`stateDirectory` in Swift), `ephemeral` and the shutdown timeout.
+`state_dir` (`stateDirectory` in Swift), `ephemeral`, `router` (Rust, Python, and Node.js; off by default), and the shutdown timeout.
 
 ## Behaviour that is the same everywhere
 

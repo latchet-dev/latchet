@@ -62,6 +62,7 @@ script-self-tests:
 	python3 scripts/gen-pkg-manifests.py --self-test
 	bash scripts/xwin.sh --self-test
 	python3 lab/lib/summarize.py --self-test
+	bash scripts/test-ci-scope.sh
 
 # The documentation site: sync the sources, build with Astro Starlight (Node 22,
 # npm ci --ignore-scripts when site/node_modules is missing), then check the
@@ -73,6 +74,25 @@ site:
 	bash scripts/site.sh $(if $(CLOUD_DOCS),--cloud $(CLOUD_DOCS))
 	python3 scripts/test-site.py
 	python3 scripts/check-site-urls.py $(if $(CLOUD_DOCS),--cloud)
+
+# Browser checks against the built site (Playwright + axe-core). Not part of
+# `make check` because it needs Chromium; CI runs it in the site-browser job.
+.PHONY: site-browser
+site-browser:
+	bash scripts/test-site-browser.sh
+
+# Tests of the C client for microcontrollers, with and without sanitizers. Not part
+# of `make check`: it downloads mbedTLS unless MBEDTLS_DIR is set.
+.PHONY: mcu-device
+mcu-device:
+	@if [ -n "$(MBEDTLS_DIR)" ]; then \
+		mbedtls_dir="$(abspath $(MBEDTLS_DIR))"; \
+	else \
+		examples/mcu-device/fetch-mbedtls.sh target/mcu-device/mbedtls || exit 1; \
+		mbedtls_dir="$(CURDIR)/target/mcu-device/mbedtls/mbedtls-3.6.8"; \
+	fi; \
+	$(MAKE) -C examples/mcu-device MBEDTLS_DIR="$$mbedtls_dir" test && \
+	$(MAKE) -C examples/mcu-device MBEDTLS_DIR="$$mbedtls_dir" test-sanitize
 
 # Lints the generated site too, so it runs after the site is built.
 .PHONY: lint-public
@@ -106,13 +126,13 @@ ffi-base:
 
 windows:
 	$(CARGO) xwin clippy --target x86_64-pc-windows-msvc \
-		-p latchet-proto -p latchet-core -p latchet -p latchet-cli -p latchet-tun -- -D warnings
+		-p latchet-proto -p latchet-sys -p latchet-core -p latchet -p latchet-cli -p latchet-tun -- -D warnings
 	$(CARGO) xwin build --target x86_64-pc-windows-msvc \
-		-p latchet-proto -p latchet-core -p latchet -p latchet-cli -p latchet-tun
+		-p latchet-proto -p latchet-sys -p latchet-core -p latchet -p latchet-cli -p latchet-tun
 	CARGO=$(CARGO) bash scripts/xwin.sh clippy --target aarch64-pc-windows-msvc \
-		-p latchet-proto -p latchet-core -p latchet -p latchet-cli -p latchet-tun -- -D warnings
+		-p latchet-proto -p latchet-sys -p latchet-core -p latchet -p latchet-cli -p latchet-tun -- -D warnings
 	CARGO=$(CARGO) bash scripts/xwin.sh build --target aarch64-pc-windows-msvc \
-		-p latchet-proto -p latchet-core -p latchet -p latchet-cli -p latchet-tun
+		-p latchet-proto -p latchet-sys -p latchet-core -p latchet -p latchet-cli -p latchet-tun
 
 android:
 	scripts/android-build.sh

@@ -7,8 +7,10 @@ import (
 	"crypto/rand"
 	"encoding/json"
 	"io"
+	"maps"
 	"net"
 	"runtime"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -67,6 +69,7 @@ type member struct {
 	raw     *quic.Transport
 	version int
 	peers   map[wire.NodeID]access
+	routes  []any
 
 	mu     sync.Mutex
 	events []Event
@@ -133,7 +136,10 @@ func (m *member) netmap() *wire.Netmap {
 	network := wire.NetworkID{1, 2, 3}
 	encode := wire.EncodeBase64
 	peers := []any{}
-	for key, access := range m.peers {
+	// A valid map lists the peers by name, which starts with the key here.
+	keys := slices.SortedFunc(maps.Keys(m.peers), wire.NodeID.Compare)
+	for _, key := range keys {
+		access := m.peers[key]
 		name := "n" + key.String()[:8]
 		in, out := access.in, access.out
 		if in == nil {
@@ -149,11 +155,14 @@ func (m *member) netmap() *wire.Netmap {
 		}
 		peers = append(peers, peer)
 	}
+	self := map[string]any{"key": m.id.ID.String(), "name": "me", "ip6": wire.NodeIP6(network, m.id.ID).String(), "tags": []any{}, "expires_at": nil}
+	if m.routes != nil {
+		self["routes_out"] = m.routes
+	}
 	ticket, _ := json.Marshal(map[string]any{"node": m.id.ID.String(), "net": network.String(), "exp": 2_000_000_000})
 	document, _ := json.Marshal(map[string]any{"event": "netmap", "data": map[string]any{
 		"version": m.version, "network": map[string]any{"id": network.String(), "suffix": "latchet.internal"},
-		"self":  map[string]any{"key": m.id.ID.String(), "name": "me", "ip6": wire.NodeIP6(network, m.id.ID).String(), "tags": []any{}, "expires_at": nil},
-		"peers": peers, "relays": []any{}, "endpoints": []any{}, "server_time": 1_900_000_000,
+		"self": self, "peers": peers, "relays": []any{}, "endpoints": []any{}, "server_time": 1_900_000_000,
 		"relay_ticket": map[string]any{"payload": encode(ticket), "sig": encode(make([]byte, 64))},
 	}})
 	message, err := wire.DecodeMessage(document)
@@ -497,6 +506,57 @@ func TestListenerCloseWithdrawsThePort(t *testing.T) {
 	exchange(t, stream, []byte("an accepted connection goes on"))
 	_, err = client.DialTCP(context.Background(), service.id.ID, 80, true)
 	expect(t, err, wire.CodePortNotPublished)
+}
+
+// One request that gets no answer says nothing about a peer that answers the
+// others.
+func TestARequestWithoutAnAnswerKeepsTheOtherStreams(t *testing.T) {
+	t.Parallel()
+	service, client := pair(t)
+	service.allow(client, access{in: []string{"tcp:80-81"}})
+	service.echo(80)
+	proceed := make(chan struct{})
+	defer close(proceed)
+	if _, err := service.ListenTCP(81, func(ctx context.Context) (net.Conn, error) {
+		<-proceed
+		return nil, io.EOF
+	}); err != nil {
+		t.Fatal(err)
+	}
+	first, err := client.DialTCP(context.Background(), service.id.ID, 80, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = client.DialTCP(context.Background(), service.id.ID, 81, true)
+	expect(t, err, wire.CodeTimeout)
+	exchange(t, first, []byte("still here"))
+}
+
+// A peer whose key is the larger one must get a new connection too after it
+// lost the old one.
+func TestAPeerThatLostItsConnectionGetsANewOne(t *testing.T) {
+	service, client := pair(t)
+	if service.id.ID.Compare(client.id.ID) > 0 {
+		service, client = client, service
+	}
+	service.allow(client, access{in: []string{"tcp:80"}, out: []string{"*"}})
+	client.allow(service, access{in: []string{"tcp:80"}, out: []string{"*"}})
+	client.echo(80)
+	service.echo(80)
+	if _, err := service.DialTCP(context.Background(), client.id.ID, 80, true); err != nil {
+		t.Fatal(err)
+	}
+	client.mu.Lock()
+	delete(client.conns, service.id.ID)
+	client.mu.Unlock()
+	service.mu.Lock()
+	service.conns[client.id.ID].since = time.Now().Add(-time.Minute)
+	service.mu.Unlock()
+	stream, err := client.DialTCP(context.Background(), service.id.ID, 80, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	exchange(t, stream, []byte("again"))
 }
 
 // Access that ends while the backend is being connected must not lead to a
@@ -1149,5 +1209,76 @@ func TestShutdownIncompleteReportsUndeliveredBytes(t *testing.T) {
 	}
 	if undelivered != uint64(len(payload)) {
 		t.Fatalf("undeliveredBytes = %d, want %d", undelivered, len(payload))
+	}
+}
+
+// Data nobody reads must not stop the other streams of the connection.
+func TestUnreadStreamsLeaveRoomForOthers(t *testing.T) {
+	service, client := pair(t)
+	service.allow(client, access{in: []string{"tcp:80-81"}})
+	service.echo(81)
+	listener, err := service.ListenTCP(80, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	go func() {
+		for {
+			in, err := listener.Accept(nil)
+			if err != nil {
+				return
+			}
+			go in.Stream.Write(make([]byte, 1<<20))
+		}
+	}()
+	for range 2 {
+		if _, err := client.DialTCP(context.Background(), service.id.ID, 80, true); err != nil {
+			t.Fatal(err)
+		}
+	}
+	time.Sleep(time.Second)
+	stream, err := client.DialTCP(context.Background(), service.id.ID, 81, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	exchange(t, stream, []byte("not stuck"))
+}
+
+func TestAReplacedConnectionStillHandsOverWhatArrived(t *testing.T) {
+	service, client := pair(t)
+	service.allow(client, access{in: []string{"tcp:80"}, out: []string{"*"}})
+	client.allow(service, access{in: []string{"tcp:80"}, out: []string{"*"}})
+	client.echo(80)
+	listener, err := service.ListenTCP(80, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sent := bytes.Repeat([]byte("x"), 64<<10)
+	accepted := make(chan *Stream, 1)
+	go func() {
+		in, err := listener.Accept(nil)
+		if err == nil {
+			accepted <- in.Stream
+		}
+	}()
+	out, werr := client.DialTCP(context.Background(), service.id.ID, 80, true)
+	if werr != nil {
+		t.Fatal(werr)
+	}
+	if _, err := out.Write(sent); err != nil {
+		t.Fatal(err)
+	}
+	in := <-accepted
+	time.Sleep(time.Second)
+	// The client forgets the connection, as after a restart, and dials again.
+	client.mu.Lock()
+	delete(client.conns, service.id.ID)
+	client.mu.Unlock()
+	if _, werr := client.DialTCP(context.Background(), service.id.ID, 80, true); werr != nil {
+		t.Fatal(werr)
+	}
+	time.Sleep(200 * time.Millisecond)
+	got := make([]byte, len(sent))
+	if _, err := io.ReadFull(in, got); err != nil {
+		t.Fatal(err)
 	}
 }

@@ -364,6 +364,7 @@ fn documentation_before(source: &str, line_start: usize) -> Vec<String> {
 fn c_type(rust: &str) -> Option<&'static str> {
     Some(match rust {
         "*const c_char" => "const char *",
+        "*const *const c_char" => "const char * const *",
         "*mut c_char" => "char *",
         "*mut *mut c_char" => "char **",
         "*mut LatchetNode" => "latchet_node *",
@@ -452,8 +453,10 @@ const BASE_PREAMBLE: &str = r#"/*
  * half-closes the stream in the same direction. No bytes cross the ABI per
  * message, and one connection costs one descriptor and one copy task until the
  * descriptor is closed. The same calls can return a latchet_stream handle,
- * which names the stream for latchet_stream_wait_closed(): the operating system
- * reuses a descriptor number as soon as it is closed, a handle is never reused.
+ * which names the stream for latchet_stream_wait_closed() and
+ * latchet_stream_end(): the operating system reuses a descriptor number as soon
+ * as it is closed, a handle is never reused. A connection that broke off reads
+ * as end of file; latchet_stream_end() says whether the peer finished.
  * Pass null for out_stream when the handle is not needed; then there is nothing
  * to release. The data plane calls report LATCHET_UNSUPPORTED on platforms that
  * have no descriptor passing.

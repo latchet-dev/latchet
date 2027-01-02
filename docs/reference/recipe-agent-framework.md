@@ -20,7 +20,11 @@ are neither network members nor covered by a route.
 ## Python: OpenAI SDK and anything built on it
 
 LangChain, LlamaIndex, CrewAI and most tool-calling frameworks build on the
-`openai` package, so configuring that package is enough.
+`openai` package, so configuring that package is enough. A SOCKS5 proxy in `httpx` needs an extra package:
+
+```sh
+pip install "httpx[socks]"
+```
 
 ```python
 import asyncio
@@ -84,25 +88,45 @@ const openai = createOpenAI({
 })
 ```
 
-A client that needs a proxy instead uses the HTTP CONNECT URL with an undici
-dispatcher. `node.proxy()` returns that URL (the Node.js SDK does not print the
-SOCKS5 form), and the dispatcher sends both `http://` and `https://` requests
-through it; the base URL stays the in-network name:
+A client that needs the proxy (for example, to reach multiple services or an
+off-network route by name) can pass a per-request `undici` `ProxyAgent` to
+`undici`'s own `fetch`. Import both `fetch` and `ProxyAgent` from your own
+`undici` dependency rather than calling `setGlobalDispatcher`, so global
+`fetch` keeps reaching public APIs unchanged. The proxy carries up to 1,024
+tunnels at once:
 
 ```js
-import { ProxyAgent, setGlobalDispatcher } from 'undici'
+import { up } from 'latchet'
+import { createOpenAI } from '@ai-sdk/openai'
+import { ProxyAgent, fetch as undiciFetch } from 'undici'
 
+const node = await up({ name: 'agent', stateDir: './latchet-state' })
 const proxyUrl = await node.proxy()
+
 // proxyTunnel: the proxy takes CONNECT, not a forwarded plain request.
-setGlobalDispatcher(new ProxyAgent({ uri: proxyUrl, proxyTunnel: true }))
+// connections: a pool this size is plenty for one agent.
+const dispatcher = new ProxyAgent({
+  uri: proxyUrl,
+  proxyTunnel: true,
+  connections: 16,
+})
+const nodeFetch = (url, init) => undiciFetch(url, { ...init, dispatcher })
+
 const openai = createOpenAI({
   baseURL: 'http://llm.latchet.internal:8080/v1',
   apiKey: 'in-network',
+  fetch: nodeFetch,
 })
+
+// Or call an in-network or routed endpoint directly:
+const res = await nodeFetch('http://llm.latchet.internal:8080/v1/models')
+
+await dispatcher.close()
+await node.shutdown()
 ```
 
-Installing the dispatcher globally affects every request of the process, so
-prefer `forward()` in a process that also talks to services outside the network.
+For SOCKS5-aware libraries, `await node.socks5Proxy()` returns the SOCKS5 URL
+on the same loopback listener as `node.proxy()`.
 
 ## Rust
 

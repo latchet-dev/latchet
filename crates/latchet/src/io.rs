@@ -65,6 +65,15 @@ impl TcpStream {
         }
     }
 
+    /// Makes a drop reset the stream unless its write side was closed before, for
+    /// a stream that is copied from another connection.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn reset_unless_finished(mut self) -> Self {
+        self.inner.set_reset_unless_finished();
+        self
+    }
+
     /// The error code the peer reported when it refused or reset the stream,
     /// when there is one.
     pub fn error_code(&self) -> Option<ErrorCode> {
@@ -75,6 +84,12 @@ impl TcpStream {
 impl fmt::Debug for TcpStream {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         fmt::Debug::fmt(&self.inner, f)
+    }
+}
+
+impl latchet_core::cut::Carried for TcpStream {
+    fn undelivered(&mut self) -> latchet_core::cut::Undelivered {
+        self.inner.undelivered()
     }
 }
 
@@ -171,6 +186,11 @@ impl SendAck {
     /// Waits until the peer has acknowledged everything written to the stream.
     pub async fn wait(&self) -> Result<(), Error> {
         self.inner.wait().await.map_err(Error::from_session)
+    }
+
+    /// Why the stream broke off, as [TcpStream::error_code] reports it.
+    pub fn error_code(&self) -> Option<ErrorCode> {
+        self.inner.error_code()
     }
 }
 

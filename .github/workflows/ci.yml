@@ -8,6 +8,7 @@ on:
   push:
     branches: [main]
   pull_request:
+    types: [opened, synchronize, reopened, labeled]
   workflow_dispatch:
 
 concurrency:
@@ -18,6 +19,9 @@ permissions:
   contents: read
 
 jobs:
+  scope:
+    uses: ./.github/workflows/scope.yml
+
   check:
     runs-on: ubuntu-latest
     steps:
@@ -85,6 +89,15 @@ jobs:
           run_helm template latchet-operator packaging/helm/latchet-operator --namespace latchet-system >/dev/null
           run_helm template latchet-operator packaging/helm/latchet-operator --namespace latchet-system --set cloud.enabled=true --set cloud.apiUrl=https://api.example.invalid >/dev/null
           run_helm template latchet-operator packaging/helm/latchet-operator --namespace latchet-system --set injection.namespace=apps --set connectors.enabled=true >/dev/null
+          run_helm template latchet-operator packaging/helm/latchet-operator --namespace latchet-system --set clusterName=prod --set cloud.enabled=true --set cloud.apiUrl=https://api.example.invalid --set injection.namespace=apps --set 'injection.tags={k8s-sidecar}' --set connectors.enabled=true >/dev/null
+          if run_helm template latchet-operator packaging/helm/latchet-operator --namespace latchet-system --set cloud.enabled=true --set cloud.apiUrl=https://api.example.invalid --set injection.namespace=apps >/dev/null 2>&1; then
+            echo "error: helm template should fail when cloud.enabled=true and injection.namespace is set with default clusterName" >&2
+            exit 1
+          fi
+          if run_helm template latchet-operator packaging/helm/latchet-operator --namespace latchet-system --set cloud.enabled=true --set cloud.apiUrl=https://api.example.invalid --set connectors.enabled=true >/dev/null 2>&1; then
+            echo "error: helm template should fail when cloud.enabled=true and connectors.enabled=true with default clusterName" >&2
+            exit 1
+          fi
           bash scripts/render-k8s-manifest.sh --check
       - name: Guard against unapproved SDK budget increases
         env:
@@ -149,7 +162,49 @@ jobs:
           INSTALLER_DIST="$RUNNER_TEMP/skill-archive" scripts/build-release.sh --stage-skill
           python3 scripts/check-size-budgets.py --installer-dir "$RUNNER_TEMP/skill-archive"
 
+  site-browser:
+    name: Docs site browser checks
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: "22"
+          cache: "npm"
+          cache-dependency-path: site/package-lock.json
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
+        with:
+          python-version: "3.12"
+      - name: Install Playwright and axe-core
+        run: |
+          set -euo pipefail
+          TOOLS="$RUNNER_TEMP/site-browser-tools"
+          mkdir -p "$TOOLS"
+          npm --prefix "$TOOLS" install --no-save playwright-core@1.65.1 axe-core@4.14.1
+          npx --prefix "$TOOLS" playwright-core install --with-deps chromium
+          echo "PLAYWRIGHT_CORE=$TOOLS/node_modules/playwright-core/index.mjs" >> "$GITHUB_ENV"
+          echo "AXE_CORE=$TOOLS/node_modules/axe-core/axe.min.js" >> "$GITHUB_ENV"
+      - name: Run docs site browser checks
+        run: make site-browser
+
+  mcu-device:
+    needs: scope
+    if: needs.scope.outputs.full == 'true'
+    name: MCU device client
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - name: Cache mbedTLS archive
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: target/mcu-device/mbedtls
+          key: mbedtls-${{ hashFiles('examples/mcu-device/fetch-mbedtls.sh') }}
+      - name: Build and test the device client
+        run: make -j"$(nproc)" mcu-device
+
   kotlin-jvm:
+    needs: scope
+    if: needs.scope.outputs.full == 'true'
     name: Kotlin/JVM binding
     runs-on: ubuntu-latest
     steps:
@@ -160,6 +215,12 @@ jobs:
         with:
           distribution: temurin
           java-version: "17"
+          cache: gradle
+          cache-dependency-path: |
+            bindings/kotlin/build.gradle.kts
+            bindings/kotlin/settings.gradle.kts
+            bindings/kotlin/jvm/build.gradle.kts
+            bindings/kotlin/gradle.properties
       - name: Install Gradle 8.10.2
         run: |
           set -euo pipefail
@@ -170,7 +231,7 @@ jobs:
           if [ ! -x "$BASE/gradle-$GRADLE_VERSION/bin/gradle" ]; then
             work=$(mktemp -d)
             trap 'rm -rf "$work"' EXIT
-            curl -fsSL -o "$work/gradle.zip" "https://services.gradle.org/distributions/gradle-${GRADLE_VERSION}-bin.zip"
+            curl -fsSL --retry 5 -o "$work/gradle.zip" "https://services.gradle.org/distributions/gradle-${GRADLE_VERSION}-bin.zip"
             echo "$GRADLE_SHA256  $work/gradle.zip" | sha256sum -c -
             unzip -q "$work/gradle.zip" -d "$BASE"
           fi
@@ -181,6 +242,8 @@ jobs:
         run: env -u ANDROID_HOME -u ANDROID_SDK_ROOT gradle --no-daemon --console=plain -p bindings/kotlin :jvm:test
 
   swift-linux:
+    needs: scope
+    if: needs.scope.outputs.full == 'true'
     name: Swift binding (Linux)
     runs-on: ubuntu-latest
     steps:
@@ -196,6 +259,8 @@ jobs:
         run: swift test --scratch-path "$RUNNER_TEMP/spm-system" -Xlinker "-L$PWD/lib/linux-x86_64"
 
   python-musl:
+    needs: scope
+    if: needs.scope.outputs.full == 'true'
     name: Python musllinux wheel (Alpine)
     runs-on: ubuntu-latest
     steps:
@@ -216,6 +281,8 @@ jobs:
             sh -c 'set -euo pipefail; pip install --no-cache-dir --no-deps /work/bindings/python/dist-musl/latchet-*.whl; python3 -c "import latchet; print(latchet.__version__, latchet.__commit__)"; pip install --no-cache-dir -q pytest; pytest bindings/python/tests/test_sdk_unit.py'
 
   windows-arm64:
+    needs: scope
+    if: needs.scope.outputs.full == 'true'
     name: Windows arm64
     runs-on: windows-11-arm
     steps:
@@ -226,9 +293,9 @@ jobs:
           targets: aarch64-pc-windows-msvc
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - name: Clippy Windows ARM64 crates
-        run: cargo clippy --target aarch64-pc-windows-msvc -p latchet-proto -p latchet-core -p latchet -p latchet-cli -p latchet-tun --all-targets -- -D warnings
+        run: cargo clippy --target aarch64-pc-windows-msvc -p latchet-proto -p latchet-sys -p latchet-core -p latchet -p latchet-cli -p latchet-tun --all-targets -- -D warnings
       - name: Test Windows ARM64 crates
-        run: cargo test --target aarch64-pc-windows-msvc -p latchet-proto -p latchet-core -p latchet -p latchet-cli -p latchet-tun
+        run: cargo test --target aarch64-pc-windows-msvc -p latchet-proto -p latchet-sys -p latchet-core -p latchet -p latchet-cli -p latchet-tun
       - name: Build release installer zip and smoke-test get.ps1 -User
         shell: pwsh
         run: |
@@ -410,6 +477,8 @@ jobs:
           }
 
   sdk-size:
+    needs: scope
+    if: needs.scope.outputs.full == 'true'
     name: SDK size budget & attribution
     runs-on: ubuntu-latest
     steps:
@@ -428,7 +497,7 @@ jobs:
           python-version: "3.12"
       - run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends binutils patchelf
+          sudo apt-get install -y --no-install-recommends binutils patchelf zopfli
           python3 -m venv "$RUNNER_TEMP/py"
           "$RUNNER_TEMP/py/bin/pip" install --no-cache-dir "maturin>=1.8,<2"
           echo "$RUNNER_TEMP/py/bin" >> "$GITHUB_PATH"
@@ -526,3 +595,11 @@ jobs:
             cat "$RUNNER_TEMP/sdk-size-report.md" >> "$GITHUB_STEP_SUMMARY"
           fi
           exit "$RC"
+      - name: Check CLI size budget (Linux x86_64)
+        run: |
+          RELEASE_NATIVE=1 scripts/build-release.sh --build-linux x86_64-unknown-linux-gnu -p latchet-cli --locked
+          python3 scripts/check-size-budgets.py --binary x86_64-unknown-linux-gnu=target/x86_64-unknown-linux-gnu/release/latchet
+      - name: Check MCU gateway size budget (Linux x86_64)
+        run: |
+          RELEASE_NATIVE=1 scripts/build-release.sh --build-linux x86_64-unknown-linux-gnu -p latchet-gateway --locked
+          python3 scripts/check-size-budgets.py --binary x86_64-unknown-linux-gnu=target/x86_64-unknown-linux-gnu/release/latchet-gateway

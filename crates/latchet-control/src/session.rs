@@ -28,11 +28,16 @@ use super::{
 
 /// Operator notice attached to `RegisterResult` when another active session
 /// already holds the same node key. Never revokes any node.
-const DUPLICATE_KEY_NOTICE: &str = "Duplicate node key detected: another active process is already connected with this key. Stop the duplicate daemon or wipe one state directory and rejoin.";
+const DUPLICATE_KEY_NOTICE: &str = "Possible duplicate node key: another connection with this key was still active. If this device did not just reconnect, stop the other daemon or wipe one state directory and rejoin.";
 
 /// An existing same-host session that sent traffic within this window is
 /// treated as live rather than a stale half-open handover socket.
-const DUPLICATE_ACTIVITY_WINDOW: Duration = Duration::from_secs(30);
+/// A little more than the interval at which a connected node pings: a session
+/// that has been silent for longer is one that a lost network left behind.
+const DUPLICATE_ACTIVITY_WINDOW: Duration = Duration::from_secs(35);
+/// A node pings every 30 s; one silent for longer than that and a request
+/// timeout has lost its connection.
+const SILENT_SESSION: Duration = Duration::from_secs(45);
 
 /// A per-connection protocol state.
 pub(super) struct Session {
@@ -40,6 +45,8 @@ pub(super) struct Session {
     pub(super) key: NodeKey,
     pub(super) peer: SocketAddr,
     pub(super) tls: TlsStream<TcpStream>,
+    /// The listener's idle timeout, which also bounds a write.
+    pub(super) idle_timeout: Duration,
     pub(super) decoder: FrameDecoder,
     pub(super) registered: bool,
     /// True once this connection's registration was accepted, so the handler
@@ -62,10 +69,6 @@ pub(super) struct Session {
     set_endpoints_limit: RateLimiter,
     /// Bounds `set_services` requests from this connection.
     set_services_limit: RateLimiter,
-    /// Bounds `mint_child_key` requests from this connection.
-    mint_child_key_limit: RateLimiter,
-    /// Bounds `revoke_child_key` requests from this connection.
-    revoke_child_key_limit: RateLimiter,
     /// Spaces out `set_peer_relay` requests from this connection.
     pub(super) set_peer_relay_limit: RateLimiter,
     /// Spaces out `report_paths` requests from this connection.
@@ -149,6 +152,7 @@ impl Session {
             key,
             peer,
             tls,
+            idle_timeout: super::limits::IDLE_TIMEOUT,
             decoder: FrameDecoder::new(),
             registered: false,
             counted: false,
@@ -169,14 +173,6 @@ impl Session {
             set_services_limit: RateLimiter::new(
                 super::limits::SET_SERVICES_BURST,
                 super::limits::SET_PUBLICATION_INTERVAL,
-            ),
-            mint_child_key_limit: RateLimiter::new(
-                super::limits::MINT_CHILD_KEY_BURST,
-                super::limits::MINT_CHILD_KEY_INTERVAL,
-            ),
-            revoke_child_key_limit: RateLimiter::new(
-                super::limits::MINT_CHILD_KEY_BURST,
-                super::limits::MINT_CHILD_KEY_INTERVAL,
             ),
             set_peer_relay_limit: RateLimiter::new(2, super::limits::SET_PEER_RELAY_INTERVAL),
             report_paths_limit: RateLimiter::new(1, super::limits::REPORT_PATHS_INTERVAL),
@@ -227,11 +223,25 @@ impl Session {
     pub(super) async fn respond(&mut self, response: Response) -> Result<(), ConnectionError> {
         let payload = response.encode().map_err(|_| ConnectionError::Encoding)?;
         let frame = encode_frame(&payload).map_err(|_| ConnectionError::Encoding)?;
-        self.tls
-            .write_all(&frame)
-            .await
-            .map_err(ConnectionError::Io)?;
-        self.tls.flush().await.map_err(ConnectionError::Io)
+        self.send(&frame).await
+    }
+
+    /// Writes one frame. A peer that stopped reading would otherwise hold the
+    /// session open, as nothing else is looked at while a write waits.
+    async fn send(&mut self, frame: &[u8]) -> Result<(), ConnectionError> {
+        // The floor is for a node that was heard long ago only because the
+        // server was busy writing to it.
+        let limit = self
+            .idle_timeout
+            .saturating_sub(self.last_frame.elapsed())
+            .max(self.idle_timeout / 3);
+        tokio::time::timeout(limit, async {
+            self.tls.write_all(frame).await?;
+            self.tls.flush().await
+        })
+        .await
+        .map_err(|_| ConnectionError::Idle)?
+        .map_err(ConnectionError::Io)
     }
 
     pub(super) async fn respond_error(
@@ -246,11 +256,7 @@ impl Session {
     pub(super) async fn push_event(&mut self, event: PushEvent) -> Result<(), ConnectionError> {
         let payload = event.encode().map_err(|_| ConnectionError::Encoding)?;
         let frame = encode_frame(&payload).map_err(|_| ConnectionError::Encoding)?;
-        self.tls
-            .write_all(&frame)
-            .await
-            .map_err(ConnectionError::Io)?;
-        self.tls.flush().await.map_err(ConnectionError::Io)
+        self.send(&frame).await
     }
 }
 
@@ -585,24 +591,44 @@ impl<H: Handler> ControlServer<H> {
     /// Asks the server whether `key` is current, counting a "no" against the
     /// source address's misses.
     ///
-    /// The budget is reserved before the lookup, not after it resolves: a
-    /// burst of concurrent registers from one address all read the same
-    /// "under budget" state before any of their lookups finishes, so counting
-    /// only on the way out would let the whole burst through regardless of
-    /// its size. A key found current returns its slot, so legitimate churn
-    /// behind one NAT address is not charged for it.
+    /// A lookup in flight holds a place in that budget: a burst of concurrent
+    /// registers would otherwise all pass the check before any of them finishes.
+    /// One that finds no place free waits for a lookup to end, so that the
+    /// nodes of one site can all come back at once.
     async fn is_current_node(&self, key: NodeKey, ip: std::net::IpAddr) -> bool {
         let ip = source_prefix(ip);
-        {
-            let mut map = self.current_misses.lock().unwrap();
-            if !count_per_minute(&mut map, ip, super::limits::CURRENT_MISSES_PER_MINUTE) {
-                return false;
+        let (lookups, done) = &*self.current_lookups;
+        loop {
+            let mut finished = std::pin::pin!(done.notified());
+            finished.as_mut().enable();
+            {
+                let mut lookups = lookups.lock().unwrap();
+                let misses = self.current_misses.lock().unwrap();
+                let limit = super::limits::CURRENT_MISSES_PER_MINUTE;
+                if !under_per_minute(&misses, &ip, limit) {
+                    return false;
+                }
+                let missed = misses
+                    .get(&ip)
+                    .filter(|(_, started)| started.elapsed() < Duration::from_secs(60))
+                    .map_or(0, |(count, _)| *count);
+                let running = lookups.entry(ip).or_insert(0);
+                if missed.saturating_add(*running) < limit {
+                    *running += 1;
+                    break;
+                }
             }
+            finished.await;
         }
+        // Gives the place back however the lookup ends.
+        let _place = LookupPlace {
+            lookups: &self.current_lookups,
+            ip,
+        };
         let current = self.handler.is_current_node(key).await;
-        if current {
-            let mut map = self.current_misses.lock().unwrap();
-            release_per_minute(&mut map, &ip);
+        if !current {
+            let mut misses = self.current_misses.lock().unwrap();
+            count_per_minute(&mut misses, ip, super::limits::CURRENT_MISSES_PER_MINUTE);
         }
         current
     }
@@ -644,15 +670,21 @@ impl<H: Handler> ControlServer<H> {
                 let (too_many, duplicate_peer, active_count) = {
                     let mut map = self.connections.lock().unwrap();
                     let sessions = map.entry(session.key).or_default();
-                    if sessions.len() >= self.config.max_connections_per_node as usize {
+                    let limit = self.config.max_connections_per_node as usize;
+                    // A node that changed network leaves connections behind
+                    // that will never speak again. They must not keep it out.
+                    if sessions.len() >= limit {
+                        if let Some(at) = stalest(sessions) {
+                            sessions.remove(at);
+                        }
+                    }
+                    if sessions.len() >= limit {
                         (true, None, sessions.len())
                     } else {
                         let duplicate_peer = sessions
                             .iter()
                             .find(|existing| {
-                                existing.peer_ip != session.peer.ip()
-                                    || existing.hostname != hostname
-                                    || existing.last_activity.elapsed() < DUPLICATE_ACTIVITY_WINDOW
+                                existing.last_activity.elapsed() < DUPLICATE_ACTIVITY_WINDOW
                             })
                             .map(|existing| (existing.peer_ip, existing.hostname.clone()));
                         sessions.push(ActiveSession {
@@ -693,7 +725,7 @@ impl<H: Handler> ControlServer<H> {
                         existing_peer = %existing_peer,
                         existing_hostname = %existing_hostname,
                         active_connections = active_count,
-                        "duplicate node key detected: another active control session already holds this key"
+                        "possible duplicate node key: another control session with this key was active just now"
                     );
                     if result.notice.is_none() {
                         result.notice = Some(DUPLICATE_KEY_NOTICE.to_owned());
@@ -774,13 +806,13 @@ impl<H: Handler> ControlServer<H> {
                 if let Some(active) = sessions.iter_mut().find(|s| s.id == session.session_id) {
                     active.last_activity = Instant::now();
                 }
-                if sessions.len() > 1 && !session.duplicate_warned {
+                if outlived_newer(sessions, session.session_id) && !session.duplicate_warned {
                     session.duplicate_warned = true;
                     warn!(
                         node = %short_key(&session.key),
                         peer = %session.peer,
                         active_connections = sessions.len(),
-                        "duplicate node key detected: concurrent control sessions are both actively sending requests"
+                        "duplicate node key detected: a control session is still sending requests after a newer one registered"
                     );
                 }
             }
@@ -936,7 +968,7 @@ impl<H: Handler> ControlServer<H> {
                             session.respond_error(id, error).await?;
                             return Ok(());
                         }
-                        if !session.mint_child_key_limit.try_acquire(Instant::now()) {
+                        if !self.try_acquire_mint_child_key(session.key) {
                             session
                                 .respond_error(id, ErrorObject::from_code(ErrorCode::RateLimited))
                                 .await?;
@@ -962,7 +994,7 @@ impl<H: Handler> ControlServer<H> {
                             session.respond_error(id, error).await?;
                             return Ok(());
                         }
-                        if !session.revoke_child_key_limit.try_acquire(Instant::now()) {
+                        if !self.try_acquire_revoke_child_key(session.key) {
                             session
                                 .respond_error(id, ErrorObject::from_code(ErrorCode::RateLimited))
                                 .await?;
@@ -1219,13 +1251,8 @@ impl<H: Handler> ControlServer<H> {
         // newer version than a delta would. Whatever it returns is written.
         session.last_sent_netmap = push.version;
         for frame in &push.frames {
-            session
-                .tls
-                .write_all(frame)
-                .await
-                .map_err(ConnectionError::Io)?;
+            session.send(frame).await?;
         }
-        session.tls.flush().await.map_err(ConnectionError::Io)?;
         #[cfg(feature = "lab-counters")]
         self.handler
             .netmap_push_written(push.frames.iter().map(|frame| frame.len() as u64).sum());
@@ -1301,26 +1328,140 @@ pub(super) struct RateLimiter {
 
 impl RateLimiter {
     pub(super) fn new(burst: u32, refill: Duration) -> Self {
+        Self::with_now(burst, refill, Instant::now())
+    }
+
+    pub(super) fn with_now(burst: u32, refill: Duration, now: Instant) -> Self {
         Self {
             tokens: burst,
             burst,
             refill,
-            last: Instant::now(),
+            last: now,
         }
     }
 
+    fn refilled_tokens(&self, now: Instant) -> u32 {
+        let elapsed = now.saturating_duration_since(self.last);
+        let steps = elapsed.as_nanos() / self.refill.as_nanos().max(1);
+        u32::try_from(steps).unwrap_or(u32::MAX)
+    }
+
     pub(super) fn try_acquire(&mut self, now: Instant) -> bool {
-        let elapsed = now.duration_since(self.last);
-        let refilled = (elapsed.as_nanos() / self.refill.as_nanos().max(1)) as u32;
+        let refilled = self.refilled_tokens(now);
         if refilled > 0 {
-            self.tokens = (self.tokens + refilled).min(self.burst);
-            self.last += self.refill * refilled;
+            self.tokens = self.tokens.saturating_add(refilled).min(self.burst);
+            self.last = if self.tokens == self.burst {
+                now
+            } else {
+                self.last + self.refill * refilled
+            };
         }
         if self.tokens == 0 {
             return false;
         }
         self.tokens -= 1;
         true
+    }
+
+    pub(super) fn is_full(&self, now: Instant) -> bool {
+        if self.tokens >= self.burst {
+            return true;
+        }
+        self.tokens.saturating_add(self.refilled_tokens(now)) >= self.burst
+    }
+}
+
+/// Minimum spacing between periodic idle-entry sweeps of [`DelegationLimitMap`].
+const DELEGATION_LIMIT_PRUNE_INTERVAL: Duration = Duration::from_secs(1);
+/// Map size above which [`DelegationLimitMap`] sweeps idle entries immediately.
+const MAX_DELEGATION_LIMIT_ENTRIES: usize = 4096;
+
+/// Per-node token buckets for `mint_child_key` and `revoke_child_key`.
+struct DelegationRateLimiters {
+    mint: RateLimiter,
+    revoke: RateLimiter,
+}
+
+impl DelegationRateLimiters {
+    fn new(now: Instant) -> Self {
+        Self {
+            mint: RateLimiter::with_now(
+                super::limits::MINT_CHILD_KEY_BURST,
+                super::limits::MINT_CHILD_KEY_INTERVAL,
+                now,
+            ),
+            revoke: RateLimiter::with_now(
+                super::limits::MINT_CHILD_KEY_BURST,
+                super::limits::MINT_CHILD_KEY_INTERVAL,
+                now,
+            ),
+        }
+    }
+
+    fn is_idle(&self, now: Instant) -> bool {
+        self.mint.is_full(now) && self.revoke.is_full(now)
+    }
+}
+
+/// Per-node delegation rate limiters kept across reconnects, with idle eviction.
+pub(crate) struct DelegationLimitMap {
+    entries: std::collections::HashMap<NodeKey, DelegationRateLimiters>,
+    last_prune: Instant,
+}
+
+impl DelegationLimitMap {
+    pub(crate) fn new(now: Instant) -> Self {
+        Self {
+            entries: std::collections::HashMap::new(),
+            last_prune: now,
+        }
+    }
+
+    pub(crate) fn evict_idle(&mut self, now: Instant) {
+        self.entries.retain(|_, entry| !entry.is_idle(now));
+        self.last_prune = now;
+    }
+
+    fn maybe_evict_idle(&mut self, now: Instant) {
+        if self.entries.len() > MAX_DELEGATION_LIMIT_ENTRIES
+            || now.saturating_duration_since(self.last_prune) >= DELEGATION_LIMIT_PRUNE_INTERVAL
+        {
+            self.evict_idle(now);
+        }
+    }
+
+    pub(crate) fn try_acquire_mint(&mut self, key: NodeKey, now: Instant) -> bool {
+        self.maybe_evict_idle(now);
+        self.entries
+            .entry(key)
+            .or_insert_with(|| DelegationRateLimiters::new(now))
+            .mint
+            .try_acquire(now)
+    }
+
+    pub(crate) fn try_acquire_revoke(&mut self, key: NodeKey, now: Instant) -> bool {
+        self.maybe_evict_idle(now);
+        self.entries
+            .entry(key)
+            .or_insert_with(|| DelegationRateLimiters::new(now))
+            .revoke
+            .try_acquire(now)
+    }
+}
+
+impl<H: Handler> ControlServer<H> {
+    fn try_acquire_mint_child_key(&self, key: NodeKey) -> bool {
+        self.delegation_limits
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .try_acquire_mint(key, Instant::now())
+    }
+
+    fn try_acquire_revoke_child_key(&self, key: NodeKey) -> bool {
+        self.delegation_limits
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .try_acquire_revoke(key, Instant::now())
     }
 }
 
@@ -1427,20 +1568,32 @@ fn count_per_minute<K: std::hash::Hash + Eq>(
     entry.0 <= limit
 }
 
-/// Returns a slot `count_per_minute` reserved, once the attempt it gated
-/// turned out not to need it.
-///
-/// A window that rolled over between the reservation and this call already
-/// started counting the new one from zero, so `saturating_sub` only ever
-/// gives back the slot this call itself holds.
-fn release_per_minute<K: std::hash::Hash + Eq>(
-    map: &mut std::collections::HashMap<K, (u32, Instant)>,
-    key: &K,
-) {
-    if let Some(entry) = map.get_mut(key) {
-        entry.0 = entry.0.saturating_sub(1);
+/// One lookup's place in the budget of its source address.
+struct LookupPlace<'a> {
+    lookups: &'a Lookups,
+    ip: std::net::IpAddr,
+}
+
+impl Drop for LookupPlace<'_> {
+    fn drop(&mut self) {
+        let (lookups, done) = self.lookups;
+        let mut lookups = lookups.lock().unwrap_or_else(|error| error.into_inner());
+        if let Some(running) = lookups.get_mut(&self.ip) {
+            *running -= 1;
+            if *running == 0 {
+                lookups.remove(&self.ip);
+            }
+        }
+        drop(lookups);
+        done.notify_waiters();
     }
 }
+
+/// The lookups in flight per source address, and the wake for one that ended.
+pub(crate) type Lookups = (
+    std::sync::Mutex<std::collections::HashMap<std::net::IpAddr, u32>>,
+    tokio::sync::Notify,
+);
 
 async fn recv_peer_relay(
     rx: &mut Option<tokio::sync::mpsc::Receiver<PushEvent>>,
@@ -1449,6 +1602,26 @@ async fn recv_peer_relay(
         Some(rx) => rx.recv().await,
         None => wait_forever().await,
     }
+}
+
+/// The longest silent session among those that missed their ping.
+fn stalest(sessions: &[ActiveSession]) -> Option<usize> {
+    sessions
+        .iter()
+        .enumerate()
+        .filter(|(_, session)| session.last_activity.elapsed() > SILENT_SESSION)
+        .min_by_key(|(_, session)| session.last_activity)
+        .map(|(at, _)| at)
+}
+
+/// Whether `id` spoke although a session that registered after it is open, which
+/// shows that it is alive and not what a lost network left behind. The sessions
+/// are in the order they registered.
+fn outlived_newer(sessions: &[ActiveSession], id: u64) -> bool {
+    sessions
+        .iter()
+        .position(|session| session.id == id)
+        .is_some_and(|at| at + 1 < sessions.len())
 }
 
 /// Whether a register request carries a join key, read before its parameters
@@ -1483,5 +1656,85 @@ mod reconnect_budget_tests {
         );
         assert!(!charges_reconnect_budget(true, false, false));
         assert!(!charges_reconnect_budget(false, false, true));
+    }
+}
+
+#[cfg(test)]
+mod delegation_limit_tests {
+    use super::{DelegationLimitMap, DELEGATION_LIMIT_PRUNE_INTERVAL};
+    use crate::limits::{MINT_CHILD_KEY_BURST, MINT_CHILD_KEY_INTERVAL};
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn stale_delegation_limit_entries_are_evicted_after_full_refill() {
+        let t0 = Instant::now();
+        let mut map = DelegationLimitMap::new(t0);
+        let node_a = [1u8; 32];
+        let node_b = [2u8; 32];
+        let node_c = [3u8; 32];
+
+        assert!(map.try_acquire_mint(node_a, t0));
+        for _ in 0..3 {
+            assert!(map.try_acquire_revoke(node_b, t0));
+        }
+        assert_eq!(map.entries.len(), 2);
+
+        // After one refill interval, node_a is back to full capacity while
+        // node_b still has tokens missing. Another node's call sweeps node_a.
+        let t1 = t0 + MINT_CHILD_KEY_INTERVAL.max(DELEGATION_LIMIT_PRUNE_INTERVAL);
+        assert!(map.try_acquire_mint(node_c, t1));
+        assert!(
+            !map.entries.contains_key(&node_a),
+            "refilled node_a entry must be evicted"
+        );
+        assert!(
+            map.entries.contains_key(&node_b),
+            "partially refilled node_b entry must be retained"
+        );
+        assert!(map.entries.contains_key(&node_c));
+
+        // Exhaust node_b's full burst and verify it stays tracked until the
+        // entire burst has refilled.
+        for _ in 0..MINT_CHILD_KEY_BURST {
+            map.try_acquire_mint(node_b, t1);
+        }
+        let half_refill = t1 + MINT_CHILD_KEY_INTERVAL * (MINT_CHILD_KEY_BURST / 2);
+        map.evict_idle(half_refill);
+        assert!(
+            map.entries.contains_key(&node_b),
+            "node_b must stay tracked while still below full burst"
+        );
+        assert!(
+            !map.entries.contains_key(&node_c),
+            "refilled node_c entry must be evicted"
+        );
+
+        let full_refill =
+            t1 + MINT_CHILD_KEY_INTERVAL * MINT_CHILD_KEY_BURST + Duration::from_secs(1);
+        map.evict_idle(full_refill);
+        assert!(
+            map.entries.is_empty(),
+            "all entries must be evicted once their buckets refill to full capacity"
+        );
+    }
+}
+
+#[cfg(test)]
+mod duplicate_key_tests {
+    use super::{outlived_newer, ActiveSession, Instant};
+
+    #[test]
+    fn only_an_older_session_that_speaks_shows_a_duplicate() {
+        let session = |id| ActiveSession {
+            id,
+            peer_ip: std::net::Ipv4Addr::LOCALHOST.into(),
+            hostname: String::new(),
+            last_activity: Instant::now(),
+        };
+        // In the order they registered, whatever order they were accepted in.
+        let sessions = [session(2), session(1)];
+        assert!(outlived_newer(&sessions, 2));
+        assert!(!outlived_newer(&sessions, 1));
+        assert!(!outlived_newer(&sessions[..1], 2));
     }
 }

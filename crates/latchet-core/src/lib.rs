@@ -21,6 +21,8 @@ pub mod control;
 #[doc(hidden)]
 pub mod cross_org;
 #[doc(hidden)]
+pub mod cut;
+#[doc(hidden)]
 pub mod dataplane;
 #[doc(hidden)]
 pub mod discovery;
@@ -29,6 +31,9 @@ pub mod egress;
 mod foreign;
 #[doc(hidden)]
 pub mod gateway;
+/// Forwards that listen on an address of the local network.
+#[cfg(feature = "daemon")]
+pub mod lan;
 #[cfg(feature = "daemon")]
 #[doc(hidden)]
 pub mod local_proxy;

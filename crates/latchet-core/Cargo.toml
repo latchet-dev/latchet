@@ -24,8 +24,8 @@ routed-icmp = ["latchet-proto/daemon"]
 # serving routed ICMP echo/probe, firewall bypass marks, reinstall recovery, TUN state).
 # Enabled by latchet-cli, latchet-server, and fuzzers; omitted from language SDKs.
 daemon = ["routed-icmp", "router", "tun-state"]
-# Serving routed VIA requests (router role); enabled by the Rust SDK default and the
-# daemon, omitted from language bindings that do not expose the router role.
+# Serving routed VIA requests (router role); enabled by default by the daemon
+# and the Rust, Python, and Node.js SDKs, omitted from other language bindings.
 router = []
 # Local address block and peer name persistence for TUN and mobile packet mode.
 tun-state = []
@@ -35,8 +35,8 @@ packet-extension = []
 transport-probe = []
 
 [dependencies]
-latchet-proto = { version = "0.2.7", path = "../latchet-proto" }
-latchet-sys = { version = "0.2.7", path = "../latchet-sys" }
+latchet-proto = { version = "0.2.9", path = "../latchet-proto" }
+latchet-sys = { version = "0.2.9", path = "../latchet-sys" }
 base64 = { workspace = true }
 bytes = { workspace = true }
 getrandom = { workspace = true }
@@ -70,6 +70,7 @@ windows-sys = { version = "0.61", features = [
     "Win32_Networking_WinSock",
     "Win32_Security_Authorization",
     "Win32_Storage_FileSystem",
+    "Win32_System_IO",
     "Win32_System_Pipes",
     "Win32_System_SystemServices",
     "Win32_System_Threading",

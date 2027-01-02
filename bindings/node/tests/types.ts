@@ -8,6 +8,7 @@ import type {
   NodeEvent,
   NodeStatus,
   PeerInfo,
+  PeerService,
   PeerStream,
   PeerStatus,
   RouteInfo,
@@ -21,7 +22,7 @@ import type {
 } from '../index.js'
 
 async function useApi(): Promise<void> {
-  const options: UpOptions = { join: 'token', name: 'api', ephemeral: true }
+  const options: UpOptions = { join: 'token', name: 'api', ephemeral: true, router: true }
   const node: Node = await up(options)
   const nodeId: string = node.nodeId
   const name: string | null = node.name
@@ -61,7 +62,9 @@ async function useApi(): Promise<void> {
   forwarded.close()
 
   const proxyUrl: string = await node.proxy()
+  const socks5Url: string = await node.socks5Proxy()
   void proxyUrl
+  void socks5Url
 
   const udpListener: UdpListener = await node.bindUdp(5353)
   const udpPort: number = udpListener.port
@@ -102,6 +105,12 @@ async function useApi(): Promise<void> {
   routedSocket.send(Buffer.from('ping'))
   await routedSocket.close()
   const routes: RouteInfo[] = node.routes()
+  const routerActive: boolean = node.isRouter()
+  void routerActive
+  node.setRouter(true)
+  node.setRouter(false)
+  // @ts-expect-error setRouter expects a boolean
+  node.setRouter('true')
   for (const route of routes) {
     const routeName: string = route.name
     const router: string = route.via
@@ -134,14 +143,26 @@ async function useApi(): Promise<void> {
   await udpSocket.close()
 
   const peer: PeerInfo = node.whois('127.0.0.1', 53122)
+  const samePeer: PeerInfo = node.whois('127.0.0.1', 53122, '127.0.0.1', 8000)
+  void samePeer
   const peers: PeerInfo[] = node.peers()
   const status: NodeStatus = node.status()
   const peersFromStatus: readonly PeerStatus[] = status.peers
   const peerPaused: boolean = peersFromStatus[0]?.paused ?? false
+  const peerServices: readonly PeerService[] = peersFromStatus[0]?.services ?? []
+  const firstServiceProto: 'tcp' | 'udp' | undefined = peerServices[0]?.proto
+  const firstServicePort: number | undefined = peerServices[0]?.port
+  const firstServiceAvailable: boolean | null | undefined = peerServices[0]?.available
+  await node.ping('db')
+  // @ts-expect-error ping target must be a string
+  await node.ping(42)
   void peer
   void peers
   void peersFromStatus
   void peerPaused
+  void firstServiceProto
+  void firstServicePort
+  void firstServiceAvailable
 
   const events: AsyncIterable<NodeEvent> = node.events()
   for await (const event of events) {

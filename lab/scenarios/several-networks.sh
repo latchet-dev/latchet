@@ -45,6 +45,8 @@
 #                      address in the first network that the server also named
 #   exit               with the exit node of the first network on, the second
 #                      one gives no route to public addresses
+#   exit-moves         when the exit node of the second network is chosen instead,
+#                      a connection through that of the first one ends
 #   exit-withdrawn     when the first network stops offering the exit node, the
 #                      routes of the second are back until it offers it again
 #   exit-away          with the first server down, a restarted device keeps what
@@ -58,6 +60,7 @@
 #                      instead, switching the exit node on takes no route from
 #                      the second network; nor does one that is on when TUN mode
 #                      is switched off
+#   relay-file         a changed relay setting in the --config file reaches both
 #   leave-first        leaving the first network gives its subnet to the second
 #   stream             a connection in the second network lived through that
 #   restart-alone      the device starts with the second network only
@@ -715,6 +718,41 @@ problems+="$(wait_for "[['198.51.101.0/24', 'exit']]" 20 given_up
     wait_for second 10 ask node_a "db.$SUFFIX2")"
 check exit "$problems"
 
+# A connection that was open when another network took over would go on through
+# the former exit node.
+problems=""
+run_on node_b ip addr add 192.0.2.77/32 dev lo >/dev/null 2>&1
+lab_exec_detached node_b python3 -c '
+import socket
+server = socket.create_server(("192.0.2.77", 9))
+held = []
+while True:
+    held.append(server.accept()[0])
+    held[-1].sendall(b"x")' sev-hold
+routes_policy admin2 "$SHARED, $EXTRA, $EVERYTHING" || problems+=" policy of the second"
+lab_exec_detached node_a python3 -c '
+import socket
+def say(text):
+    with open("/tmp/sev-held", "w") as file:
+        file.write(text)
+sock = socket.create_connection(("192.0.2.77", 9), 10)
+sock.recv(1)
+say("open")
+sock.settimeout(None)
+try:
+    sock.recv(1)
+except OSError:
+    pass
+say("ended")' sev-held
+held() { run_on node_a cat /tmp/sev-held 2>/dev/null | tr -d '\r\n'; }
+problems+="$(wait_for open 15 held)"
+both set exit-node on --network "$SUFFIX2" >/dev/null 2>&1 || problems+=" the second could not be chosen"
+problems+="$(wait_for ended 10 held)"
+both set exit-node on --network "$SUFFIX1" >/dev/null 2>&1 || problems+=" the first could not be chosen"
+routes_policy admin2 "$SHARED, $EXTRA" || problems+=" policy of the second"
+run_on node_b sh -c 'pkill -f "[s]ev-hold"; ip addr del 192.0.2.77/32 dev lo; true' >/dev/null 2>&1
+check exit-moves "$problems"
+
 public_way() { run_on node_a ip route get 192.0.2.77 2>/dev/null | grep -o 'dev latchet'; }
 problems="$(wait_for "dev latchet" 10 public_way)"
 routes_policy admin1 "$SHARED" || problems+=" policy of the first"
@@ -823,6 +861,28 @@ restart_both
 problems+="$(wait_for "one registered two registered " 60 states)"
 check exit-no-device "$problems"
 
+# The file speaks for the whole device, so both networks follow it.
+relays() {
+    local suffix
+    for suffix in "$SUFFIX1" "$SUFFIX2"; do
+        both --json status --network "$suffix" | python3 -c '
+import json, sys
+print(json.load(sys.stdin)["settings"]["relay"], end=" ")'
+    done
+}
+both down >/dev/null 2>&1
+run_on node_a sh -c 'echo "relay on" >/tmp/sev-node.conf'
+lab_exec_detached node_a sh -c "$LATCHET up --state-dir $STATE --config /tmp/sev-node.conf >>/tmp/sev-both1.out 2>>/tmp/sev-both1.log"
+problems="$(wait_for "one registered two registered " 60 states
+    wait_for "True True " 5 relays)"
+run_on node_a sh -c 'echo "relay off" >/tmp/sev-node.conf'
+problems+="$(wait_for "False False " 15 relays)"
+run_on node_a sh -c 'echo "relay on" >/tmp/sev-node.conf'
+problems+="$(wait_for "True True " 15 relays)"
+restart_both
+problems+="$(wait_for "one registered two registered " 60 states)"
+check relay-file "$problems"
+
 # --- Leave ------------------------------------------------------------------------------
 watch_stream /tmp/sev-stream2 "db.$SUFFIX2"
 sleep 1
@@ -851,6 +911,7 @@ answer="$(admin1 node remove "$name" 2>&1)" || problems+=" remove: $answer"
 problems+="$(wait_for "two registered " 20 states
     wait_for second 10 ask node_a "db.$SUFFIX2")"
 both --json events 2>/dev/null | grep -q '"result": "removed"' || problems+=" no event"
+both status 2>/dev/null | grep -q "no longer in $SUFFIX1" || problems+=" status does not say it"
 check removed "$problems"
 
 problems=""

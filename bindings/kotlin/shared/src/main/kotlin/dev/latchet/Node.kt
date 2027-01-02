@@ -28,7 +28,9 @@ object Latchet {
      * (and with it the node's identity) across runs, or set [ephemeral] to keep
      * it in memory. Neither, or both, fails with `invalid_argument` before
      * anything touches the network. On Android use a directory inside the app's
-     * own storage, for example `File(context.filesDir, "latchet")`.
+     * own storage that is left out of backups, for example
+     * `File(context.noBackupFilesDir, "latchet")`: a restored copy of the key
+     * would make two devices one node.
      *
      * [joinKey] is a credential: keep it out of source code and logs. When it is
      * null the library reads the `LATCHET_JOIN` environment variable.
@@ -309,10 +311,14 @@ class Node internal constructor(
         return result
     }
 
-    /** Finds the member behind a local address (`IP:PORT`) of an exposed connection. */
-    suspend fun whois(address: String): Peer {
+    /**
+     * Finds the member behind a local address (`IP:PORT`) of an exposed connection.
+     * [local] is the address the service accepted the connection on; with both
+     * addresses the answer is for exactly this connection.
+     */
+    suspend fun whois(address: String, local: String? = null): Peer {
         open()
-        val bytes = address.toByteArray()
+        val bytes = (if (local == null) address else "$address $local").toByteArray()
         return Peer.parse(blockingCall { Native.whois(handle, bytes) })
     }
 
@@ -400,6 +406,33 @@ class Node internal constructor(
             PowerMode.SILENT -> 3
         }
         Native.setPowerMode(handle, nativeMode)
+    }
+
+    /**
+     * Tells the node that the device's network changed. Call it from
+     * `ConnectivityManager.NetworkCallback.onAvailable`: Android does not let an
+     * app watch for the change in native code, so the node would only notice it
+     * some seconds later. The node connects to its relays again and probes
+     * members at once. The call returns immediately.
+     */
+    fun networkChanged() {
+        open()
+        Native.networkChanged(handle)
+    }
+
+    /**
+     * Round trips a small encrypted message to another member.
+     *
+     * This opens the session to the peer if there is none, checking the path,
+     * the peer identity and that the peer answers without requiring a published
+     * port. [target] is a member name, a suffixed name or a node id.
+     */
+    suspend fun ping(target: String, timeout: Duration = DEFAULT_TIMEOUT) {
+        open()
+        requireTarget(target)
+        val bytes = target.toByteArray()
+        val deadline = timeoutMillis(timeout, MAX_TIMEOUT_MS)
+        blockingCall { Native.ping(handle, bytes, deadline) }
     }
 
     /**

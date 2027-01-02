@@ -48,6 +48,12 @@ class NativeTest {
     }
 
     @Test
+    fun theNativeNetworkChangedCallReportsAnUnknownNode() {
+        val error = assertFailsWith<LatchetException> { Native.networkChanged(0x7fff_fff0L) }
+        assertEquals("invalid_argument", error.code)
+    }
+
+    @Test
     fun aNegativeShutdownTimeoutIsRefused() {
         val error = assertFailsWith<LatchetException> {
             runBlocking { Latchet.up(joinKey = "x", ephemeral = true, shutdownTimeout = (-1).seconds) }
@@ -67,6 +73,29 @@ class NativeTest {
             "invalid_argument",
             assertFailsWith<LatchetException> {
                 Native.dialUdpVia(unknown, "router".toByteArray(), "10.0.0.1".toByteArray(), 53, 50)
+            }.code,
+        )
+    }
+
+    @Test
+    fun nativePingReportsUnknownNodeAndInvalidArguments() {
+        val unknown = 0x7fff_fff0L
+        val error = assertFailsWith<LatchetException> {
+            Native.ping(unknown, "db".toByteArray(), 50)
+        }
+        assertEquals("invalid_argument", error.code)
+        assertTrue(error.hint.isNotEmpty(), "every error carries a hint")
+
+        assertEquals(
+            "invalid_argument",
+            assertFailsWith<LatchetException> {
+                Native.ping(unknown, "".toByteArray(), 50)
+            }.code,
+        )
+        assertEquals(
+            "invalid_argument",
+            assertFailsWith<LatchetException> {
+                Native.ping(unknown, "db".toByteArray(), -1)
             }.code,
         )
     }

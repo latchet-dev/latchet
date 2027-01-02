@@ -234,19 +234,24 @@ async fn run_operator(cli: Cli) -> Result<(), String> {
         )?),
     };
 
+    let connectors_enabled = std::env::var_os("LATCHET_CONNECTORS").is_some();
+    let inject_namespace = std::env::var("LATCHET_INJECT_NAMESPACE").ok();
+    cfg.validate_workload_cluster_name(
+        creds.kind() != "static-join-secret",
+        connectors_enabled,
+        inject_namespace.is_some(),
+    )?;
+
     let client = Arc::new(K8sClient::from_env()?);
-    if creds.kind() == "static-join-secret" {
-        if std::env::var_os("LATCHET_CONNECTORS").is_some() {
-            tokio::spawn(workloads::connectors(
-                client.clone(),
-                cfg.clone(),
-                cli.join_secret,
-                cli.join_secret_key,
-            ));
-        }
-        if let Ok(namespace) = std::env::var("LATCHET_INJECT_NAMESPACE") {
-            webhook::start(client.clone(), cfg.clone(), namespace)?;
-        }
+    if connectors_enabled {
+        tokio::spawn(workloads::connectors(
+            client.clone(),
+            cfg.clone(),
+            creds.clone(),
+        ));
+    }
+    if let Some(namespace) = inject_namespace {
+        webhook::start(client.clone(), cfg.clone(), creds.clone(), namespace)?;
     }
     let reconciler = Arc::new(Reconciler::new(
         Arc::clone(&client),
@@ -344,7 +349,8 @@ async fn run_operator(cli: Cli) -> Result<(), String> {
         // arrives while `reconcile_all` is running stays queued for the next turn.
         while wake_rx.try_recv().is_ok() {}
 
-        let next_wait = match reconciler.reconcile_all().await {
+        let heartbeat = || write_ready_heartbeat(&cli.ready_file);
+        let next_wait = match reconciler.reconcile_all_reporting(&heartbeat).await {
             Ok(summary) => {
                 write_ready_heartbeat(&cli.ready_file);
                 let wait = if summary.needs_fast_requeue {

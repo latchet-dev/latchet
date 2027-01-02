@@ -35,10 +35,12 @@ const (
 	firstDialWait    = 400 * time.Millisecond
 	firstDialSettle  = 20 * time.Millisecond
 	duplicateWait    = time.Second
+	// Connections this close together come from both peers dialling at once.
+	simultaneousDials = 15 * time.Second
 
 	maxHandshakes   = 64
-	maxStreams      = 1024
-	streamsPerSec   = 256
+	maxStreams      = 1536
+	streamsPerSec   = 1024
 	streamWindow    = 8 << 20
 	connWindow      = 16 << 20
 	listenerBacklog = 256
@@ -125,7 +127,8 @@ type Session struct {
 	started   time.Time
 	drops     [dropReasons]atomic.Uint64
 
-	netmap atomic.Pointer[wire.Netmap]
+	netmap    atomic.Pointer[wire.Netmap]
+	admission atomic.Pointer[Admission]
 
 	mu         sync.Mutex
 	changed    chan struct{}
@@ -167,15 +170,18 @@ func New(id *identity.Identity, event func(Event)) *Session {
 		ctx:      ctx,
 		stop:     stop,
 		config: &quic.Config{
-			HandshakeIdleTimeout:       handshakeTimeout,
-			MaxIdleTimeout:             idleTimeout,
-			InitialPacketSize:          minPacket,
-			MaxStreamReceiveWindow:     streamWindow,
-			MaxConnectionReceiveWindow: connWindow,
-			MaxIncomingStreams:         maxStreams,
-			MaxIncomingUniStreams:      -1,
-			EnableDatagrams:            true,
-			Tracer:                     traceConnection,
+			HandshakeIdleTimeout:   handshakeTimeout,
+			MaxIdleTimeout:         idleTimeout,
+			InitialPacketSize:      minPacket,
+			MaxStreamReceiveWindow: streamWindow,
+			// Room for several streams nobody reads, so that they do not stop
+			// the others before the window has grown.
+			InitialConnectionReceiveWindow: connWindow / 4,
+			MaxConnectionReceiveWindow:     connWindow,
+			MaxIncomingStreams:             maxStreams,
+			MaxIncomingUniStreams:          -1,
+			EnableDatagrams:                true,
+			Tracer:                         traceConnection,
 		},
 		changed:    make(chan struct{}),
 		conns:      map[wire.NodeID]*conn{},
@@ -218,9 +224,31 @@ func (s *Session) run(f func()) {
 	}()
 }
 
+// SetAdmission installs the network-lock session admission gate. Passing nil
+// disables admission gating (for unlocked networks).
+func (s *Session) SetAdmission(a *Admission) {
+	s.admission.Store(a)
+}
+
+func (s *Session) admitPeer(peer wire.NodeID) *wire.Error {
+	a := s.admission.Load()
+	if a == nil {
+		return nil
+	}
+	return a.Check(s.netmap.Load(), peer)
+}
+
+func (s *Session) admitStream(peer wire.NodeID) *wire.Error {
+	a := s.admission.Load()
+	if a == nil {
+		return nil
+	}
+	return a.CheckStream(s.netmap.Load(), peer)
+}
+
 // known accepts the keys of the current map, before anything else is sent.
 func (s *Session) known(key wire.NodeID) error {
-	if key == s.identity.ID || s.netmap.Load().Peer(key) == nil {
+	if key == s.identity.ID || s.netmap.Load().Peer(key) == nil || s.admitPeer(key) != nil {
 		return identity.ErrUntrusted
 	}
 	return nil

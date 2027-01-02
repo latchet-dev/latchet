@@ -34,6 +34,10 @@ const SEED_LEN: usize = 32;
 /// The returned flag says whether the file was created, so the caller can tell
 /// the operator about the new public key once.
 pub fn load_or_create_identity(path: &Path) -> Result<(Identity, bool), RelayError> {
+    // A first write cut short leaves an empty file, which nothing has used.
+    if fs::metadata(path).is_ok_and(|meta| meta.is_file() && meta.len() == 0) {
+        fs::remove_file(path).map_err(RelayError::KeyFile)?;
+    }
     match fs::read_to_string(path) {
         Ok(text) => {
             let seed = parse_seed(&text)?;
@@ -80,13 +84,16 @@ mod tests {
     use super::*;
 
     fn temporary_directory() -> std::path::PathBuf {
+        // The clock alone can give two tests the same name.
+        static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
         let name = format!(
-            "latchet-relay-key-test-{}-{:?}",
+            "latchet-relay-key-test-{}-{:?}-{}",
             std::process::id(),
             std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .map(|elapsed| elapsed.as_nanos())
-                .unwrap_or_default()
+                .unwrap_or_default(),
+            NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
         );
         let directory = std::env::temp_dir().join(name);
         std::fs::create_dir_all(&directory).expect("temporary directory");
@@ -104,6 +111,16 @@ mod tests {
         assert_eq!(first.node_key(), second.node_key());
         let text = std::fs::read_to_string(&path).expect("key file");
         assert_eq!(text.trim().len(), 64);
+        std::fs::remove_dir_all(&directory).ok();
+    }
+
+    #[test]
+    fn an_empty_key_file_left_by_a_cut_short_write_is_replaced() {
+        let directory = temporary_directory();
+        let path = directory.join("relay.key");
+        std::fs::write(&path, "").expect("write");
+        let (_, created) = load_or_create_identity(&path).expect("start");
+        assert!(created);
         std::fs::remove_dir_all(&directory).ok();
     }
 

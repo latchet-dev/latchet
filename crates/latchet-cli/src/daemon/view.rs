@@ -5,6 +5,7 @@
 //! only added when both sides of the tool ship together. The human output is
 //! rendered from the same values, so the two cannot drift apart.
 
+use std::net::IpAddr;
 use std::path::Path;
 
 use latchet_core::node::{ConnectionState, Node};
@@ -253,6 +254,9 @@ pub struct StatusView {
     pub ready: bool,
     /// Version of the network map in force.
     pub map_version: u64,
+    /// Why the newest network map was refused; gone once one applies.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub netmap_rejected: Option<ErrorObject>,
     /// Number of visible peers.
     pub peers: usize,
     /// How many of them are nodes of other networks this node is shared with.
@@ -295,6 +299,10 @@ pub struct StatusView {
     /// that it does not work here.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub inactive: Vec<InactiveView>,
+    /// What to tell about the networks this device was removed from while the
+    /// daemon ran.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub removed: Vec<String>,
     /// Whether this machine's traffic goes through an exit node, once the node
     /// runs.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -306,6 +314,9 @@ pub struct StatusView {
 pub struct ExitNodeView {
     /// The `exit-node` setting.
     pub enabled: bool,
+    /// Selection mode: `off`, `auto`, or `pinned`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mode: Option<String>,
     /// `off`; `active`; `partial` when another program takes some of the
     /// traffic; `no_route` without an approved exit route; `not_working` for
     /// the reason in `reason`.
@@ -313,22 +324,41 @@ pub struct ExitNodeView {
     /// The router that carries the traffic, or would when the setting is off.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub router: Option<String>,
+    /// Node key of the pinned router, when selection mode is `pinned`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pinned_key: Option<String>,
     /// Why the exit node does not carry all of the traffic.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
+    /// Who looks up names, while the routing of the exit node is in place.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dns: Option<super::exit_dns::ExitDnsView>,
 }
 
 impl ExitNodeView {
+    /// The line after it, which says who looks up names.
+    pub fn names_line(&self) -> Option<String> {
+        let router = self.router.as_deref().unwrap_or("the exit node");
+        Some(self.dns.as_ref()?.line(router))
+    }
+
     /// The line status shows; none while the setting is off.
     pub fn status_line(&self) -> Option<String> {
         let router = self.router.as_deref().unwrap_or("the router");
         let reason = self.reason.as_deref().unwrap_or_default();
+        let mode_suffix = match self.mode.as_deref() {
+            Some("pinned") => " (pinned)",
+            Some("auto") => " (auto)",
+            _ => "",
+        };
         Some(match self.state.as_str() {
-            "active" => format!("this machine's traffic goes through {router}"),
+            "active" => format!("this machine's traffic goes through {router}{mode_suffix}"),
             "partial" => {
-                format!("only part of this machine's traffic goes through {router}: {reason}.")
+                format!(
+                    "only part of this machine's traffic goes through {router}{mode_suffix}: {reason}."
+                )
             }
-            "no_route" | "not_working" => format!("on, but not working: {reason}."),
+            "no_route" | "not_working" => format!("on{mode_suffix}, but not working: {reason}."),
             _ => return None,
         })
     }
@@ -347,12 +377,167 @@ impl ExitNodeView {
     }
 }
 
+/// One approved `0.0.0.0/0` exit router this node may use.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ExitRouterView {
+    /// Router node name.
+    pub name: String,
+    /// Router NodeId (64-character lowercase hex).
+    pub key: String,
+    /// Whether the router holds a control connection.
+    pub online: bool,
+    /// Whether the router is intentionally paused.
+    #[serde(default)]
+    pub paused: bool,
+    /// Whether the router has the router role turned on.
+    pub router_enabled: bool,
+    /// Whether this router is currently active (carrying default-route traffic).
+    pub active: bool,
+    /// Whether this router is explicitly pinned by the user.
+    pub pinned: bool,
+    /// Selected path to this router, when one is established.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub path: Option<String>,
+    /// Smoothed round trip time of the selected path, in milliseconds.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rtt_ms: Option<u32>,
+}
+
+/// Snapshot returned by `latchet exit-node list`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ExitNodeListView {
+    /// Selection mode: `off`, `auto`, or `pinned`.
+    pub mode: String,
+    /// Pinned router node key (64-character lowercase hex) or unresolved name when pinned.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pinned: Option<String>,
+    /// Approved `0.0.0.0/0` exit routers in policy preference order.
+    pub exit_nodes: Vec<ExitRouterView>,
+    /// Whether the routing to an exit node is in place on this machine.
+    #[serde(default)]
+    pub routing_installed: Option<bool>,
+    /// The interface public IPv6 traffic leaves through outside the exit node
+    /// while that routing is in place.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ipv6_leak: Option<String>,
+    /// The network to name in suggested commands, when there is a choice.
+    #[serde(skip)]
+    pub hint_network: Option<String>,
+}
+
+impl Default for ExitNodeListView {
+    fn default() -> Self {
+        Self {
+            mode: String::from("off"),
+            pinned: None,
+            exit_nodes: Vec::new(),
+            routing_installed: Some(false),
+            ipv6_leak: None,
+            hint_network: None,
+        }
+    }
+}
+
+/// Builds the list of approved `0.0.0.0/0` exit routers for `latchet exit-node list`.
+pub fn exit_node_list_view(
+    node: &Node,
+    mode: &crate::sys::tun_bridge::exit::ExitMode,
+    outcome: &crate::sys::tun_bridge::exit::ExitOutcome,
+) -> ExitNodeListView {
+    use crate::sys::tun_bridge::exit::{is_default_route, ExitMode};
+
+    let status = node.status();
+    let paths: std::collections::HashMap<_, _> = status
+        .peers
+        .iter()
+        .map(|peer| (peer.peer.key, (peer.online, peer.path.clone())))
+        .collect();
+    let peers = node
+        .netmap()
+        .map(|map| map.peers.clone())
+        .unwrap_or_default();
+
+    let mut seen = Vec::new();
+    for route in node.routes().into_iter().filter(is_default_route) {
+        for key in route.routers() {
+            if !seen.contains(&key) {
+                seen.push(key);
+            }
+        }
+    }
+
+    let is_ready = |key: latchet_proto::identity::NodeId| {
+        peers
+            .iter()
+            .find(|peer| peer.key == key)
+            .is_some_and(|peer| {
+                let online = paths
+                    .get(&key)
+                    .map(|(online, _)| *online)
+                    .unwrap_or(peer.online);
+                peer.offers.router() && online && !peer.paused && !node.router_failed(key)
+            })
+    };
+
+    let active_key = if outcome.installed {
+        match mode {
+            ExitMode::Off | ExitMode::PinnedName(_) => None,
+            ExitMode::Auto => seen.iter().copied().find(|key| is_ready(*key)),
+            ExitMode::Pinned(key) => (seen.contains(key) && is_ready(*key)).then_some(*key),
+        }
+    } else {
+        None
+    };
+
+    let exit_nodes = seen
+        .into_iter()
+        .map(|key| {
+            let peer = peers.iter().find(|peer| peer.key == key);
+            let (online, path) = paths
+                .get(&key)
+                .cloned()
+                .unwrap_or_else(|| (peer.is_some_and(|p| p.online), None));
+            let path = path.filter(|_| online);
+            ExitRouterView {
+                name: peer
+                    .map(|p| p.name.as_str().to_owned())
+                    .unwrap_or_else(|| key.short()),
+                key: key.to_hex(),
+                online,
+                paused: peer.is_some_and(|p| p.paused),
+                router_enabled: peer.is_some_and(|p| p.offers.router()),
+                active: active_key == Some(key),
+                pinned: mode.pinned_key() == Some(key),
+                path: path.as_ref().map(path_text),
+                rtt_ms: path.as_ref().and_then(rtt_ms),
+            }
+        })
+        .collect();
+
+    let pinned = match mode {
+        ExitMode::Pinned(key) => Some(key.to_hex()),
+        ExitMode::PinnedName(name) => Some(name.clone()),
+        ExitMode::Off | ExitMode::Auto => None,
+    };
+
+    ExitNodeListView {
+        mode: mode.label().to_owned(),
+        pinned,
+        exit_nodes,
+        routing_installed: Some(outcome.installed),
+        ipv6_leak: None,
+        hint_network: None,
+    }
+}
+
 /// Works out the exit node view. `outcome` is what the bridge did, `taken` the
 /// interfaces that carry public traffic instead of the TUN device and whether
 /// they carry all of it. `fake_ip` says that names resolve to placeholder
 /// addresses the router cannot reach.
+#[allow(clippy::too_many_arguments)]
 pub fn exit_node_view(
-    wanted: bool,
+    mode: &crate::sys::tun_bridge::exit::ExitMode,
+    pinned_name: Option<&str>,
     access: &AccessView,
     outcome: &crate::sys::tun_bridge::exit::ExitOutcome,
     taken: &(Vec<String>, bool),
@@ -360,18 +545,55 @@ pub fn exit_node_view(
     ipv6_leak: Option<&str>,
     routes: &[RouteView],
 ) -> ExitNodeView {
+    use crate::sys::tun_bridge::exit::ExitMode;
+
+    let wanted = mode.is_enabled();
+    let mode_label = Some(mode.label().to_owned());
+    let pinned_key = mode.pinned_key().map(|key| key.to_hex());
     let in_use = |route: &&RouteView| route.routers.iter().any(|router| router.state == "in_use");
     let exits = || {
         routes
             .iter()
             .filter(|route| route.targets.iter().any(|target| target == "0.0.0.0/0"))
     };
-    let route = exits().find(in_use).or_else(|| exits().next());
+
+    // For pinned mode, look up the specific pinned router across all 0.0.0.0/0 routes.
+    let pinned_router: Option<&RouterView> = match mode {
+        ExitMode::Pinned(key) => {
+            let hex = key.to_hex();
+            exits()
+                .flat_map(|route| route.routers.iter())
+                .find(|router| {
+                    router.key.as_deref() == Some(hex.as_str())
+                        || pinned_name.is_some_and(|name| router.name == name)
+                })
+        }
+        ExitMode::PinnedName(name) => exits()
+            .flat_map(|route| route.routers.iter())
+            .find(|router| router.name.eq_ignore_ascii_case(name)),
+        ExitMode::Off | ExitMode::Auto => None,
+    };
+
+    let auto_route = exits().find(in_use).or_else(|| exits().next());
+    let selected_name = match mode {
+        ExitMode::Pinned(key) => pinned_router
+            .map(|r| r.name.clone())
+            .or_else(|| pinned_name.map(str::to_owned))
+            .or_else(|| Some(key.short())),
+        ExitMode::PinnedName(name) => pinned_router
+            .map(|r| r.name.clone())
+            .or_else(|| Some(name.clone())),
+        ExitMode::Off | ExitMode::Auto => auto_route.map(|route| route.via.clone()),
+    };
+
     let view = |state: &str, reason: Option<String>| ExitNodeView {
         enabled: wanted,
+        mode: mode_label.clone(),
         state: state.to_owned(),
-        router: route.map(|route| route.via.clone()),
+        router: selected_name.clone(),
+        pinned_key: pinned_key.clone(),
         reason,
+        dns: None,
     };
     if !wanted {
         let mut off = view("off", None);
@@ -383,33 +605,73 @@ pub fn exit_node_view(
     if access.wanted != "tun" {
         return view(
             "not_working",
-            Some(String::from("TUN mode is off. Run latchet set tun on")),
+            Some(String::from(
+                "TUN mode is off, so this machine's traffic goes out directly. Run latchet set tun on",
+            )),
         );
     }
     if access.mode != "tun" {
         return view(
             "not_working",
-            Some(String::from("the TUN device does not run")),
+            Some(String::from(
+                "the TUN device does not run, so this machine's traffic goes out directly",
+            )),
         );
     }
     // Before the routes are looked at: a network that is away has none.
     if let (true, Some(reason)) = (outcome.installed, &outcome.problem) {
         return view("not_working", Some(reason.clone()));
     }
-    let Some(route) = route else {
-        return view(
-            "no_route",
-            Some(String::from(
-                "no approved exit route reaches this node. An administrator adds a route to 0.0.0.0/0 for it",
-            )),
-        );
+    let not_installed_reason = || -> String {
+        match &outcome.problem {
+            Some(problem) => {
+                format!("this machine's traffic goes out directly: {problem}")
+            }
+            None => String::from(
+                "its routing is not in place yet, so this machine's traffic goes out directly. Run latchet status again in a moment",
+            ),
+        }
     };
-    if !outcome.installed {
-        let reason = outcome.problem.clone().unwrap_or_else(|| {
-            String::from("its routing is not in place yet. Run latchet status again in a moment")
-        });
-        return view("not_working", Some(reason));
+
+    enum Target<'a> {
+        Pinned {
+            router: &'a RouterView,
+            blocked: String,
+        },
+        Auto(&'a RouteView),
     }
+
+    let target = if mode.is_pinned() {
+        if !outcome.installed {
+            return view("not_working", Some(not_installed_reason()));
+        }
+        let blocked =
+            blocked_traffic_message(ipv6_leak, crate::sys::tun_bridge::exit_covers_ipv6());
+        let label = selected_name.as_deref().unwrap_or("the pinned router");
+        let Some(router) = pinned_router else {
+            return view(
+                "no_route",
+                Some(format!(
+                    "{label} does not have an approved 0.0.0.0/0 exit route, so {blocked}. Run latchet exit-node list to choose another router, or run latchet set exit-node off"
+                )),
+            );
+        };
+        Target::Pinned { router, blocked }
+    } else {
+        let Some(route) = auto_route else {
+            return view(
+                "no_route",
+                Some(String::from(
+                    "no approved exit route reaches this node. An administrator adds a route to 0.0.0.0/0 for it",
+                )),
+            );
+        };
+        if !outcome.installed {
+            return view("not_working", Some(not_installed_reason()));
+        }
+        Target::Auto(route)
+    };
+
     let (others, all) = taken;
     if !others.is_empty() {
         return view(
@@ -425,17 +687,46 @@ pub fn exit_node_view(
             )),
         );
     }
-    if !in_use(&route) {
-        let reason = if route.router_enabled {
-            format!("{} is not reachable, so public addresses are not either. Start it, or run latchet set exit-node off", route.via)
-        } else {
-            format!(
-                "{0} does not forward traffic. Run latchet set router on there",
-                route.via
-            )
-        };
-        return view("not_working", Some(reason));
+
+    match target {
+        Target::Pinned { router, blocked } => {
+            if router.state == "router_off" {
+                return view(
+                    "not_working",
+                    Some(format!(
+                        "{} does not forward traffic, so {blocked}. Run latchet set router on there, or run latchet set exit-node off",
+                        router.name
+                    )),
+                );
+            }
+            if router.state == "down" {
+                return view(
+                    "not_working",
+                    Some(format!(
+                        "{} is not reachable, so {blocked}. Start it, switch with latchet set exit-node auto, or run latchet set exit-node off. {LOGIN_PAGE}",
+                        router.name
+                    )),
+                );
+            }
+        }
+        Target::Auto(route) => {
+            if !in_use(&route) {
+                let reason = if route.router_enabled {
+                    format!(
+                        "{} is not reachable, so public addresses are not either. Start it, or run latchet set exit-node off. {LOGIN_PAGE}",
+                        route.via
+                    )
+                } else {
+                    format!(
+                        "{0} does not forward traffic. Run latchet set router on there",
+                        route.via
+                    )
+                };
+                return view("not_working", Some(reason));
+            }
+        }
     }
+
     if fake_ip {
         return view(
             "partial",
@@ -454,6 +745,23 @@ pub fn exit_node_view(
     }
     view("active", None)
 }
+
+fn blocked_traffic_message(ipv6_leak: Option<&str>, covers_ipv6: bool) -> String {
+    if let Some(iface) = ipv6_leak {
+        format!(
+            "public IPv4 traffic is blocked (public IPv6 traffic still leaves through {iface} outside the exit node)"
+        )
+    } else if !covers_ipv6 {
+        String::from("public IPv4 traffic is blocked (IPv6 is not covered on this platform)")
+    } else {
+        String::from("public traffic is blocked")
+    }
+}
+
+/// What helps on a network that lets nothing through before a login: its page
+/// cannot be opened through the exit node.
+const LOGIN_PAGE: &str =
+    "If this Wi-Fi asks for a login, switch the exit node off, log in, and switch it on again";
 
 /// Daemon peer-relay hosting status and aggregate counters (`docs/spec/peer-relay.md` §9.2).
 ///
@@ -645,6 +953,9 @@ pub struct ExposeView {
     /// Whether a PROXY protocol header is written before the forwarded bytes.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub proxy_protocol: bool,
+    /// Why a saved or declared port is not published.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub not_running: Option<String>,
 }
 
 /// A forward helper.
@@ -668,6 +979,18 @@ pub struct ForwardView {
     /// Whether the loopback endpoint forwards UDP datagrams.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub udp: bool,
+    /// The address the command named, when it named one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub address: Option<IpAddr>,
+    /// The ranges given with `--from`; empty means the default.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub from: Vec<String>,
+    /// Who can connect now, for a forward that other machines reach.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub sources: Vec<String>,
+    /// Why a forward with an address is not running.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub not_running: Option<String>,
 }
 
 /// One route this node may use, for the routes command.
@@ -696,6 +1019,9 @@ pub struct RouteView {
 pub struct RouterView {
     /// Router node name.
     pub name: String,
+    /// Router NodeId (64-character lowercase hex), when known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub key: Option<String>,
     /// `in_use` for the router requests go to first, `standby` for a router
     /// that is ready behind it, `down` for one that is offline, paused or
     /// failed a recent request, and `router_off` for one whose router role is
@@ -734,6 +1060,7 @@ pub fn route_views(node: &Node) -> Vec<RouteView> {
                     };
                     RouterView {
                         name: name_of(key),
+                        key: Some(key.to_hex()),
                         state: state.to_owned(),
                     }
                 })
@@ -890,7 +1217,8 @@ pub struct DialCheckView {
     pub port: u16,
     /// Transport protocol.
     pub proto: String,
-    /// ok, policy_denied, port_not_published or unreachable.
+    /// ok, policy_denied, lock_expired, port_not_published,
+    /// service_unavailable, peer_paused or unreachable.
     pub result: String,
     /// Error code behind the result, for unreachable cases.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -967,7 +1295,7 @@ pub struct AccessRequestItemView {
 }
 
 /// The answer of `latchet request --list`.
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Default, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct AccessRequestsView {
     /// This node's access requests, newest first.
     pub requests: Vec<AccessRequestItemView>,
@@ -1106,6 +1434,7 @@ pub fn status_view(
             && status.map_version > 0
             && publications.forwards_ready(),
         map_version: status.map_version,
+        netmap_rejected: None,
         peers: status.peers.len(),
         shared_peers: status.peers.iter().filter(|peer| peer.peer.shared).count(),
         published: publications.published_ports().len(),
@@ -1121,11 +1450,12 @@ pub fn status_view(
             .collect(),
         tun: tun.cloned(),
         access: AccessView::default(),
-        saved: publications.saved().clone(),
+        saved: publications.saved_listed(),
         settings: None,
         peer_relay: None,
         exit_node: None,
         inactive: Vec::new(),
+        removed: Vec::new(),
     }
 }
 
@@ -1207,9 +1537,9 @@ pub fn services_view(node: &Node, publications: &Publications) -> ServicesView {
         .collect();
     ServicesView {
         published: publications.published_ports(),
-        expose: publications.expose_views(),
+        expose: publications.expose_views_with_down(),
         all_tcp: publications.all_tcp().is_some(),
-        forward: publications.forward_views(),
+        forward: publications.forward_views_with_down(),
         proxy: publications.proxy_view().map(without_credentials),
         peers,
     }
@@ -1291,7 +1621,7 @@ pub fn doctor_snapshot(
         self_node,
         relays,
         peers: peer_views(node, names),
-        expose: publications.expose_views(),
+        expose: publications.expose_views_with_down(),
         forward: publications.forward_views(),
         proxy: publications.proxy_view(),
         routes: route_views(node),
@@ -1447,6 +1777,7 @@ mod tests {
             router_enabled: state != "router_off",
             routers: vec![RouterView {
                 name: String::from("gw"),
+                key: None,
                 state: state.to_owned(),
             }],
         }]
@@ -1464,7 +1795,7 @@ mod tests {
     /// the traffic really enters the device and the router can take it.
     #[test]
     fn the_exit_node_view_says_what_happens_and_why() {
-        use crate::sys::tun_bridge::exit::ExitOutcome;
+        use crate::sys::tun_bridge::exit::{ExitMode, ExitOutcome};
         let installed = ExitOutcome {
             installed: true,
             ..ExitOutcome::default()
@@ -1477,40 +1808,69 @@ mod tests {
         let taken = |all| (vec![String::from("utun7")], all);
         let tun = access("tun", "tun");
         let routes = exit_routes("in_use");
+        let auto = ExitMode::Auto;
         for (view, state, text) in [
             (
-                exit_node_view(true, &tun, &installed, &free, false, None, &routes),
+                exit_node_view(&auto, None, &tun, &installed, &free, false, None, &routes),
                 "active",
                 "through gw",
             ),
             (
-                exit_node_view(true, &tun, &installed, &free, true, None, &routes),
+                exit_node_view(&auto, None, &tun, &installed, &free, true, None, &routes),
                 "partial",
                 "DNS server",
             ),
             (
-                exit_node_view(true, &tun, &installed, &free, false, Some("eth0"), &routes),
+                exit_node_view(
+                    &auto,
+                    None,
+                    &tun,
+                    &installed,
+                    &free,
+                    false,
+                    Some("eth0"),
+                    &routes,
+                ),
                 "partial",
                 "public IPv6 traffic still leaves through eth0",
             ),
             (
-                exit_node_view(true, &tun, &installed, &taken(false), false, None, &routes),
+                exit_node_view(
+                    &auto,
+                    None,
+                    &tun,
+                    &installed,
+                    &taken(false),
+                    false,
+                    None,
+                    &routes,
+                ),
                 "partial",
                 "utun7",
             ),
             (
-                exit_node_view(true, &tun, &installed, &taken(true), false, None, &routes),
+                exit_node_view(
+                    &auto,
+                    None,
+                    &tun,
+                    &installed,
+                    &taken(true),
+                    false,
+                    None,
+                    &routes,
+                ),
                 "not_working",
                 "utun7",
             ),
             (
-                exit_node_view(true, &tun, &refused, &free, false, None, &routes),
+                exit_node_view(&auto, None, &tun, &refused, &free, false, None, &routes),
                 "not_working",
                 "no default route",
             ),
             (
                 exit_node_view(
-                    true,
+                    &auto,
+                    None,
                     &tun,
                     &installed,
                     &free,
@@ -1523,7 +1883,8 @@ mod tests {
             ),
             (
                 exit_node_view(
-                    true,
+                    &auto,
+                    None,
                     &tun,
                     &installed,
                     &free,
@@ -1535,13 +1896,23 @@ mod tests {
                 "latchet set router on",
             ),
             (
-                exit_node_view(true, &tun, &ExitOutcome::default(), &free, false, None, &[]),
+                exit_node_view(
+                    &auto,
+                    None,
+                    &tun,
+                    &ExitOutcome::default(),
+                    &free,
+                    false,
+                    None,
+                    &[],
+                ),
                 "no_route",
                 "no approved exit route",
             ),
             (
                 exit_node_view(
-                    true,
+                    &auto,
+                    None,
                     &access("local-proxy", "local-proxy"),
                     &ExitOutcome::default(),
                     &free,
@@ -1565,11 +1936,14 @@ mod tests {
     /// how to use it.
     #[test]
     fn an_unused_exit_route_comes_with_the_command_to_use_it() {
-        let outcome = crate::sys::tun_bridge::exit::ExitOutcome::default();
+        use crate::sys::tun_bridge::exit::{ExitMode, ExitOutcome};
+        let outcome = ExitOutcome::default();
         let free = (Vec::new(), false);
         let tun = access("tun", "tun");
+        let off_mode = ExitMode::Off;
         let off = exit_node_view(
-            false,
+            &off_mode,
+            None,
             &tun,
             &outcome,
             &free,
@@ -1587,8 +1961,304 @@ mod tests {
                 .expect("an offer")
                 .contains("latchet set tun on"));
         }
-        let none = exit_node_view(false, &tun, &outcome, &free, false, None, &[]);
+        let none = exit_node_view(&off_mode, None, &tun, &outcome, &free, false, None, &[]);
         assert_eq!(none.offer(true), None);
+    }
+
+    #[test]
+    fn pinned_exit_node_view_reports_mode_and_fail_closed_states() {
+        use crate::sys::tun_bridge::exit::{ExitMode, ExitOutcome};
+        let key_a = latchet_proto::identity::NodeId::from_bytes([0x11; 32]);
+        let key_b = latchet_proto::identity::NodeId::from_bytes([0x22; 32]);
+        let pinned_a = ExitMode::Pinned(key_a);
+        let installed = ExitOutcome {
+            wanted: true,
+            installed: true,
+            ..ExitOutcome::default()
+        };
+        let free = (Vec::new(), false);
+        let tun = access("tun", "tun");
+
+        let route_with = |state_a: &str| {
+            vec![RouteView {
+                name: String::from("exit"),
+                via: String::from("us-gw"),
+                targets: vec![String::from("0.0.0.0/0")],
+                ports: Vec::new(),
+                router_enabled: true,
+                routers: vec![
+                    RouterView {
+                        name: String::from("eu-gw"),
+                        key: Some(key_a.to_hex()),
+                        state: state_a.to_owned(),
+                    },
+                    RouterView {
+                        name: String::from("us-gw"),
+                        key: Some(key_b.to_hex()),
+                        state: String::from("in_use"),
+                    },
+                ],
+            }]
+        };
+
+        // Active pinned router shows mode=pinned and router name.
+        let active = exit_node_view(
+            &pinned_a,
+            Some("eu-gw"),
+            &tun,
+            &installed,
+            &free,
+            false,
+            None,
+            &route_with("standby"),
+        );
+        assert_eq!(active.mode.as_deref(), Some("pinned"));
+        assert_eq!(active.state, "active");
+        assert_eq!(active.router.as_deref(), Some("eu-gw"));
+        let line = active.status_line().expect("active line");
+        assert!(line.contains("eu-gw") && line.contains("pinned"), "{line}");
+
+        // Offline pinned router reports not_working and explains fail-closed blocking
+        // even though another exit router (us-gw) is online.
+        let down = exit_node_view(
+            &pinned_a,
+            Some("eu-gw"),
+            &tun,
+            &installed,
+            &free,
+            false,
+            None,
+            &route_with("down"),
+        );
+        assert_eq!(down.state, "not_working");
+        let line = down.status_line().expect("down line");
+        assert!(
+            line.contains("eu-gw") && line.contains("blocked") && line.contains("not reachable"),
+            "{line}"
+        );
+
+        // Pinned router with router role off explains fail-closed blocking.
+        let router_off = exit_node_view(
+            &pinned_a,
+            Some("eu-gw"),
+            &tun,
+            &installed,
+            &free,
+            false,
+            None,
+            &route_with("router_off"),
+        );
+        assert_eq!(router_off.state, "not_working");
+        let line = router_off.status_line().expect("router_off line");
+        assert!(
+            line.contains("eu-gw") && line.contains("latchet set router on"),
+            "{line}"
+        );
+
+        // Pinned router without an approved 0.0.0.0/0 route reports no_route (fail closed).
+        let unapproved = exit_node_view(
+            &pinned_a,
+            Some("eu-gw"),
+            &tun,
+            &installed,
+            &free,
+            false,
+            None,
+            &[],
+        );
+        assert_eq!(unapproved.state, "no_route");
+        let line = unapproved.status_line().expect("unapproved line");
+        assert!(
+            line.contains("eu-gw") && line.contains("0.0.0.0/0") && line.contains("blocked"),
+            "{line}"
+        );
+
+        // When IPv6 leaks outside the exit node, status clarifies that only public IPv4 is blocked.
+        let down_v6_leak = exit_node_view(
+            &pinned_a,
+            Some("eu-gw"),
+            &tun,
+            &installed,
+            &free,
+            false,
+            Some("eth0"),
+            &route_with("down"),
+        );
+        let line = down_v6_leak.status_line().expect("down v6 leak line");
+        assert!(
+            line.contains("public IPv4 traffic is blocked") && line.contains("eth0"),
+            "{line}"
+        );
+        assert!(!line.contains("macOS"), "{line}");
+
+        // Active pinned router with an IPv6 leak reports partial with the interface name.
+        let active_v6_leak = exit_node_view(
+            &pinned_a,
+            Some("eu-gw"),
+            &tun,
+            &installed,
+            &free,
+            false,
+            Some("en0"),
+            &route_with("standby"),
+        );
+        assert_eq!(active_v6_leak.state, "partial");
+        let line = active_v6_leak.status_line().expect("active v6 leak line");
+        assert!(
+            line.contains("public IPv6 traffic still leaves through en0"),
+            "{line}"
+        );
+
+        // When IPv6 is covered and not leaking, fail-closed text never prints a macOS caveat.
+        let down_line = down.status_line().expect("down line");
+        assert!(
+            down_line.contains("public traffic is blocked"),
+            "{down_line}"
+        );
+        assert!(!down_line.contains("macOS"), "{down_line}");
+        assert_eq!(
+            blocked_traffic_message(None, false),
+            "public IPv4 traffic is blocked (IPv6 is not covered on this platform)"
+        );
+        assert!(!blocked_traffic_message(None, false).contains("macOS"));
+        assert_eq!(
+            blocked_traffic_message(None, true),
+            "public traffic is blocked"
+        );
+
+        // When the tunnel fails to start, status explicitly warns traffic goes out directly.
+        let no_tun = AccessView {
+            wanted: String::from("tun"),
+            mode: String::from("local-proxy"),
+            ..AccessView::default()
+        };
+        let tun_failed = exit_node_view(
+            &pinned_a,
+            Some("eu-gw"),
+            &no_tun,
+            &installed,
+            &free,
+            false,
+            None,
+            &route_with("standby"),
+        );
+        assert_eq!(tun_failed.state, "not_working");
+        let line = tun_failed.status_line().expect("tun failed line");
+        assert!(line.contains("goes out directly"), "{line}");
+
+        // When socket mark or routing install fails, status warns traffic goes out directly
+        // even if the pinned router has no route yet.
+        let mark_failed = ExitOutcome {
+            wanted: true,
+            installed: false,
+            problem: Some(String::from(crate::sys::tun_bridge::exit::MARK_REFUSED)),
+        };
+        let failed_install = exit_node_view(
+            &pinned_a,
+            Some("eu-gw"),
+            &tun,
+            &mark_failed,
+            &free,
+            false,
+            None,
+            &[],
+        );
+        assert_eq!(failed_install.state, "not_working");
+        let line = failed_install.status_line().expect("mark failed line");
+        assert!(
+            line.contains("goes out directly") && line.contains("CAP_NET_ADMIN"),
+            "{line}"
+        );
+
+        // Pinned mode reports partial and full traffic-hijack conflicts from another VPN/proxy.
+        let taken = |all| (vec![String::from("utun7")], all);
+        let taken_partial = exit_node_view(
+            &pinned_a,
+            Some("eu-gw"),
+            &tun,
+            &installed,
+            &taken(false),
+            false,
+            None,
+            &route_with("standby"),
+        );
+        assert_eq!(taken_partial.state, "partial");
+        let line = taken_partial.status_line().expect("taken partial line");
+        assert!(
+            line.contains("utun7") && line.contains("the rest"),
+            "{line}"
+        );
+
+        let taken_all = exit_node_view(
+            &pinned_a,
+            Some("eu-gw"),
+            &tun,
+            &installed,
+            &taken(true),
+            false,
+            None,
+            &route_with("standby"),
+        );
+        assert_eq!(taken_all.state, "not_working");
+        let line = taken_all.status_line().expect("taken all line");
+        assert!(
+            line.contains("utun7") && line.contains("this machine's traffic"),
+            "{line}"
+        );
+
+        // Pinned mode reports fake-ip DNS conflicts as partial.
+        let fake_ip_view = exit_node_view(
+            &pinned_a,
+            Some("eu-gw"),
+            &tun,
+            &installed,
+            &free,
+            true,
+            None,
+            &route_with("standby"),
+        );
+        assert_eq!(fake_ip_view.state, "partial");
+        let line = fake_ip_view.status_line().expect("fake_ip line");
+        assert!(line.contains("DNS server"), "{line}");
+
+        // Traffic-hijack conflicts take precedence over a down pinned router.
+        let taken_over_down_partial = exit_node_view(
+            &pinned_a,
+            Some("eu-gw"),
+            &tun,
+            &installed,
+            &taken(false),
+            false,
+            None,
+            &route_with("down"),
+        );
+        assert_eq!(taken_over_down_partial.state, "partial");
+        let line = taken_over_down_partial
+            .status_line()
+            .expect("taken over down partial line");
+        assert!(
+            line.contains("utun7") && !line.contains("not reachable"),
+            "{line}"
+        );
+
+        let taken_over_down_all = exit_node_view(
+            &pinned_a,
+            Some("eu-gw"),
+            &tun,
+            &installed,
+            &taken(true),
+            false,
+            None,
+            &route_with("down"),
+        );
+        assert_eq!(taken_over_down_all.state, "not_working");
+        let line = taken_over_down_all
+            .status_line()
+            .expect("taken over down all line");
+        assert!(
+            line.contains("utun7") && !line.contains("not reachable"),
+            "{line}"
+        );
     }
 
     #[test]

@@ -10,16 +10,17 @@ The policy is a **full document**, not a patch. A proposal replaces it:
 - if no rule in the document matches a connection, access is denied;
 - there are no deny rules and no rule order. The union of rules is the policy.
 
-**Starting policy:** the first network created in the hosted panel and a
-self-hosted network created by `latchet-server init` start with one open rule
-(`{"src": ["*"], "dst": ["*"], "ports": ["*"]}`) so initial nodes can reach each
-other's published ports right away. A network created through the hosted API
-starts with no rules. To tighten an open starting network, replace the document
-with least-privilege rules using the workflow below (or `admin policy propose`
-and `admin policy apply` under [Self-hosted](#self-hosted)).
-In the hosted panel, **Allow one by one** on the network's **Access** tab does
-this for you: it lists the access nodes have used, and only what you keep
-selected stays allowed.
+**Starting policy:** a new hosted network starts with no rules. **Connect two
+nodes** in the panel makes two join keys and one rule between their tags. A
+device you approve in the browser can be given access to every node: it gets the
+tag `full-access`, and one rule lets that tag reach everything. The tag is
+reserved, so join keys and API tokens cannot carry it.
+
+An older network may still have one open rule
+(`{"src": ["*"], "dst": ["*"], "ports": ["*"]}`). To tighten it, select
+**Allow one by one** on the network's **Access** tab: it lists the access nodes
+have used, and only what you keep selected stays allowed. You can also replace
+the document with least-privilege rules using the workflow below.
 
 ## The document
 
@@ -70,7 +71,6 @@ and managed separately under the network's **Public ingress** tab (or
 edge servers. Leave `"endpoints": []` in hosted policy documents. For raw
 public TCP or UDP services behind your own reverse proxy, see
 [Recipe: publish a private TCP or UDP service with your own nginx](<DOCS_URL>/reference/recipe-public-tcp-udp.md).
-For self-hosted `--gateway` nodes, see [Self-hosted](#self-hosted).
 
 <!-- agent-only -->
 An agent must never add public ingress on its own initiative, and never at all
@@ -122,7 +122,7 @@ Drafting a route:
 
 ## Exit routes
 
-A route whose targets contain `0.0.0.0/0` or `::/0` is an **exit route**: every
+A route whose targets contain `0.0.0.0/0` is an **exit route**: every
 source it names can reach arbitrary internet addresses through the router.
 Private, loopback, link-local, multicast, unspecified and shared-address (`100.64.0.0/10`) ranges stay
 refused under it unless another route names them explicitly, but the public
@@ -184,8 +184,7 @@ decision. Never describe it as "safe" or "needed". State what it adds.
    API token with the `propose` scope<!-- agent-only --> (see
    [Add Latchet to a project](workflow.md#5-hand-the-draft-to-the-human))<!-- /agent-only -->.
 8. A person reviews the reachability diff and `widening` report in the panel and
-   selects **Approve and apply**. For self-hosted servers, see
-   [Self-hosted](#self-hosted).
+   selects **Approve and apply**.
 
 ## Counter-examples
 
@@ -259,7 +258,7 @@ policy is the first gate and it should already say no.
 
 `latchet doctor --json --connect <node>:<port>` names the failing check. On the
 hosted service (https://app.latchet.dev), recent denied connections
-are under the network's **Activity** tab and active rules under **Access**. Read the reason before changing anything:
+are under the network's **Connections** tab and active rules under **Access**. Read the reason before changing anything:
 
 - `default_deny`: the policy has no rule for this triple. The fix is a new rule
   or a narrower draft, approved by a person.<!-- agent-only --> Ask the human for it.<!-- /agent-only -->
@@ -275,7 +274,9 @@ See [Guardrails](guardrails.md) for denial handling rules.
 
 On a self-hosted `latchet-server`, the administrator sets `SERVER_DATA_DIR` to the running
 server's data directory and runs policy commands on the administration machine
-(see [Operate a Latchet server](<DOCS_URL>/operator/server.md)):
+(see [Operate a Latchet server](<DOCS_URL>/operator/server.md)).
+A network made with `latchet-server init` starts with one rule that lets every
+node reach every published port; replace it the same way:
 
 ```sh
 latchet-server --json --data "$SERVER_DATA_DIR" admin policy check latchet-policy.json

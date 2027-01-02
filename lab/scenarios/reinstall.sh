@@ -349,7 +349,7 @@ for _ in $(seq 1 30); do
     sleep 0.5
 done
 out=$(lab_compose exec -T systemd /usr/local/bin/latchet --state-dir /tmp/dup-b status 2>&1)
-grep -Fq 'Duplicate node key detected' <<<"$out"
+grep -Fq 'Possible duplicate node key' <<<"$out"
 # First daemon MUST NOT be revoked and remains registered.
 out=$(lab_compose exec -T systemd /usr/local/bin/latchet --state-dir /tmp/dup-a status 2>&1)
 grep -Fq 'control  registered' <<<"$out"

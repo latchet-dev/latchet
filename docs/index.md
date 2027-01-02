@@ -17,14 +17,14 @@ A private network for your programs and machines, with no ports open to the inte
 - [Authorize cross-organization access through a connector](reference/recipe-cross-org.md)
 - [Run in Kubernetes](operator/kubernetes.md)
 - [Connect an AWS VPC](operator/aws-vpc.md)
+- [Put printers, cameras and microcontrollers on your network](operator/gateway.md)
 - [Migrate from Tailscale](operator/migrate-from-tailscale.md)
 - [Migrate from WireGuard](operator/migrate-from-wireguard.md)
 - [Fix a problem](troubleshooting.md)
-- [Run your own server](operator/server.md#run-a-server) instead of the hosted one
 
 ## Reference
 
 [CLI](reference/cli.md) · [Error codes](reference/error-codes.md) ·
 [Protocol specification](spec/README.md) · [Threat model](threat-model.md) ·
 [Size and memory](resource-usage.md) · [Verify a download](verify.md) ·
-[Changelog](changelog.md)
+[Changelog](changelog.md) · [Self-hosted server](operator/server.md)

@@ -546,15 +546,16 @@ async fn the_message_queue_is_bounded() {
     // caller polls slowly; the task-to-engine queue must not grow without a
     // bound, and what cannot be queued must be counted instead of lost
     // silently.
-    for _ in 0..1024 {
+    for _ in 0..2 * MESSAGE_QUEUE {
         engine.push_message(Message::UdpReply {
             app: app(),
             remote: remote(),
             payload: vec![0u8; 64],
+            _room: room(),
         });
     }
     assert!(
-        engine.queued_messages() <= 256,
+        engine.queued_messages() <= MESSAGE_QUEUE,
         "the flow message queue must stay bounded, got {}",
         engine.queued_messages()
     );
@@ -595,6 +596,7 @@ async fn a_flow_end_is_not_lost_when_the_message_queue_is_full() {
             app: SocketAddr::from((Ipv4Addr::new(100, 64, 9, 9), 1)),
             remote: remote(),
             payload: vec![0u8; 8],
+            _room: room(),
         }));
     }
     assert_eq!(engine.udp.len(), 1);
@@ -644,6 +646,7 @@ async fn a_tcp_flow_end_is_not_lost_when_the_message_queue_is_full() {
             app: SocketAddr::from((Ipv4Addr::new(100, 64, 9, 9), 1)),
             remote: remote(),
             payload: vec![0u8; 8],
+            _room: room(),
         }));
     }
     assert_eq!(engine.tcp.len(), 1);
@@ -788,6 +791,14 @@ async fn a_process_local_datagram_is_answered_without_a_flow() {
     let mut engine = RewriteTerminator::new(config, host, tokio::runtime::Handle::current())
         .expect("rewrite config");
     let dns: Ipv4Addr = Ipv4Addr::new(100, 127, 255, 53);
+    let (sources, _) = crate::source::tests::host(&[NIC.into()], &[]);
+    engine.set_sources(sources);
+    let neighbour = SocketAddr::from((NEIGHBOUR[0], APP_PORT));
+    engine.ingest(
+        &ipv4_udp(neighbour, SocketAddr::from((dns, 53)), b"query"),
+        1_000,
+    );
+    assert!(collect(&mut engine, 1_000).is_empty(), "not of this host");
     engine.ingest(
         &ipv4_udp(app(), SocketAddr::from((dns, 53)), b"query"),
         1_000,
@@ -1409,8 +1420,72 @@ async fn an_ipv6_tcp_flow_expires_when_no_other_flow_exists() {
     assert_eq!(engine.poll_at(1_000), Some(1_000 + idle));
     let _ = collect(&mut engine, 999 + idle);
     assert_eq!(engine.active_flows(), 1);
-    let _ = collect(&mut engine, 1_000 + idle);
+    let packets = collect(&mut engine, 1_000 + idle);
     assert_eq!(engine.active_flows(), 0);
+    // It was still being opened, so the reset answers its SYN.
+    let (header, segment) = parse_v6(&packets[0]);
+    let tcp = TcpHeader::parse(&segment).expect("TCP");
+    assert_eq!(header.destination, app6().ip());
+    assert_eq!(tcp.flags, TCP_RST | TCP_ACK);
+    assert_eq!(u32::from_be_bytes(tcp.ack), 1_001);
+    assert_valid_v6_checksum(&packets[0]);
+}
+
+/// Opens a flow whose application got the SYN-ACK, 4 bytes and the end of the
+/// other side, all from sequence number 5000 on.
+async fn half_closed_flow(engine: &mut RewriteTerminator) {
+    engine.ingest(&ipv4_tcp(app(), remote(), TCP_SYN, 1_000, 0, &[]), 1_000);
+    let injected = wait_for_echo(engine).await;
+    let (header, segment) = parse(&injected[0]);
+    let listener = TcpHeader::parse(&segment).expect("TCP").destination_port;
+    let kernel = SocketAddr::from((NIC, listener));
+    let identity = SocketAddr::from((header.source, APP_PORT));
+    for (flags, seq, payload) in [
+        (TCP_SYN | TCP_ACK, 5_000, &b""[..]),
+        (TCP_ACK, 5_001, b"data"),
+        (TCP_FIN | TCP_ACK, 5_005, b""),
+        // Sent again, which takes nothing back.
+        (TCP_ACK, 5_001, b"data"),
+    ] {
+        let packet = ipv4_tcp(kernel, identity, flags, seq, 1_001, payload);
+        engine.ingest(&packet, 1_001);
+    }
+    assert_eq!(collect(engine, 1_001).len(), 4);
+}
+
+/// The one packet must be a reset the application's kernel takes: it carries the
+/// very sequence number that is expected next.
+fn assert_reset(packets: &[Vec<u8>]) {
+    assert_eq!(packets.len(), 1);
+    let (header, segment) = parse(&packets[0]);
+    let tcp = TcpHeader::parse(&segment).expect("TCP");
+    assert_eq!((header.source, tcp.source_port), (REMOTE, REMOTE_PORT));
+    assert_eq!((header.destination, tcp.destination_port), (NIC, APP_PORT));
+    assert_eq!(tcp.flags, TCP_RST);
+    assert_eq!(u32::from_be_bytes(tcp.seq), 5_006);
+    assert_valid_tcp(&packets[0]);
+}
+
+#[tokio::test]
+async fn an_idle_tcp_flow_is_reset_when_it_expires() {
+    let mut engine = default_engine(Arc::new(MockHost::default()));
+    let idle = engine.config.tcp_idle_ms;
+    half_closed_flow(&mut engine).await;
+    assert!(collect(&mut engine, 1_000 + idle).is_empty());
+    assert_reset(&collect(&mut engine, 1_001 + idle));
+    assert_eq!(engine.active_flows(), 0);
+}
+
+#[tokio::test]
+async fn a_tcp_flow_is_reset_before_its_route_goes() {
+    let mut engine = default_engine(Arc::new(MockHost::default()));
+    half_closed_flow(&mut engine).await;
+    engine.reset(|address| address != IpAddr::V4(REMOTE));
+    assert!(collect(&mut engine, 1_002).is_empty());
+    engine.reset(|address| address == IpAddr::V4(REMOTE));
+    assert_reset(&collect(&mut engine, 1_002));
+    assert_eq!(engine.active_flows(), 0);
+    assert_eq!(engine.poll_at(1_002), None);
 }
 
 #[tokio::test]
@@ -1453,6 +1528,7 @@ async fn poll_at_stays_accurate_after_refresh_and_removal() {
     engine.push_message(Message::UdpDone {
         app: app1,
         remote: remote(),
+        id: 0,
     });
     let _ = collect(&mut engine, 6_100);
     assert_eq!(engine.active_flows(), 0);
@@ -1465,6 +1541,7 @@ async fn poll_at_stays_accurate_after_refresh_and_removal() {
     engine.push_message(Message::UdpDone {
         app: app1,
         remote: remote(),
+        id: 1,
     });
     let _ = collect(&mut engine, 12_500);
     assert_eq!(engine.active_flows(), 1);
@@ -1611,6 +1688,175 @@ async fn public_ipv6_packets_are_rejected_immediately_with_adm_prohibited() {
     assert!(collect(&mut engine, 1_003).is_empty());
 }
 
+#[tokio::test]
+async fn close_exit_flows_drops_only_default_route_flows() {
+    struct MixedExitHost;
+    impl RewriteHost for MixedExitHost {
+        fn resolve(&self, address: IpAddr, _port: u16, _proto: Proto) -> Option<RewriteTarget> {
+            match address {
+                IpAddr::V4(v4) if v4 == Ipv4Addr::new(1, 1, 1, 1) => {
+                    Some(RewriteTarget::ViaRouters {
+                        routers: vec![latchet_proto::identity::NodeId::from_bytes([0x11; 32])],
+                        target: v4.to_string(),
+                        exit: true,
+                    })
+                }
+                IpAddr::V4(v4) if v4 == Ipv4Addr::new(10, 20, 0, 5) => {
+                    Some(RewriteTarget::ViaRouters {
+                        routers: vec![latchet_proto::identity::NodeId::from_bytes([0x22; 32])],
+                        target: v4.to_string(),
+                        exit: false,
+                    })
+                }
+                other => Some(RewriteTarget::Address(other)),
+            }
+        }
+        fn dial_tcp(&self, _target: RewriteTarget, _port: u16) -> PeerFuture<Box<dyn PeerStream>> {
+            Box::pin(std::future::pending())
+        }
+        fn open_udp(&self, _target: RewriteTarget, _port: u16) -> PeerFuture<UdpAssociation> {
+            Box::pin(std::future::pending())
+        }
+    }
+
+    let mut config = RewriteConfig::new(NIC);
+    config.listen_address = Ipv4Addr::LOCALHOST;
+    let mut engine = RewriteTerminator::new(
+        config,
+        Arc::new(MixedExitHost),
+        tokio::runtime::Handle::current(),
+    )
+    .expect("rewrite config");
+
+    // 1. Default-route TCP SYN (exit = true)
+    let exit_syn = ipv4_tcp(
+        SocketAddr::from((NIC, 41001)),
+        SocketAddr::from((Ipv4Addr::new(1, 1, 1, 1), 443)),
+        TCP_SYN,
+        1,
+        0,
+        &[],
+    );
+    engine.ingest(&exit_syn, 1_000);
+
+    // 2. Default-route UDP datagram (exit = true)
+    let exit_udp = build_udp_packet(
+        SocketAddr::from((NIC, 41002)),
+        SocketAddr::from((Ipv4Addr::new(1, 1, 1, 1), 53)),
+        b"dns",
+    )
+    .expect("exit udp");
+    engine.ingest(&exit_udp, 1_000);
+
+    // 3. Narrower subnet-route TCP SYN (exit = false)
+    let subnet_syn = ipv4_tcp(
+        SocketAddr::from((NIC, 41003)),
+        SocketAddr::from((Ipv4Addr::new(10, 20, 0, 5), 5432)),
+        TCP_SYN,
+        2,
+        0,
+        &[],
+    );
+    engine.ingest(&subnet_syn, 1_000);
+
+    // 4. Direct peer TCP SYN (exit = false)
+    let direct_syn = ipv4_tcp(
+        SocketAddr::from((NIC, 41004)),
+        SocketAddr::from((REMOTE, REMOTE_PORT)),
+        TCP_SYN,
+        3,
+        0,
+        &[],
+    );
+    engine.ingest(&direct_syn, 1_000);
+
+    assert_eq!(engine.active_flows(), 4);
+    let closed = engine.close_exit_flows();
+    assert_eq!(closed, 2, "only the 2 default-route flows should close");
+    assert_eq!(
+        engine.active_flows(),
+        2,
+        "subnet and direct peer flows must remain active"
+    );
+    // The opening exit TCP flow must receive a TCP RST|ACK answering its SYN,
+    // while subnet and direct peer flows receive nothing.
+    let resets = collect(&mut engine, 1_001);
+    assert_eq!(resets.len(), 1);
+    let (header, segment) = parse(&resets[0]);
+    let tcp = TcpHeader::parse(&segment).expect("TCP");
+    assert_eq!(
+        (header.source, tcp.source_port),
+        (Ipv4Addr::new(1, 1, 1, 1), 443)
+    );
+    assert_eq!((header.destination, tcp.destination_port), (NIC, 41001));
+    assert_eq!(tcp.flags, TCP_RST | TCP_ACK);
+    assert_eq!(u32::from_be_bytes(tcp.ack), 2);
+    assert_valid_tcp(&resets[0]);
+}
+
+#[tokio::test]
+async fn close_exit_flows_resets_established_exit_tcp_flow_before_route_goes() {
+    struct ExitAndDirectHost;
+    impl RewriteHost for ExitAndDirectHost {
+        fn resolve(&self, address: IpAddr, _port: u16, _proto: Proto) -> Option<RewriteTarget> {
+            if address == IpAddr::V4(REMOTE) {
+                Some(RewriteTarget::ViaRouters {
+                    routers: vec![latchet_proto::identity::NodeId::from_bytes([0x11; 32])],
+                    target: REMOTE.to_string(),
+                    exit: true,
+                })
+            } else {
+                Some(RewriteTarget::Address(address))
+            }
+        }
+        fn dial_tcp(&self, _target: RewriteTarget, _port: u16) -> PeerFuture<Box<dyn PeerStream>> {
+            Box::pin(async {
+                let (a, _b) = tokio::io::duplex(64);
+                Ok(Box::new(a) as Box<dyn PeerStream>)
+            })
+        }
+        fn open_udp(&self, _target: RewriteTarget, _port: u16) -> PeerFuture<UdpAssociation> {
+            Box::pin(std::future::pending())
+        }
+    }
+
+    let mut config = RewriteConfig::new(NIC);
+    config.listen_address = Ipv4Addr::LOCALHOST;
+    let mut engine = RewriteTerminator::new(
+        config,
+        Arc::new(ExitAndDirectHost),
+        tokio::runtime::Handle::current(),
+    )
+    .expect("rewrite config");
+
+    // Established/half-closed default-route TCP flow (seq 5000..5006).
+    half_closed_flow(&mut engine).await;
+
+    // A direct peer flow that must stay open when exit flows are closed.
+    let direct_peer = Ipv4Addr::new(100, 64, 0, 99);
+    engine.ingest(
+        &ipv4_tcp(
+            SocketAddr::from((NIC, 42001)),
+            SocketAddr::from((direct_peer, 8080)),
+            TCP_SYN,
+            10,
+            0,
+            &[],
+        ),
+        1_002,
+    );
+    let _ = wait_for_echo(&mut engine).await;
+    assert_eq!(engine.active_flows(), 2);
+
+    assert_eq!(engine.close_exit_flows(), 1);
+    assert_reset(&collect(&mut engine, 1_003));
+    assert_eq!(
+        engine.active_flows(),
+        1,
+        "direct peer flow must remain active"
+    );
+}
+
 /// The host picks the network of a flow while the engine takes the packet in.
 /// Later the name behind the address can belong to another network.
 #[tokio::test]
@@ -1643,4 +1889,379 @@ async fn a_flow_goes_to_the_network_that_had_the_address_when_it_began() {
     assert_eq!(picked(), 1);
     engine.ingest(&ipv4_udp(app(), remote(), b"x"), 1_000);
     assert_eq!(picked(), 2);
+}
+
+/// An engine whose host has one address besides those of the device, and the
+/// list of the others.
+fn engine_with_sources(
+    host: MockHost,
+    others: &[IpAddr],
+) -> (RewriteTerminator, crate::source::tests::Interfaces) {
+    let mut engine = dual_engine(Arc::new(host));
+    let (sources, interfaces) = crate::source::tests::host(&[NIC.into(), NIC6.into()], others);
+    engine.set_sources(sources);
+    (engine, interfaces)
+}
+
+/// What starts something new, from `source`: a connection, the middle of an
+/// unknown one, a datagram and an echo request.
+fn first_packets(source: IpAddr) -> Vec<Vec<u8>> {
+    let from = SocketAddr::from((source, APP_PORT));
+    match source {
+        IpAddr::V4(source) => vec![
+            ipv4_tcp(from, remote(), TCP_SYN, 1000, 0, &[]),
+            ipv4_tcp(from, remote(), TCP_ACK, 2000, 3000, &[]),
+            ipv4_udp(from, remote(), b"x"),
+            ipv4_echo(source, REMOTE, 7, 9, b"ping"),
+        ],
+        IpAddr::V6(source) => vec![
+            ipv6_tcp(from, remote6(), TCP_SYN, 1000, 0, &[]),
+            ipv6_tcp(from, remote6(), TCP_ACK, 2000, 3000, &[]),
+            build_udp_packet(from, remote6(), b"x").expect("udp6"),
+            ipv6_echo(source, REMOTE6, 64, 7, 9, b"ping"),
+        ],
+    }
+}
+
+const LAN: [IpAddr; 2] = [
+    IpAddr::V4(Ipv4Addr::new(192, 0, 2, 10)),
+    IpAddr::V6(Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, 0x10)),
+];
+const NEIGHBOUR: [IpAddr; 2] = [
+    IpAddr::V4(Ipv4Addr::new(192, 0, 2, 11)),
+    IpAddr::V6(Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, 0x11)),
+];
+
+#[tokio::test]
+async fn only_the_addresses_of_the_host_start_anything() {
+    let host = || MockHost {
+        ping_ok: true,
+        ..MockHost::default()
+    };
+    for source in NEIGHBOUR {
+        let (mut engine, _) = engine_with_sources(host(), &LAN);
+        crate::source::tests::listed().await;
+        for (index, packet) in first_packets(source).iter().enumerate() {
+            engine.ingest(packet, 1_000);
+            assert!(!engine.has_pending_work(), "{source} {index}");
+            assert!(collect(&mut engine, 1_000).is_empty(), "{source} {index}");
+            assert_eq!(engine.dropped, index as u64 + 1);
+        }
+    }
+    for source in LAN.into_iter().chain([NIC.into(), NIC6.into()]) {
+        let (mut engine, _) = engine_with_sources(host(), &LAN);
+        crate::source::tests::listed().await;
+        for packet in first_packets(source) {
+            engine.ingest(&packet, 1_000);
+        }
+        assert_eq!(engine.active_flows(), 2, "{source}");
+        assert_eq!(engine.probe_slots.in_flight(), 1, "{source}");
+        assert_eq!(engine.dropped, 0, "{source}");
+    }
+}
+
+#[tokio::test]
+async fn a_probe_from_another_machine_is_not_answered() {
+    let relayed = MockHost {
+        ping_ok: true,
+        route: Some(relay_route()),
+        ..MockHost::default()
+    };
+    let (mut engine, _) = engine_with_sources(relayed, &LAN);
+    crate::source::tests::listed().await;
+    for source in NEIGHBOUR {
+        for hop_limit in [1, 2] {
+            for mut packet in first_packets(source) {
+                match source {
+                    IpAddr::V4(_) => packet = with_ttl(packet, hop_limit),
+                    IpAddr::V6(_) => packet[7] = hop_limit,
+                }
+                engine.ingest(&packet, 1_000);
+            }
+        }
+    }
+    assert!(!engine.has_pending_work());
+    assert!(collect(&mut engine, 1_000).is_empty());
+
+    let routed = MockHost {
+        exit_ping_ok: true,
+        routed_path: Some(RoutedIcmpPath {
+            router_ip: Some(REMOTE),
+            relay: Some(latchet_proto::netmap::RelayId::parse("relay-a").expect("relay id")),
+        }),
+        ..MockHost::default()
+    };
+    let ttls = Arc::clone(&routed.routed_probe_ttls);
+    let (mut engine, _) = engine_with_sources(routed, &LAN);
+    crate::source::tests::listed().await;
+    for ttl in 1..=4 {
+        for packet in first_packets(NEIGHBOUR[0]) {
+            engine.ingest(&with_ttl(packet, ttl), 1_000);
+        }
+    }
+    assert!(!engine.has_pending_work());
+    assert!(collect(&mut engine, 1_000).is_empty());
+    assert!(ttls.lock().expect("lock").is_empty());
+}
+
+/// A roaming host: the flows from the address it gave up go on, and those from
+/// its new one are taken after the packet that showed it.
+#[tokio::test]
+async fn the_addresses_of_the_host_may_change() {
+    for (old, new) in LAN.into_iter().zip(NEIGHBOUR) {
+        let (mut engine, interfaces) = engine_with_sources(MockHost::default(), &[old]);
+        crate::source::tests::listed().await;
+        let datagram = |source| first_packets(source).swap_remove(2);
+        engine.ingest(&datagram(old), 1_000);
+        assert_eq!(engine.active_flows(), 1);
+        *interfaces.lock().expect("interfaces") = vec![new];
+        engine.ingest(&datagram(new), 1_000);
+        assert_eq!((engine.active_flows(), engine.dropped), (1, 1));
+        crate::source::tests::listed().await;
+        engine.ingest(&datagram(new), 1_000);
+        engine.ingest(&datagram(old), 1_000);
+        assert_eq!((engine.active_flows(), engine.dropped), (2, 1));
+    }
+}
+
+/// A reply's share of a budget nothing else draws on.
+fn room() -> (OwnedSemaphorePermit, OwnedSemaphorePermit) {
+    let one = || {
+        Arc::new(Semaphore::new(1))
+            .try_acquire_owned()
+            .expect("permit")
+    };
+    (one(), one())
+}
+
+#[tokio::test]
+async fn a_full_udp_table_drops_the_flow_idle_longest() {
+    let mut config = RewriteConfig::new(NIC);
+    config.max_udp_flows = 2;
+    let mut engine = engine(Arc::new(MockHost::default()), config);
+    let from = |port| SocketAddr::from((NIC, port));
+    let keys = |engine: &RewriteTerminator| {
+        let mut ports: Vec<u16> = engine.udp.keys().map(|(app, _)| app.port()).collect();
+        ports.sort_unstable();
+        ports
+    };
+    engine.ingest(&ipv4_udp(from(5_000), remote(), b"x"), 0);
+    engine.ingest(&ipv4_udp(from(5_001), remote(), b"x"), 10);
+    engine.ingest(&ipv4_udp(from(5_000), remote(), b"x"), 20);
+    engine.ingest(&ipv4_udp(from(5_002), remote(), b"x"), 30);
+    assert_eq!(keys(&engine), [5_000, 5_002]);
+
+    // The end of the dropped flow arrives after its ports are in use again.
+    engine.ingest(&ipv4_udp(from(5_001), remote(), b"x"), 40);
+    assert_eq!(keys(&engine), [5_001, 5_002]);
+    engine.push_message(Message::UdpDone {
+        app: from(5_001),
+        remote: remote(),
+        id: 1,
+    });
+    collect(&mut engine, 50);
+    assert_eq!(keys(&engine), [5_001, 5_002], "the successor stays");
+}
+
+#[tokio::test]
+async fn a_full_tcp_table_takes_a_new_flow_for_a_long_idle_one_only() {
+    let mut config = RewriteConfig::new(NIC);
+    config.max_tcp_flows = 1;
+    let mut engine = engine(Arc::new(MockHost::default()), config);
+    let from = |port| SocketAddr::from((NIC, port));
+    let syn = |port| ipv4_tcp(from(port), remote(), TCP_SYN, 1000, 0, &[]);
+    engine.ingest(&syn(5_000), 0);
+    for flow in engine.tcp.values_mut() {
+        flow.connecting = false;
+    }
+    engine.ingest(&syn(5_001), 1_000);
+    let refused = collect(&mut engine, 1_000);
+    assert_eq!(parse(&refused[0]).1[13] & TCP_RST, TCP_RST);
+    assert!(engine.tcp.contains_key(&(from(5_000), remote())));
+
+    engine.ingest(&syn(5_001), TCP_EVICT_IDLE_MS);
+    let reset = collect(&mut engine, TCP_EVICT_IDLE_MS);
+    assert_eq!(reset.len(), 1, "the dropped application is told");
+    assert_eq!(parse(&reset[0]).1[13] & TCP_RST, TCP_RST);
+    assert!(engine.tcp.contains_key(&(from(5_001), remote())));
+    assert_eq!(engine.active_flows(), 1);
+}
+
+/// Opens one flow and returns the rewritten SYN meant for the kernel.
+async fn syn_for_the_kernel(engine: &mut RewriteTerminator) -> Vec<u8> {
+    engine.ingest(&ipv4_tcp(app(), remote(), TCP_SYN, 1000, 0, &[]), 1_000);
+    wait_for_echo(engine).await.remove(0)
+}
+
+struct DialedHost;
+impl RewriteHost for DialedHost {
+    fn resolve(&self, address: IpAddr, _port: u16, _proto: Proto) -> Option<RewriteTarget> {
+        Some(RewriteTarget::Address(address))
+    }
+    fn dial_tcp(&self, _target: RewriteTarget, _port: u16) -> PeerFuture<Box<dyn PeerStream>> {
+        Box::pin(async {
+            let (near, far) = tokio::io::duplex(64);
+            // The peer stays silent and open for as long as the test runs.
+            std::mem::forget(far);
+            Ok(Box::new(near) as Box<dyn PeerStream>)
+        })
+    }
+    fn open_udp(&self, _target: RewriteTarget, _port: u16) -> PeerFuture<UdpAssociation> {
+        Box::pin(async { Err(io::Error::other("no UDP in this test")) })
+    }
+}
+
+fn dialed_engine(mut config: RewriteConfig) -> RewriteTerminator {
+    config.listen_address = Ipv4Addr::LOCALHOST;
+    RewriteTerminator::new(
+        config,
+        Arc::new(DialedHost),
+        tokio::runtime::Handle::current(),
+    )
+    .expect("rewrite config")
+}
+
+#[tokio::test]
+async fn the_kernel_connection_of_a_flow_is_kept_alive() {
+    let mut config = RewriteConfig::new(NIC);
+    // A loopback range, so that the test can play the kernel's side.
+    config.flow_identity_base = Ipv4Addr::new(127, 91, 0, 0);
+    let mut engine = dialed_engine(config);
+    let syn = syn_for_the_kernel(&mut engine).await;
+    let (header, segment) = parse(&syn);
+    let port = TcpHeader::parse(&segment).expect("TCP").destination_port;
+    let socket = tokio::net::TcpSocket::new_v4().expect("socket");
+    // Only some systems take any address of the loopback range.
+    if socket
+        .bind(SocketAddr::from((header.source, APP_PORT)))
+        .is_err()
+    {
+        return;
+    }
+    let _kernel = socket
+        .connect(SocketAddr::from((Ipv4Addr::LOCALHOST, port)))
+        .await
+        .expect("the rewrite listener");
+    let local = format!("0100007F:{port:04X}");
+    let mut timer = String::new();
+    for _ in 0..100 {
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        let Ok(table) = std::fs::read_to_string("/proc/net/tcp") else {
+            return;
+        };
+        timer = table
+            .lines()
+            .map(|line| line.split_whitespace().collect::<Vec<_>>())
+            .find(|row| row[1] == local && row[3] == "01")
+            .map(|row| row[5].to_owned())
+            .unwrap_or_default();
+        if timer.starts_with("02:") {
+            break;
+        }
+    }
+    assert!(timer.starts_with("02:"), "no keepalive timer: {timer:?}");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_connection_the_application_gave_up_on_is_dropped() {
+    let mut engine = dialed_engine(RewriteConfig::new(NIC));
+    syn_for_the_kernel(&mut engine).await;
+    tokio::time::sleep(ACCEPT_TIMEOUT + std::time::Duration::from_secs(1)).await;
+    collect(&mut engine, 2_000);
+    collect(&mut engine, 20_000);
+    assert_eq!(engine.active_flows(), 0);
+}
+
+#[tokio::test]
+async fn probes_do_not_keep_a_silent_flow_in_a_full_table() {
+    let mut config = RewriteConfig::new(NIC);
+    config.max_tcp_flows = 1;
+    let mut engine = dialed_engine(config);
+    syn_for_the_kernel(&mut engine).await;
+    let probe = ipv4_tcp(app(), remote(), TCP_ACK, 1000, 1, &[]);
+    engine.ingest(&probe, 200_000);
+    collect(&mut engine, 200_000);
+    let other = SocketAddr::from((NIC, APP_PORT + 1));
+    let syn = ipv4_tcp(other, remote(), TCP_SYN, 1000, 0, &[]);
+    engine.ingest(&syn, 1_000 + TCP_EVICT_IDLE_MS);
+    let out = collect(&mut engine, 1_000 + TCP_EVICT_IDLE_MS);
+    let (_, segment) = parse(&out[0]);
+    let reset = TcpHeader::parse(&segment).expect("TCP");
+    assert_eq!(reset.destination_port, APP_PORT, "the silent one goes");
+}
+
+#[tokio::test]
+async fn a_name_lookup_does_not_hold_its_place_for_long() {
+    let mut engine = default_engine(Arc::new(MockHost::default()));
+    let resolver = SocketAddr::from((REMOTE, 53));
+    engine.ingest(&ipv4_udp(app(), resolver, b"x"), 1_000);
+    assert_eq!(engine.poll_at(1_000), Some(16_000));
+}
+
+#[tokio::test]
+async fn a_slow_reader_gets_the_end_of_a_finished_response() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    const ANSWER: usize = 48 * 1024;
+
+    struct AnsweringHost;
+    impl RewriteHost for AnsweringHost {
+        fn resolve(&self, address: IpAddr, _port: u16, _proto: Proto) -> Option<RewriteTarget> {
+            Some(RewriteTarget::Address(address))
+        }
+        fn dial_tcp(&self, _target: RewriteTarget, _port: u16) -> PeerFuture<Box<dyn PeerStream>> {
+            Box::pin(async {
+                let (near, mut far) = tokio::io::duplex(ANSWER);
+                far.write_all(&vec![7; ANSWER]).await?;
+                far.shutdown().await?;
+                // Kept open for reading, so that the other direction ends orderly.
+                tokio::spawn(async move {
+                    let _ = far.read_to_end(&mut Vec::new()).await;
+                });
+                Ok(Box::new(near) as Box<dyn PeerStream>)
+            })
+        }
+        fn open_udp(&self, _target: RewriteTarget, _port: u16) -> PeerFuture<UdpAssociation> {
+            Box::pin(async { Err(io::Error::other("no UDP in this test")) })
+        }
+    }
+
+    let mut config = RewriteConfig::new(NIC);
+    config.listen_address = Ipv4Addr::LOCALHOST;
+    config.flow_identity_base = Ipv4Addr::new(127, 92, 0, 0);
+    let mut engine = RewriteTerminator::new(
+        config,
+        Arc::new(AnsweringHost),
+        tokio::runtime::Handle::current(),
+    )
+    .expect("rewrite config");
+    let syn = syn_for_the_kernel(&mut engine).await;
+    let (header, segment) = parse(&syn);
+    let port = TcpHeader::parse(&segment).expect("TCP").destination_port;
+    let socket = tokio::net::TcpSocket::new_v4().expect("socket");
+    let _ = socket.set_recv_buffer_size(4096);
+    let _ = socket.set_reuseaddr(true);
+    if socket
+        .bind(SocketAddr::from((header.source, APP_PORT)))
+        .is_err()
+    {
+        return;
+    }
+    let mut kernel = socket
+        .connect(SocketAddr::from((Ipv4Addr::LOCALHOST, port)))
+        .await
+        .expect("the rewrite listener");
+    // Half-closed and not reading, as a piped tool that is busy.
+    kernel.shutdown().await.expect("shutdown");
+    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+    collect(&mut engine, 2_000);
+    collect(&mut engine, 60_000);
+    assert_eq!(engine.active_flows(), 1, "the flow is still needed");
+
+    let mut answer = Vec::new();
+    kernel.read_to_end(&mut answer).await.expect("read");
+    assert_eq!(answer.len(), ANSWER);
+    tokio::time::sleep(std::time::Duration::from_millis(1_500)).await;
+    collect(&mut engine, 61_000);
+    collect(&mut engine, 90_000);
+    assert_eq!(engine.active_flows(), 0);
 }

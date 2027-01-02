@@ -5,7 +5,8 @@
 //! differently. The field names are documented in the header.
 
 use latchet::{
-    ConnectionState, Node, NodeEvent, NodeStats, PeerInfo, PeerStatus, RouteInfo, Status,
+    ConnectionState, Node, NodeEvent, NodeStats, PeerInfo, PeerService, PeerStatus, RouteInfo,
+    Status,
 };
 use serde::ser::SerializeStruct;
 use serde::{Serialize, Serializer};
@@ -32,6 +33,24 @@ impl<'a> PeerJson<'a> {
 }
 
 #[derive(Serialize)]
+struct PeerServiceJson {
+    proto: &'static str,
+    port: u16,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    available: Option<bool>,
+}
+
+impl PeerServiceJson {
+    fn of(service: &PeerService) -> Self {
+        Self {
+            proto: service.proto.as_str(),
+            port: service.port,
+            available: service.available,
+        }
+    }
+}
+
+#[derive(Serialize)]
 struct PeerStatusJson<'a> {
     key: String,
     name: &'a str,
@@ -46,6 +65,7 @@ struct PeerStatusJson<'a> {
     fallback_reason: Option<&'static str>,
     #[serde(skip_serializing_if = "Option::is_none")]
     kx: Option<&'a str>,
+    services: Vec<PeerServiceJson>,
 }
 
 impl<'a> PeerStatusJson<'a> {
@@ -65,6 +85,7 @@ impl<'a> PeerStatusJson<'a> {
                 .as_ref()
                 .and_then(|path| path.fallback_reason.map(|reason| reason.as_str())),
             kx: peer.kx.as_deref(),
+            services: peer.services.iter().map(PeerServiceJson::of).collect(),
         }
     }
 }
@@ -393,10 +414,12 @@ mod tests {
             rtt_ms: Some(4),
             fallback_reason: None,
             kx: None,
+            services: Vec::new(),
         };
         let direct_json = serde_json::to_value(&direct).expect("direct json");
         assert_eq!(direct_json["path"], "direct");
         assert!(direct_json.get("fallback_reason").is_none());
+        assert_eq!(direct_json["services"], serde_json::json!([]));
 
         let relayed = PeerStatusJson {
             path: Some(String::from("relay-tcp:r1")),
@@ -407,6 +430,67 @@ mod tests {
         let relayed_json = serde_json::to_value(&relayed).expect("relayed json");
         assert_eq!(relayed_json["path"], "relay-tcp:r1");
         assert_eq!(relayed_json["fallback_reason"], "udp_blocked");
+    }
+
+    #[test]
+    fn peer_status_json_serializes_services_and_omits_absent_available() {
+        let tags = Vec::new();
+        let peer = PeerStatusJson {
+            key: String::from("07").repeat(32),
+            name: "build-box",
+            tags: &tags,
+            ip6: String::from("fd7a:115c:a1e0::2"),
+            shared: false,
+            online: true,
+            paused: false,
+            path: Some(String::from("direct")),
+            rtt_ms: Some(18),
+            fallback_reason: None,
+            kx: None,
+            services: vec![
+                PeerServiceJson {
+                    proto: "tcp",
+                    port: 22,
+                    available: Some(true),
+                },
+                PeerServiceJson {
+                    proto: "tcp",
+                    port: 443,
+                    available: Some(false),
+                },
+                PeerServiceJson {
+                    proto: "tcp",
+                    port: 8080,
+                    available: None,
+                },
+                PeerServiceJson {
+                    proto: "udp",
+                    port: 5353,
+                    available: None,
+                },
+            ],
+        };
+        let json = serde_json::to_value(&peer).expect("peer services json");
+        let services = json["services"].as_array().expect("services array");
+        assert_eq!(services.len(), 4);
+        assert_eq!(
+            services[0],
+            serde_json::json!({"proto": "tcp", "port": 22, "available": true})
+        );
+        assert_eq!(
+            services[1],
+            serde_json::json!({"proto": "tcp", "port": 443, "available": false})
+        );
+        assert_eq!(
+            services[2],
+            serde_json::json!({"proto": "tcp", "port": 8080})
+        );
+        assert!(services[2].get("available").is_none());
+        assert_eq!(
+            services[3],
+            serde_json::json!({"proto": "udp", "port": 5353})
+        );
+        assert!(services[3].get("available").is_none());
     }
 
     #[test]

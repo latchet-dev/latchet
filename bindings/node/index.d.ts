@@ -41,6 +41,16 @@ export type ConnectionState =
   | 'failed'
   | 'stopped'
 
+/** A port a peer published to the network. */
+export interface PeerService {
+  /** Transport protocol ("tcp" or "udp"). */
+  readonly proto: 'tcp' | 'udp'
+  /** Published port number, 1..65535. */
+  readonly port: number
+  /** Whether the peer's local health probe currently reaches the service, when reported. */
+  readonly available: boolean | null
+}
+
 /** The path this node uses to reach one peer. */
 export interface PeerStatus {
   readonly peer: PeerInfo
@@ -50,6 +60,13 @@ export interface PeerStatus {
   readonly path: string | null
   /** Smoothed round trip time of the path in milliseconds, when measured. */
   readonly rttMs: number | null
+  /**
+   * Ports the peer published to the network, in netmap order.
+   *
+   * The list can include ports the policy does not let this node reach, and
+   * leaves out the ports opened with `latchet expose add all`.
+   */
+  readonly services: readonly PeerService[]
 }
 
 /** One route this node may use. */
@@ -245,6 +262,13 @@ export interface UpOptions {
    * the deadline.
    */
   readonly shutdownTimeoutMs?: number
+  /**
+   * Opt this node into serving administrator-approved subnet routes.
+   * Defaults to false. With stateDir, turning it on persists across restarts
+   * even if a later start omits router or passes false; call
+   * node.setRouter(false) to turn it off.
+   */
+  readonly router?: boolean
 }
 
 /** A failure reported by the SDK. */
@@ -439,6 +463,15 @@ export declare class Node {
    */
   routes(): RouteInfo[]
   /**
+   * Switches the router role on or off while the node runs.
+   *
+   * This is this node's own opt-in; an administrator-approved route through
+   * this node is still required before any traffic is forwarded.
+   */
+  setRouter(enabled: boolean): void
+  /** True when this node currently has the router role enabled. */
+  isRouter(): boolean
+  /**
    * Opens an encrypted connection to a service another node published.
    *
    * The target may be a node name ("db"), a name with the network suffix
@@ -462,12 +495,18 @@ export declare class Node {
     targetPort: number,
   ): Promise<ServiceHandle>
   /**
-   * Starts a loopback proxy for network services and returns its URL.
+   * Starts a loopback proxy for network services and returns its HTTP CONNECT URL.
    *
    * The proxy speaks HTTP CONNECT and SOCKS5, requires the random token carried
-   * by the URL, and runs until shutdown().
+   * by the URL, and is reused across calls until shutdown().
    */
   proxy(): Promise<string>
+  /**
+   * Starts a loopback proxy for network services and returns its SOCKS5 URL.
+   *
+   * Shares the same loopback listener and token as proxy() until shutdown().
+   */
+  socks5Proxy(): Promise<string>
   /**
    * Mints a narrower, shorter lived join key for a child node and returns its
    * token, optional keyId, and optional expiresAt.
@@ -506,13 +545,23 @@ export declare class Node {
    *
    * Pass the peer address the local service saw, for example
    * node.whois('127.0.0.1', 53122). whois only knows connections that arrived
-   * through an expose() handle and that are still open.
+   * through an expose() handle and that are still open. localHost and localPort
+   * are the address the service accepted the connection on; with both addresses
+   * the answer is for exactly this connection.
    */
-  whois(host: string, port: number): PeerInfo
+  whois(host: string, port: number, localHost?: string, localPort?: number): PeerInfo
   /** The peers this node can see, in network map order. */
   peers(): PeerInfo[]
   /** A snapshot of the node and the path to each peer. */
   status(): NodeStatus
+  /**
+   * Round trips a small encrypted message to another member.
+   *
+   * Opens the session to the peer if there is none, checking the path, the
+   * peer identity, and that the peer answers without requiring a published
+   * port. target may be a member name, a suffixed name, or a NodeId.
+   */
+  ping(target: string): Promise<void>
   /** UDP drop counters since the node started. */
   stats(): NodeStats
   /**

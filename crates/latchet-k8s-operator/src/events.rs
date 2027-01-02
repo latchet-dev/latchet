@@ -9,6 +9,10 @@ use serde_json::{json, Value};
 
 use crate::k8s::K8sApi;
 
+/// The chart's default name; `cloud.tokenSecretName` can change it.
+pub const CHECK_TOKEN: &str =
+    "Check the operator token (Secret latchet-operator-cloud-token by default).";
+
 // Kubernetes drops Events after an hour; an unfixed problem must stay visible.
 const REPEAT: Duration = Duration::from_secs(30 * 60);
 // Image pulls and volume mounts normally finish well within this.
@@ -70,7 +74,12 @@ impl Reporter {
         let message: String = message.chars().take(MAX_MESSAGE).collect();
         {
             let mut seen = self.seen();
-            let key = (subject.uid.to_owned(), reason.to_owned());
+            let id = if subject.uid.is_empty() {
+                format!("{}/{}/{}", subject.kind, subject.namespace, subject.name)
+            } else {
+                subject.uid.to_owned()
+            };
+            let key = (id, reason.to_owned());
             let problem = seen.problems.entry(key).or_default();
             problem.found = true;
             if problem
@@ -91,17 +100,20 @@ impl Reporter {
             .map_or(0, |d| d.as_nanos());
         // Event names only need to be unique; object names may use all 253 bytes.
         let prefix: String = subject.name.chars().take(200).collect();
+        let mut involved = json!({
+            "apiVersion": subject.api_version,
+            "kind": subject.kind,
+            "namespace": subject.namespace,
+            "name": subject.name,
+        });
+        if !subject.uid.is_empty() {
+            involved["uid"] = json!(subject.uid);
+        }
         let event = json!({
             "apiVersion": "v1",
             "kind": "Event",
             "metadata": {"name": format!("{prefix}.{nanos:x}"), "namespace": subject.namespace},
-            "involvedObject": {
-                "apiVersion": subject.api_version,
-                "kind": subject.kind,
-                "namespace": subject.namespace,
-                "name": subject.name,
-                "uid": subject.uid,
-            },
+            "involvedObject": involved,
             "reason": reason,
             "type": "Warning",
             "message": message,
@@ -122,7 +134,13 @@ impl Reporter {
     }
 
     /// Reports why a proxy or router Pod of `subject` is not running.
-    pub async fn check_pod(&self, api: &impl K8sApi, subject: Subject<'_>, pod: &Value) {
+    pub async fn check_pod(
+        &self,
+        api: &impl K8sApi,
+        subject: Subject<'_>,
+        pod: &Value,
+        cloud_mode: bool,
+    ) {
         let meta = &pod["metadata"];
         if !meta["deletionTimestamp"].is_null() {
             return;
@@ -137,9 +155,17 @@ impl Reporter {
         let namespace = meta["namespace"].as_str().unwrap_or_default();
         let name = meta["name"].as_str().unwrap_or_default();
         let (secret, key) = join_secret(pod);
-        let check = format!(
-            "Check that Secret {namespace}/{secret} exists and its {key} is a valid join key."
-        );
+        let check = if cloud_mode {
+            if secret.is_empty() {
+                CHECK_TOKEN.to_owned()
+            } else {
+                format!("{CHECK_TOKEN} To get a new join key, delete Secret {namespace}/{secret}.")
+            }
+        } else {
+            format!(
+                "Check that Secret {namespace}/{secret} exists and its {key} is a valid join key."
+            )
+        };
 
         // The last lines of a failed proxy's log, copied into the Pod status.
         let failure = ["state", "lastState"]
@@ -204,7 +230,15 @@ fn join_secret(pod: &Value) -> (&str, &str) {
             secret["items"][0]["key"].as_str().unwrap_or_default(),
         );
     }
-    let env = spec["containers"][0]["env"]
+    let container = spec["containers"]
+        .as_array()
+        .and_then(|all| {
+            all.iter()
+                .find(|c| c["name"] == "latchet")
+                .or_else(|| all.first())
+        })
+        .unwrap_or(&Value::Null);
+    let env = container["env"]
         .as_array()
         .and_then(|all| all.iter().find(|e| e["name"] == "LATCHET_JOIN"));
     let reference = env.map(|e| &e["valueFrom"]["secretKeyRef"]);
@@ -298,7 +332,7 @@ mod tests {
             "status":{"containerStatuses":[{"name":"latchet","ready":false,
             "state":{"waiting":{"reason":"CrashLoopBackOff"}},
             "lastState":{"terminated":{"message":"error: The join key is not valid.\nhint: x\ncode: invalid_join_token\n"}}}]}});
-        reporter.check_pod(&api, SUBJECT, &rejected).await;
+        reporter.check_pod(&api, SUBJECT, &rejected, false).await;
         let router = json!({"metadata":{"namespace":"sys","name":"r","uid":"r1"},
             "spec":{"containers":[{"env":[{"name":"LATCHET_JOIN","valueFrom":{"secretKeyRef":{"name":"keys","key":"K"}}}]}]},
             "status":{"containerStatuses":[{"name":"latchet","ready":false,
@@ -307,19 +341,45 @@ mod tests {
             uid: "uid-2",
             ..SUBJECT
         };
-        reporter.check_pod(&api, other, &router).await;
+        reporter.check_pod(&api, other, &router, false).await;
         let events = api.0.lock().unwrap();
         let text: Vec<_> = events
             .iter()
             .map(|e| e["message"].as_str().unwrap())
             .collect();
         assert!(
-            text[0].contains("invalid_join_token") && text[0].contains("sys/keys"),
+            text[0].contains("invalid_join_token")
+                && text[0].contains(
+                    "Check that Secret sys/keys exists and its LATCHET_JOIN is a valid join key."
+                )
+                && !text[0].contains("latchet-operator-cloud-token"),
             "{text:?}"
         );
         assert!(
-            text[1].contains("secret \"keys\" not found") && text[1].contains("sys/keys"),
+            text[1].contains("secret \"keys\" not found")
+                && text[1]
+                    .contains("Check that Secret sys/keys exists and its K is a valid join key.")
+                && !text[1].contains("latchet-operator-cloud-token"),
             "{text:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn with_a_cloud_token_a_refused_key_points_to_the_token() {
+        let api = Events::default();
+        let pod = json!({"metadata":{"namespace":"sys","name":"p","uid":"p1"},
+            "spec":{"volumes":[{"name":"join","secret":{"secretName":"minted","items":[{"key":"LATCHET_JOIN"}]}}]},
+            "status":{"containerStatuses":[{"name":"latchet","ready":false,
+            "state":{"waiting":{"reason":"CrashLoopBackOff"}},
+            "lastState":{"terminated":{"message":"error: The join key is not valid.\ncode: invalid_join_token\n"}}}]}});
+        Reporter::default()
+            .check_pod(&api, SUBJECT, &pod, true)
+            .await;
+        let events = api.0.lock().unwrap();
+        let text = events[0]["message"].as_str().unwrap();
+        assert!(
+            text.contains(CHECK_TOKEN) && text.contains("delete Secret sys/minted"),
+            "{text}"
         );
     }
 }

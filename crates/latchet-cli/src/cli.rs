@@ -23,12 +23,14 @@ use crate::daemon;
 use crate::daemon::protocol::{self, Method};
 use crate::daemon::view::{
     AccessRequestItemView, AccessRequestSubmitView, AccessRequestsView, ControlView,
-    DoctorSnapshot, EventView, EventsView, ExposeView, ForwardView, LocalProxyView, NetworkView,
-    PeerView, PingView, ProxyView, RouteView, ServiceView, ServicesView, StatusView,
+    DoctorSnapshot, EventView, EventsView, ExitNodeListView, ExposeView, ForwardView,
+    LocalProxyView, NetworkView, PeerView, PingView, ProxyView, RouteView, ServiceView,
+    ServicesView, StatusView,
 };
 use crate::doctor::{self, DiagnosticReport, Inputs, TokenState, Verdict};
 use crate::login::{login_command, LoginOptions};
 use crate::network_report::{self, for_network, Asked};
+use crate::style::Style;
 use crate::sys;
 
 /// Most local sockets that the peers of one network can hold open.
@@ -47,6 +49,11 @@ const EVENTS_MAX: u32 = 256;
 const FOLLOW_INTERVAL: Duration = Duration::from_millis(300);
 /// How long `latchet ping -c N` waits between pings.
 const PING_INTERVAL: Duration = Duration::from_secs(1);
+/// Default ping count when `--until-direct` is set without `-c`/`--count`.
+const PING_UNTIL_DIRECT_DEFAULT_COUNT: u32 = 10;
+/// Extra IPC grace added above a per-ping `--timeout` so the daemon returns a
+/// structured peer timeout before the client socket expires.
+const PING_IPC_GRACE: Duration = Duration::from_secs(2);
 /// How long the doctor waits to start its temporary node.
 const DOCTOR_NODE_TIMEOUT: Duration = Duration::from_secs(35);
 /// How long the doctor waits for a control plane TCP connection.
@@ -200,19 +207,32 @@ pub struct UpArgs {
     )]
     pub local_proxy: Option<std::net::SocketAddr>,
     /// Send this machine's traffic through an exit node, and keep doing so at
-    /// the next start (Linux and macOS, needs TUN mode).
+    /// the next start (Linux, macOS and Windows, needs TUN mode).
     ///
-    /// Same as latchet set exit-node on. Takes effect while an approved route
-    /// through a router offers 0.0.0.0/0 to this node. Only traffic that no
-    /// more specific route of this machine claims goes there: the local
-    /// network, other VPNs and the daemon's own connections keep their path.
-    /// Exit routes carry IPv4. On Linux, other IPv6 traffic is blocked while
-    /// the exit node is on if the kernel supports IPv6 policy routing; on
-    /// macOS, IPv6 is not covered. Everything is removed when the route goes
-    /// away or the daemon stops. On Linux, change the daemon's socket mark
-    /// with --bypass-mark.
-    #[arg(long, help_heading = "Access and networking")]
-    pub exit_node: bool,
+    /// Pass `--exit-node` (or `--exit-node=auto`) to pick an approved exit
+    /// router automatically, or `--exit-node=<peer>` to pin a specific exit
+    /// router by name or 64-character hex node key. Same as `latchet set
+    /// exit-node on` or `latchet set exit-node <peer>`. Takes effect while an
+    /// approved route through a router offers 0.0.0.0/0 to this node. Only
+    /// traffic that no more specific route of this machine claims goes there:
+    /// the local network, other VPNs and the daemon's own connections keep
+    /// their path. Exit routes carry IPv4. On Linux, other IPv6 traffic is
+    /// blocked while the exit node is on if the kernel supports IPv6 policy
+    /// routing; on macOS and Windows, public IPv6 is rejected through the TUN
+    /// device while IPv6 is active on it. In automatic mode, exit routing
+    /// is removed when no approved exit route remains. When a specific exit
+    /// router is chosen, exit routing stays in place if that router goes
+    /// offline or loses its exit route, blocking public IPv4 traffic (and
+    /// public IPv6 where IPv6 exit routing is active) until it returns or you
+    /// switch or turn off exit-node. Everything is removed when the daemon
+    /// stops. On Linux, change the daemon's socket mark with --bypass-mark.
+    #[arg(
+        long,
+        num_args = 0..=1,
+        value_name = "PEER",
+        help_heading = "Access and networking"
+    )]
+    pub exit_node: Option<Option<String>>,
 
     /// Serve the public ingress entries the network map assigns to this node.
     #[arg(long, help_heading = "Routing and relay")]
@@ -290,6 +310,9 @@ pub struct UpArgs {
     )]
     pub forward: Vec<String>,
     /// Bind address for TCP and UDP forwards instead of 127.0.0.1.
+    ///
+    /// Forwards on it take connections from any source; to open one forward to
+    /// a local network, give its address to latchet forward add instead.
     ///
     /// Intended for Kubernetes operator egress proxies that listen on their pod IP
     /// behind a NetworkPolicy. Unspecified (0.0.0.0 / ::), multicast, and broadcast
@@ -487,10 +510,20 @@ pub enum Command {
         #[command(flatten)]
         network: NetworkArg,
     },
+    /// Inspect approved exit nodes (0.0.0.0/0 routers) available to this node.
+    #[command(name = "exit-node")]
+    ExitNode {
+        #[command(subcommand)]
+        action: Option<ExitNodeCommand>,
+        #[command(flatten)]
+        network: NetworkArg,
+    },
     /// Read-only policy diagnostics from this node's network map.
     Policy {
         #[command(subcommand)]
         action: PolicyCommand,
+        #[command(flatten)]
+        network: NetworkArg,
     },
     /// Change a setting of this node: router, tun, exit-node, gateway, local-proxy or relay.
     ///
@@ -499,7 +532,7 @@ pub enum Command {
     /// stops. Pass --tun, --gateway or --local-proxy when starting it.
     ///
     /// exit-node sends this machine's traffic through the router of an approved
-    /// route to 0.0.0.0/0. It needs TUN mode and works on Linux and macOS.
+    /// route to 0.0.0.0/0. It needs TUN mode and works on Linux, macOS and Windows.
     ///
     /// router, exit-node and relay switch at once; the others start the node
     /// again inside the daemon, which takes a few seconds and keeps its
@@ -511,8 +544,8 @@ pub enum Command {
         /// router, tun, exit-node, gateway, local-proxy or relay.
         #[arg(value_name = "SETTING", value_parser = crate::daemon::settings::NAMES.to_vec())]
         name: String,
-        /// on or off; local-proxy also takes a loopback ADDRESS:PORT.
-        #[arg(value_name = "on|off")]
+        /// on or off; exit-node also takes auto, a peer name, or a node key; local-proxy also takes a loopback ADDRESS:PORT.
+        #[arg(value_name = "VALUE")]
         value: String,
         /// For exit-node: the network whose exit node is used, by id or
         /// suffix, when the device is in several. Without it, the one joined
@@ -566,9 +599,32 @@ pub enum Command {
     Ping {
         /// Peer node name.
         node: String,
-        /// Number of pings to send.
-        #[arg(short = 'c', long, default_value_t = 1, value_name = "N")]
-        count: u32,
+        /// Number of pings to send (defaults to 10 with --until-direct, 1 otherwise).
+        #[arg(short = 'c', long, value_name = "N")]
+        count: Option<u32>,
+        /// Stop once a direct path to the peer is established.
+        #[arg(long)]
+        until_direct: bool,
+        /// Maximum time to wait for each ping reply (for example 5s, 500ms, 1m).
+        #[arg(long, value_name = "DURATION")]
+        timeout: Option<String>,
+        #[command(flatten)]
+        network: NetworkArg,
+    },
+    /// Pipe stdin and stdout to a peer TCP port through the running daemon.
+    ///
+    /// Works without TUN mode, persistent forwards, or local proxy ports, and
+    /// can be used directly as an OpenSSH ProxyCommand:
+    /// `ssh -o ProxyCommand="latchet nc %h %p" <peer>`.
+    Nc {
+        /// Peer node name, custom name, or node ID.
+        #[arg(value_name = "HOST")]
+        host: String,
+        /// Peer TCP port (1-65535).
+        #[arg(value_name = "PORT")]
+        port: u16,
+        #[command(flatten)]
+        network: NetworkArg,
     },
     /// Ask an administrator for access to a peer port, or check request status.
     ///
@@ -590,6 +646,8 @@ pub enum Command {
         /// Show status for one request ID.
         #[arg(long, value_name = "ID")]
         id: Option<String>,
+        #[command(flatten)]
+        network: NetworkArg,
     },
     /// Log out of the network, delete the saved identity and stop the daemon.
     ///
@@ -621,6 +679,12 @@ pub enum Command {
         /// Install this release instead of the latest, which can be an older one.
         #[arg(long, value_name = "VERSION")]
         version: Option<String>,
+        /// Verify the target release manifest and signature without changing anything.
+        ///
+        /// Fails when this machine or release cannot update, and reports the install
+        /// scope and whether elevation is needed.
+        #[arg(long)]
+        dry_run: bool,
     },
     /// Uninstall Latchet from this machine.
     ///
@@ -651,6 +715,8 @@ pub enum Command {
     Admin {
         #[command(subcommand)]
         command: AdminCommand,
+        #[command(flatten)]
+        network: NetworkArg,
     },
     /// Show recent local events.
     Events {
@@ -660,6 +726,8 @@ pub enum Command {
         /// How many events to show.
         #[arg(long, value_name = "N")]
         count: Option<u32>,
+        #[command(flatten)]
+        network: NetworkArg,
     },
     /// Check this node and the network it joins.
     Doctor {
@@ -772,15 +840,21 @@ pub enum ForwardAction {
     /// With a local port the listener is 127.0.0.1:PORT, reachable by every
     /// local user. With --unix it is a socket file only its owner can use.
     ///
+    /// An address before the port, as in 10.0.1.10:5432, opens that one
+    /// forward to other machines: by default to the subnet of the address,
+    /// with --from to the ranges given. They use this node's access.
+    ///
     /// The local port may also be a list or range such as 47984,47989,48010 or
     /// 47998-48000 (at most 64). Then NODE alone reaches the same ports on the
     /// node, and NODE:PORTS maps them in order to other ports; the counts must
     /// match. Either every port is forwarded or none is. A list cannot be
     /// combined with --unix or --via.
     Add {
-        /// Local loopback port to listen on, or a list or range of ports. With
-        /// --unix the socket path goes to --unix and this is the target NODE:PORT.
-        #[arg(value_name = "LOCAL_PORT")]
+        /// Local port to listen on, or a list or range of ports, optionally
+        /// after an address of this machine (10.0.1.10:5432, [fd00::5]:5432);
+        /// without one, 127.0.0.1. With --unix the socket path goes to --unix
+        /// and this is the target NODE:PORT.
+        #[arg(value_name = "[ADDRESS:]PORT")]
         local_port: String,
         /// Target inside the network as NODE:PORT, or HOST:PORT with --via; with
         /// a list of ports, NODE or NODE:PORTS.
@@ -797,6 +871,11 @@ pub enum ForwardAction {
         /// Forward UDP datagrams instead of TCP connections.
         #[arg(long)]
         udp: bool,
+        /// Who may connect to a forward with an address, as ADDRESS/BITS.
+        /// Repeat for more (at most 16); they replace the default, the subnet
+        /// of the address. Required when the address is not private.
+        #[arg(long, value_name = "CIDR")]
+        from: Vec<String>,
     },
     /// List the forwards of this node; the same as forward with no subcommand.
     #[command(visible_alias = "ls")]
@@ -810,8 +889,9 @@ pub enum ForwardAction {
     /// there instead.
     #[command(visible_aliases = ["rm", "remove"])]
     Del {
-        /// Local loopback port, or a list or range of ports.
-        #[arg(value_name = "LOCAL_PORT", required_unless_present = "unix")]
+        /// Local port, or a list or range of ports; after the address when the
+        /// forward has one.
+        #[arg(value_name = "[ADDRESS:]PORT", required_unless_present = "unix")]
         local_port: Option<String>,
         /// Stop the forward on the Unix socket at PATH.
         #[arg(long, value_name = "PATH", conflicts_with_all = ["local_port", "udp"])]
@@ -820,6 +900,14 @@ pub enum ForwardAction {
         #[arg(long)]
         udp: bool,
     },
+}
+
+/// Subcommands for `latchet exit-node`.
+#[derive(Debug, Subcommand)]
+pub enum ExitNodeCommand {
+    /// List approved 0.0.0.0/0 exit routers with online state, active status, path, and RTT.
+    #[command(visible_alias = "ls")]
+    List,
 }
 
 /// The read-only policy diagnostic subcommands.
@@ -837,13 +925,19 @@ pub enum PolicyCommand {
         #[arg(value_name = "PORT")]
         port: String,
     },
-    /// Validate a policy draft and diff it against this node's network map.
+    /// Validate a policy draft against this node's network map, or locally with `--offline`.
     ///
     /// Pass a JSON policy draft file, or `-` (or omit FILE) to read from standard input.
     DraftCheck {
         /// Path to a JSON policy draft file, or `-` for standard input.
         #[arg(value_name = "FILE")]
         file: Option<PathBuf>,
+        /// Validate syntax, schema, and self tests locally without a running daemon.
+        #[arg(long)]
+        offline: bool,
+        /// Path to a JSON node fixture file (`[{"name": "...", "tags": [...]}]`) for offline self tests.
+        #[arg(long, value_name = "FILE", requires = "offline")]
+        nodes: Option<PathBuf>,
     },
 }
 
@@ -995,7 +1089,9 @@ const SUBCOMMAND_GROUPS: &[(&str, &[&str])] = &[
             "services",
             "expose",
             "forward",
+            "nc",
             "routes",
+            "exit-node",
             "proxy",
             "local-proxy",
             "set",
@@ -1209,7 +1305,8 @@ pub fn main() -> ExitCode {
         sys::malloc::limit_arenas(1);
         // The networks share the room for open files, so the peers of one get a
         // quarter of it at most.
-        let share = sys::open_files::raise_limit().map_or(usize::MAX, |limit| limit as usize / 4);
+        let share = latchet_core::sys::raise_open_file_limit()
+            .map_or(usize::MAX, |limit| limit as usize / 4);
         latchet_core::session::limit_local_sockets(share.min(MAX_LOCAL_SOCKETS));
         // They share the memory too, and a connection can take half a megabyte.
         let room = sys::malloc::machine_memory().map_or(u64::MAX, |bytes| bytes / (512 * 1024));
@@ -1217,11 +1314,14 @@ pub fn main() -> ExitCode {
         latchet_core::session::limit_connections(room.clamp(MIN_CONNECTIONS, MAX_CONNECTIONS));
     }
     let json = cli.json;
+    let stderr_only = matches!(cli.command, Command::Nc { .. });
     let starting = matches!(cli.command, Command::Up { .. });
     let retry_allowed = can_retry_with_sudo(&cli);
     let given_state_dir = cli.state_dir.clone();
     let state_dir_on_cmdline =
         matches.value_source("state_dir") == Some(clap::parser::ValueSource::CommandLine);
+    // While no thread is running yet: the environment is about to change.
+    forget_own_proxy_environment(given_state_dir.as_deref());
     let runtime = match tokio::runtime::Builder::new_multi_thread()
         .worker_threads(latchet_core::runtime::worker_threads_from_env(
             DEFAULT_WORKER_THREADS,
@@ -1235,12 +1335,13 @@ pub fn main() -> ExitCode {
                 ErrorCode::IoError,
                 format!("The async runtime could not start: {error}."),
             );
-            print_error(json, &error);
+            print_error_with_stderr_only(json, stderr_only, &error);
             return ExitCode::FAILURE;
         }
     };
     let result = runtime.block_on(run(cli));
-    drop(runtime);
+    // A name lookup of the system can hold its thread for half a minute.
+    runtime.shutdown_timeout(std::time::Duration::from_secs(5));
     match result {
         Ok(code) => code,
         Err(error) => {
@@ -1271,7 +1372,7 @@ pub fn main() -> ExitCode {
                     );
                 }
             }
-            print_error(json, &error);
+            print_error_with_stderr_only(json, stderr_only, &error);
             if starting && start_cannot_succeed_by_retrying(error.code) {
                 return ExitCode::from(EXIT_WILL_NOT_RETRY);
             }
@@ -1290,9 +1391,11 @@ fn can_retry_with_sudo(cli: &Cli) -> bool {
         | Command::Peers { .. }
         | Command::Services { .. }
         | Command::Routes { .. }
+        | Command::ExitNode { .. }
         | Command::Events { .. }
         | Command::Admin {
             command: AdminCommand::Stats,
+            ..
         } => true,
         Command::Doctor { report, .. } => {
             report.is_none() || report.as_deref() == Some(Path::new("-"))
@@ -1341,12 +1444,35 @@ pub const EXIT_PANIC: i32 = 101;
 /// holds the node key and the session keys that were in memory. An ordinary
 /// exit leaves neither. The status is neither 0 nor 78, so the service manager
 /// starts the node again.
+///
+/// Printing to a pipe whose reader has left, as in `latchet peers | head -1`,
+/// also arrives here. That is no bug, so it ends quietly.
 fn exit_on_panic() {
     let print = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
+        let message = info.payload().downcast_ref::<String>();
+        if message.is_some_and(|message| output_pipe_closed(message)) {
+            std::process::exit(EXIT_PIPE_CLOSED);
+        }
         print(info);
         std::process::exit(EXIT_PANIC);
     }));
+}
+
+/// Exit status when the reader of the output has left, the one a shell reports
+/// for a tool that the closed pipe ended.
+const EXIT_PIPE_CLOSED: i32 = 141;
+
+/// Whether this is the message `println!` or `eprintln!` panics with when the
+/// other end of the pipe is closed.
+fn output_pipe_closed(message: &str) -> bool {
+    message.starts_with("failed printing to std")
+        && message
+            .rsplit_once("(os error ")
+            .and_then(|(_, code)| code.strip_suffix(')')?.parse().ok())
+            .is_some_and(|code| {
+                std::io::Error::from_raw_os_error(code).kind() == std::io::ErrorKind::BrokenPipe
+            })
 }
 
 /// Exit status of `latchet up` when starting again cannot help (`EX_CONFIG`).
@@ -1431,17 +1557,40 @@ fn clap_error_message(error: &clap::Error) -> String {
 }
 
 fn print_error(json: bool, error: &ErrorObject) {
+    print_error_with_stderr_only(json, false, error);
+}
+
+fn print_error_with_stderr_only(json: bool, stderr_only: bool, error: &ErrorObject) {
     let error = &without_false_promise(without_deadline(error.clone()));
     if json {
-        println!("{}", error_json(error));
+        if stderr_only {
+            eprintln!("{}", error_json(error));
+        } else {
+            println!("{}", error_json(error));
+        }
         return;
     }
-    eprintln!("error: {}", error.message);
+    eprint!("{}", format_error(error, Style::stderr()));
+}
+
+fn format_error(error: &ErrorObject, style: Style) -> String {
+    use std::fmt::Write as _;
+
+    let mut out = String::new();
+    let _ = writeln!(out, "{} {}", style.error("error:"), error.message);
     if !error.hint.is_empty() {
-        eprintln!("hint: {}", error.hint);
+        let _ = writeln!(out, "{} {}", style.info("hint:"), error.hint);
     }
-    eprintln!("code: {}", error.code);
-    eprintln!("docs: {}", crate::docs_link::url_for_code(error.code));
+    let _ = writeln!(out, "{}", style.dim(&format!("code: {}", error.code)));
+    let _ = writeln!(
+        out,
+        "{}",
+        style.dim(&format!(
+            "docs: {}",
+            crate::docs_link::url_for_code(error.code)
+        ))
+    );
+    out
 }
 
 /// The shared timeout hint speaks of a deadline, which the command line has
@@ -1497,7 +1646,7 @@ fn parse_mark(text: &str) -> Result<u32, String> {
 ///
 /// Unspecified (`0.0.0.0`, `::`), multicast, and IPv4 broadcast addresses are
 /// refused so operator-managed proxies bind only to a concrete pod or loopback IP.
-fn parse_forward_bind(text: &str) -> Result<std::net::IpAddr, String> {
+pub(crate) fn parse_forward_bind(text: &str) -> Result<std::net::IpAddr, String> {
     let trimmed = text.trim();
     let ip: std::net::IpAddr = trimmed.parse().map_err(|_| {
         "write a literal IPv4 or IPv6 address such as 127.0.0.1 or a pod IP".to_owned()
@@ -1529,8 +1678,11 @@ pub(crate) fn check_up_args(args: &UpArgs) -> Result<(), ErrorObject> {
         ..
     } = args;
     let (tun, tun_userspace) = (*tun, *tun_userspace);
-    if *exit_node {
-        crate::daemon::settings::exit_node_supported()?;
+    if let Some(opt) = exit_node.as_ref() {
+        let parsed = crate::daemon::settings::ExitNodeStart::parse_flag(opt.as_deref())?;
+        if parsed.is_enabled() {
+            crate::daemon::settings::exit_node_supported()?;
+        }
     }
     let dns_listen = *dns_listen;
     if (dns.is_some() || dns_listen.is_some()) && !tun {
@@ -1730,6 +1882,10 @@ pub(crate) async fn start_up(
         status_configmap,
         status_configmap_namespace,
     } = args;
+    let exit_node = exit_node
+        .as_ref()
+        .map(|opt| crate::daemon::settings::ExitNodeStart::parse_flag(opt.as_deref()))
+        .transpose()?;
     let router_env = std::env::var("LATCHET_ROUTER").ok();
     let mut static_config =
         crate::config::parse_static_config(&expose, &forward, router, router_env.as_deref())?;
@@ -1803,8 +1959,8 @@ fn join_key_line(input: impl std::io::Read) -> Result<String, ErrorObject> {
 }
 
 async fn run(cli: Cli) -> Result<ExitCode, ErrorObject> {
-    if let Command::Update { version } = cli.command {
-        return crate::update::run(version, cli.json);
+    if let Command::Update { version, dry_run } = cli.command {
+        return crate::update::run(version, dry_run, cli.json);
     }
     if let Command::Uninstall {
         user,
@@ -1839,19 +1995,44 @@ async fn run(cli: Cli) -> Result<ExitCode, ErrorObject> {
         check_up_args(&args)?;
         if !explicit_state_dir {
             if let Some(installed) = sys::state_dir::detect_installed_daemon() {
-                let error = installed_daemon_error(&installed);
-                let joined = installed.state == sys::state_dir::InstalledState::Running
-                    && installed.registered != Some(false);
-                return Err(if joined && join.is_some() {
-                    let command = if crate::sys::proxy_detect::powershell_default() {
-                        "latchet login --join -"
-                    } else {
-                        "sudo latchet login --join -"
-                    };
-                    error.with_hint(format!("To join another network with this key as well, run {command}. The node that is running stays in its network."))
+                let service_active = if installed.service_installed
+                    && installed.state == sys::state_dir::InstalledState::PermissionDenied
+                {
+                    let scope = installed.scope;
+                    tokio::task::spawn_blocking(move || sys::service::is_active(scope))
+                        .await
+                        .ok()
+                        .flatten()
                 } else {
-                    error
-                });
+                    None
+                };
+                return match decide_installed_up(&installed, service_active, &args, join.as_deref())
+                {
+                    InstalledUpDecision::StartService => {
+                        start_installed_service_from_up(&installed, json).await
+                    }
+                    InstalledUpDecision::StoppedNeedsPrivilege => {
+                        Err(stopped_needs_privilege_error(&installed))
+                    }
+                    InstalledUpDecision::RefuseForegroundFlags => {
+                        Err(foreground_flags_for_installed_service_error(&installed))
+                    }
+                    InstalledUpDecision::InstalledError => {
+                        let error = installed_daemon_error(&installed);
+                        let joined = installed.state == sys::state_dir::InstalledState::Running
+                            && installed.registered != Some(false);
+                        Err(if joined && join.is_some() {
+                            let command = if crate::sys::proxy_detect::powershell_default() {
+                                "latchet login --join -"
+                            } else {
+                                "sudo latchet login --join -"
+                            };
+                            error.with_hint(format!("To join another network with this key as well, run {command}. The node that is running stays in its network."))
+                        } else {
+                            error
+                        })
+                    }
+                };
             }
         }
         let state_dir = resolve_state_dir(cli.state_dir.as_deref())?;
@@ -1876,7 +2057,7 @@ async fn run(cli: Cli) -> Result<ExitCode, ErrorObject> {
         if !explicit_state_dir && !args.ephemeral {
             refuse_if_other_standard_daemon_running(&state_dir)?;
         }
-        return start_up(args, state_dir, join, json).await;
+        return Box::pin(start_up(args, state_dir, join, json)).await;
     }
     let state_dir = match &cli.command {
         Command::Login { args, .. } if args.ephemeral => {
@@ -1909,7 +2090,7 @@ async fn run(cli: Cli) -> Result<ExitCode, ErrorObject> {
                 kind: kind.as_deref(),
                 network: network.as_deref(),
             };
-            login_command(&server, options, args, state_dir, join, json).await
+            Box::pin(login_command(&server, options, args, state_dir, join, json)).await
         }
         Command::Status {
             live,
@@ -1999,24 +2180,15 @@ async fn run(cli: Cli) -> Result<ExitCode, ErrorObject> {
             action: None | Some(ExposeAction::List),
             network,
         } => {
-            let services: Asked<ServicesView> =
-                network_report::ask(&state_dir, Method::Services, network.network.as_deref())
-                    .await?;
-            print_service_lists(json, services, expose_list, print_expose_list)
+            let named = network.network.as_deref();
+            list_services(&state_dir, named, json, expose_list, print_expose_list).await
         }
         Command::Forward {
             action: None | Some(ForwardAction::List),
             network,
         } => {
-            let services: Asked<ServicesView> =
-                network_report::ask(&state_dir, Method::Services, network.network.as_deref())
-                    .await?;
-            print_service_lists(
-                json,
-                services,
-                |services| services.forward.iter().map(|view| json!(view)).collect(),
-                print_forward_list,
-            )
+            let named = network.network.as_deref();
+            list_services(&state_dir, named, json, forward_list, print_forward_list).await
         }
         Command::Expose {
             action:
@@ -2096,12 +2268,30 @@ async fn run(cli: Cli) -> Result<ExitCode, ErrorObject> {
                     unix,
                     via,
                     udp,
+                    from,
                 }),
             network: NetworkArg { network },
         } => {
             let network = network.as_deref();
+            // The first word of a Unix forward is its target, not a listener.
+            let (address, local_port) = match unix {
+                Some(_) => (None, local_port.as_str()),
+                None => crate::config::split_local(&local_port)?,
+            };
+            crate::config::lan_sources(address, &from)?;
+            // Only sent when asked for, so a daemon without these members
+            // never has to understand them.
+            let with_listener = |mut params: Value| {
+                if let Some(address) = address {
+                    params["address"] = json!(address);
+                }
+                if !from.is_empty() {
+                    params["from"] = json!(from);
+                }
+                for_network(params, network)
+            };
             let plan = forward_plan(
-                &local_port,
+                local_port,
                 target.as_deref(),
                 unix.as_deref(),
                 via.as_deref(),
@@ -2115,7 +2305,7 @@ async fn run(cli: Cli) -> Result<ExitCode, ErrorObject> {
                 let views: Vec<Added<ForwardView>> = protocol::call_typed_once(
                     &state_dir,
                     Method::ForwardPorts,
-                    for_network(json!({ "node": node, "ports": ports, "udp": udp }), network),
+                    with_listener(json!({ "node": node, "ports": ports, "udp": udp })),
                 )
                 .await?;
                 print_forward_many(json, &views);
@@ -2131,7 +2321,7 @@ async fn run(cli: Cli) -> Result<ExitCode, ErrorObject> {
                     protocol::call_typed_once(
                         &state_dir,
                         Method::Forward,
-                        for_network(json!({ "local_port": local_port, "node": node, "port": port }), network),
+                        with_listener(json!({ "local_port": local_port, "node": node, "port": port })),
                     )
                     .await?
                 }
@@ -2142,7 +2332,7 @@ async fn run(cli: Cli) -> Result<ExitCode, ErrorObject> {
                 } => protocol::call_typed_once(
                     &state_dir,
                     Method::Forward,
-                    for_network(json!({ "local_port": local_port, "node": node, "port": port, "udp": true }), network),
+                    with_listener(json!({ "local_port": local_port, "node": node, "port": port, "udp": true })),
                 )
                 .await?,
                 ForwardPlan::Via {
@@ -2154,23 +2344,31 @@ async fn run(cli: Cli) -> Result<ExitCode, ErrorObject> {
                     protocol::call_typed_once(
                         &state_dir,
                         Method::ForwardVia,
-                        for_network(json!({
+                        with_listener(json!({
                             "local_port": local_port,
                             "node": node,
                             "host": host,
                             "port": port,
-                        }), network),
+                        })),
                     )
                     .await?
                 }
                 ForwardPlan::Unix { path, node, port } => {
                     let path = absolute_forward_path(&path)?;
-                    protocol::call_typed_once(
+                    let view = protocol::call_typed_once(
                         &state_dir,
                         Method::Forward,
-                        for_network(json!({ "unix": path, "node": node, "port": port }), network),
+                        with_listener(json!({ "unix": path, "node": node, "port": port })),
                     )
-                    .await?
+                    .await?;
+                    if socket_is_hidden(Path::new(&path)) {
+                        let params = for_network(json!({ "unix": path }), network);
+                        let _: Value =
+                            protocol::call_typed_once(&state_dir, Method::Unforward, params)
+                                .await?;
+                        return Err(hidden_socket_error(&path));
+                    }
+                    view
                 }
             };
             print_forward(json, &view);
@@ -2237,8 +2435,13 @@ async fn run(cli: Cli) -> Result<ExitCode, ErrorObject> {
         } => {
             let params = match (&local_port, &unix) {
                 (_, Some(path)) => json!({ "unix": absolute_forward_path(path)? }),
-                (Some(ports), None) => {
-                    json!({ "ports": parse_port_list(ports)?, "udp": udp })
+                (Some(local), None) => {
+                    let (address, ports) = crate::config::split_local(local)?;
+                    let mut params = json!({ "ports": parse_port_list(ports)?, "udp": udp });
+                    if let Some(address) = address {
+                        params["address"] = json!(address);
+                    }
+                    params
                 }
                 (None, None) => unreachable!("clap requires a port or --unix"),
             };
@@ -2287,6 +2490,25 @@ async fn run(cli: Cli) -> Result<ExitCode, ErrorObject> {
             }
             Ok(ExitCode::SUCCESS)
         }
+        Command::ExitNode { action, network } => match action.unwrap_or(ExitNodeCommand::List) {
+            ExitNodeCommand::List => {
+                let mut lists: Asked<ExitNodeListView> =
+                    network_report::ask(&state_dir, Method::ExitNodes, network.network.as_deref())
+                        .await?;
+                match &mut lists {
+                    Asked::One(list) => list.hint_network = network.network,
+                    Asked::Several(answers) => {
+                        for one in answers {
+                            if let Ok(list) = &mut one.answer {
+                                list.hint_network = Some(one.network.suffix.clone());
+                            }
+                        }
+                    }
+                }
+                network_report::print(lists, json, |list| json!(list), print_exit_nodes);
+                Ok(ExitCode::SUCCESS)
+            }
+        },
         Command::Set {
             name,
             value,
@@ -2424,8 +2646,31 @@ async fn run(cli: Cli) -> Result<ExitCode, ErrorObject> {
             print_proxy(json, &view);
             Ok(ExitCode::SUCCESS)
         }
-        Command::Ping { node, count } => {
-            ping(&state_dir, node, count, json).await?;
+        Command::Ping {
+            node,
+            count,
+            until_direct,
+            timeout,
+            network,
+        } => {
+            ping(
+                &state_dir,
+                node,
+                count,
+                until_direct,
+                timeout,
+                network.network.as_deref(),
+                json,
+            )
+            .await?;
+            Ok(ExitCode::SUCCESS)
+        }
+        Command::Nc {
+            host,
+            port,
+            network,
+        } => {
+            nc(&state_dir, host, port, network.network.as_deref()).await?;
             Ok(ExitCode::SUCCESS)
         }
         Command::Request {
@@ -2434,6 +2679,7 @@ async fn run(cli: Cli) -> Result<ExitCode, ErrorObject> {
             udp,
             list,
             id,
+            network,
         } => {
             let mode = parse_request_args(
                 target.as_deref(),
@@ -2452,60 +2698,36 @@ async fn run(cli: Cli) -> Result<ExitCode, ErrorObject> {
                     let view: AccessRequestSubmitView = protocol::call_typed_once(
                         &state_dir,
                         Method::RequestAccess,
-                        json!({
-                            "target": target,
-                            "proto": proto,
-                            "port": port,
-                            "reason": reason,
-                        }),
+                        network_report::for_network(
+                            json!({
+                                "target": target,
+                                "proto": proto,
+                                "port": port,
+                                "reason": reason,
+                            }),
+                            network.network.as_deref(),
+                        ),
                     )
                     .await?;
                     print_access_request_submit(json, &view);
                 }
                 RequestAction::List { id } => {
-                    let networks = network_report::list(&state_dir).await?;
-                    let view = if networks.len() < 2 {
-                        list_access_requests(&state_dir, None).await?
-                    } else {
-                        // A network that is not connected has nothing to add.
-                        let mut all = AccessRequestsView {
-                            requests: Vec::new(),
-                        };
-                        let (mut answered, mut failed) = (false, None);
-                        for network in networks.iter().filter(|network| network.running) {
-                            let id = &network.network.id;
-                            match list_access_requests(&state_dir, Some(id)).await {
-                                Ok(view) => {
-                                    answered = true;
-                                    all.requests.extend(view.requests);
-                                }
-                                // One network does not hide those of the others.
-                                Err(error) => {
-                                    eprintln!("{}: {}", network.network.suffix, error.message);
-                                    failed = Some(error);
-                                }
-                            }
-                        }
-                        if let Some(error) = failed.filter(|_| !answered) {
-                            return Err(error);
-                        }
-                        all
-                    };
+                    let asked: Asked<AccessRequestsView> = network_report::ask(
+                        &state_dir,
+                        Method::ListAccessRequests,
+                        network.network.as_deref(),
+                    )
+                    .await?;
                     if let Some(wanted_id) = id {
-                        let item = view
-                            .requests
-                            .into_iter()
-                            .find(|item| item.id == wanted_id)
-                            .ok_or_else(|| {
-                                ErrorObject::new(
-                                    ErrorCode::NotFound,
-                                    format!("No access request with id {wanted_id} was found for this node."),
-                                )
-                                .with_hint("Run `latchet request --list` to see this node's access requests.")
-                            })?;
-                        print_access_request_item(json, &item);
+                        let (item, found_network) = find_access_request(asked, &wanted_id)?;
+                        print_access_request_item(json, &item, found_network.as_ref());
                     } else {
-                        print_access_requests(json, &view);
+                        network_report::print(
+                            asked,
+                            json,
+                            |view| json!(view),
+                            print_access_requests,
+                        );
                     }
                 }
             }
@@ -2658,34 +2880,30 @@ async fn run(cli: Cli) -> Result<ExitCode, ErrorObject> {
         }
         Command::Admin {
             command: AdminCommand::Stats,
+            network,
         } => {
-            let stats: NodeStats =
-                protocol::call_typed_once(&state_dir, Method::Stats, json!({})).await?;
-            if json {
-                print_json(&stats);
-            } else {
-                println!("UDP datagrams dropped");
-                println!("  Reassembly timed out: {}", stats.udp_reassembly_timeout);
-                println!("  Reassembly limit reached: {}", stats.udp_reassembly_limit);
-                println!("  Invalid fragments: {}", stats.udp_invalid_fragment);
-                println!("  Send failed: {}", stats.udp_send_dropped);
-                println!("  Delivery failed: {}", stats.udp_receive_dropped);
-            }
+            let stats: Asked<NodeStats> =
+                network_report::ask(&state_dir, Method::Stats, network.network.as_deref()).await?;
+            network_report::print(stats, json, |stats| json!(stats), print_stats);
             Ok(ExitCode::SUCCESS)
         }
-        Command::Events { follow, count } => {
-            events(&state_dir, follow, count, json).await?;
+        Command::Events {
+            follow,
+            count,
+            network,
+        } => {
+            events(&state_dir, follow, count, network.network.as_deref(), json).await?;
             Ok(ExitCode::SUCCESS)
         }
         Command::Doctor { connect, report } => {
             let targets = parse_connects(&connect)?;
-            let ok = doctor(
+            let ok = Box::pin(doctor(
                 &state_dir,
                 join.as_deref(),
                 json,
                 targets,
                 report.as_deref(),
-            )
+            ))
             .await?;
             Ok(if ok {
                 ExitCode::SUCCESS
@@ -2693,25 +2911,53 @@ async fn run(cli: Cli) -> Result<ExitCode, ErrorObject> {
                 ExitCode::FAILURE
             })
         }
-        Command::Policy { action } => match action {
+        Command::Policy { action, network } => match action {
             PolicyCommand::Explain { src, dst, port } => {
                 let view: crate::policy::ExplainView = protocol::call_typed_once(
                     &state_dir,
                     Method::PolicyExplain,
-                    json!({ "src": src, "dst": dst, "port": port }),
+                    network_report::for_network(
+                        json!({ "src": src, "dst": dst, "port": port }),
+                        network.network.as_deref(),
+                    ),
                 )
                 .await?;
                 print_policy_explain(json, &view);
                 Ok(ExitCode::SUCCESS)
             }
-            PolicyCommand::DraftCheck { file } => {
-                let policy = read_policy_draft_input(file.as_deref())?;
-                let view: crate::policy::DraftCheckView = protocol::call_typed_once(
-                    &state_dir,
-                    Method::PolicyDraftCheck,
-                    json!({ "policy": policy }),
-                )
-                .await?;
+            PolicyCommand::DraftCheck {
+                file,
+                offline,
+                nodes,
+            } => {
+                let view: crate::policy::DraftCheckView = if offline {
+                    if network.network.is_some() {
+                        return Err(ErrorObject::new(
+                            ErrorCode::InvalidArgument,
+                            "Cannot combine --network with --offline.",
+                        )
+                        .with_hint(
+                            "Omit --network for offline validation, or omit --offline to check against a running network.",
+                        ));
+                    }
+                    let bytes = read_policy_draft_bytes(file.as_deref())?;
+                    let fixture_nodes = match nodes.as_deref() {
+                        Some(path) => Some(read_offline_nodes_input(path)?),
+                        None => None,
+                    };
+                    crate::policy::draft_check_offline(&bytes, fixture_nodes.as_deref())?
+                } else {
+                    let policy = read_policy_draft_input(file.as_deref())?;
+                    protocol::call_typed_once(
+                        &state_dir,
+                        Method::PolicyDraftCheck,
+                        network_report::for_network(
+                            json!({ "policy": policy }),
+                            network.network.as_deref(),
+                        ),
+                    )
+                    .await?
+                };
                 print_policy_draft_check(json, &view);
                 Ok(if view.valid {
                     ExitCode::SUCCESS
@@ -2900,35 +3146,14 @@ async fn run(cli: Cli) -> Result<ExitCode, ErrorObject> {
                                 .unwrap_or_else(|_| "{}".to_owned())
                             );
                         } else {
-                            println!("object: authorization ({})", info.state.as_str());
-                            println!("authorization id: {}", id);
-                            println!("version: {}", auth.version);
-                            println!("customer network: {}", auth.customer_network_id.to_text());
-                            println!("vendor network: {}", auth.vendor_network_id.to_text());
-                            println!("connector vendor key: {}", connector_key);
-                            println!("not before: {} ({})", not_before_utc, auth.not_before);
-                            println!("not after: {} ({})", not_after_utc, auth.not_after);
-                            println!(
-                                "limits: max_streams={}, max_new_streams_per_sec={}",
-                                auth.max_streams, auth.max_new_streams_per_sec
+                            print!(
+                                "{}",
+                                format_cross_org_inspect(
+                                    &report.object,
+                                    customer_key.is_some() || vendor_key.is_some(),
+                                    Style::stdout(),
+                                )
                             );
-                            println!("subjects ({}):", subjects.len());
-                            for subject in &subjects {
-                                println!("  - {}", subject);
-                            }
-                            println!("services ({}):", auth.services.len());
-                            for svc in &auth.services {
-                                match &svc.target {
-                                    latchet_proto::cross_org::ServiceTarget::Address(ip) => {
-                                        println!("  - tcp {}:{} (address)", ip, svc.port);
-                                    }
-                                    latchet_proto::cross_org::ServiceTarget::HostName(host) => {
-                                        println!("  - tcp {}:{} (host)", host, svc.port);
-                                    }
-                                }
-                            }
-                            println!("customer signature: {}", info.customer_status.as_str());
-                            println!("vendor signature: {}", info.vendor_status.as_str());
                         }
                     }
                     crate::cross_org::InspectedObject::Revocation(info) => {
@@ -2975,50 +3200,25 @@ async fn run(cli: Cli) -> Result<ExitCode, ErrorObject> {
                                 .unwrap_or_else(|_| "{}".to_owned())
                             );
                         } else {
-                            println!("object: revocation");
-                            println!("list version: {}", rev.list_version);
-                            println!("network id: {}", rev.network_id.to_text());
-                            println!("issued at: {} ({})", issued_at_utc, rev.issued_at);
-                            println!("entries ({}):", rev.entries.len());
-                            for entry in &rev.entries {
-                                match entry {
-                                    latchet_proto::cross_org::RevocationEntry::Authorization(
-                                        id,
-                                    ) => {
-                                        println!(
-                                            "  - kind 1 authorization {}",
-                                            crate::cross_org::hex_encode(id)
-                                        );
-                                    }
-                                    latchet_proto::cross_org::RevocationEntry::VendorSubject(
-                                        node,
-                                    ) => {
-                                        println!(
-                                            "  - kind 2 vendor_subject {}",
-                                            crate::cross_org::hex_encode(node.as_bytes())
-                                        );
-                                    }
-                                }
-                            }
-                            if let Some(role) = info.verified_by {
-                                println!("signature: valid (verified by {})", role.as_str());
-                            } else if !info.signature_present {
-                                println!("signature: empty");
-                            } else if customer_key.is_some() || vendor_key.is_some() {
-                                println!(
-                                    "signature: invalid (customer={}, vendor={})",
-                                    info.customer_check.as_str(),
-                                    info.vendor_check.as_str()
-                                );
-                            } else {
-                                println!("signature: present (unverified)");
-                            }
+                            print!(
+                                "{}",
+                                format_cross_org_inspect(
+                                    &report.object,
+                                    customer_key.is_some() || vendor_key.is_some(),
+                                    Style::stdout(),
+                                )
+                            );
                         }
                     }
                 }
                 if report.verified_ok {
                     Ok(ExitCode::SUCCESS)
                 } else {
+                    if !json {
+                        if let Some(error) = report.verification_error() {
+                            print_error(false, &error);
+                        }
+                    }
                     Ok(ExitCode::FAILURE)
                 }
             }
@@ -3125,6 +3325,42 @@ fn parse_role(text: &str) -> Result<latchet_proto::cross_org::Role, ErrorObject>
     })
 }
 
+/// A shell that loaded `latchet local-proxy --env` names this node's own proxy
+/// as the way out, which leads nowhere until the node runs. `LATCHET_PROXY` is
+/// asked for by name and stays.
+fn forget_own_proxy_environment(state_dir: Option<&Path>) {
+    let saved = resolve_state_dir(state_dir)
+        .ok()
+        .and_then(|dir| state::load_preferences(&StateLocation::directory(dir)).ok())
+        .and_then(|saved| saved.local_proxy);
+    for name in ["HTTPS_PROXY", "https_proxy", "ALL_PROXY", "all_proxy"] {
+        let own = std::env::var(name)
+            .is_ok_and(|value| is_own_proxy(&value, saved.map(|address| address.port())));
+        if own {
+            tracing::info!("{name} names this node's own local proxy and is not used");
+            std::env::remove_var(name);
+        }
+    }
+}
+
+/// True for the address of a local proxy of this node: loopback, on the usual
+/// port or the saved one.
+fn is_own_proxy(value: &str, saved_port: Option<u16>) -> bool {
+    let Ok(url) = latchet_core::proxy::ProxyUrl::parse(value) else {
+        return false;
+    };
+    let url = url.to_string();
+    let Some((host, port)) = url
+        .rsplit_once("://")
+        .and_then(|(_, address)| address.rsplit_once(':'))
+    else {
+        return false;
+    };
+    let port = port.parse::<u16>().ok();
+    (host == "127.0.0.1" || host == "localhost")
+        && (port == Some(7378) || (port.is_some() && port == saved_port))
+}
+
 fn resolve_state_dir(given: Option<&Path>) -> Result<PathBuf, ErrorObject> {
     if let Some(path) = given {
         return Ok(path.to_path_buf());
@@ -3217,6 +3453,203 @@ fn installed_daemon_error(found: &sys::state_dir::InstalledDaemon) -> ErrorObjec
             .with_hint(format!("Start it with: {start_cmd}"))
         }
     }
+}
+
+const SERVICE_READY_TIMEOUT: Duration = Duration::from_secs(15);
+
+fn has_foreground_up_overrides(args: &UpArgs, join: Option<&str>) -> bool {
+    join.is_some()
+        || args.name.is_some()
+        || args.ephemeral
+        || args.tun
+        || args.dns.is_some()
+        || args.local_proxy.is_some()
+        || args.exit_node.is_some()
+        || args.gateway
+        || args.router
+        || args.router_cidrs.is_some()
+        || args.relay.is_some()
+        || args.join_file.is_some()
+        || args.hostname.is_some()
+        || args.config.is_some()
+        || !args.expose.is_empty()
+        || !args.forward.is_empty()
+        || args.forward_bind.is_some()
+        || args.dns_listen.is_some()
+        || args.tun_userspace
+        || args.bypass_mark.is_some()
+        || args.cross_org_dir.is_some()
+        || args.state_secret.is_some()
+        || args.state_secret_namespace.is_some()
+        || args.status_configmap.is_some()
+        || args.status_configmap_namespace.is_some()
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum InstalledUpDecision {
+    StartService,
+    StoppedNeedsPrivilege,
+    RefuseForegroundFlags,
+    InstalledError,
+}
+
+fn decide_installed_up(
+    installed: &sys::state_dir::InstalledDaemon,
+    service_active: Option<bool>,
+    args: &UpArgs,
+    join: Option<&str>,
+) -> InstalledUpDecision {
+    if !installed.service_installed {
+        return InstalledUpDecision::InstalledError;
+    }
+    match installed.state {
+        sys::state_dir::InstalledState::Stopped if installed.registered != Some(false) => {
+            if has_foreground_up_overrides(args, join) {
+                InstalledUpDecision::RefuseForegroundFlags
+            } else {
+                InstalledUpDecision::StartService
+            }
+        }
+        sys::state_dir::InstalledState::PermissionDenied if service_active == Some(false) => {
+            if has_foreground_up_overrides(args, join) {
+                InstalledUpDecision::RefuseForegroundFlags
+            } else {
+                InstalledUpDecision::StoppedNeedsPrivilege
+            }
+        }
+        _ => InstalledUpDecision::InstalledError,
+    }
+}
+
+fn scope_name(scope: sys::state_dir::InstalledScope) -> &'static str {
+    match scope {
+        sys::state_dir::InstalledScope::System => "system",
+        sys::state_dir::InstalledScope::User => "user",
+    }
+}
+
+fn service_label(scope: sys::state_dir::InstalledScope) -> &'static str {
+    match scope {
+        sys::state_dir::InstalledScope::System => "Latchet system service",
+        sys::state_dir::InstalledScope::User => "Latchet user service",
+    }
+}
+
+fn stopped_needs_privilege_error(found: &sys::state_dir::InstalledDaemon) -> ErrorObject {
+    ErrorObject::new(
+        ErrorCode::PermissionDenied,
+        format!(
+            "The {} at {} is installed, but it is stopped.",
+            service_label(found.scope),
+            found.state_dir.display()
+        ),
+    )
+    .with_hint(sys::service::start_privilege_hint(found.scope))
+}
+
+fn foreground_flags_for_installed_service_error(
+    found: &sys::state_dir::InstalledDaemon,
+) -> ErrorObject {
+    ErrorObject::new(
+        ErrorCode::InvalidArgument,
+        format!(
+            "The {} at {} is stopped, and foreground-only flags cannot be applied when starting an installed service.",
+            service_label(found.scope),
+            found.state_dir.display()
+        ),
+    )
+    .with_hint(
+        "Run `latchet up` without foreground flags to start the installed service, or pass `--state-dir DIRECTORY` to run a separate foreground daemon.",
+    )
+}
+
+fn service_error_to_object(
+    scope: sys::state_dir::InstalledScope,
+    state_dir: &Path,
+    error: sys::service::ServiceError,
+) -> ErrorObject {
+    let label = service_label(scope);
+    match error {
+        sys::service::ServiceError::PermissionDenied(detail) => ErrorObject::new(
+            ErrorCode::PermissionDenied,
+            format!("Could not start the {label}: {detail}."),
+        )
+        .with_hint(sys::service::start_privilege_hint(scope)),
+        sys::service::ServiceError::NotFound(detail) => ErrorObject::new(
+            ErrorCode::NotFound,
+            format!("The {label} was not found: {detail}."),
+        )
+        .with_hint(
+            "Reinstall the service or pass `--state-dir DIRECTORY` to run a daemon directly.",
+        ),
+        sys::service::ServiceError::Unsupported(detail) => {
+            let start_cmd = match scope {
+                sys::state_dir::InstalledScope::System => sys::state_dir::system_start_command(),
+                sys::state_dir::InstalledScope::User => {
+                    sys::state_dir::user_start_command(false, state_dir)
+                }
+            };
+            ErrorObject::new(
+                ErrorCode::Unsupported,
+                format!("Cannot start the {label} on this machine: {detail}."),
+            )
+            .with_hint(format!(
+                "Start it manually instead (for example: {start_cmd})."
+            ))
+        }
+        sys::service::ServiceError::Failed(detail) => ErrorObject::new(
+            ErrorCode::IoError,
+            format!("Could not start the {label}: {detail}."),
+        )
+        .with_hint(sys::service::service_logs_hint(scope)),
+    }
+}
+
+async fn start_installed_service_from_up(
+    installed: &sys::state_dir::InstalledDaemon,
+    json: bool,
+) -> Result<ExitCode, ErrorObject> {
+    let scope = installed.scope;
+    let state_dir = installed.state_dir.clone();
+    tokio::task::spawn_blocking(move || sys::service::start(scope))
+        .await
+        .map_err(|error| {
+            ErrorObject::new(
+                ErrorCode::Internal,
+                format!("Failed to run service start task: {error}."),
+            )
+        })?
+        .map_err(|error| service_error_to_object(scope, &state_dir, error))?;
+
+    let status = wait_for_daemon_started(scope, &state_dir, SERVICE_READY_TIMEOUT).await?;
+    let enable_command =
+        tokio::task::spawn_blocking(move || sys::service::boot_disabled_enable_command(scope))
+            .await
+            .ok()
+            .flatten();
+
+    if json {
+        let mut payload = json!({
+            "started": true,
+            "scope": scope_name(scope),
+            "state_dir": state_dir.display().to_string(),
+            "running": true,
+            "node": status.node,
+            "start_at_boot": enable_command.is_none(),
+        });
+        if let Some(cmd) = enable_command {
+            payload["enable_command"] = json!(cmd);
+        }
+        print_json(&payload);
+    } else {
+        println!("started {} ({})", service_label(scope), state_dir.display());
+        if let Some(cmd) = enable_command {
+            println!(
+                "This service is disabled and will not start at boot. To enable it, run: {cmd}"
+            );
+        }
+    }
+    Ok(ExitCode::SUCCESS)
 }
 
 /// Refuses an implicit `latchet up` / `latchet login` when another daemon is
@@ -3393,67 +3826,372 @@ async fn refuse_unnamed_logout(state_dir: &Path) -> Result<(), ErrorObject> {
     .with_hint("Run latchet logout --all to leave every one."))
 }
 
-/// The control server takes one listing a second from a node, so a command
-/// run right after another waits that long and asks once more.
-async fn list_access_requests(
+// --- nc ---------------------------------------------------------------------
+
+async fn nc(
     state_dir: &Path,
+    host: String,
+    port: u16,
     network: Option<&str>,
-) -> Result<AccessRequestsView, ErrorObject> {
-    let ask = || {
-        protocol::call_typed_once::<AccessRequestsView>(
-            state_dir,
-            Method::ListAccessRequests,
-            network_report::for_network(json!({}), network),
-        )
-    };
-    match ask().await {
-        Err(error) if error.code == ErrorCode::RateLimited => {
-            tokio::time::sleep(Duration::from_millis(1100)).await;
-            ask().await
+) -> Result<(), ErrorObject> {
+    if port == 0 {
+        return Err(
+            ErrorObject::new(ErrorCode::InvalidArgument, "Port 0 is not a valid port.")
+                .with_hint("Use a port from 1 to 65535."),
+        );
+    }
+    let host = host.trim();
+    if host.is_empty() {
+        return Err(
+            ErrorObject::new(ErrorCode::InvalidName, "The target host cannot be empty.")
+                .with_hint("Specify a peer name, custom name, or node ID."),
+        );
+    }
+
+    let (_result, stream) = protocol::dial_stream(state_dir, host, port, network).await?;
+    let (mut ipc_read, mut ipc_write) = stream.into_split();
+
+    // Read stdin on a dedicated OS thread (outside Tokio's blocking pool) so
+    // exiting after remote EOF never hangs `drop(runtime)` when stdin is still
+    // open (for example, an interactive terminal).
+    let (stdin_tx, mut stdin_rx) = tokio::sync::mpsc::channel::<std::io::Result<Vec<u8>>>(8);
+    std::thread::spawn(move || {
+        use std::io::Read;
+        let mut stdin = std::io::stdin().lock();
+        let mut buf = vec![0u8; 32 * 1024];
+        loop {
+            match stdin.read(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => {
+                    if stdin_tx.blocking_send(Ok(buf[..n].to_vec())).is_err() {
+                        break;
+                    }
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(error) => {
+                    let _ = stdin_tx.blocking_send(Err(error));
+                    break;
+                }
+            }
         }
-        answer => answer,
+    });
+
+    // Write stdout on a dedicated OS thread and wait for it to drain and flush
+    // before returning on clean remote EOF.
+    let (stdout_tx, mut stdout_rx) = tokio::sync::mpsc::channel::<Vec<u8>>(8);
+    let (stdout_done_tx, stdout_done_rx) = tokio::sync::oneshot::channel::<std::io::Result<()>>();
+    std::thread::spawn(move || {
+        use std::io::Write;
+        let mut stdout = std::io::stdout().lock();
+        let result = (|| -> std::io::Result<()> {
+            while let Some(chunk) = stdout_rx.blocking_recv() {
+                stdout.write_all(&chunk)?;
+                stdout.flush()?;
+            }
+            stdout.flush()
+        })();
+        let _ = stdout_done_tx.send(result);
+    });
+
+    let mut stdin_to_ipc = Box::pin(async move {
+        while let Some(item) = stdin_rx.recv().await {
+            let chunk = item?;
+            protocol::write_stream_chunk(&mut ipc_write, &chunk).await?;
+        }
+        protocol::write_stream_eof(&mut ipc_write).await?;
+        Ok::<_, std::io::Error>(ipc_write)
+    });
+
+    let mut ipc_to_stdout = Box::pin(async move {
+        let mut buf = Vec::new();
+        let mut saw_remote_eof = true;
+        while let Some(n) = protocol::read_stream_chunk(&mut ipc_read, &mut buf).await? {
+            if stdout_tx.send(buf[..n].to_vec()).await.is_err() {
+                saw_remote_eof = false;
+                break;
+            }
+        }
+        drop(stdout_tx);
+        if let Ok(result) = stdout_done_rx.await {
+            result?;
+        }
+        Ok::<_, std::io::Error>((ipc_read, saw_remote_eof))
+    });
+
+    let io_result = tokio::select! {
+        res = &mut stdin_to_ipc => {
+            match res {
+                // Local stdin reached EOF and write EOF was propagated: keep
+                // `ipc_write` alive (so OwnedWriteHalf::drop does not send
+                // SHUT_WR prematurely) while reading remaining peer bytes and
+                // waiting for the daemon to finish flushing to the peer.
+                Ok(_ipc_write) => match ipc_to_stdout.await {
+                    Ok((mut ipc_read, true)) => wait_for_daemon_close(&mut ipc_read).await,
+                    Ok((_, false)) => Ok(()),
+                    Err(error) => Err(error),
+                },
+                // If IPC write failed because the peer already closed cleanly,
+                // finish draining any remaining remote bytes and EOF frame.
+                Err(write_err) => match ipc_to_stdout.await {
+                    Ok(_) => Ok(()),
+                    Err(_) => Err(write_err),
+                },
+            }
+        }
+        res = &mut ipc_to_stdout => {
+            match res {
+                // Peer closed its write half cleanly: finish sending all
+                // remaining stdin bytes while watching IPC in case the daemon
+                // or peer closes the connection completely. Once stdin finishes,
+                // wait for the daemon to close IPC after flushing the final
+                // upload bytes and shutdown to the peer.
+                Ok((mut ipc_read, true)) => {
+                    tokio::select! {
+                        res = &mut stdin_to_ipc => match res {
+                            Ok(_ipc_write) => wait_for_daemon_close(&mut ipc_read).await,
+                            Err(error) => Err(error),
+                        },
+                        closed = wait_for_daemon_close(&mut ipc_read) => closed,
+                    }
+                }
+                Ok((_, false)) => Ok(()),
+                Err(read_err) => Err(read_err),
+            }
+        }
+    };
+
+    io_result.map_err(|error| {
+        ErrorObject::new(
+            ErrorCode::IoError,
+            format!("The stream to {host}:{port} failed: {error}."),
+        )
+        .with_hint("Check that the peer and daemon are still running, then retry.")
+    })
+}
+
+async fn wait_for_daemon_close(ipc_read: &mut crate::sys::socket::ReadHalf) -> std::io::Result<()> {
+    use tokio::io::AsyncReadExt;
+    let mut probe = [0u8; 1];
+    match ipc_read.read(&mut probe).await {
+        Ok(0) => Ok(()),
+        Ok(_) => Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "unexpected bytes after IPC stream EOF",
+        )),
+        Err(error)
+            if matches!(
+                error.kind(),
+                std::io::ErrorKind::ConnectionReset | std::io::ErrorKind::BrokenPipe
+            ) =>
+        {
+            Ok(())
+        }
+        Err(error) => Err(error),
     }
 }
 
 // --- ping -------------------------------------------------------------------
 
-async fn ping(state_dir: &Path, node: String, count: u32, json: bool) -> Result<(), ErrorObject> {
-    if count == 0 {
+fn resolve_ping_count(count: Option<u32>, until_direct: bool) -> Result<u32, ErrorObject> {
+    let resolved = count.unwrap_or(if until_direct {
+        PING_UNTIL_DIRECT_DEFAULT_COUNT
+    } else {
+        1
+    });
+    if resolved == 0 {
         return Err(
             ErrorObject::new(ErrorCode::InvalidArgument, "Ping count must be at least 1.")
                 .with_hint("Pass a positive count, for example -c 5."),
         );
     }
-    if count == 1 {
-        let view: PingView =
-            protocol::call_typed_once(state_dir, Method::Ping, json!({ "node": node })).await?;
-        print_ping(json, &view);
-        return Ok(());
+    Ok(resolved)
+}
+
+fn parse_ping_timeout(raw: &str) -> Result<Duration, ErrorObject> {
+    let trimmed = raw.trim();
+    let (digits, multiplier_ms) = if let Some(digits) = trimmed.strip_suffix("ms") {
+        (digits, 1u64)
+    } else if let Some(digits) = trimmed.strip_suffix('s') {
+        (digits, 1_000u64)
+    } else if let Some(digits) = trimmed.strip_suffix('m') {
+        (digits, 60_000u64)
+    } else {
+        return Err(ErrorObject::new(
+            ErrorCode::InvalidArgument,
+            format!("Invalid ping timeout '{raw}'."),
+        )
+        .with_hint(
+            "Use a positive duration with a ms, s, or m suffix, for example 500ms, 5s, or 1m.",
+        ));
+    };
+    if digits.is_empty() || !digits.bytes().all(|byte| byte.is_ascii_digit()) {
+        return Err(ErrorObject::new(
+            ErrorCode::InvalidArgument,
+            format!("Invalid ping timeout '{raw}'."),
+        )
+        .with_hint(
+            "Use a positive duration with a ms, s, or m suffix, for example 500ms, 5s, or 1m.",
+        ));
     }
-    let shutdown = sys::signal::shutdown();
+    let amount = digits.parse::<u64>().ok();
+    let ms = amount
+        .and_then(|value| value.checked_mul(multiplier_ms))
+        .filter(|value| *value > 0)
+        .ok_or_else(|| {
+            ErrorObject::new(
+                ErrorCode::InvalidArgument,
+                format!("Ping timeout '{raw}' must be greater than zero."),
+            )
+            .with_hint(
+                "Use a positive duration with a ms, s, or m suffix, for example 500ms, 5s, or 1m.",
+            )
+        })?;
+    Ok(Duration::from_millis(ms))
+}
+
+fn build_ping_params(node: &str, timeout: Option<Duration>, network: Option<&str>) -> Value {
+    let params = match timeout {
+        // Omit timeout_ms when --timeout is not set so older daemons with
+        // deny_unknown_fields continue to accept default pings.
+        Some(duration) => json!({ "node": node, "timeout_ms": duration.as_millis() as u64 }),
+        None => json!({ "node": node }),
+    };
+    for_network(params, network)
+}
+
+async fn send_ping_once(
+    state_dir: &Path,
+    params: Value,
+    timeout: Option<Duration>,
+) -> Result<PingView, ErrorObject> {
+    match timeout {
+        Some(duration) => {
+            protocol::call_typed_once_with_timeout(
+                state_dir,
+                Method::Ping,
+                params,
+                duration.saturating_add(PING_IPC_GRACE),
+            )
+            .await
+        }
+        None => protocol::call_typed_once(state_dir, Method::Ping, params).await,
+    }
+}
+
+fn ping_not_direct_error(node: &str, count: u32) -> ErrorObject {
+    let plural = if count == 1 { "ping" } else { "pings" };
+    ErrorObject::new(
+        ErrorCode::Timeout,
+        format!("No direct path to {node} after {count} {plural}."),
+    )
+    .with_hint(
+        "Traffic is still relayed. Increase -c / --count to keep trying, or run `latchet doctor` to check why a direct path did not form.",
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_ping_probes<F, Fut, S, SFut, W>(
+    node: &str,
+    count: u32,
+    until_direct: bool,
+    json: bool,
+    mut probe: F,
+    mut sleep_interval: S,
+    shutdown: impl std::future::Future<Output = ()>,
+    out: &mut W,
+) -> Result<(), ErrorObject>
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = Result<PingView, ErrorObject>>,
+    S: FnMut() -> SFut,
+    SFut: std::future::Future<Output = ()>,
+    W: std::io::Write,
+{
     tokio::pin!(shutdown);
+    let mut elapsed_samples = Vec::new();
+    let mut reached_direct = false;
+    let mut cancelled = false;
     for index in 0..count {
-        let view: PingView = tokio::select! {
-            _ = &mut shutdown => return Ok(()),
-            result = protocol::call_typed_once(state_dir, Method::Ping, json!({ "node": node })) => result?,
+        let view = tokio::select! {
+            _ = &mut shutdown => {
+                cancelled = true;
+                break;
+            }
+            result = probe() => result?,
         };
         if json {
             match serde_json::to_string(&view) {
-                Ok(text) => println!("{text}"),
+                Ok(text) => {
+                    let _ = writeln!(out, "{text}");
+                }
                 Err(error) => eprintln!("error: the answer could not be encoded: {error}"),
             }
         } else {
-            print_ping(false, &view);
+            let _ = writeln!(out, "{}", format_ping_line(&view));
         }
-        let _ = std::io::Write::flush(&mut std::io::stdout());
+        let _ = out.flush();
+        elapsed_samples.push(view.elapsed_ms);
+        if until_direct && view.path.as_deref() == Some("direct") {
+            reached_direct = true;
+            break;
+        }
         if index + 1 < count {
             tokio::select! {
-                _ = &mut shutdown => return Ok(()),
-                _ = tokio::time::sleep(PING_INTERVAL) => {}
+                _ = &mut shutdown => {
+                    cancelled = true;
+                    break;
+                }
+                _ = sleep_interval() => {}
             }
         }
     }
+    if !json {
+        if let Some(summary) = format_ping_summary(&elapsed_samples) {
+            let _ = writeln!(out, "{summary}");
+            let _ = out.flush();
+        }
+    }
+    if until_direct && !reached_direct && !cancelled {
+        return Err(ping_not_direct_error(node, count));
+    }
     Ok(())
+}
+
+async fn ping(
+    state_dir: &Path,
+    node: String,
+    count: Option<u32>,
+    until_direct: bool,
+    timeout: Option<String>,
+    network: Option<&str>,
+    json: bool,
+) -> Result<(), ErrorObject> {
+    let count = resolve_ping_count(count, until_direct)?;
+    let timeout = match timeout.as_deref() {
+        Some(raw) => Some(parse_ping_timeout(raw)?),
+        None => None,
+    };
+    let params = build_ping_params(&node, timeout, network);
+    if count == 1 {
+        let view = send_ping_once(state_dir, params, timeout).await?;
+        print_ping(json, &view);
+        if until_direct && view.path.as_deref() != Some("direct") {
+            return Err(ping_not_direct_error(&node, 1));
+        }
+        return Ok(());
+    }
+    let mut stdout = std::io::stdout();
+    run_ping_probes(
+        &node,
+        count,
+        until_direct,
+        json,
+        || send_ping_once(state_dir, params.clone(), timeout),
+        || tokio::time::sleep(PING_INTERVAL),
+        sys::signal::shutdown(),
+        &mut stdout,
+    )
+    .await
 }
 
 // --- events -----------------------------------------------------------------
@@ -3462,38 +4200,74 @@ async fn events(
     state_dir: &Path,
     follow: bool,
     count: Option<u32>,
+    network: Option<&str>,
     json: bool,
 ) -> Result<(), ErrorObject> {
     let count = count.unwrap_or(EVENTS_DEFAULT).clamp(1, EVENTS_MAX);
+    let mut labels = std::collections::HashMap::new();
     if !follow {
-        let view: EventsView =
-            protocol::call_typed_once(state_dir, Method::Events, json!({ "limit": count })).await?;
-        print_events(json, &view);
+        let view: EventsView = protocol::call_typed_once(
+            state_dir,
+            Method::Events,
+            network_report::for_network(json!({ "limit": count }), network),
+        )
+        .await?;
+        if !json {
+            refresh_network_labels(state_dir, &view.events, &mut labels).await;
+        }
+        print_events(json, &view, &labels);
         return Ok(());
     }
     let mut last = 0u64;
     let mut first = true;
     loop {
+        let params = if first {
+            json!({ "limit": count })
+        } else {
+            json!({ "after": last, "limit": EVENTS_MAX })
+        };
         let view: EventsView = protocol::call_typed_once(
             state_dir,
             Method::Events,
-            if first {
-                json!({ "limit": count })
-            } else {
-                json!({ "after": last, "limit": EVENTS_MAX })
-            },
+            network_report::for_network(params, network),
         )
         .await?;
         last = view.last_seq;
         // A follow that finds nothing new must not repeat an empty notice; in
         // JSON mode it prints nothing at all until an event arrives.
         if !view.events.is_empty() || (first && !json) {
-            print_events(json, &view);
+            if !json {
+                refresh_network_labels(state_dir, &view.events, &mut labels).await;
+            }
+            print_events(json, &view, &labels);
         }
         first = false;
         tokio::select! {
             _ = sys::signal::shutdown() => return Ok(()),
             _ = tokio::time::sleep(FOLLOW_INTERVAL) => {}
+        }
+    }
+}
+
+/// Populates network id -> suffix labels when multi-network events contain an
+/// id not yet seen.
+async fn refresh_network_labels(
+    state_dir: &Path,
+    events: &[EventView],
+    labels: &mut std::collections::HashMap<String, String>,
+) {
+    let missing = events.iter().any(|event| {
+        event
+            .network
+            .as_deref()
+            .is_some_and(|id| !labels.contains_key(id))
+    });
+    if !missing {
+        return;
+    }
+    if let Ok(networks) = network_report::list(state_dir).await {
+        for entry in networks {
+            labels.insert(entry.network.id, entry.network.suffix);
         }
     }
 }
@@ -3542,7 +4316,7 @@ async fn doctor(
         DOCTOR_SLOW_NOTICE_DELAY,
         || eprintln!("Still checking. This can take up to a minute."),
         async {
-            let mut outcome = collect_doctor(state_dir, join, targets).await?;
+            let mut outcome = Box::pin(collect_doctor(state_dir, join, targets)).await?;
             append_network_checks(state_dir, &mut outcome).await;
             append_proxy_checks(state_dir, &mut outcome).await;
             Ok::<_, ErrorObject>(outcome)
@@ -3669,7 +4443,9 @@ async fn collect_doctor(
             .await
             .map(|view| view.events)
             .unwrap_or_default();
-            let token = if snapshot.status.control.is_registered() {
+            let token = if snapshot.status.control.is_registered()
+                || sys::state_dir::has_registration(state_dir)
+            {
                 TokenState::NotNeeded
             } else if join.is_some()
                 || matches!(
@@ -3677,16 +4453,12 @@ async fn collect_doctor(
                     "connecting" | "reconnecting"
                 )
             {
-                if sys::state_dir::has_registration(state_dir) {
-                    TokenState::NotNeeded
-                } else {
-                    TokenState::Unverified
-                }
+                TokenState::Unverified
             } else {
                 TokenState::Missing
             };
             let prober = doctor::DaemonProber::new(state_dir);
-            let report = doctor::report(
+            let report = Box::pin(doctor::report(
                 Inputs {
                     mode: String::from("daemon"),
                     snapshot: snapshot.clone(),
@@ -3694,7 +4466,7 @@ async fn collect_doctor(
                     targets,
                 },
                 &prober,
-            )
+            ))
             .await;
             return Ok(DoctorOutcome {
                 report,
@@ -3731,7 +4503,33 @@ async fn collect_doctor(
             }
         }
     }
-    standalone_doctor(state_dir, join, targets).await
+    Box::pin(standalone_doctor(state_dir, join, targets)).await
+}
+
+async fn standalone_failure_outcome(
+    state_dir: &Path,
+    error: &ErrorObject,
+    token: TokenState,
+    targets: Vec<doctor::ConnectTarget>,
+    temporary_node: bool,
+) -> DoctorOutcome {
+    let snapshot = failure_snapshot(state_dir, error);
+    let report = Box::pin(doctor::report(
+        Inputs {
+            mode: String::from("standalone"),
+            snapshot: snapshot.clone(),
+            token,
+            targets,
+        },
+        &NoProber,
+    ))
+    .await
+    .with_standalone_context(temporary_node);
+    DoctorOutcome {
+        report,
+        snapshot,
+        events: Vec::new(),
+    }
 }
 
 async fn standalone_doctor(
@@ -3743,27 +4541,15 @@ async fn standalone_doctor(
     let saved = match state::load(&directory) {
         Ok(saved) => saved,
         Err(error) => {
-            let snapshot = failure_snapshot(state_dir, &error);
-            let report = doctor::report(
-                Inputs {
-                    mode: String::from("standalone"),
-                    snapshot: snapshot.clone(),
-                    token: if join.is_some() {
-                        TokenState::Unverified
-                    } else {
-                        TokenState::Missing
-                    },
-                    targets,
-                },
-                &NoProber,
-            )
-            .await
-            .with_standalone_context(false);
-            return Ok(DoctorOutcome {
-                report,
-                snapshot,
-                events: Vec::new(),
-            });
+            let token = if join.is_some() {
+                TokenState::Unverified
+            } else {
+                TokenState::Rejected {
+                    code: error.code.as_str().to_owned(),
+                    message: error.message.clone(),
+                }
+            };
+            return Ok(standalone_failure_outcome(state_dir, &error, token, targets, false).await);
         }
     };
     let temporary_node = saved.is_none();
@@ -3780,48 +4566,31 @@ async fn standalone_doctor(
                 match latchet_core::discovery::resolve(&key, proxy.as_ref()).await {
                     Ok(token) => Some(token),
                     Err(error) => {
-                        let snapshot = failure_snapshot(state_dir, &error);
-                        let report = doctor::report(
-                            Inputs {
-                                mode: String::from("standalone"),
-                                snapshot: snapshot.clone(),
-                                token: TokenState::Rejected {
-                                    code: error.code.as_str().to_owned(),
-                                    message: error.message.clone(),
-                                },
-                                targets,
-                            },
-                            &NoProber,
+                        let token = TokenState::Rejected {
+                            code: error.code.as_str().to_owned(),
+                            message: error.message.clone(),
+                        };
+                        return Ok(standalone_failure_outcome(
+                            state_dir,
+                            &error,
+                            token,
+                            targets,
+                            temporary_node,
                         )
-                        .await
-                        .with_standalone_context(temporary_node);
-                        return Ok(DoctorOutcome {
-                            report,
-                            snapshot,
-                            events: Vec::new(),
-                        });
+                        .await);
                     }
                 }
             }
             Err(_) => {
                 let error = ErrorObject::from_code(ErrorCode::InvalidJoinToken);
-                let snapshot = failure_snapshot(state_dir, &error);
-                let report = doctor::report(
-                    Inputs {
-                        mode: String::from("standalone"),
-                        snapshot: snapshot.clone(),
-                        token: TokenState::Invalid,
-                        targets,
-                    },
-                    &NoProber,
+                return Ok(standalone_failure_outcome(
+                    state_dir,
+                    &error,
+                    TokenState::Invalid,
+                    targets,
+                    temporary_node,
                 )
-                .await
-                .with_standalone_context(temporary_node);
-                return Ok(DoctorOutcome {
-                    report,
-                    snapshot,
-                    events: Vec::new(),
-                });
+                .await);
             }
         },
         None => None,
@@ -3843,26 +4612,15 @@ async fn standalone_doctor(
         (None, None) => None,
     };
     let Some(endpoint) = endpoint else {
-        let snapshot = failure_snapshot(
+        let error = ErrorObject::from_code(ErrorCode::JoinSecretRequired);
+        return Ok(standalone_failure_outcome(
             state_dir,
-            &ErrorObject::from_code(ErrorCode::JoinSecretRequired),
-        );
-        let report = doctor::report(
-            Inputs {
-                mode: String::from("standalone"),
-                snapshot: snapshot.clone(),
-                token: token_state,
-                targets,
-            },
-            &NoProber,
+            &error,
+            token_state,
+            targets,
+            temporary_node,
         )
-        .await
-        .with_standalone_context(temporary_node);
-        return Ok(DoctorOutcome {
-            report,
-            snapshot,
-            events: Vec::new(),
-        });
+        .await);
     };
     if !control_reachable(&endpoint).await {
         let error = ErrorObject::new(
@@ -3872,48 +4630,28 @@ async fn standalone_doctor(
         if token_state == TokenState::Valid {
             token_state = TokenState::Unverified;
         }
-        let snapshot = failure_snapshot(state_dir, &error);
-        let report = doctor::report(
-            Inputs {
-                mode: String::from("standalone"),
-                snapshot: snapshot.clone(),
-                token: token_state,
-                targets,
-            },
-            &NoProber,
+        return Ok(standalone_failure_outcome(
+            state_dir,
+            &error,
+            token_state,
+            targets,
+            temporary_node,
         )
-        .await
-        .with_standalone_context(temporary_node);
-        return Ok(DoctorOutcome {
-            report,
-            snapshot,
-            events: Vec::new(),
-        });
+        .await);
     }
     let location = if saved.is_some() {
         directory
     } else {
         let Some(token) = token.clone() else {
-            let snapshot = failure_snapshot(
+            let error = ErrorObject::from_code(ErrorCode::JoinSecretRequired);
+            return Ok(standalone_failure_outcome(
                 state_dir,
-                &ErrorObject::from_code(ErrorCode::JoinSecretRequired),
-            );
-            let report = doctor::report(
-                Inputs {
-                    mode: String::from("standalone"),
-                    snapshot: snapshot.clone(),
-                    token: TokenState::Missing,
-                    targets,
-                },
-                &NoProber,
+                &error,
+                TokenState::Missing,
+                targets,
+                temporary_node,
             )
-            .await
-            .with_standalone_context(temporary_node);
-            return Ok(DoctorOutcome {
-                report,
-                snapshot,
-                events: Vec::new(),
-            });
+            .await);
         };
         let _ = token;
         StateLocation::memory()
@@ -3924,28 +4662,23 @@ async fn standalone_doctor(
             config = config.with_token(token.clone());
         }
     }
-    let started = tokio::time::timeout(DOCTOR_NODE_TIMEOUT, Node::start(config)).await;
+    let started = Box::pin(tokio::time::timeout(
+        DOCTOR_NODE_TIMEOUT,
+        Node::start(config),
+    ))
+    .await;
     let node = match started {
         Ok(Ok(node)) => node,
         Ok(Err(error)) => {
             token_state = classify_start_failure(token_state, token.is_some(), &error);
-            let snapshot = failure_snapshot(state_dir, &error);
-            let report = doctor::report(
-                Inputs {
-                    mode: String::from("standalone"),
-                    snapshot: snapshot.clone(),
-                    token: token_state,
-                    targets,
-                },
-                &NoProber,
+            return Ok(standalone_failure_outcome(
+                state_dir,
+                &error,
+                token_state,
+                targets,
+                temporary_node,
             )
-            .await
-            .with_standalone_context(temporary_node);
-            return Ok(DoctorOutcome {
-                report,
-                snapshot,
-                events: Vec::new(),
-            });
+            .await);
         }
         Err(_) => {
             let error = ErrorObject::new(
@@ -3955,32 +4688,29 @@ async fn standalone_doctor(
                     DOCTOR_NODE_TIMEOUT.as_secs()
                 ),
             );
-            let snapshot = failure_snapshot(state_dir, &error);
-            let report = doctor::report(
-                Inputs {
-                    mode: String::from("standalone"),
-                    snapshot: snapshot.clone(),
-                    token: if token.is_some() {
-                        TokenState::Unverified
-                    } else {
-                        token_state.clone()
-                    },
-                    targets,
-                },
-                &NoProber,
+            let token_state = if token.is_some() {
+                TokenState::Unverified
+            } else {
+                token_state.clone()
+            };
+            return Ok(standalone_failure_outcome(
+                state_dir,
+                &error,
+                token_state,
+                targets,
+                temporary_node,
             )
-            .await
-            .with_standalone_context(temporary_node);
-            return Ok(DoctorOutcome {
-                report,
-                snapshot,
-                events: Vec::new(),
-            });
+            .await);
         }
     };
-    let (report, snapshot) =
-        doctor::node_report_with_snapshot(&node, "standalone", state_dir, token_state, targets)
-            .await;
+    let (report, snapshot) = Box::pin(doctor::node_report_with_snapshot(
+        &node,
+        "standalone",
+        state_dir,
+        token_state,
+        targets,
+    ))
+    .await;
     let report = report.with_standalone_context(temporary_node);
     let _ = node.shutdown().await;
     Ok(DoctorOutcome {
@@ -3996,17 +4726,28 @@ fn emit_doctor_output(
     outcome: &DoctorOutcome,
 ) -> Result<(), ErrorObject> {
     let mut stdout = std::io::stdout().lock();
-    emit_doctor_output_to(json, report_path, outcome, &mut stdout)
+    emit_doctor_output_to_with_style(json, report_path, outcome, &mut stdout, Style::stdout())
 }
 
+#[cfg(test)]
 fn emit_doctor_output_to(
     json: bool,
     report_path: Option<&Path>,
     outcome: &DoctorOutcome,
     out: &mut impl std::io::Write,
 ) -> Result<(), ErrorObject> {
+    emit_doctor_output_to_with_style(json, report_path, outcome, out, Style::plain())
+}
+
+fn emit_doctor_output_to_with_style(
+    json: bool,
+    report_path: Option<&Path>,
+    outcome: &DoctorOutcome,
+    out: &mut impl std::io::Write,
+    style: Style,
+) -> Result<(), ErrorObject> {
     let Some(path) = report_path else {
-        write_report(json, &outcome.report, out);
+        write_report_with_style(json, &outcome.report, out, style);
         return Ok(());
     };
     let diagnostic =
@@ -4024,7 +4765,7 @@ fn emit_doctor_output_to(
     if !json {
         // Print the human summary before touching the filesystem so a failed
         // report write does not hide the diagnostic checks.
-        write_report(false, &outcome.report, out);
+        write_report_with_style(false, &outcome.report, out, style);
         let _ = out.flush();
     }
     if let Some(parent) = path.parent() {
@@ -4061,7 +4802,12 @@ fn emit_doctor_output_to(
             }),
         );
     } else {
-        let _ = writeln!(out, "report   saved to {}", path.display());
+        let _ = writeln!(
+            out,
+            "{}saved to {}",
+            style.pad_left("report", 9, Style::dim),
+            path.display()
+        );
     }
     Ok(())
 }
@@ -4152,6 +4898,7 @@ fn failure_snapshot(state_dir: &Path, error: &ErrorObject) -> DoctorSnapshot {
             update_available: None,
             ready: false,
             map_version: 0,
+            netmap_rejected: None,
             router: false,
             routes_waiting: Vec::new(),
             peers: 0,
@@ -4168,6 +4915,7 @@ fn failure_snapshot(state_dir: &Path, error: &ErrorObject) -> DoctorSnapshot {
             peer_relay: None,
             exit_node: None,
             inactive: Vec::new(),
+            removed: Vec::new(),
         },
         self_node: None,
         relays: Vec::new(),
@@ -4578,7 +5326,7 @@ fn absolute_forward_path(path: &Path) -> Result<String, ErrorObject> {
             ErrorCode::InvalidArgument,
             format!("The Unix socket path could not be resolved: {error}."),
         )
-        .with_hint("Pass an absolute path, for example --unix /run/user/1000/latchet-db.sock.")
+        .with_hint("Pass an absolute path, for example --unix /run/latchet/db.sock.")
     })?;
     absolute.to_str().map(str::to_owned).ok_or_else(|| {
         ErrorObject::new(
@@ -4587,6 +5335,22 @@ fn absolute_forward_path(path: &Path) -> Result<String, ErrorObject> {
         )
         .with_hint("Use a path that is plain UTF-8 text.")
     })
+}
+
+/// True when the daemon said it created a socket in a temporary directory and
+/// there is none: a service with a private /tmp made it where nobody sees it.
+fn socket_is_hidden(path: &Path) -> bool {
+    (path.starts_with("/tmp") || path.starts_with("/var/tmp"))
+        && std::fs::symlink_metadata(path)
+            .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound)
+}
+
+fn hidden_socket_error(path: &str) -> ErrorObject {
+    ErrorObject::new(
+        ErrorCode::InvalidArgument,
+        format!("The Latchet service has a private /tmp, so no other program would see {path}. No forward was added."),
+    )
+    .with_hint("Use a directory outside /tmp: /run/latchet/ with the system service.")
 }
 
 fn unsupported_unix_forward() -> ErrorObject {
@@ -4628,10 +5392,23 @@ fn parse_target(text: &str) -> Result<(String, u16), ErrorObject> {
 fn settings_text(settings: &crate::daemon::settings::SettingsView) -> String {
     let on_off = |on: bool| if on { "on" } else { "off" };
     let local_proxy = settings.local_proxy.as_deref().unwrap_or("off");
+    let exit_node_owned;
+    let exit_node = match settings.exit_node_mode.as_deref() {
+        Some("pinned") => {
+            exit_node_owned = match settings.exit_node_peer.as_deref() {
+                Some(peer) => format!("pinned ({peer})"),
+                None => String::from("pinned"),
+            };
+            exit_node_owned.as_str()
+        }
+        Some("auto") => "auto",
+        Some("off") => "off",
+        _ => on_off(settings.exit_node),
+    };
     [
         ("router", on_off(settings.router)),
         ("tun", on_off(settings.tun)),
-        ("exit-node", on_off(settings.exit_node)),
+        ("exit-node", exit_node),
         ("gateway", on_off(settings.gateway)),
         ("local-proxy", local_proxy),
         ("relay", on_off(settings.relay)),
@@ -4760,8 +5537,15 @@ async fn set_command(
         if settings.exit_node && matches!(name, "exit-node" | "tun") {
             let status: StatusView =
                 protocol::call_typed_once(state_dir, Method::Status, json!({})).await?;
-            if let Some(line) = status.exit_node.and_then(|exit| exit.status_line()) {
+            if let Some(line) = status
+                .exit_node
+                .as_ref()
+                .and_then(|exit| exit.status_line())
+            {
                 println!("exit     {line}");
+            }
+            if let Some(line) = status.exit_node.and_then(|exit| exit.names_line()) {
+                println!("names    {line}");
             }
         }
         if let Some(note) = proxy_note {
@@ -4795,6 +5579,336 @@ async fn wait_for_daemon_exit(state_dir: &Path) -> bool {
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
     true
+}
+
+/// Reads saved control server endpoints (`(network_id, control_endpoint)`) from
+/// `state_dir` and any joined further networks under `networks/`.
+fn saved_control_servers(state_dir: &Path) -> Vec<(String, String)> {
+    let mut servers = Vec::new();
+    let mut read_dir = |dir: &Path| {
+        let location = StateLocation::directory(dir.to_path_buf());
+        if let Ok(Some(saved)) = state::load(&location) {
+            if !saved.control.is_empty() {
+                servers.push((saved.network.id.to_string(), saved.control));
+            }
+        }
+    };
+    read_dir(state_dir);
+    if let Ok(joined) = latchet_tun::joined::Joined::load(state_dir) {
+        for further in joined.networks {
+            read_dir(&further.path(state_dir));
+        }
+    }
+    servers
+}
+
+fn unanswered_servers(
+    state_dir: &Path,
+    networks: &[crate::daemon::view::NetworkStateView],
+) -> Vec<String> {
+    let saved = saved_control_servers(state_dir);
+    let mut servers: Vec<String> = networks
+        .iter()
+        .filter(|net| !net.running)
+        .filter_map(|net| {
+            saved
+                .iter()
+                .find(|(id, _)| id == &net.network.id)
+                .map(|(_, server)| server.clone())
+        })
+        .collect();
+    if servers.is_empty() {
+        servers = saved.into_iter().map(|(_, server)| server).collect();
+    }
+    let mut seen = std::collections::HashSet::new();
+    servers.retain(|server| seen.insert(server.clone()));
+    servers
+}
+
+fn still_connecting_timeout_error(
+    scope: sys::state_dir::InstalledScope,
+    state_dir: &Path,
+    networks: &[crate::daemon::view::NetworkStateView],
+) -> ErrorObject {
+    let label = service_label(scope);
+    let servers = unanswered_servers(state_dir, networks);
+    let (message, hint) = match servers.as_slice() {
+        [] => (
+            format!("The {label} is running and still connecting, but the server does not answer."),
+            "It connects on its own as soon as the server answers. Run `latchet status` to check.",
+        ),
+        [server] => (
+            format!(
+                "The {label} is running and still connecting, but the server at {server} does not answer."
+            ),
+            "It connects on its own as soon as the server answers. Run `latchet status` to check.",
+        ),
+        many => (
+            format!(
+                "The {label} is running and still connecting, but these servers do not answer: {}.",
+                many.join(", ")
+            ),
+            "It connects on its own as soon as a server answers. Run `latchet status` to check.",
+        ),
+    };
+    ErrorObject::new(ErrorCode::Timeout, message).with_hint(hint)
+}
+
+fn status_terminal_error(
+    scope: sys::state_dir::InstalledScope,
+    state_dir: &Path,
+    status: &StatusView,
+) -> Option<ErrorObject> {
+    match status.control.state.as_str() {
+        "failed" => Some(status.control.error.clone().unwrap_or_else(|| {
+            ErrorObject::new(
+                ErrorCode::ControlUnavailable,
+                format!(
+                    "The {} at {} failed to start.",
+                    service_label(scope),
+                    state_dir.display()
+                ),
+            )
+            .with_hint(sys::service::service_logs_hint(scope))
+        })),
+        "waiting" => Some(
+            ErrorObject::new(
+                ErrorCode::NotRunning,
+                format!(
+                    "The {} at {} started, but it is waiting for a join key.",
+                    service_label(scope),
+                    state_dir.display()
+                ),
+            )
+            .with_hint(sys::state_dir::rejoin_hint(Some(scope), state_dir)),
+        ),
+        "stopped" => Some(
+            ErrorObject::new(
+                ErrorCode::NotRunning,
+                format!(
+                    "The {} at {} stopped before the node became ready.",
+                    service_label(scope),
+                    state_dir.display()
+                ),
+            )
+            .with_hint(sys::service::service_logs_hint(scope)),
+        ),
+        _ => None,
+    }
+}
+
+fn is_connected_status(status: &StatusView) -> bool {
+    matches!(
+        status.control.state.as_str(),
+        "registered" | "reconnecting" | "paused"
+    ) && !status.node.is_empty()
+}
+
+/// Waits until the newly started daemon has at least one connected network (not
+/// just an open socket while `Node::start` is still running and could still
+/// fail and exit).
+async fn wait_for_daemon_started(
+    scope: sys::state_dir::InstalledScope,
+    state_dir: &Path,
+    timeout: Duration,
+) -> Result<StatusView, ErrorObject> {
+    wait_for_daemon_started_with(
+        scope,
+        state_dir,
+        timeout,
+        Duration::from_millis(100),
+        Duration::from_millis(500),
+        |dir| {
+            let dir = dir.to_path_buf();
+            async move { network_report::list(&dir).await }
+        },
+        |dir, network| {
+            let dir = dir.to_path_buf();
+            async move {
+                let params = network_report::for_network(json!({}), network.as_deref());
+                protocol::call_typed_once::<StatusView>(&dir, Method::Status, params).await
+            }
+        },
+        sys::state_dir::removal_reason,
+        move || tokio::task::spawn_blocking(move || sys::service::is_active(scope)),
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn wait_for_daemon_started_with<N, NFut, F, Fut, A, AFut>(
+    scope: sys::state_dir::InstalledScope,
+    state_dir: &Path,
+    timeout: Duration,
+    poll_interval: Duration,
+    exit_check_grace: Duration,
+    mut query_networks: N,
+    mut query_status: F,
+    mut removal_reason: impl FnMut(&Path) -> Option<String>,
+    mut check_service_active: A,
+) -> Result<StatusView, ErrorObject>
+where
+    N: FnMut(&Path) -> NFut,
+    NFut: std::future::Future<
+        Output = Result<Vec<crate::daemon::view::NetworkStateView>, ErrorObject>,
+    >,
+    F: FnMut(&Path, Option<String>) -> Fut,
+    Fut: std::future::Future<Output = Result<StatusView, ErrorObject>>,
+    A: FnMut() -> AFut,
+    AFut: std::future::Future<Output = Result<Option<bool>, tokio::task::JoinError>>,
+{
+    let started = Instant::now();
+    let mut saw_socket = false;
+    let mut still_connecting = false;
+    let mut last_networks: Vec<crate::daemon::view::NetworkStateView> = Vec::new();
+    let mut last_error: Option<ErrorObject> = None;
+
+    loop {
+        let poll_error = match query_networks(state_dir).await {
+            Ok(networks) => {
+                saw_socket = true;
+                last_error = None;
+                if networks.is_empty() {
+                    match query_status(state_dir, None).await {
+                        Ok(status) => {
+                            if let Some(error) = status_terminal_error(scope, state_dir, &status) {
+                                return Err(error);
+                            }
+                            if is_connected_status(&status) {
+                                return Ok(status);
+                            }
+                            still_connecting = true;
+                            if let Some(error) = status.control.error {
+                                last_error = Some(error);
+                            }
+                            None
+                        }
+                        Err(error) => Some(error),
+                    }
+                } else {
+                    let mut all_terminal = true;
+                    let mut first_terminal: Option<ErrorObject> = None;
+                    let mut transport_error: Option<ErrorObject> = None;
+
+                    for network in &networks {
+                        if !network.running {
+                            all_terminal = false;
+                            if let Some(error) = &network.error {
+                                last_error = Some(error.clone());
+                            }
+                            continue;
+                        }
+                        match query_status(state_dir, Some(network.network.id.clone())).await {
+                            Ok(status) => {
+                                if is_connected_status(&status) {
+                                    return Ok(status);
+                                }
+                                if let Some(error) =
+                                    status_terminal_error(scope, state_dir, &status)
+                                {
+                                    if first_terminal.is_none() {
+                                        first_terminal = Some(error.clone());
+                                    }
+                                    last_error = Some(error);
+                                } else {
+                                    all_terminal = false;
+                                    if let Some(error) = status.control.error {
+                                        last_error = Some(error);
+                                    }
+                                }
+                            }
+                            Err(error)
+                                if matches!(
+                                    error.code,
+                                    ErrorCode::PermissionDenied | ErrorCode::NotRunning
+                                ) =>
+                            {
+                                transport_error = Some(error);
+                                break;
+                            }
+                            Err(error) => {
+                                all_terminal = false;
+                                last_error = Some(error);
+                            }
+                        }
+                    }
+
+                    if let Some(error) = transport_error {
+                        Some(error)
+                    } else if let Some(error) = first_terminal.filter(|_| all_terminal) {
+                        return Err(error);
+                    } else {
+                        still_connecting = true;
+                        last_networks = networks;
+                        None
+                    }
+                }
+            }
+            Err(error) => Some(error),
+        };
+
+        if let Some(error) = poll_error {
+            if error.code == ErrorCode::PermissionDenied {
+                return Err(error);
+            }
+            if let Some(reason) = removal_reason(state_dir) {
+                return Err(ErrorObject::new(
+                    ErrorCode::NodeRemoved,
+                    format!("{reason} This machine is not logged in."),
+                )
+                .with_hint(sys::state_dir::rejoin_hint(Some(scope), state_dir)));
+            }
+            if error.code == ErrorCode::NotRunning {
+                let exited_after_socket = saw_socket;
+                let manager_stopped = started.elapsed() >= exit_check_grace
+                    && check_service_active().await.ok().flatten() == Some(false);
+                if exited_after_socket || manager_stopped {
+                    return Err(last_error.unwrap_or_else(|| {
+                        ErrorObject::new(
+                            ErrorCode::NotRunning,
+                            format!(
+                                "Started the {}, but the daemon exited before the node was ready.",
+                                service_label(scope)
+                            ),
+                        )
+                        .with_hint(sys::service::service_logs_hint(scope))
+                    }));
+                }
+            } else {
+                last_error = Some(error);
+            }
+        }
+
+        if started.elapsed() >= timeout {
+            if let Some(reason) = removal_reason(state_dir) {
+                return Err(ErrorObject::new(
+                    ErrorCode::NodeRemoved,
+                    format!("{reason} This machine is not logged in."),
+                )
+                .with_hint(sys::state_dir::rejoin_hint(Some(scope), state_dir)));
+            }
+            if let Some(error) = last_error {
+                return Err(error);
+            }
+            if still_connecting {
+                return Err(still_connecting_timeout_error(
+                    scope,
+                    state_dir,
+                    &last_networks,
+                ));
+            }
+            return Err(ErrorObject::new(
+                ErrorCode::Timeout,
+                format!(
+                    "Started the {}, but the node at {} did not become ready in time.",
+                    service_label(scope),
+                    state_dir.display()
+                ),
+            )
+            .with_hint(sys::service::service_logs_hint(scope)));
+        }
+        tokio::time::sleep(poll_interval).await;
+    }
 }
 
 /// Waits before the files of a daemon that does not answer are changed: one
@@ -4845,25 +5959,37 @@ fn set_saved(
         name: name.to_owned(),
         value: value.to_owned(),
     })?;
-    if change == crate::daemon::settings::Change::ExitNode(true) {
-        crate::daemon::settings::exit_node_supported()?;
+    if let crate::daemon::settings::Change::ExitNode(ref arg) = change {
+        if arg.is_enabled() {
+            crate::daemon::settings::exit_node_supported()?;
+        }
+        let _ = arg.to_preference_offline()?;
     }
     let location = StateLocation::directory(state_dir.to_path_buf());
     crate::daemon::settle_former_network(state_dir)?;
-    let mut saved = change.applied_to(state::load_preferences(&location)?);
-    if let crate::daemon::settings::Change::ExitNode(on) = change {
+    let mut saved = change
+        .clone()
+        .applied_to(state::load_preferences(&location)?);
+    if let crate::daemon::settings::Change::ExitNode(ref arg) = change {
+        let on = arg.is_enabled();
+        let arg_pref = arg.to_preference_offline()?;
         let mut list = latchet_tun::joined::Joined::load(state_dir)?;
         // The first network the device is in. When the one it joined first was
         // left, that is one of the list, which says so itself.
         let left = !state_dir.join(naming::STATE_FILE).exists();
         let through = list.networks.first().filter(|_| on && left).map(|n| n.id);
-        saved.exit_node &= through.is_none();
+        let through_peer = through.and_then(|_| arg_pref.pinned());
+        if through.is_some() {
+            saved.exit_node = false;
+            saved.exit_node_peer = None;
+        }
         // In the order in which a crash in between never leaves none on.
         if through.is_none() {
             state::save_preferences(&location, &saved)?;
         }
-        if list.exit != through {
+        if list.exit != through || list.exit_peer != through_peer {
             list.exit = through;
+            list.exit_peer = through_peer;
             list.save(state_dir)?;
         }
     }
@@ -4879,10 +6005,30 @@ fn set_saved(
             pending_restore = Some(manual_command);
         }
     }
+    let joined = latchet_tun::joined::Joined::load(state_dir)?;
+    let further_exit = joined.exit_on();
+    let pref = if further_exit && !saved.exit_node {
+        match joined.exit_peer {
+            Some(key) => state::ExitNodePreference::Pinned(key),
+            None => state::ExitNodePreference::Auto,
+        }
+    } else {
+        saved.exit_node_preference()
+    };
+    let (exit_node_mode, exit_node_peer) = match pref {
+        state::ExitNodePreference::Off => (Some(String::from("off")), None),
+        state::ExitNodePreference::Auto => (Some(String::from("auto")), None),
+        state::ExitNodePreference::Pinned(key) => {
+            (Some(String::from("pinned")), Some(key.to_hex()))
+        }
+    };
+    let exit_node = pref.is_enabled();
     let settings = crate::daemon::settings::SettingsView {
         router: saved.router,
         tun: saved.tun,
-        exit_node: saved.exit_node || latchet_tun::joined::Joined::load(state_dir)?.exit_on(),
+        exit_node,
+        exit_node_mode,
+        exit_node_peer,
         gateway: saved.gateway,
         local_proxy: saved.local_proxy.map(|addr| addr.to_string()),
         relay: saved.relay_enabled(),
@@ -4902,20 +6048,121 @@ fn set_saved(
     Ok(ExitCode::SUCCESS)
 }
 
-/// Prints a list from the services of every network. For a program it is one
-/// list, whose entries say their network when the device is in several.
+/// `latchet expose list` and `latchet forward list`.
+async fn list_services(
+    state_dir: &Path,
+    named: Option<&str>,
+    json: bool,
+    entries: fn(&ServicesView) -> Vec<Value>,
+    print: fn(&ServicesView),
+) -> Result<ExitCode, ErrorObject> {
+    let services = match network_report::ask(state_dir, Method::Services, named).await {
+        Ok(services) => services,
+        Err(error) => {
+            if !json && error.code == ErrorCode::ControlUnavailable {
+                if let Some(saved) = saved_services(state_dir, named).await {
+                    if !entries(&saved).is_empty() {
+                        println!("saved, starts again once the network connects:");
+                        print(&saved);
+                    }
+                }
+            }
+            return Err(error);
+        }
+    };
+    let away = away_services(state_dir, &services).await;
+    print_service_lists(json, services, away, entries, print)
+}
+
+/// What is saved for a network that is not connected. A list without it reads
+/// as if it were gone.
+async fn saved_services(state_dir: &Path, network: Option<&str>) -> Option<ServicesView> {
+    #[derive(serde::Deserialize)]
+    struct Status {
+        #[serde(default)]
+        saved: crate::daemon::saved::SavedPublications,
+    }
+    let params = for_network(json!({}), network);
+    let status: Status = protocol::call_typed_once(state_dir, Method::Status, params)
+        .await
+        .ok()?;
+    let mut saved = status.saved;
+    let why = || Some(String::from("the network is not connected"));
+    for expose in &mut saved.expose {
+        expose.not_running = why();
+    }
+    for forward in &mut saved.forward {
+        forward.not_running = why();
+    }
+    (!saved.is_empty()).then(|| ServicesView {
+        expose: saved.expose,
+        all_tcp: saved.all_tcp,
+        forward: saved.forward,
+        ..ServicesView::default()
+    })
+}
+
+/// [saved_services] of each of several networks that could not answer.
+async fn away_services(
+    state_dir: &Path,
+    services: &Asked<ServicesView>,
+) -> Vec<(crate::daemon::view::NetworkView, ServicesView)> {
+    let mut away = Vec::new();
+    if let Asked::Several(answers) = services {
+        for one in answers.iter().filter(|one| one.answer.is_err()) {
+            if let Some(saved) = saved_services(state_dir, Some(&one.network.id)).await {
+                away.push((one.network.clone(), saved));
+            }
+        }
+    }
+    away
+}
+
 fn print_service_lists(
     json: bool,
     services: Asked<ServicesView>,
-    entries: impl Fn(&ServicesView) -> Vec<Value>,
-    print: impl Fn(&ServicesView),
+    away: Vec<(crate::daemon::view::NetworkView, ServicesView)>,
+    entries: fn(&ServicesView) -> Vec<Value>,
+    print: fn(&ServicesView),
 ) -> Result<ExitCode, ErrorObject> {
     match services {
         Asked::One(services) if json => print_json(&entries(&services)),
-        Asked::Several(answers) if json => print_json(&merged_entries(answers, entries)),
-        services => network_report::print(services, false, |_| Value::Null, print),
+        Asked::Several(answers) if json => {
+            let mut all = merged_entries(answers, entries);
+            all.extend(away_entries(&away, entries));
+            print_json(&all)
+        }
+        services => {
+            network_report::print(services, false, |_| Value::Null, print);
+            for (network, saved) in away.iter().filter(|(_, saved)| !entries(saved).is_empty()) {
+                println!();
+                println!(
+                    "network {}, saved, starts again once it connects",
+                    network.suffix
+                );
+                print(saved);
+            }
+        }
     }
     Ok(ExitCode::SUCCESS)
+}
+
+fn away_entries(
+    away: &[(crate::daemon::view::NetworkView, ServicesView)],
+    entries: fn(&ServicesView) -> Vec<Value>,
+) -> Vec<Value> {
+    let mut all = Vec::new();
+    for (network, saved) in away {
+        for mut entry in entries(saved) {
+            entry["network"] = json!(network);
+            all.push(entry);
+        }
+    }
+    all
+}
+
+fn forward_list(services: &ServicesView) -> Vec<Value> {
+    services.forward.iter().map(|view| json!(view)).collect()
 }
 
 /// One list made of the lists of several networks.
@@ -4962,6 +6209,14 @@ fn print_expose_list(services: &ServicesView) {
             .unwrap_or_else(|| String::from("-"));
         println!("{} -> {}", published.text(), target);
     }
+    for expose in &services.expose {
+        if let Some(why) = &expose.not_running {
+            println!(
+                "{}:{} -> {}  (not running: {why})",
+                expose.proto, expose.overlay_port, expose.local
+            );
+        }
+    }
 }
 
 fn print_forward_list(services: &ServicesView) {
@@ -4973,7 +6228,7 @@ fn print_forward_list(services: &ServicesView) {
     }
 }
 
-fn print_forward_line(forward: &ForwardView) {
+fn format_forward_line(forward: &ForwardView) -> String {
     let listener = if forward.unix {
         format!("{} (Unix socket)", forward.local)
     } else if forward.udp {
@@ -4981,71 +6236,135 @@ fn print_forward_line(forward: &ForwardView) {
     } else {
         forward.local.clone()
     };
+    let state = match &forward.not_running {
+        Some(why) => format!("  (not running: {why})"),
+        None if forward.sources.is_empty() => String::new(),
+        None => format!("  from {}", forward.sources.join(", ")),
+    };
     match (&forward.via, &forward.target) {
         (Some(via), Some(target)) => {
-            println!("{listener} -> {via} -> {target}:{}", forward.port)
+            format!("{listener} -> {via} -> {target}:{}{state}", forward.port)
         }
-        _ => println!("{listener} -> {}:{}", forward.node, forward.port),
+        _ => format!("{listener} -> {}:{}{state}", forward.node, forward.port),
     }
 }
 
+fn print_forward_line(forward: &ForwardView) {
+    println!("{}", format_forward_line(forward));
+}
+
+/// Says who can now connect to a forward that other machines reach.
+fn lan_line(forward: &ForwardView) -> Option<String> {
+    if forward.sources.is_empty() {
+        return None;
+    }
+    let target = match (&forward.via, &forward.target) {
+        (Some(via), Some(target)) => format!("{target}:{} through {via}", forward.port),
+        _ => format!("{}:{}", forward.node, forward.port),
+    };
+    Some(format!(
+        "Machines in {} can reach {target} at {}. They use this node's access.",
+        forward.sources.join(", "),
+        forward.local
+    ))
+}
+
+#[cfg(test)]
 fn status_lines(status: &StatusView) -> Vec<String> {
     status_lines_with_upgrade_command(status, crate::update::upgrade_command())
 }
 
+#[cfg(test)]
 fn status_lines_with_upgrade_command(
     status: &StatusView,
     upgrade_cmd: Option<&str>,
 ) -> Vec<String> {
+    status_lines_with_style(status, upgrade_cmd, Style::plain())
+}
+
+fn status_lines_with_style(
+    status: &StatusView,
+    upgrade_cmd: Option<&str>,
+    style: Style,
+) -> Vec<String> {
+    let label = |name: &str| style.pad_left(name, 9, Style::dim);
     let mut lines = Vec::new();
-    lines.push(format!("node     {}", status.node));
+    lines.push(format!("{}{}", label("node"), status.node));
     if let Some(name) = &status.name {
-        lines.push(format!("name     {name}"));
+        lines.push(format!("{}{name}", label("name")));
     }
     if let Some(network) = &status.network {
-        lines.push(format!("network  {} ({})", network.suffix, network.id));
+        lines.push(format!(
+            "{}{} ({})",
+            label("network"),
+            network.suffix,
+            network.id
+        ));
     }
     if let Some(ip6) = &status.ip6 {
-        lines.push(format!("ip6      {ip6}"));
+        lines.push(format!("{}{ip6}", label("ip6")));
     }
-    lines.push(format!("control  {}", control_text(&status.control)));
+    let control = control_text(&status.control);
+    let styled_control = match status.control.state.as_str() {
+        "registered" => style.ok(&control),
+        "connecting" | "reconnecting" => style.warn(&control),
+        "failed" => style.error(&control),
+        _ => control,
+    };
+    lines.push(format!("{}{styled_control}", label("control")));
     if status.control.state == "failed" {
         if let Some(error) = &status.control.error {
             let hint = error.hint.trim();
             if !hint.is_empty() {
-                lines.push(format!("control  {hint}"));
+                lines.push(format!("{}{hint}", label("control")));
             }
             lines.push(format!(
-                "control  docs: {}",
-                crate::docs_link::url_for_code(error.code)
+                "{}{}",
+                label("control"),
+                style.dim(&format!(
+                    "docs: {}",
+                    crate::docs_link::url_for_code(error.code)
+                ))
             ));
         }
     }
     if let Some(notice) = &status.notice {
-        lines.push(format!("notice   {notice}"));
+        lines.push(format!("{}{}", label("notice"), style.warn(notice)));
     }
     if let Some(version) = &status.update_available {
-        match upgrade_cmd {
-            Some(cmd) => lines.push(format!("update   {version} is available, run: {cmd}")),
-            None => lines.push(format!("update   {version} is available")),
-        }
+        let update_text = match upgrade_cmd {
+            Some(cmd) => format!("{version} is available, run: {cmd}"),
+            None => format!("{version} is available"),
+        };
+        lines.push(format!("{}{}", label("update"), style.info(&update_text)));
     }
-    lines.push(format!("map      version {}", status.map_version));
+    lines.push(format!("{}version {}", label("map"), status.map_version));
+    if let Some(error) = &status.netmap_rejected {
+        let text = format!("a newer one was refused: {}", error.message);
+        lines.push(format!("{}{}", label("map"), style.error(&text)));
+    }
     match status.shared_peers {
-        0 => lines.push(format!("peers    {}", status.peers)),
+        0 if status.peers == 0 && status.control.state == "registered" => lines.push(format!(
+            "{}0 {}",
+            label("peers"),
+            style.dim("(only nodes that a rule connects with this one are listed)")
+        )),
+        0 => lines.push(format!("{}{}", label("peers"), status.peers)),
         shared => lines.push(format!(
-            "peers    {} ({shared} from other networks)",
+            "{}{} ({shared} from other networks)",
+            label("peers"),
             status.peers
         )),
     }
-    lines.push(format!("ports    {} published", status.published));
+    lines.push(format!("{}{} published", label("ports"), status.published));
     if status.all_tcp {
-        lines.push(format!("ports    {ALL_TCP_LINE}"));
+        lines.push(format!("{}{ALL_TCP_LINE}", label("ports")));
     }
     match &status.settings {
-        Some(settings) => lines.push(format!("settings {}", settings_text(settings))),
+        Some(settings) => lines.push(format!("{}{}", label("settings"), settings_text(settings))),
         None => lines.push(format!(
-            "router   {}",
+            "{}{}",
+            label("router"),
             if status.router { "on" } else { "off" }
         )),
     }
@@ -5054,46 +6373,75 @@ fn status_lines_with_upgrade_command(
             .settings
             .as_ref()
             .is_some_and(|settings| settings.declared.iter().any(|name| name == "relay"));
-        lines.push(format!("relay    {}", peer_relay_status_line(pr, declared)));
+        lines.push(format!(
+            "{}{}",
+            label("relay"),
+            peer_relay_status_line(pr, declared)
+        ));
     }
+    let down = |why: &Option<String>| match why {
+        Some(why) => format!("  {}", style.warn(&format!("(not running: {why})"))),
+        None => String::new(),
+    };
     for view in &status.saved.expose {
         lines.push(format!(
-            "saved    publishes {}:{} -> {}",
-            view.proto, view.overlay_port, view.local
+            "{}publishes {}:{} -> {}{}",
+            label("saved"),
+            view.proto,
+            view.overlay_port,
+            view.local,
+            down(&view.not_running)
         ));
     }
     for view in &status.saved.forward {
         match &view.target {
             Some(target) => lines.push(format!(
-                "saved    forwards {} -> {} -> {}:{}",
-                view.local, view.node, target, view.port
+                "{}forwards {} -> {} -> {}:{}{}",
+                label("saved"),
+                view.local,
+                view.node,
+                target,
+                view.port,
+                down(&view.not_running)
             )),
             None => lines.push(format!(
-                "saved    forwards {} -> {}:{}",
-                view.local, view.node, view.port
+                "{}forwards {} -> {}:{}{}",
+                label("saved"),
+                view.local,
+                view.node,
+                view.port,
+                down(&view.not_running)
             )),
         }
     }
+    for removed in &status.removed {
+        lines.push(format!("{}{}", label("removed"), style.warn(removed)));
+    }
     for inactive in &status.inactive {
         lines.push(format!(
-            "inactive {}",
+            "{}{}",
+            label("inactive"),
             network_report::inactive_text(inactive)
         ));
     }
     if let (Some(error), "connecting") = (&status.control.error, status.control.state.as_str()) {
-        lines.push(format!("control  {}", error.message));
+        lines.push(format!("{}{}", label("control"), error.message));
     }
     for name in &status.routes_waiting {
-        lines.push(format!("route    {name}: router not enabled on the node"));
+        lines.push(format!(
+            "{}{}",
+            label("route"),
+            style.warn(&format!("{name}: router not enabled on the node"))
+        ));
     }
-    lines.push(format!("state    {}", status.state_dir));
+    lines.push(format!("{}{}", label("state"), status.state_dir));
     if !status.socket.is_empty() {
-        lines.push(format!("socket   {}", status.socket));
+        lines.push(format!("{}{}", label("socket"), status.socket));
     }
     if let Some(line) = status.access.fallback_line() {
-        lines.push(format!("tun      {line}"));
+        lines.push(format!("{}{line}", label("tun")));
         if let Some(hint) = &status.access.hint {
-            lines.push(format!("tun      {hint}"));
+            lines.push(format!("{}{hint}", label("tun")));
         }
     }
     if let Some(line) = status
@@ -5101,34 +6449,61 @@ fn status_lines_with_upgrade_command(
         .as_ref()
         .and_then(|exit| exit.status_line())
     {
-        lines.push(format!("exit     {line}"));
+        lines.push(format!("{}{line}", label("exit")));
+    }
+    if let Some(line) = status.exit_node.as_ref().and_then(|exit| exit.names_line()) {
+        lines.push(format!("{}{line}", label("names")));
     }
     if let Some(tun) = &status.tun {
         if let Some(ip6_prefix) = &tun.ip6_prefix {
             lines.push(format!(
-                "tun      {} for {}, {ip6_prefix}",
-                tun.device, tun.local_block
+                "{}{} for {}, {ip6_prefix}",
+                label("tun"),
+                tun.device,
+                tun.local_block
             ));
         } else {
-            lines.push(format!("tun      {} for {}", tun.device, tun.local_block));
+            lines.push(format!(
+                "{}{} for {}",
+                label("tun"),
+                tun.device,
+                tun.local_block
+            ));
         }
         for moved in &tun.moves {
-            lines.push(format!("tun      {moved}"));
+            lines.push(format!("{}{moved}", label("tun")));
         }
         for note in &tun.checks.notes {
-            lines.push(format!("tun      {}", note_text(note)));
+            let text = note_text(note);
+            let styled = match note.level {
+                crate::tun_names::NoteLevel::Error => style.error(&text),
+                crate::tun_names::NoteLevel::Hint => text,
+            };
+            lines.push(format!("{}{styled}", label("tun")));
         }
         for conflict in &tun.checks.conflicts {
-            lines.push(format!("tun      conflict: {}", conflict.text()));
+            lines.push(format!(
+                "{}{}",
+                label("tun"),
+                style.warn(&format!("conflict: {}", conflict.text()))
+            ));
         }
         for skipped in &tun.checks.skipped_routes {
-            lines.push(format!("tun      route skipped: {}", skipped.text()));
+            lines.push(format!(
+                "{}{}",
+                label("tun"),
+                style.warn(&format!("route skipped: {}", skipped.text()))
+            ));
         }
         if tun.checks.egress.state == crate::tun_check::EgressState::Error {
             for leak in &tun.checks.egress.leaks {
                 lines.push(format!(
-                    "tun      ERROR: traffic to {} leaves through {} instead of {}",
-                    leak.address, leak.device, tun.device
+                    "{}{}",
+                    label("tun"),
+                    style.error(&format!(
+                        "ERROR: traffic to {} leaves through {} instead of {}",
+                        leak.address, leak.device, tun.device
+                    ))
                 ));
             }
         }
@@ -5189,8 +6564,10 @@ fn print_statuses(
                 ..status.clone()
             };
             println!();
-            for line in status_lines(&own) {
-                if !line.starts_with("router ") {
+            let style = Style::stdout();
+            let router_prefix = style.pad_left("router", 9, Style::dim);
+            for line in status_lines_with_style(&own, crate::update::upgrade_command(), style) {
+                if !line.starts_with(&router_prefix) {
                     println!("{line}");
                 }
             }
@@ -5208,7 +6585,7 @@ fn print_status(json: bool, status: &StatusView) {
         print_json(status);
         return;
     }
-    for line in status_lines(status) {
+    for line in status_lines_with_style(status, crate::update::upgrade_command(), Style::stdout()) {
         println!("{line}");
     }
 }
@@ -5305,23 +6682,38 @@ fn control_text(control: &ControlView) -> String {
 }
 
 fn print_peers(peers: &[PeerView]) {
+    print!("{}", format_peers(peers, Style::stdout()));
+}
+
+fn format_peers(peers: &[PeerView], style: Style) -> String {
+    use std::fmt::Write as _;
+
+    let mut out = String::new();
     if peers.is_empty() {
-        println!("no other nodes visible yet (either this is the only node in the network, or no policy rule allows another node)");
-        return;
+        let _ = writeln!(
+            out,
+            "no other nodes visible yet (either this is the only node in the network, or no policy rule allows another node)"
+        );
+        return out;
     }
     let name_width = peers
         .iter()
-        .map(|peer| peer.name.len())
+        .map(|peer| peer.name.chars().count())
         .max()
         .unwrap_or(4)
         .max(4);
-    println!(
-        "{:<name_width$}  {:<8}  {:<12}  {:>4}  PORTS",
-        "NAME", "ONLINE", "PATH", "RTT"
+    let _ = writeln!(
+        out,
+        "{}  {}  {}  {}  {}",
+        style.pad_left("NAME", name_width, Style::bold),
+        style.pad_left("ONLINE", 8, Style::bold),
+        style.pad_left("PATH", 12, Style::bold),
+        style.pad_right("RTT", 4, Style::bold),
+        style.bold("PORTS"),
     );
     for peer in peers {
         let ports = if peer.services.is_empty() {
-            String::from("-")
+            style.dim("-")
         } else {
             peer.services
                 .iter()
@@ -5329,37 +6721,60 @@ fn print_peers(peers: &[PeerView]) {
                 .collect::<Vec<_>>()
                 .join(",")
         };
-        println!(
-            "{:<name_width$}  {:<8}  {:<12}  {:>4}  {}{}",
-            peer.name,
-            if peer.paused {
-                "paused"
-            } else if peer.online {
-                "yes"
+        let online = if peer.paused {
+            style.pad_left("paused", 8, Style::warn)
+        } else if peer.online {
+            style.pad_left("yes", 8, Style::ok)
+        } else {
+            style.pad_left("no", 8, Style::red)
+        };
+        let path = style.pad_left(peer.path.as_deref().unwrap_or("-"), 12, |s, text| {
+            if text == "-" {
+                s.dim(text)
             } else {
-                "no"
-            },
-            peer.path.as_deref().unwrap_or("-"),
-            peer.rtt_ms
-                .map(|rtt| format!("{rtt}ms"))
-                .unwrap_or_else(|| String::from("-")),
-            ports,
-            if peer.shared {
-                "  (from another network)"
-            } else {
-                ""
+                text.to_owned()
             }
+        });
+        let rtt_raw = peer
+            .rtt_ms
+            .map(|rtt| format!("{rtt}ms"))
+            .unwrap_or_else(|| String::from("-"));
+        let rtt = style.pad_right(&rtt_raw, 4, |s, text| {
+            if text == "-" {
+                s.dim(text)
+            } else {
+                text.to_owned()
+            }
+        });
+        let shared = if peer.shared {
+            format!("  {}", style.dim("(from another network)"))
+        } else {
+            String::new()
+        };
+        let _ = writeln!(
+            out,
+            "{:<name_width$}  {online}  {path}  {rtt}  {ports}{shared}",
+            peer.name,
         );
     }
+    out
 }
 
 fn print_services(services: &ServicesView) {
+    print!("{}", format_services(services, Style::stdout()));
+}
+
+fn format_services(services: &ServicesView, style: Style) -> String {
+    use std::fmt::Write as _;
+
+    let label = |name: &str| style.pad_left(name, 11, Style::bold);
+    let mut out = String::new();
     if services.all_tcp {
-        println!("published  {ALL_TCP_LINE}");
+        let _ = writeln!(out, "{}{ALL_TCP_LINE}", label("published"));
     }
     if services.published.is_empty() {
         if !services.all_tcp {
-            println!("published  no ports");
+            let _ = writeln!(out, "{}{}", label("published"), style.dim("no ports"));
         }
     } else {
         for published in &services.published {
@@ -5371,30 +6786,27 @@ fn print_services(services: &ServicesView) {
                 })
                 .map(|expose| expose.local.clone())
                 .unwrap_or_else(|| String::from("-"));
-            println!("published  {} -> {}", published.text(), target);
+            let _ = writeln!(
+                out,
+                "{}{} -> {target}",
+                label("published"),
+                published.text()
+            );
         }
     }
     for forward in &services.forward {
-        let listener = if forward.unix {
-            format!("{} (Unix socket)", forward.local)
-        } else if forward.udp {
-            format!("{} (UDP)", forward.local)
-        } else {
-            forward.local.clone()
-        };
-        match (&forward.via, &forward.target) {
-            (Some(via), Some(target)) => println!(
-                "forward    {listener} -> {} -> {}:{}",
-                via, target, forward.port
-            ),
-            _ => println!("forward    {listener} -> {}:{}", forward.node, forward.port),
-        }
+        let _ = writeln!(out, "{}{}", label("forward"), format_forward_line(forward));
     }
     if let Some(proxy) = &services.proxy {
-        println!("proxy      {}", proxy.http_url);
+        let _ = writeln!(out, "{}{}", label("proxy"), proxy.http_url);
     }
     if services.peers.is_empty() {
-        println!("peer ports none are published by a visible peer");
+        let _ = writeln!(
+            out,
+            "{}{}",
+            label("peer ports"),
+            style.dim("none are published by a visible peer")
+        );
     } else {
         for peer in &services.peers {
             let ports = peer
@@ -5403,9 +6815,239 @@ fn print_services(services: &ServicesView) {
                 .map(ServiceView::text)
                 .collect::<Vec<_>>()
                 .join(",");
-            println!("peer       {}: {}", peer.name, ports);
+            let _ = writeln!(out, "{}{}: {ports}", label("peer"), peer.name);
         }
     }
+    out
+}
+
+fn format_cross_org_inspect(
+    object: &crate::cross_org::InspectedObject,
+    has_verify_key: bool,
+    style: Style,
+) -> String {
+    match object {
+        crate::cross_org::InspectedObject::Authorization(info) => {
+            format_cross_org_authorization_inspect(info, style)
+        }
+        crate::cross_org::InspectedObject::Revocation(info) => {
+            format_cross_org_revocation_inspect(info, has_verify_key, style)
+        }
+    }
+}
+
+fn format_cross_org_authorization_inspect(
+    info: &crate::cross_org::InspectedAuthorization,
+    style: Style,
+) -> String {
+    use std::fmt::Write as _;
+
+    let mut out = String::new();
+    let auth = &info.authorization;
+    let id = crate::cross_org::hex_encode(&auth.id);
+    let connector_key = crate::cross_org::hex_encode(auth.connector_vendor_key.as_bytes());
+    let not_before_utc =
+        latchet_proto::policy::UtcTimestamp::from_unix(auth.not_before).to_string();
+    let not_after_utc = latchet_proto::policy::UtcTimestamp::from_unix(auth.not_after).to_string();
+    let subjects: Vec<String> = auth
+        .subjects
+        .iter()
+        .map(|node| crate::cross_org::hex_encode(node.as_bytes()))
+        .collect();
+    let state_text = match info.state {
+        crate::cross_org::AuthorizationState::FullySigned => style.ok(info.state.human_label()),
+        crate::cross_org::AuthorizationState::PartiallySigned => {
+            style.warn(info.state.human_label())
+        }
+        crate::cross_org::AuthorizationState::BareBody
+        | crate::cross_org::AuthorizationState::UnsignedSlots => {
+            style.dim(info.state.human_label())
+        }
+    };
+    let format_sig = |status: crate::cross_org::SignatureSlotStatus| match status {
+        crate::cross_org::SignatureSlotStatus::Valid => style.ok(status.human_label()),
+        crate::cross_org::SignatureSlotStatus::Invalid
+        | crate::cross_org::SignatureSlotStatus::Missing => style.error(status.human_label()),
+        crate::cross_org::SignatureSlotStatus::Present => style.warn(status.human_label()),
+        crate::cross_org::SignatureSlotStatus::Empty => style.dim(status.human_label()),
+    };
+    let _ = writeln!(
+        out,
+        "{} authorization ({state_text})",
+        style.bold("object:")
+    );
+    let _ = writeln!(out, "{} {id}", style.bold("authorization id:"));
+    let _ = writeln!(out, "{} {}", style.bold("version:"), auth.version);
+    let _ = writeln!(
+        out,
+        "{} {}",
+        style.bold("customer network:"),
+        auth.customer_network_id.to_text()
+    );
+    let _ = writeln!(
+        out,
+        "{} {}",
+        style.bold("vendor network:"),
+        auth.vendor_network_id.to_text()
+    );
+    let _ = writeln!(
+        out,
+        "{} {connector_key}",
+        style.bold("connector vendor key:")
+    );
+    let _ = writeln!(
+        out,
+        "{} {not_before_utc} ({})",
+        style.bold("not before:"),
+        auth.not_before
+    );
+    let _ = writeln!(
+        out,
+        "{} {not_after_utc} ({})",
+        style.bold("not after:"),
+        auth.not_after
+    );
+    let _ = writeln!(
+        out,
+        "{} {} concurrent streams, {} new streams/sec",
+        style.bold("limits:"),
+        auth.max_streams,
+        auth.max_new_streams_per_sec
+    );
+    let _ = writeln!(
+        out,
+        "{}",
+        style.bold(&format!("subjects ({}):", subjects.len()))
+    );
+    for subject in &subjects {
+        let _ = writeln!(out, "  - {subject}");
+    }
+    let _ = writeln!(
+        out,
+        "{}",
+        style.bold(&format!("services ({}):", auth.services.len()))
+    );
+    for svc in &auth.services {
+        match &svc.target {
+            latchet_proto::cross_org::ServiceTarget::Address(ip) => {
+                let _ = writeln!(out, "  - tcp {ip}:{} (address)", svc.port);
+            }
+            latchet_proto::cross_org::ServiceTarget::HostName(host) => {
+                let _ = writeln!(out, "  - tcp {host}:{} (host)", svc.port);
+            }
+        }
+    }
+    let _ = writeln!(
+        out,
+        "{} {}",
+        style.bold("customer signature:"),
+        format_sig(info.customer_status)
+    );
+    let _ = writeln!(
+        out,
+        "{} {}",
+        style.bold("vendor signature:"),
+        format_sig(info.vendor_status)
+    );
+    out
+}
+
+fn format_cross_org_revocation_inspect(
+    info: &crate::cross_org::InspectedRevocation,
+    has_verify_key: bool,
+    style: Style,
+) -> String {
+    use std::fmt::Write as _;
+
+    let mut out = String::new();
+    let rev = &info.revocation;
+    let issued_at_utc = latchet_proto::policy::UtcTimestamp::from_unix(rev.issued_at).to_string();
+    let _ = writeln!(out, "{} revocation", style.bold("object:"));
+    let _ = writeln!(out, "{} {}", style.bold("list version:"), rev.list_version);
+    let _ = writeln!(
+        out,
+        "{} {}",
+        style.bold("network id:"),
+        rev.network_id.to_text()
+    );
+    let _ = writeln!(
+        out,
+        "{} {issued_at_utc} ({})",
+        style.bold("issued at:"),
+        rev.issued_at
+    );
+    let _ = writeln!(
+        out,
+        "{}",
+        style.bold(&format!("entries ({}):", rev.entries.len()))
+    );
+    for entry in &rev.entries {
+        match entry {
+            latchet_proto::cross_org::RevocationEntry::Authorization(id) => {
+                let _ = writeln!(
+                    out,
+                    "  - authorization {}",
+                    crate::cross_org::hex_encode(id)
+                );
+            }
+            latchet_proto::cross_org::RevocationEntry::VendorSubject(node) => {
+                let _ = writeln!(
+                    out,
+                    "  - vendor subject {}",
+                    crate::cross_org::hex_encode(node.as_bytes())
+                );
+            }
+        }
+    }
+    if let Some(role) = info.verified_by {
+        let _ = writeln!(
+            out,
+            "{} {} (verified by {})",
+            style.bold("signature:"),
+            style.ok("valid"),
+            role.as_str()
+        );
+    } else if !info.signature_present {
+        if has_verify_key {
+            let _ = writeln!(
+                out,
+                "{} {}",
+                style.bold("signature:"),
+                style.error("missing")
+            );
+        } else {
+            let _ = writeln!(
+                out,
+                "{} {}",
+                style.bold("signature:"),
+                style.dim("not signed")
+            );
+        }
+    } else if has_verify_key {
+        let summary = if info.customer_check == crate::cross_org::RevocationKeyCheck::RoleNotAllowed
+            && info.vendor_check == crate::cross_org::RevocationKeyCheck::Unchecked
+        {
+            "role not allowed"
+        } else {
+            "invalid"
+        };
+        let _ = writeln!(
+            out,
+            "{} {} (customer: {}, vendor: {})",
+            style.bold("signature:"),
+            style.error(summary),
+            info.customer_check.human_label(),
+            info.vendor_check.human_label()
+        );
+    } else {
+        let _ = writeln!(
+            out,
+            "{} {}",
+            style.bold("signature:"),
+            style.warn("present (not verified)")
+        );
+    }
+    out
 }
 
 /// What an add command reports: the helper, and whether it was there before.
@@ -5529,6 +7171,95 @@ fn print_forward(json: bool, added: &Added<ForwardView>) {
             added.where_text()
         ),
     }
+    if let Some(line) = lan_line(view) {
+        println!("{line}");
+    }
+}
+
+fn format_exit_nodes_text(list: &ExitNodeListView) -> String {
+    let mut out = String::new();
+    let selection = match (list.mode.as_str(), list.pinned.as_deref()) {
+        ("pinned", Some(target)) => {
+            let label = list
+                .exit_nodes
+                .iter()
+                .find(|router| router.pinned)
+                .map(|router| router.name.as_str())
+                .unwrap_or(target);
+            format!("pinned ({label})")
+        }
+        (mode, _) => mode.to_owned(),
+    };
+    out.push_str(&format!("selection {selection}\n"));
+    if list.exit_nodes.is_empty() {
+        if list.mode == "pinned" {
+            // A daemon of an earlier release does not say; nothing is claimed.
+            let traffic = match (list.routing_installed, &list.ipv6_leak) {
+                (None, _) => String::new(),
+                (Some(false), _) => String::from("; public traffic goes out directly"),
+                (Some(true), None) => String::from("; public traffic stays blocked"),
+                (Some(true), Some(interface)) => format!(
+                    "; public IPv4 traffic stays blocked, but public IPv6 traffic still leaves through {interface}"
+                ),
+            };
+            let network = list
+                .hint_network
+                .as_ref()
+                .map_or(String::new(), |name| format!(" --network {name}"));
+            out.push_str(&format!(
+                "no approved exit nodes available to this node{traffic}.\n\
+                 Run latchet set exit-node off or latchet set exit-node auto{network} to clear the pin."
+            ));
+        } else {
+            out.push_str("no approved exit nodes available to this node");
+        }
+        return out;
+    }
+    let name_width = list
+        .exit_nodes
+        .iter()
+        .map(|router| router.name.len())
+        .max()
+        .unwrap_or(4)
+        .max(4);
+    out.push_str(&format!(
+        "{:<name_width$}  {:<8}  {:<8}  {:<12}  {:>6}  KEY",
+        "NAME", "ONLINE", "ACTIVE", "PATH", "RTT"
+    ));
+    for router in &list.exit_nodes {
+        let online = if router.paused {
+            "paused"
+        } else if !router.router_enabled {
+            "off"
+        } else if router.online {
+            "yes"
+        } else {
+            "no"
+        };
+        let active = if router.active && router.pinned {
+            "yes*"
+        } else if router.active {
+            "yes"
+        } else if router.pinned {
+            "pinned"
+        } else {
+            "no"
+        };
+        let path = router.path.as_deref().unwrap_or("-");
+        let rtt = router
+            .rtt_ms
+            .map(|ms| format!("{ms}ms"))
+            .unwrap_or_else(|| String::from("-"));
+        out.push_str(&format!(
+            "\n{:<name_width$}  {:<8}  {:<8}  {:<12}  {:>6}  {}",
+            router.name, online, active, path, rtt, router.key
+        ));
+    }
+    out
+}
+
+fn print_exit_nodes(list: &ExitNodeListView) {
+    println!("{}", format_exit_nodes_text(list));
 }
 
 fn print_routes(routes: &[RouteView]) {
@@ -5578,7 +7309,7 @@ fn print_routes(routes: &[RouteView]) {
 /// Largest policy draft file or stdin payload accepted by `latchet policy draft-check`.
 const MAX_POLICY_DRAFT_BYTES: usize = 1024 * 1024;
 
-fn read_policy_draft_input(file: Option<&Path>) -> Result<Value, ErrorObject> {
+fn read_policy_draft_bytes(file: Option<&Path>) -> Result<Vec<u8>, ErrorObject> {
     use std::io::Read as _;
 
     let from_stdin = file.is_none() || file == Some(Path::new("-"));
@@ -5615,10 +7346,11 @@ fn read_policy_draft_input(file: Option<&Path>) -> Result<Value, ErrorObject> {
                 .with_hint("Check that the path is a readable file.")
             })?;
     }
-    parse_policy_draft_bytes(&bytes)
+    validate_policy_draft_raw_bytes(&bytes)?;
+    Ok(bytes)
 }
 
-fn parse_policy_draft_bytes(bytes: &[u8]) -> Result<Value, ErrorObject> {
+fn validate_policy_draft_raw_bytes(bytes: &[u8]) -> Result<(), ErrorObject> {
     if bytes.len() > MAX_POLICY_DRAFT_BYTES {
         return Err(ErrorObject::new(
             ErrorCode::InvalidArgument,
@@ -5636,6 +7368,16 @@ fn parse_policy_draft_bytes(bytes: &[u8]) -> Result<Value, ErrorObject> {
         )
         .with_hint("Pass a JSON policy draft file or pipe JSON to standard input."));
     }
+    Ok(())
+}
+
+fn read_policy_draft_input(file: Option<&Path>) -> Result<Value, ErrorObject> {
+    let bytes = read_policy_draft_bytes(file)?;
+    parse_policy_draft_bytes(&bytes)
+}
+
+fn parse_policy_draft_bytes(bytes: &[u8]) -> Result<Value, ErrorObject> {
+    validate_policy_draft_raw_bytes(bytes)?;
     serde_json::from_slice::<Value>(bytes).map_err(|error| {
         ErrorObject::new(
             ErrorCode::InvalidArgument,
@@ -5645,10 +7387,52 @@ fn parse_policy_draft_bytes(bytes: &[u8]) -> Result<Value, ErrorObject> {
     })
 }
 
+fn read_offline_nodes_input(path: &Path) -> Result<Vec<crate::policy::OfflineNode>, ErrorObject> {
+    use std::io::Read as _;
+
+    let handle = std::fs::File::open(path).map_err(|error| {
+        ErrorObject::new(
+            ErrorCode::IoError,
+            format!("Could not open {}: {error}.", path.display()),
+        )
+        .with_hint("Check the --nodes fixture file path and permissions.")
+    })?;
+    let mut bytes = Vec::new();
+    let limit = (MAX_POLICY_DRAFT_BYTES as u64) + 1;
+    handle
+        .take(limit)
+        .read_to_end(&mut bytes)
+        .map_err(|error| {
+            ErrorObject::new(
+                ErrorCode::IoError,
+                format!("Could not read {}: {error}.", path.display()),
+            )
+            .with_hint("Check that the --nodes path is a readable file.")
+        })?;
+    parse_offline_nodes_bytes(&bytes)
+}
+
+fn parse_offline_nodes_bytes(bytes: &[u8]) -> Result<Vec<crate::policy::OfflineNode>, ErrorObject> {
+    if bytes.len() > MAX_POLICY_DRAFT_BYTES {
+        return Err(ErrorObject::new(
+            ErrorCode::InvalidArgument,
+            format!(
+                "The offline nodes fixture is larger than the {} byte limit.",
+                MAX_POLICY_DRAFT_BYTES
+            ),
+        )
+        .with_hint("Pass a smaller JSON nodes fixture file."));
+    }
+    crate::policy::parse_offline_nodes(bytes)
+}
+
 fn format_policy_explain(view: &crate::policy::ExplainView) -> String {
     use std::fmt::Write as _;
 
     let mut out = String::new();
+    if let Some(network) = &view.network {
+        let _ = writeln!(out, "network: {}", network.suffix);
+    }
     let verdict = match view.allowed {
         Some(true) => "allowed",
         Some(false) => "denied",
@@ -5693,6 +7477,9 @@ fn format_policy_draft_check(view: &crate::policy::DraftCheckView) -> String {
     use std::fmt::Write as _;
 
     let mut out = String::new();
+    if let Some(network) = &view.network {
+        let _ = writeln!(out, "network: {}", network.suffix);
+    }
     let _ = writeln!(out, "valid: {}", if view.valid { "yes" } else { "no" });
     let widening = match view.widening {
         Some(true) => "yes",
@@ -5811,20 +7598,38 @@ fn print_proxy(json: bool, view: &ProxyView) {
     println!("socks5 proxy  {}", view.socks5_url);
 }
 
-fn print_ping(json: bool, view: &PingView) {
-    if json {
-        print_json(view);
-        return;
-    }
+fn format_ping_line(view: &PingView) -> String {
     let path = view.path.as_deref().unwrap_or("unknown path");
     let took = match view.elapsed_ms {
         0 => String::from("under 1 ms"),
         ms => format!("{ms} ms"),
     };
-    println!(
+    format!(
         "pong from {} ({}) via {path} in {took}",
         view.name, view.node
-    );
+    )
+}
+
+fn format_ping_summary(elapsed_ms: &[u64]) -> Option<String> {
+    if elapsed_ms.len() <= 1 {
+        return None;
+    }
+    let min = *elapsed_ms.iter().min()?;
+    let max = *elapsed_ms.iter().max()?;
+    let sum: u128 = elapsed_ms.iter().map(|&ms| u128::from(ms)).sum();
+    let avg = (sum / elapsed_ms.len() as u128) as u64;
+    Some(format!(
+        "{} replies, rtt min/avg/max = {min}/{avg}/{max} ms",
+        elapsed_ms.len()
+    ))
+}
+
+fn print_ping(json: bool, view: &PingView) {
+    if json {
+        print_json(view);
+        return;
+    }
+    println!("{}", format_ping_line(view));
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -5935,36 +7740,112 @@ fn print_access_request_submit(json: bool, view: &AccessRequestSubmitView) {
     }
 }
 
-fn print_access_request_item(json: bool, item: &AccessRequestItemView) {
-    if json {
-        print_json(item);
-        return;
-    }
-    print!(
-        "{}  {:<8} {}:{} ({})  {}",
-        item.id, item.status, item.target, item.port, item.proto, item.reason
-    );
-    if let Some(note) = &item.note {
-        print!("  [note: {note}]");
-    }
-    println!();
+fn print_stats(stats: &NodeStats) {
+    println!("UDP datagrams dropped");
+    println!("  Reassembly timed out: {}", stats.udp_reassembly_timeout);
+    println!("  Reassembly limit reached: {}", stats.udp_reassembly_limit);
+    println!("  Invalid fragments: {}", stats.udp_invalid_fragment);
+    println!("  Send failed: {}", stats.udp_send_dropped);
+    println!("  Delivery failed: {}", stats.udp_receive_dropped);
 }
 
-fn print_access_requests(json: bool, view: &AccessRequestsView) {
+fn find_access_request(
+    asked: Asked<AccessRequestsView>,
+    wanted_id: &str,
+) -> Result<
+    (
+        AccessRequestItemView,
+        Option<crate::daemon::view::NetworkView>,
+    ),
+    ErrorObject,
+> {
+    let not_found = || {
+        ErrorObject::new(
+            ErrorCode::NotFound,
+            format!("No access request with id {wanted_id} was found for this node."),
+        )
+        .with_hint("Run `latchet request --list` to see this node's access requests.")
+    };
+    match asked {
+        Asked::One(view) => view
+            .requests
+            .into_iter()
+            .find(|item| item.id == wanted_id)
+            .map(|item| (item, None))
+            .ok_or_else(not_found),
+        Asked::Several(answers) => {
+            let (mut answered, mut failed) = (false, None);
+            for one in answers {
+                match one.answer {
+                    Ok(view) => {
+                        answered = true;
+                        if let Some(item) =
+                            view.requests.into_iter().find(|item| item.id == wanted_id)
+                        {
+                            return Ok((item, Some(one.network)));
+                        }
+                    }
+                    Err(error) => {
+                        eprintln!("{}: {}", one.network.suffix, error.message);
+                        failed = Some(error);
+                    }
+                }
+            }
+            if let Some(error) = failed.filter(|_| !answered) {
+                return Err(error);
+            }
+            Err(not_found())
+        }
+    }
+}
+
+fn format_access_request_item(
+    item: &AccessRequestItemView,
+    network: Option<&crate::daemon::view::NetworkView>,
+) -> String {
+    let mut line = String::new();
+    if let Some(network) = network {
+        line.push_str(&format!("network {}\n", network.suffix));
+    }
+    line.push_str(&format!(
+        "{}  {:<8} {}:{} ({})  {}",
+        item.id, item.status, item.target, item.port, item.proto, item.reason
+    ));
+    if let Some(note) = &item.note {
+        line.push_str(&format!("  [note: {note}]"));
+    }
+    line
+}
+
+fn print_access_request_item(
+    json: bool,
+    item: &AccessRequestItemView,
+    network: Option<&crate::daemon::view::NetworkView>,
+) {
     if json {
-        print_json(view);
+        if let Some(network) = network {
+            let mut value = json!(item);
+            value["network"] = json!(network);
+            print_json(&value);
+        } else {
+            print_json(item);
+        }
         return;
     }
+    println!("{}", format_access_request_item(item, network));
+}
+
+fn print_access_requests(view: &AccessRequestsView) {
     if view.requests.is_empty() {
         println!("no access requests");
         return;
     }
     for item in &view.requests {
-        print_access_request_item(false, item);
+        print_access_request_item(false, item, None);
     }
 }
 
-fn print_events(json: bool, view: &EventsView) {
+fn print_events(json: bool, view: &EventsView, labels: &std::collections::HashMap<String, String>) {
     if json {
         print_json(view);
         return;
@@ -5980,46 +7861,79 @@ fn print_events(json: bool, view: &EventsView) {
         .unwrap_or(0);
     for event in events {
         let age = now.saturating_sub(event.ts);
-        let port = event
-            .port
-            .map_or_else(|| "?".to_owned(), |port| port.to_string());
-        let node = event
-            .node
-            .as_deref()
-            .map_or_else(|| "unknown".to_owned(), short_key);
-        match event.kind.as_str() {
-            "tun" | "network" => println!(
-                "{:<6} {}",
-                age_text(age),
-                event.message.as_deref().unwrap_or(&event.result)
-            ),
-            "ingress" => println!(
-                "{:<6} {:<13} {}:{}  from {} via ingress {}",
-                age_text(age),
-                event.result,
-                event.proto,
-                port,
-                event.source.as_deref().unwrap_or("unknown source"),
-                event.ingress.as_deref().unwrap_or("unknown")
-            ),
-            "udp_drop" => println!(
-                "{:<6} {}:{}  dropped ({}, peer {})",
-                age_text(age),
-                event.proto,
-                port,
-                event.result,
-                event.name.as_deref().unwrap_or(&node)
-            ),
-            "access_request" => println!(
-                "{:<6} access request {:<8} {}:{} on {}  {}",
-                age_text(age),
-                event.result,
-                event.proto,
-                port,
-                event.name.as_deref().unwrap_or("unknown"),
-                event.message.as_deref().unwrap_or("")
-            ),
-            _ => println!("{}", connection_line(event, age, &port, &node)),
+        println!("{}", event_line(event, age, labels));
+    }
+}
+
+fn event_network_label<'a>(
+    event: &'a EventView,
+    labels: &'a std::collections::HashMap<String, String>,
+) -> Option<&'a str> {
+    event
+        .network
+        .as_deref()
+        .map(|id| labels.get(id).map(String::as_str).unwrap_or(id))
+}
+
+fn event_line(
+    event: &EventView,
+    age: u64,
+    labels: &std::collections::HashMap<String, String>,
+) -> String {
+    let port = event
+        .port
+        .map_or_else(|| "?".to_owned(), |port| port.to_string());
+    let node = event
+        .node
+        .as_deref()
+        .map_or_else(|| "unknown".to_owned(), short_key);
+    let network = event_network_label(event, labels);
+    let prefix = match network {
+        Some(label) => format!("[{label}] "),
+        None => String::new(),
+    };
+    match event.kind.as_str() {
+        "tun" | "network" => format!(
+            "{prefix}{:<6} {}",
+            age_text(age),
+            event.message.as_deref().unwrap_or(&event.result)
+        ),
+        "ingress" => format!(
+            "{prefix}{:<6} {:<13} {}:{}  from {} via ingress {}",
+            age_text(age),
+            event.result,
+            event.proto,
+            port,
+            event.source.as_deref().unwrap_or("unknown source"),
+            event.ingress.as_deref().unwrap_or("unknown")
+        ),
+        "udp_drop" => format!(
+            "{prefix}{:<6} {}:{}  dropped ({}, peer {})",
+            age_text(age),
+            event.proto,
+            port,
+            event.result,
+            event.name.as_deref().unwrap_or(&node)
+        ),
+        "access_request" => format!(
+            "{prefix}{:<6} access request {:<8} {}:{} on {}  {}",
+            age_text(age),
+            event.result,
+            event.proto,
+            port,
+            event.name.as_deref().unwrap_or("unknown"),
+            event.message.as_deref().unwrap_or("")
+        ),
+        _ => {
+            if let Some(id) = event.network.as_deref() {
+                if let Some(suffix) = labels.get(id) {
+                    return format!(
+                        "[{suffix}] {}",
+                        connection_line_unlabeled(event, age, &port, &node)
+                    );
+                }
+            }
+            connection_line(event, age, &port, &node)
         }
     }
 }
@@ -6027,6 +7941,14 @@ fn print_events(json: bool, view: &EventsView) {
 /// One connection event: `to` the peer this node dialled, `from` the peer that
 /// dialled this node.
 fn connection_line(event: &EventView, age: u64, port: &str, node: &str) -> String {
+    let body = connection_line_unlabeled(event, age, port, node);
+    match event.network.as_deref() {
+        Some(label) => format!("[{label}] {body}"),
+        None => body,
+    }
+}
+
+fn connection_line_unlabeled(event: &EventView, age: u64, port: &str, node: &str) -> String {
     let word = if event.direction.as_deref() == Some("outbound") {
         "to"
     } else {
@@ -6058,25 +7980,35 @@ fn short_key(key: &str) -> String {
     key.chars().take(10).collect()
 }
 
-fn write_report(json: bool, report: &doctor::Report, out: &mut impl std::io::Write) {
+fn write_report_with_style(
+    json: bool,
+    report: &doctor::Report,
+    out: &mut impl std::io::Write,
+    style: Style,
+) {
     if json {
         write_json(out, report);
         return;
     }
-    let _ = write!(out, "{}", format_report(report));
+    let _ = write!(out, "{}", format_report_with_style(report, style));
 }
 
+#[cfg(test)]
 fn format_report(report: &doctor::Report) -> String {
+    format_report_with_style(report, Style::plain())
+}
+
+fn format_report_with_style(report: &doctor::Report, style: Style) -> String {
     use std::fmt::Write as _;
 
     let mut out = String::new();
     if let Some(notice) = &report.notice {
-        let _ = writeln!(out, "Note: {notice}");
+        let _ = writeln!(out, "{} {notice}", style.warn("Note:"));
     }
     let width = report
         .checks
         .iter()
-        .map(|check| check.name.len())
+        .map(|check| check.name.chars().count())
         .max()
         .unwrap_or(10)
         .max(10);
@@ -6087,33 +8019,43 @@ fn format_report(report: &doctor::Report) -> String {
         let verdict = match check.verdict {
             Verdict::Ok => {
                 ok_count += 1;
-                "ok"
+                style.pad_left("ok", 4, Style::ok)
             }
             Verdict::Warn => {
                 warn_count += 1;
-                "warn"
+                style.pad_left("warn", 4, Style::warn)
             }
             Verdict::Fail => {
                 fail_count += 1;
-                "fail"
+                style.pad_left("fail", 4, Style::error)
             }
         };
-        let _ = writeln!(out, "{:<width$} {verdict:<4} {}", check.name, check.message);
+        let _ = writeln!(out, "{:<width$} {verdict} {}", check.name, check.message);
         if check.verdict != Verdict::Ok && !check.hint.is_empty() {
-            let _ = writeln!(out, "{:<width$}      fix: {}", "", check.hint);
+            let _ = writeln!(
+                out,
+                "{:<width$}      {}",
+                "",
+                style.dim(&format!("fix: {}", check.hint))
+            );
         }
         if check.verdict != Verdict::Ok {
             if let Some(url) = crate::docs_link::url_for_check(&check.name, check.code.as_deref()) {
-                let _ = writeln!(out, "{:<width$}      docs: {url}", "");
+                let _ = writeln!(
+                    out,
+                    "{:<width$}      {}",
+                    "",
+                    style.dim(&format!("docs: {url}"))
+                );
             }
         }
     }
     if !report.relays.is_empty() {
-        let _ = writeln!(out, "Relays:");
+        let _ = writeln!(out, "{}", style.bold("Relays:"));
         let id_width = report
             .relays
             .iter()
-            .map(|relay| relay.id.len())
+            .map(|relay| relay.id.chars().count())
             .max()
             .unwrap_or(8)
             .max(8);
@@ -6123,15 +8065,41 @@ fn format_report(report: &doctor::Report) -> String {
                     .rtt_ms
                     .map(|ms| format!("{ms} ms"))
                     .unwrap_or_else(|| String::from("-"));
-                let _ = writeln!(out, "  {:<id_width$} reachable    {rtt}", relay.id);
+                let _ = writeln!(
+                    out,
+                    "  {:<id_width$} {}    {rtt}",
+                    relay.id,
+                    style.ok("reachable")
+                );
             } else {
-                let _ = writeln!(out, "  {:<id_width$} unreachable", relay.id);
+                let _ = writeln!(
+                    out,
+                    "  {:<id_width$} {}",
+                    relay.id,
+                    style.error("unreachable")
+                );
             }
         }
     }
+    let ok_summary = if ok_count > 0 {
+        style.ok(&format!("{ok_count} ok"))
+    } else {
+        format!("{ok_count} ok")
+    };
+    let warn_summary = if warn_count > 0 {
+        style.warn(&format!("{warn_count} warn"))
+    } else {
+        format!("{warn_count} warn")
+    };
+    let fail_summary = if fail_count > 0 {
+        style.error(&format!("{fail_count} fail"))
+    } else {
+        format!("{fail_count} fail")
+    };
     let _ = writeln!(
         out,
-        "Summary: {ok_count} ok, {warn_count} warn, {fail_count} fail."
+        "{} {ok_summary}, {warn_summary}, {fail_summary}.",
+        style.bold("Summary:")
     );
     out
 }
@@ -6654,17 +8622,15 @@ mod tests {
             "expose list --network beta-owl",
             "forward add 5432 db:5432 --network beta-owl",
             "set exit-node on --network beta-owl",
+            "ping db --network beta-owl",
+            "nc db 5432 --network beta-owl",
             "logout --network beta-owl",
             "logout --all",
         ] {
             let args = std::iter::once("latchet").chain(line.split(' '));
             assert!(Cli::try_parse_from(args).is_ok(), "{line}");
         }
-        for line in [
-            "logout --network beta-owl --all",
-            "ping db --network beta-owl",
-            "down --network beta-owl",
-        ] {
+        for line in ["logout --network beta-owl --all", "down --network beta-owl"] {
             let args = std::iter::once("latchet").chain(line.split(' '));
             assert!(Cli::try_parse_from(args).is_err(), "{line}");
         }
@@ -6831,6 +8797,7 @@ mod tests {
                     unix,
                     via,
                     udp,
+                    from: _,
                 }),
             ..
         } = command
@@ -7362,6 +9329,7 @@ mod tests {
         match explain.command {
             Command::Policy {
                 action: PolicyCommand::Explain { src, dst, port },
+                ..
             } => {
                 assert_eq!(src, "api");
                 assert_eq!(dst, "db");
@@ -7381,9 +9349,17 @@ mod tests {
         assert!(draft_file.json);
         match draft_file.command {
             Command::Policy {
-                action: PolicyCommand::DraftCheck { file },
+                action:
+                    PolicyCommand::DraftCheck {
+                        file,
+                        offline,
+                        nodes,
+                    },
+                ..
             } => {
                 assert_eq!(file.as_deref(), Some(Path::new("latchet-policy.json")));
+                assert!(!offline);
+                assert!(nodes.is_none());
             }
             other => panic!("unexpected command: {other:?}"),
         }
@@ -7392,9 +9368,17 @@ mod tests {
             Cli::try_parse_from(["latchet", "policy", "draft-check", "-"]).expect("dash stdin");
         match draft_dash.command {
             Command::Policy {
-                action: PolicyCommand::DraftCheck { file },
+                action:
+                    PolicyCommand::DraftCheck {
+                        file,
+                        offline,
+                        nodes,
+                    },
+                ..
             } => {
                 assert_eq!(file.as_deref(), Some(Path::new("-")));
+                assert!(!offline);
+                assert!(nodes.is_none());
             }
             other => panic!("unexpected command: {other:?}"),
         }
@@ -7403,12 +9387,77 @@ mod tests {
             Cli::try_parse_from(["latchet", "policy", "draft-check"]).expect("omitted stdin");
         match draft_stdin.command {
             Command::Policy {
-                action: PolicyCommand::DraftCheck { file },
+                action:
+                    PolicyCommand::DraftCheck {
+                        file,
+                        offline,
+                        nodes,
+                    },
+                ..
             } => {
                 assert!(file.is_none());
+                assert!(!offline);
+                assert!(nodes.is_none());
             }
             other => panic!("unexpected command: {other:?}"),
         }
+
+        let draft_offline = Cli::try_parse_from([
+            "latchet",
+            "policy",
+            "draft-check",
+            "--offline",
+            "--nodes",
+            "nodes.json",
+            "latchet-policy.json",
+            "--json",
+        ])
+        .expect("offline draft-check with nodes");
+        assert!(draft_offline.json);
+        match draft_offline.command {
+            Command::Policy {
+                action:
+                    PolicyCommand::DraftCheck {
+                        file,
+                        offline,
+                        nodes,
+                    },
+                ..
+            } => {
+                assert_eq!(file.as_deref(), Some(Path::new("latchet-policy.json")));
+                assert!(offline);
+                assert_eq!(nodes.as_deref(), Some(Path::new("nodes.json")));
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+
+        let nodes_without_offline = Cli::try_parse_from([
+            "latchet",
+            "policy",
+            "draft-check",
+            "--nodes",
+            "nodes.json",
+            "latchet-policy.json",
+        ]);
+        assert!(
+            nodes_without_offline.is_err(),
+            "--nodes must require --offline"
+        );
+    }
+
+    #[test]
+    fn offline_nodes_bytes_enforces_size_limit_and_schema() {
+        let valid =
+            parse_offline_nodes_bytes(br#"[{"name":"api","tags":["app"]}]"#).expect("valid nodes");
+        assert_eq!(valid.len(), 1);
+        assert_eq!(valid[0].name.as_str(), "api");
+
+        let oversized = vec![b' '; MAX_POLICY_DRAFT_BYTES + 1];
+        let err = parse_offline_nodes_bytes(&oversized).expect_err("oversized nodes");
+        assert_eq!(err.code, ErrorCode::InvalidArgument);
+
+        let invalid = parse_offline_nodes_bytes(br#"{"not":"an-array"}"#).expect_err("invalid");
+        assert_eq!(invalid.code, ErrorCode::InvalidArgument);
     }
 
     #[test]
@@ -7442,6 +9491,7 @@ mod tests {
             route: None,
             via: None,
             map_version: 7,
+            network: None,
         };
         let rendered = format_policy_explain(&explain);
         assert!(rendered.contains("verdict: allowed (out)"), "{rendered}");
@@ -7496,6 +9546,7 @@ mod tests {
             )],
             endpoints: Vec::new(),
             notes: vec![String::from("advisory local netmap scope")],
+            network: None,
         };
         let rendered = format_policy_draft_check(&draft);
         assert!(rendered.contains("valid: no"), "{rendered}");
@@ -7539,6 +9590,7 @@ mod tests {
             routes: Vec::new(),
             endpoints: Vec::new(),
             notes: Vec::new(),
+            network: None,
         };
         let rendered_unknown = format_policy_draft_check(&unknown_widening);
         assert!(
@@ -7547,6 +9599,279 @@ mod tests {
         );
         let encoded_unknown = serde_json::to_value(&unknown_widening).expect("encode unknown");
         assert_eq!(encoded_unknown["widening"], json!(null));
+    }
+
+    #[test]
+    fn diagnostic_commands_accept_network_arg() {
+        let explain = Cli::try_parse_from([
+            "latchet",
+            "policy",
+            "explain",
+            "self",
+            "db",
+            "tcp:5432",
+            "--network",
+            "staging",
+        ])
+        .expect("policy explain --network");
+        match explain.command {
+            Command::Policy {
+                action: PolicyCommand::Explain { src, dst, port },
+                network,
+            } => {
+                assert_eq!(src, "self");
+                assert_eq!(dst, "db");
+                assert_eq!(port, "tcp:5432");
+                assert_eq!(network.network.as_deref(), Some("staging"));
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+
+        let draft = Cli::try_parse_from([
+            "latchet",
+            "policy",
+            "--network",
+            "staging",
+            "draft-check",
+            "draft.json",
+        ])
+        .expect("policy --network draft-check");
+        match draft.command {
+            Command::Policy {
+                action: PolicyCommand::DraftCheck { file, .. },
+                network,
+            } => {
+                assert_eq!(file.as_deref(), Some(Path::new("draft.json")));
+                assert_eq!(network.network.as_deref(), Some("staging"));
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+
+        let stats = Cli::try_parse_from(["latchet", "admin", "stats", "--network", "staging"])
+            .expect("admin stats --network");
+        match stats.command {
+            Command::Admin {
+                command: AdminCommand::Stats,
+                network,
+            } => assert_eq!(network.network.as_deref(), Some("staging")),
+            other => panic!("unexpected command: {other:?}"),
+        }
+
+        let events = Cli::try_parse_from([
+            "latchet",
+            "events",
+            "--network",
+            "staging",
+            "--count",
+            "20",
+            "--follow",
+        ])
+        .expect("events --network");
+        match events.command {
+            Command::Events {
+                follow,
+                count,
+                network,
+            } => {
+                assert!(follow);
+                assert_eq!(count, Some(20));
+                assert_eq!(network.network.as_deref(), Some("staging"));
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+
+        let submit = Cli::try_parse_from([
+            "latchet",
+            "request",
+            "db:5432",
+            "--network",
+            "staging",
+            "--reason",
+            "migration",
+        ])
+        .expect("request submit --network");
+        match submit.command {
+            Command::Request {
+                target,
+                reason,
+                network,
+                ..
+            } => {
+                assert_eq!(target.as_deref(), Some("db:5432"));
+                assert_eq!(reason.as_deref(), Some("migration"));
+                assert_eq!(network.network.as_deref(), Some("staging"));
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+
+        let list = Cli::try_parse_from(["latchet", "request", "--list", "--network", "staging"])
+            .expect("request --list --network");
+        match list.command {
+            Command::Request { list, network, .. } => {
+                assert!(list);
+                assert_eq!(network.network.as_deref(), Some("staging"));
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn policy_views_render_network_label_only_when_present() {
+        let mut explain = crate::policy::ExplainView {
+            src: String::from("self"),
+            dst: String::from("db"),
+            port: String::from("tcp:5432"),
+            allowed: Some(true),
+            direction: Some(String::from("out")),
+            published: Some(true),
+            reason: String::from("allowed"),
+            route: None,
+            via: None,
+            map_version: 3,
+            network: None,
+        };
+        let single_text = format_policy_explain(&explain);
+        assert!(!single_text.contains("network:"), "{single_text}");
+        let single_json = serde_json::to_value(&explain).expect("single explain json");
+        assert!(single_json.get("network").is_none());
+
+        explain.network = Some(crate::daemon::view::NetworkView {
+            id: String::from("net-2"),
+            suffix: String::from("staging"),
+        });
+        let multi_text = format_policy_explain(&explain);
+        assert!(multi_text.starts_with("network: staging\n"), "{multi_text}");
+        let multi_json = serde_json::to_value(&explain).expect("multi explain json");
+        assert_eq!(multi_json["network"]["suffix"], json!("staging"));
+
+        let mut draft = crate::policy::DraftCheckView {
+            valid: true,
+            errors: Vec::new(),
+            tests: Vec::new(),
+            diff: crate::policy::DraftDiffView {
+                scope: String::from("this node's network map"),
+                added: Vec::new(),
+                removed: Vec::new(),
+                truncated: false,
+            },
+            widening: Some(false),
+            routes: Vec::new(),
+            endpoints: Vec::new(),
+            notes: Vec::new(),
+            network: None,
+        };
+        assert!(!format_policy_draft_check(&draft).contains("network:"));
+        assert!(serde_json::to_value(&draft)
+            .expect("single draft json")
+            .get("network")
+            .is_none());
+
+        draft.network = Some(crate::daemon::view::NetworkView {
+            id: String::from("net-2"),
+            suffix: String::from("staging"),
+        });
+        let draft_text = format_policy_draft_check(&draft);
+        assert!(draft_text.starts_with("network: staging\n"), "{draft_text}");
+        assert_eq!(
+            serde_json::to_value(&draft).expect("multi draft json")["network"]["suffix"],
+            json!("staging")
+        );
+    }
+
+    #[test]
+    fn event_lines_prefix_network_suffix_in_multi_network_mode() {
+        let mut labels = std::collections::HashMap::new();
+        labels.insert(String::from("net-2"), String::from("staging"));
+
+        let mut conn: EventView = serde_json::from_value(json!({
+            "seq": 1, "ts": 0, "kind": "connection", "name": "db",
+            "node": "abcdef1234567890", "proto": "tcp", "port": 5432,
+            "result": "allowed", "direction": "outbound",
+        }))
+        .expect("conn event");
+        let single_line = event_line(&conn, 0, &labels);
+        assert!(!single_line.starts_with('['), "{single_line}");
+
+        conn.network = Some(String::from("net-2"));
+        let multi_line = event_line(&conn, 0, &labels);
+        assert!(multi_line.starts_with("[staging] "), "{multi_line}");
+        assert!(multi_line.contains("tcp:5432  to db"), "{multi_line}");
+
+        let direct_conn = connection_line(&conn, 0, "5432", "abcdef1234");
+        assert!(direct_conn.starts_with("[net-2] "), "{direct_conn}");
+
+        let udp_drop: EventView = serde_json::from_value(json!({
+            "seq": 2, "ts": 0, "kind": "udp_drop", "name": "db",
+            "proto": "udp", "port": 53, "result": "timeout", "network": "net-2",
+        }))
+        .expect("udp_drop event");
+        let udp_line = event_line(&udp_drop, 0, &labels);
+        assert!(udp_line.starts_with("[staging] "), "{udp_line}");
+        assert!(udp_line.contains("udp:53  dropped"), "{udp_line}");
+
+        let access_req: EventView = serde_json::from_value(json!({
+            "seq": 3, "ts": 0, "kind": "access_request", "name": "db",
+            "proto": "tcp", "port": 5432, "result": "denied",
+            "message": "not now", "network": "net-2",
+        }))
+        .expect("access_request event");
+        let req_line = event_line(&access_req, 0, &labels);
+        assert!(req_line.starts_with("[staging] "), "{req_line}");
+        assert!(req_line.contains("access request denied"), "{req_line}");
+    }
+
+    #[test]
+    fn find_access_request_labels_network_on_multi_network_lookup() {
+        let item = AccessRequestItemView {
+            id: String::from("ar_2"),
+            target: String::from("db"),
+            proto: String::from("tcp"),
+            port: 5432,
+            reason: String::from("migration"),
+            status: String::from("pending"),
+            note: None,
+            created_at: 100,
+            expires_at: 200,
+            decided_at: None,
+        };
+
+        let (found_one, net_one) = find_access_request(
+            Asked::One(AccessRequestsView {
+                requests: vec![item.clone()],
+            }),
+            "ar_2",
+        )
+        .expect("single-network lookup");
+        assert_eq!(found_one.id, "ar_2");
+        assert!(net_one.is_none());
+        let single_text = format_access_request_item(&found_one, net_one.as_ref());
+        assert!(!single_text.contains("network "), "{single_text}");
+
+        let beta = crate::daemon::view::NetworkView {
+            id: String::from("net-2"),
+            suffix: String::from("beta-owl"),
+        };
+        let asked = Asked::Several(vec![
+            network_report::Answer {
+                network: crate::daemon::view::NetworkView {
+                    id: String::from("net-1"),
+                    suffix: String::from("alpha-fox"),
+                },
+                answer: Err(ErrorObject::from_code(ErrorCode::ControlUnavailable)),
+            },
+            network_report::Answer {
+                network: beta.clone(),
+                answer: Ok(AccessRequestsView {
+                    requests: vec![item],
+                }),
+            },
+        ]);
+        let (found_multi, net_multi) =
+            find_access_request(asked, "ar_2").expect("multi-network lookup");
+        assert_eq!(found_multi.id, "ar_2");
+        assert_eq!(net_multi, Some(beta));
+        let multi_text = format_access_request_item(&found_multi, net_multi.as_ref());
+        assert!(multi_text.starts_with("network beta-owl\n"), "{multi_text}");
     }
 
     fn render_cli_help(argv: &[&str]) -> String {
@@ -7596,7 +9921,7 @@ mod tests {
             }
         }
         assert_eq!(registered, grouped, "SUBCOMMAND_GROUPS must match Command");
-        assert_eq!(registered.len(), 25);
+        assert_eq!(registered.len(), 27);
 
         // Subcommand --help still renders normal clap help, with `--join` visible on `up` and `doctor`
         // and hidden on unrelated subcommands.
@@ -7789,12 +10114,14 @@ mod tests {
         .await;
         assert_eq!((out, fired), (2, 0));
 
-        let out = run_with_slow_notice(true, Duration::from_millis(5), || fired += 1, async {
-            tokio::time::sleep(Duration::from_millis(25)).await;
-            3
-        })
-        .await;
-        assert_eq!((out, fired), (3, 1));
+        // It ends only after the notice, however busy the machine is.
+        let (notice, noticed) = tokio::sync::oneshot::channel();
+        let on_slow = || {
+            fired += 1;
+            let _ = notice.send(3);
+        };
+        let out = run_with_slow_notice(true, Duration::from_millis(5), on_slow, noticed).await;
+        assert_eq!((out, fired), (Ok(3), 1));
     }
 
     #[test]
@@ -7967,9 +10294,19 @@ mod tests {
     fn ping_count_defaults_to_one_and_accepts_short_and_long_flags() {
         let default_cli = Cli::try_parse_from(["latchet", "ping", "db"]).expect("default ping");
         match default_cli.command {
-            Command::Ping { node, count } => {
+            Command::Ping {
+                node,
+                count,
+                until_direct,
+                timeout,
+                network,
+            } => {
                 assert_eq!(node, "db");
-                assert_eq!(count, 1);
+                assert_eq!(count, None);
+                assert!(!until_direct);
+                assert_eq!(timeout, None);
+                assert_eq!(network.network, None);
+                assert_eq!(resolve_ping_count(count, until_direct).unwrap(), 1);
             }
             other => panic!("unexpected command: {other:?}"),
         }
@@ -7977,9 +10314,19 @@ mod tests {
         let short_cli =
             Cli::try_parse_from(["latchet", "ping", "db", "-c", "3"]).expect("ping -c 3");
         match short_cli.command {
-            Command::Ping { node, count } => {
+            Command::Ping {
+                node,
+                count,
+                until_direct,
+                timeout,
+                network,
+            } => {
                 assert_eq!(node, "db");
-                assert_eq!(count, 3);
+                assert_eq!(count, Some(3));
+                assert!(!until_direct);
+                assert_eq!(timeout, None);
+                assert_eq!(network.network, None);
+                assert_eq!(resolve_ping_count(count, until_direct).unwrap(), 3);
             }
             other => panic!("unexpected command: {other:?}"),
         }
@@ -7987,12 +10334,345 @@ mod tests {
         let long_cli =
             Cli::try_parse_from(["latchet", "ping", "db", "--count", "5"]).expect("ping --count 5");
         match long_cli.command {
-            Command::Ping { node, count } => {
+            Command::Ping {
+                node,
+                count,
+                until_direct,
+                timeout,
+                network,
+            } => {
                 assert_eq!(node, "db");
-                assert_eq!(count, 5);
+                assert_eq!(count, Some(5));
+                assert!(!until_direct);
+                assert_eq!(timeout, None);
+                assert_eq!(network.network, None);
+                assert_eq!(resolve_ping_count(count, until_direct).unwrap(), 5);
             }
             other => panic!("unexpected command: {other:?}"),
         }
+
+        let until_direct_cli = Cli::try_parse_from(["latchet", "ping", "db", "--until-direct"])
+            .expect("ping --until-direct");
+        match until_direct_cli.command {
+            Command::Ping {
+                node,
+                count,
+                until_direct,
+                timeout,
+                network,
+            } => {
+                assert_eq!(node, "db");
+                assert_eq!(count, None);
+                assert!(until_direct);
+                assert_eq!(timeout, None);
+                assert_eq!(network.network, None);
+                assert_eq!(resolve_ping_count(count, until_direct).unwrap(), 10);
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+
+        let combined_cli = Cli::try_parse_from([
+            "latchet",
+            "ping",
+            "db",
+            "--until-direct",
+            "-c",
+            "4",
+            "--timeout",
+            "5s",
+        ])
+        .expect("ping --until-direct -c 4 --timeout 5s");
+        match combined_cli.command {
+            Command::Ping {
+                node,
+                count,
+                until_direct,
+                timeout,
+                network,
+            } => {
+                assert_eq!(node, "db");
+                assert_eq!(count, Some(4));
+                assert!(until_direct);
+                assert_eq!(timeout.as_deref(), Some("5s"));
+                assert_eq!(network.network, None);
+                assert_eq!(resolve_ping_count(count, until_direct).unwrap(), 4);
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+
+        let zero_err = resolve_ping_count(Some(0), false).expect_err("count 0 must fail");
+        assert_eq!(zero_err.code, ErrorCode::InvalidArgument);
+    }
+
+    #[test]
+    fn ping_timeout_parser_accepts_ms_s_m_and_rejects_invalid_or_zero() {
+        assert_eq!(
+            parse_ping_timeout("500ms").unwrap(),
+            Duration::from_millis(500)
+        );
+        assert_eq!(parse_ping_timeout("5s").unwrap(), Duration::from_secs(5));
+        assert_eq!(parse_ping_timeout("2m").unwrap(), Duration::from_secs(120));
+        assert_eq!(
+            parse_ping_timeout(" 15s ").unwrap(),
+            Duration::from_secs(15)
+        );
+
+        for bad in [
+            "",
+            "0ms",
+            "0s",
+            "0m",
+            "-5s",
+            "+5s",
+            "5",
+            "5h",
+            "1.5s",
+            "abc",
+            "ms",
+            "99999999999999999999m",
+        ] {
+            let err = parse_ping_timeout(bad).unwrap_err();
+            assert_eq!(
+                err.code,
+                ErrorCode::InvalidArgument,
+                "unexpected error code for {bad:?}: {err:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn ping_params_omits_timeout_ms_when_unset() {
+        assert_eq!(build_ping_params("db", None, None), json!({ "node": "db" }));
+        assert_eq!(
+            build_ping_params("db", Some(Duration::from_millis(2500)), None),
+            json!({ "node": "db", "timeout_ms": 2500 })
+        );
+        assert_eq!(
+            build_ping_params("db", None, Some("beta-owl")),
+            json!({ "node": "db", "network": "beta-owl" })
+        );
+        assert_eq!(
+            build_ping_params("db", Some(Duration::from_millis(2500)), Some("beta-owl")),
+            json!({ "node": "db", "timeout_ms": 2500, "network": "beta-owl" })
+        );
+    }
+
+    #[test]
+    fn ping_and_nc_parse_optional_network_flag_and_dial_params() {
+        let ping_cli = Cli::try_parse_from(["latchet", "ping", "db", "--network", "beta-owl"])
+            .expect("ping --network");
+        match ping_cli.command {
+            Command::Ping { node, network, .. } => {
+                assert_eq!(node, "db");
+                assert_eq!(network.network.as_deref(), Some("beta-owl"));
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+
+        let nc_default = Cli::try_parse_from(["latchet", "nc", "db", "5432"]).expect("default nc");
+        match nc_default.command {
+            Command::Nc {
+                host,
+                port,
+                network,
+            } => {
+                assert_eq!(host, "db");
+                assert_eq!(port, 5432);
+                assert_eq!(network.network, None);
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+
+        let nc_network =
+            Cli::try_parse_from(["latchet", "nc", "db", "5432", "--network", "beta-owl"])
+                .expect("nc --network");
+        match nc_network.command {
+            Command::Nc {
+                host,
+                port,
+                network,
+            } => {
+                assert_eq!(host, "db");
+                assert_eq!(port, 5432);
+                assert_eq!(network.network.as_deref(), Some("beta-owl"));
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+
+        assert_eq!(
+            protocol::build_dial_params("db", 5432, None),
+            json!({ "node": "db", "port": 5432 })
+        );
+        assert_eq!(
+            protocol::build_dial_params("db", 5432, Some("beta-owl")),
+            json!({ "node": "db", "port": 5432, "network": "beta-owl" })
+        );
+    }
+
+    fn sample_ping_view(path: Option<&str>, elapsed_ms: u64) -> PingView {
+        PingView {
+            node: String::from("0123456789abcdef"),
+            name: String::from("db"),
+            path: path.map(str::to_owned),
+            rtt_ms: Some(elapsed_ms as u32),
+            elapsed_ms,
+        }
+    }
+
+    #[tokio::test]
+    async fn ping_until_direct_stops_immediately_without_sleeping_and_prints_summary() {
+        let mut replies = std::collections::VecDeque::from([
+            sample_ping_view(None, 30),
+            sample_ping_view(Some("relay"), 20),
+            sample_ping_view(Some("direct"), 4),
+            sample_ping_view(Some("direct"), 3),
+        ]);
+        let mut probes = 0u32;
+        let mut sleeps = 0u32;
+        let mut out = Vec::new();
+
+        run_ping_probes(
+            "db",
+            10,
+            true,
+            false,
+            || {
+                probes += 1;
+                let next = replies.pop_front().expect("reply");
+                async move { Ok(next) }
+            },
+            || {
+                sleeps += 1;
+                async {}
+            },
+            std::future::pending(),
+            &mut out,
+        )
+        .await
+        .expect("ping loop");
+
+        assert_eq!(probes, 3, "should stop as soon as direct path is seen");
+        assert_eq!(
+            sleeps, 2,
+            "should sleep only between non-direct probes and not after direct reply"
+        );
+        let text = String::from_utf8(out).expect("utf8");
+        let lines: Vec<&str> = text.lines().collect();
+        assert_eq!(lines.len(), 4);
+        assert!(lines[0].contains("via unknown path in 30 ms"));
+        assert!(lines[1].contains("via relay in 20 ms"));
+        assert!(lines[2].contains("via direct in 4 ms"));
+        assert_eq!(lines[3], "3 replies, rtt min/avg/max = 4/18/30 ms");
+    }
+
+    #[tokio::test]
+    async fn ping_until_direct_first_probe_direct_omits_summary_and_sleeps() {
+        let mut sleeps = 0u32;
+        let mut out = Vec::new();
+
+        run_ping_probes(
+            "db",
+            10,
+            true,
+            false,
+            || async { Ok(sample_ping_view(Some("direct"), 5)) },
+            || {
+                sleeps += 1;
+                async {}
+            },
+            std::future::pending(),
+            &mut out,
+        )
+        .await
+        .expect("ping loop");
+
+        assert_eq!(sleeps, 0);
+        let text = String::from_utf8(out).expect("utf8");
+        let lines: Vec<&str> = text.lines().collect();
+        assert_eq!(lines.len(), 1);
+        assert!(lines[0].contains("via direct in 5 ms"));
+    }
+
+    #[tokio::test]
+    async fn ping_until_direct_returns_error_when_peer_stays_relayed_and_keeps_json_lines() {
+        let mut probes = 0u32;
+        let mut sleeps = 0u32;
+        let mut out = Vec::new();
+
+        let err = run_ping_probes(
+            "db",
+            3,
+            true,
+            true,
+            || {
+                probes += 1;
+                let elapsed = u64::from(probes) * 10;
+                async move { Ok(sample_ping_view(Some("relay"), elapsed)) }
+            },
+            || {
+                sleeps += 1;
+                async {}
+            },
+            std::future::pending(),
+            &mut out,
+        )
+        .await
+        .expect_err("exhausted --until-direct must return an error");
+
+        assert_eq!(err.code, ErrorCode::Timeout);
+        assert!(err.message.contains("db"));
+        assert!(err.message.contains("3 pings"));
+        assert!(!err.hint.is_empty());
+        assert_eq!(probes, 3);
+        assert_eq!(sleeps, 2);
+        let text = String::from_utf8(out).expect("utf8");
+        let lines: Vec<&str> = text.lines().collect();
+        assert_eq!(
+            lines.len(),
+            3,
+            "json mode must emit one PingView per line with no summary"
+        );
+        for (idx, line) in lines.iter().enumerate() {
+            let parsed: PingView = serde_json::from_str(line).expect("valid PingView json line");
+            assert_eq!(parsed.name, "db");
+            assert_eq!(parsed.path.as_deref(), Some("relay"));
+            assert_eq!(parsed.elapsed_ms, (idx as u64 + 1) * 10);
+        }
+    }
+
+    #[tokio::test]
+    async fn ping_until_direct_ctrl_c_returns_ok_even_without_direct_reply() {
+        let (tx, rx) = tokio::sync::oneshot::channel::<()>();
+        let mut tx = Some(tx);
+        let mut probes = 0u32;
+        let mut out = Vec::new();
+
+        run_ping_probes(
+            "db",
+            10,
+            true,
+            false,
+            || {
+                probes += 1;
+                async { Ok(sample_ping_view(Some("relay"), 15)) }
+            },
+            || {
+                if let Some(sender) = tx.take() {
+                    let _ = sender.send(());
+                }
+                std::future::pending::<()>()
+            },
+            async {
+                let _ = rx.await;
+            },
+            &mut out,
+        )
+        .await
+        .expect("Ctrl-C during --until-direct must still exit 0");
+
+        assert_eq!(probes, 1);
+        let text = String::from_utf8(out).expect("utf8");
+        assert!(text.contains("via relay in 15 ms"));
     }
 
     #[test]
@@ -8346,6 +11026,1602 @@ mod tests {
         assert_eq!(other_err.hint, "orig");
     }
 
+    fn strip_ansi(text: &str) -> String {
+        let mut out = String::with_capacity(text.len());
+        let mut chars = text.chars().peekable();
+        while let Some(ch) = chars.next() {
+            if ch == '\x1b' && chars.peek() == Some(&'[') {
+                chars.next();
+                for esc in chars.by_ref() {
+                    if esc == 'm' {
+                        break;
+                    }
+                }
+            } else {
+                out.push(ch);
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn format_error_plain_and_styled() {
+        let err = ErrorObject::new(ErrorCode::NotRunning, "The daemon is not running.")
+            .with_hint("Run latchet up first.");
+        let plain = format_error(&err, Style::plain());
+        assert!(!plain.contains("\x1b["), "{plain}");
+        assert!(plain.contains("error: The daemon is not running.\n"));
+        assert!(plain.contains("hint: Run latchet up first.\n"));
+        assert!(plain.contains("code: not_running\n"));
+        assert!(plain.contains("docs: "));
+
+        let styled = format_error(&err, Style::styled());
+        assert!(styled.contains("\x1b[1;31merror:\x1b[0m The daemon is not running.\n"));
+        assert!(styled.contains("\x1b[36mhint:\x1b[0m Run latchet up first.\n"));
+        assert!(styled.contains("\x1b[2mcode: not_running\x1b[0m\n"));
+        assert!(styled.contains("\x1b[2mdocs: "));
+        assert_eq!(strip_ansi(&styled), plain);
+    }
+
+    #[test]
+    fn status_plain_and_styled_highlight_failures_leaks_and_warnings() {
+        let error = ErrorObject::new(ErrorCode::NodeRemoved, "node was removed")
+            .with_hint("Join again with a new key.");
+        let mut view = minimal_status_view(ControlView {
+            state: String::from("failed"),
+            attempt: None,
+            delay_ms: None,
+            code: Some(error.code.as_str().to_owned()),
+            error: Some(error),
+        });
+        view.notice = Some(String::from("relay fallback active"));
+        view.tun = Some(crate::daemon::view::TunView {
+            device: String::from("latchet0"),
+            local_block: String::from("100.64.0.0/16"),
+            dns_address: String::from("100.64.0.1"),
+            ip6_prefix: None,
+            hosts_file: String::from("/etc/hosts"),
+            mode: String::from("system-stack"),
+            dns: String::from("hosts"),
+            dns_listen: None,
+            checks: crate::tun_check::TunChecks {
+                conflicts: vec![crate::tun_check::Conflict {
+                    range: String::from("100.64.0.0/16"),
+                    with: String::from("eth1"),
+                }],
+                skipped_routes: vec![crate::tun_check::Conflict {
+                    range: String::from("route 10.0.0.0/8"),
+                    with: String::from("interface eth0"),
+                }],
+                egress: crate::tun_check::Egress {
+                    state: crate::tun_check::EgressState::Error,
+                    checked: 1,
+                    total: 1,
+                    leaks: vec![crate::tun_check::EgressLeak {
+                        address: String::from("100.64.0.5"),
+                        device: String::from("eth0"),
+                    }],
+                },
+                ..Default::default()
+            },
+            moves: Vec::new(),
+        });
+
+        let plain = status_lines_with_style(&view, None, Style::plain()).join("\n");
+        let styled = status_lines_with_style(&view, None, Style::styled()).join("\n");
+
+        assert!(!plain.contains("\x1b["), "{plain}");
+        assert!(styled.contains("\x1b[2mcontrol\x1b[0m  \x1b[1;31mfailed: node was removed\x1b[0m"));
+        assert!(styled.contains("\x1b[2mnotice\x1b[0m   \x1b[33mrelay fallback active\x1b[0m"));
+        assert!(styled.contains("\x1b[33mconflict: 100.64.0.0/16 overlaps eth1\x1b[0m"));
+        assert!(styled.contains("\x1b[33mroute skipped: "));
+        assert!(styled.contains(
+            "\x1b[1;31mERROR: traffic to 100.64.0.5 leaves through eth0 instead of latchet0\x1b[0m"
+        ));
+        assert_eq!(strip_ansi(&styled), plain);
+    }
+
+    #[test]
+    fn status_zero_peer_policy_hint_only_shows_when_registered_with_no_peers() {
+        let registered_zero = minimal_status_view(ControlView {
+            state: String::from("registered"),
+            attempt: None,
+            delay_ms: None,
+            code: None,
+            error: None,
+        });
+        let plain = status_lines_with_style(&registered_zero, None, Style::plain()).join("\n");
+        let styled = status_lines_with_style(&registered_zero, None, Style::styled()).join("\n");
+        assert!(
+            plain.contains("peers    0 (only nodes that a rule connects with this one are listed)"),
+            "{plain}"
+        );
+        assert!(
+            styled.contains(
+                "\x1b[2mpeers\x1b[0m    0 \x1b[2m(only nodes that a rule connects with this one are listed)\x1b[0m"
+            ),
+            "{styled}"
+        );
+        assert_eq!(strip_ansi(&styled), plain);
+
+        for state in ["connecting", "reconnecting", "failed"] {
+            let unregistered = minimal_status_view(ControlView {
+                state: String::from(state),
+                attempt: None,
+                delay_ms: None,
+                code: None,
+                error: None,
+            });
+            let lines = status_lines(&unregistered);
+            assert!(
+                lines.iter().any(|line| line == "peers    0"),
+                "state {state} should show bare 0 peers in {lines:?}"
+            );
+            assert!(
+                !lines.iter().any(|line| line.contains("a rule connects")),
+                "state {state} should not show policy hint in {lines:?}"
+            );
+        }
+
+        let mut with_peers = registered_zero.clone();
+        with_peers.peers = 2;
+        let lines = status_lines(&with_peers);
+        assert!(lines.iter().any(|line| line == "peers    2"), "{lines:?}");
+        assert!(
+            !lines.iter().any(|line| line.contains("a rule connects")),
+            "{lines:?}"
+        );
+
+        let mut with_shared = registered_zero;
+        with_shared.peers = 2;
+        with_shared.shared_peers = 1;
+        let lines = status_lines(&with_shared);
+        assert!(
+            lines
+                .iter()
+                .any(|line| line == "peers    2 (1 from other networks)"),
+            "{lines:?}"
+        );
+        assert!(
+            !lines.iter().any(|line| line.contains("a rule connects")),
+            "{lines:?}"
+        );
+    }
+
+    #[test]
+    fn doctor_report_plain_and_styled_preserve_alignment() {
+        let report = doctor::Report {
+            ok: false,
+            mode: String::from("daemon"),
+            temporary_node: false,
+            notice: Some(String::from("daemon check")),
+            access: None,
+            relays: vec![
+                doctor::RelayProbeResult {
+                    id: String::from("us-east"),
+                    reachable: true,
+                    rtt_ms: Some(12),
+                },
+                doctor::RelayProbeResult {
+                    id: String::from("sa-east"),
+                    reachable: false,
+                    rtt_ms: None,
+                },
+            ],
+            checks: vec![
+                doctor::Check::ok("daemon", String::from("running")),
+                doctor::Check::warn(
+                    "udp",
+                    String::from("direct UDP blocked"),
+                    String::from("open UDP 41641"),
+                ),
+                doctor::Check {
+                    name: String::from("control"),
+                    verdict: Verdict::Fail,
+                    code: Some(ErrorCode::NotRunning.as_str().to_owned()),
+                    message: String::from("connection refused"),
+                    hint: String::from("check network access"),
+                    fallback_reasons: Vec::new(),
+                },
+            ],
+        };
+
+        let plain = format_report_with_style(&report, Style::plain());
+        let styled = format_report_with_style(&report, Style::styled());
+
+        assert!(!plain.contains("\x1b["), "{plain}");
+        assert!(styled.contains("\x1b[32mok\x1b[0m   running"));
+        assert!(styled.contains("\x1b[33mwarn\x1b[0m direct UDP blocked"));
+        assert!(styled.contains("\x1b[1;31mfail\x1b[0m connection refused"));
+        assert!(styled.contains("\x1b[2mfix: open UDP 41641\x1b[0m"));
+        assert!(styled.contains("\x1b[1mRelays:\x1b[0m\n"));
+        assert!(styled.contains("\x1b[32mreachable\x1b[0m    12 ms"));
+        assert!(styled.contains("\x1b[1;31munreachable\x1b[0m\n"));
+        assert!(styled.contains("\x1b[1mSummary:\x1b[0m "));
+        assert_eq!(strip_ansi(&styled), plain);
+    }
+
+    #[test]
+    fn peers_and_services_plain_and_styled_preserve_alignment() {
+        let peers = vec![
+            PeerView {
+                key: String::from("k1"),
+                name: String::from("api-server"),
+                ip6: String::from("fd00::1"),
+                tun_addr: None,
+                tags: Vec::new(),
+                shared: false,
+                online: true,
+                paused: false,
+                path: Some(String::from("direct")),
+                rtt_ms: Some(8),
+                fallback_reason: None,
+                kx: None,
+                allow_in: Vec::new(),
+                allow_out: Vec::new(),
+                services: vec![ServiceView {
+                    proto: String::from("tcp"),
+                    port: 8080,
+                }],
+            },
+            PeerView {
+                key: String::from("k2"),
+                name: String::from("db"),
+                ip6: String::from("fd00::2"),
+                tun_addr: None,
+                tags: Vec::new(),
+                shared: true,
+                online: false,
+                paused: true,
+                path: None,
+                rtt_ms: None,
+                fallback_reason: None,
+                kx: None,
+                allow_in: Vec::new(),
+                allow_out: Vec::new(),
+                services: Vec::new(),
+            },
+            PeerView {
+                key: String::from("k3"),
+                name: String::from("worker"),
+                ip6: String::from("fd00::3"),
+                tun_addr: None,
+                tags: Vec::new(),
+                shared: false,
+                online: false,
+                paused: false,
+                path: None,
+                rtt_ms: None,
+                fallback_reason: None,
+                kx: None,
+                allow_in: Vec::new(),
+                allow_out: Vec::new(),
+                services: Vec::new(),
+            },
+        ];
+
+        let plain_peers = format_peers(&peers, Style::plain());
+        let styled_peers = format_peers(&peers, Style::styled());
+        assert!(!plain_peers.contains("\x1b["), "{plain_peers}");
+        assert!(styled_peers.contains("\x1b[1mNAME\x1b[0m"));
+        assert!(styled_peers.contains("\x1b[32myes\x1b[0m     "));
+        assert!(styled_peers.contains("\x1b[33mpaused\x1b[0m  "));
+        assert!(styled_peers.contains("\x1b[31mno\x1b[0m      "));
+        assert_eq!(strip_ansi(&styled_peers), plain_peers);
+
+        let services = ServicesView {
+            published: Vec::new(),
+            expose: Vec::new(),
+            all_tcp: false,
+            forward: Vec::new(),
+            proxy: None,
+            peers: Vec::new(),
+        };
+        let plain_services = format_services(&services, Style::plain());
+        let styled_services = format_services(&services, Style::styled());
+        assert!(!plain_services.contains("\x1b["), "{plain_services}");
+        assert!(styled_services.contains("\x1b[1mpublished\x1b[0m  \x1b[2mno ports\x1b[0m"));
+        assert!(styled_services.contains("\x1b[1mpeer ports\x1b[0m "));
+        assert_eq!(strip_ansi(&styled_services), plain_services);
+    }
+
+    #[test]
+    fn format_services_renders_forward_sources_and_not_running() {
+        let services = ServicesView {
+            published: Vec::new(),
+            expose: Vec::new(),
+            all_tcp: false,
+            forward: vec![
+                ForwardView {
+                    local: String::from("127.0.0.1:5432"),
+                    node: String::from("db"),
+                    port: 5432,
+                    via: None,
+                    target: None,
+                    unix: false,
+                    udp: false,
+                    address: None,
+                    from: Vec::new(),
+                    sources: Vec::new(),
+                    not_running: None,
+                },
+                ForwardView {
+                    local: String::from("10.0.1.10:5432"),
+                    node: String::from("db"),
+                    port: 5432,
+                    via: None,
+                    target: None,
+                    unix: false,
+                    udp: false,
+                    address: Some(std::net::IpAddr::V4(std::net::Ipv4Addr::new(10, 0, 1, 10))),
+                    from: vec![String::from("10.0.1.0/24")],
+                    sources: vec![String::from("10.0.1.0/24"), String::from("10.0.2.0/24")],
+                    not_running: None,
+                },
+                ForwardView {
+                    local: String::from("10.0.1.10:8080"),
+                    node: String::from("router"),
+                    port: 8080,
+                    via: Some(String::from("router")),
+                    target: Some(String::from("10.0.3.5")),
+                    unix: false,
+                    udp: true,
+                    address: Some(std::net::IpAddr::V4(std::net::Ipv4Addr::new(10, 0, 1, 10))),
+                    from: vec![String::from("10.0.1.0/24")],
+                    sources: vec![String::from("10.0.1.0/24")],
+                    not_running: Some(String::from("address not assigned")),
+                },
+            ],
+            proxy: None,
+            peers: Vec::new(),
+        };
+
+        let plain = format_services(&services, Style::plain());
+        let styled = format_services(&services, Style::styled());
+        assert!(!plain.contains("\x1b["), "{plain}");
+        assert!(styled.contains("\x1b[1mforward\x1b[0m    "), "{styled}");
+        assert_eq!(strip_ansi(&styled), plain);
+
+        let lines: Vec<&str> = plain.lines().collect();
+        assert_eq!(
+            lines[1], "forward    127.0.0.1:5432 -> db:5432",
+            "loopback forward should have no trailing spaces: {plain}"
+        );
+        assert_eq!(
+            lines[2], "forward    10.0.1.10:5432 -> db:5432  from 10.0.1.0/24, 10.0.2.0/24",
+            "{plain}"
+        );
+        assert_eq!(
+            lines[3],
+            "forward    10.0.1.10:8080 (UDP) -> router -> 10.0.3.5:8080  (not running: address not assigned)",
+            "{plain}"
+        );
+    }
+
+    #[test]
+    fn cross_org_inspect_plain_and_styled() {
+        let auth = latchet_proto::cross_org::CrossOrgAuthorization {
+            version: 1,
+            id: [0x11; 16],
+            customer_network_id: latchet_proto::identity::NetworkId::from_bytes([0x22; 16]),
+            vendor_network_id: latchet_proto::identity::NetworkId::from_bytes([0x33; 16]),
+            connector_vendor_key: latchet_proto::identity::NodeId::from_bytes([0x44; 32]),
+            not_before: 1_700_000_000,
+            not_after: 1_700_086_400,
+            max_streams: 64,
+            max_new_streams_per_sec: 50,
+            subjects: Vec::new(),
+            services: Vec::new(),
+        };
+        let object = crate::cross_org::InspectedObject::Authorization(
+            crate::cross_org::InspectedAuthorization {
+                authorization: auth,
+                state: crate::cross_org::AuthorizationState::FullySigned,
+                customer_present: true,
+                vendor_present: true,
+                customer_status: crate::cross_org::SignatureSlotStatus::Valid,
+                vendor_status: crate::cross_org::SignatureSlotStatus::Invalid,
+            },
+        );
+        let plain = format_cross_org_inspect(&object, true, Style::plain());
+        let styled = format_cross_org_inspect(&object, true, Style::styled());
+        assert!(!plain.contains("\x1b["), "{plain}");
+        assert!(
+            styled.contains("\x1b[1mobject:\x1b[0m authorization (\x1b[32mfully signed\x1b[0m)"),
+            "{styled}"
+        );
+        assert!(plain.contains("limits: 64 concurrent streams, 50 new streams/sec"));
+        assert!(!plain.contains("fully_signed"));
+        assert!(!plain.contains("max_streams"));
+        assert!(!plain.contains("max_new_streams_per_sec"));
+        assert!(styled.contains("\x1b[1mcustomer signature:\x1b[0m \x1b[32mvalid\x1b[0m"));
+        assert!(styled.contains("\x1b[1mvendor signature:\x1b[0m \x1b[1;31minvalid\x1b[0m"));
+        assert_eq!(strip_ansi(&styled), plain);
+    }
+
+    #[test]
+    fn cross_org_inspect_formats_all_authorization_and_revocation_states() {
+        let auth = latchet_proto::cross_org::CrossOrgAuthorization {
+            version: 2,
+            id: [0x11; 16],
+            customer_network_id: latchet_proto::identity::NetworkId::from_bytes([0x22; 16]),
+            vendor_network_id: latchet_proto::identity::NetworkId::from_bytes([0x33; 16]),
+            connector_vendor_key: latchet_proto::identity::NodeId::from_bytes([0x44; 32]),
+            not_before: 1_700_000_000,
+            not_after: 1_700_086_400,
+            max_streams: 32,
+            max_new_streams_per_sec: 10,
+            subjects: Vec::new(),
+            services: Vec::new(),
+        };
+
+        for (state, customer_status, vendor_status, expected_state, expected_cust, expected_vend) in [
+            (
+                crate::cross_org::AuthorizationState::BareBody,
+                crate::cross_org::SignatureSlotStatus::Empty,
+                crate::cross_org::SignatureSlotStatus::Missing,
+                "unsigned body",
+                "not signed",
+                "missing",
+            ),
+            (
+                crate::cross_org::AuthorizationState::UnsignedSlots,
+                crate::cross_org::SignatureSlotStatus::Empty,
+                crate::cross_org::SignatureSlotStatus::Empty,
+                "unsigned (empty slots)",
+                "not signed",
+                "not signed",
+            ),
+            (
+                crate::cross_org::AuthorizationState::PartiallySigned,
+                crate::cross_org::SignatureSlotStatus::Present,
+                crate::cross_org::SignatureSlotStatus::Empty,
+                "partially signed",
+                "present (not verified)",
+                "not signed",
+            ),
+            (
+                crate::cross_org::AuthorizationState::FullySigned,
+                crate::cross_org::SignatureSlotStatus::Valid,
+                crate::cross_org::SignatureSlotStatus::Invalid,
+                "fully signed",
+                "valid",
+                "invalid",
+            ),
+        ] {
+            let info = crate::cross_org::InspectedAuthorization {
+                authorization: auth.clone(),
+                state,
+                customer_present: matches!(
+                    customer_status,
+                    crate::cross_org::SignatureSlotStatus::Present
+                        | crate::cross_org::SignatureSlotStatus::Valid
+                        | crate::cross_org::SignatureSlotStatus::Invalid
+                ),
+                vendor_present: matches!(
+                    vendor_status,
+                    crate::cross_org::SignatureSlotStatus::Present
+                        | crate::cross_org::SignatureSlotStatus::Valid
+                        | crate::cross_org::SignatureSlotStatus::Invalid
+                ),
+                customer_status,
+                vendor_status,
+            };
+            let plain = format_cross_org_authorization_inspect(&info, Style::plain());
+            assert!(
+                plain.contains(&format!("object: authorization ({expected_state})")),
+                "{plain}"
+            );
+            assert!(
+                plain.contains(&format!("customer signature: {expected_cust}")),
+                "{plain}"
+            );
+            assert!(
+                plain.contains(&format!("vendor signature: {expected_vend}")),
+                "{plain}"
+            );
+            assert!(plain.contains("limits: 32 concurrent streams, 10 new streams/sec"));
+            for forbidden in [
+                "bare_body",
+                "unsigned_slots",
+                "partially_signed",
+                "fully_signed",
+                "max_streams",
+                "max_new_streams_per_sec",
+            ] {
+                assert!(
+                    !plain.contains(forbidden),
+                    "unexpected {forbidden} in {plain}"
+                );
+            }
+        }
+
+        let rev = latchet_proto::cross_org::CrossOrgRevocation {
+            list_version: 3,
+            network_id: latchet_proto::identity::NetworkId::from_bytes([0xAA; 16]),
+            issued_at: 1_700_000_000,
+            entries: vec![
+                latchet_proto::cross_org::RevocationEntry::Authorization([0x11; 16]),
+                latchet_proto::cross_org::RevocationEntry::VendorSubject(
+                    latchet_proto::identity::NodeId::from_bytes([0x55; 32]),
+                ),
+            ],
+        };
+
+        let rev_role_not_allowed = crate::cross_org::InspectedRevocation {
+            revocation: rev.clone(),
+            signature_present: true,
+            verified_by: None,
+            customer_check: crate::cross_org::RevocationKeyCheck::RoleNotAllowed,
+            vendor_check: crate::cross_org::RevocationKeyCheck::Unchecked,
+        };
+        let plain =
+            format_cross_org_revocation_inspect(&rev_role_not_allowed, true, Style::plain());
+        assert!(plain.contains("  - authorization 11111111111111111111111111111111"));
+        assert!(plain.contains(&format!("  - vendor subject {}", "55".repeat(32))));
+        assert!(
+            plain.contains(
+                "signature: role not allowed (customer: role not allowed, vendor: not checked)"
+            ),
+            "{plain}"
+        );
+        for forbidden in ["kind 1", "kind 2", "vendor_subject", "role_not_allowed"] {
+            assert!(
+                !plain.contains(forbidden),
+                "unexpected {forbidden} in {plain}"
+            );
+        }
+
+        let rev_missing = crate::cross_org::InspectedRevocation {
+            revocation: rev.clone(),
+            signature_present: false,
+            verified_by: None,
+            customer_check: crate::cross_org::RevocationKeyCheck::Missing,
+            vendor_check: crate::cross_org::RevocationKeyCheck::Unchecked,
+        };
+        let plain_missing = format_cross_org_revocation_inspect(&rev_missing, true, Style::plain());
+        assert!(
+            plain_missing.contains("signature: missing"),
+            "{plain_missing}"
+        );
+        let plain_unsigned =
+            format_cross_org_revocation_inspect(&rev_missing, false, Style::plain());
+        assert!(
+            plain_unsigned.contains("signature: not signed"),
+            "{plain_unsigned}"
+        );
+
+        let rev_unverified = crate::cross_org::InspectedRevocation {
+            revocation: rev,
+            signature_present: true,
+            verified_by: None,
+            customer_check: crate::cross_org::RevocationKeyCheck::Unchecked,
+            vendor_check: crate::cross_org::RevocationKeyCheck::Unchecked,
+        };
+        let plain_unverified =
+            format_cross_org_revocation_inspect(&rev_unverified, false, Style::plain());
+        assert!(
+            plain_unverified.contains("signature: present (not verified)"),
+            "{plain_unverified}"
+        );
+    }
+
+    #[test]
+    fn decide_installed_up_handles_stopped_unjoined_running_privilege_and_foreground_flags() {
+        use sys::state_dir::{InstalledDaemon, InstalledScope, InstalledState};
+
+        let stopped_registered = InstalledDaemon {
+            scope: InstalledScope::System,
+            state_dir: PathBuf::from("/var/lib/latchet"),
+            state: InstalledState::Stopped,
+            registered: Some(true),
+            service_installed: true,
+        };
+        assert_eq!(
+            decide_installed_up(&stopped_registered, None, &UpArgs::default(), None),
+            InstalledUpDecision::StartService
+        );
+
+        let stopped_unknown_reg = InstalledDaemon {
+            registered: None,
+            ..stopped_registered.clone()
+        };
+        assert_eq!(
+            decide_installed_up(&stopped_unknown_reg, None, &UpArgs::default(), None),
+            InstalledUpDecision::StartService
+        );
+
+        let stopped_unjoined = InstalledDaemon {
+            registered: Some(false),
+            ..stopped_registered.clone()
+        };
+        assert_eq!(
+            decide_installed_up(&stopped_unjoined, None, &UpArgs::default(), None),
+            InstalledUpDecision::InstalledError
+        );
+        let unjoined_err = installed_daemon_error(&stopped_unjoined);
+        assert_eq!(unjoined_err.code, ErrorCode::NotRunning);
+
+        let stopped_no_service = InstalledDaemon {
+            service_installed: false,
+            ..stopped_registered.clone()
+        };
+        assert_eq!(
+            decide_installed_up(&stopped_no_service, None, &UpArgs::default(), None),
+            InstalledUpDecision::InstalledError
+        );
+
+        let running = InstalledDaemon {
+            state: InstalledState::Running,
+            ..stopped_registered.clone()
+        };
+        assert_eq!(
+            decide_installed_up(&running, None, &UpArgs::default(), None),
+            InstalledUpDecision::InstalledError
+        );
+
+        // Without root on Linux, /var/lib/latchet returns PermissionDenied even when stopped.
+        let denied = InstalledDaemon {
+            state: InstalledState::PermissionDenied,
+            registered: None,
+            ..stopped_registered.clone()
+        };
+        assert_eq!(
+            decide_installed_up(&denied, Some(false), &UpArgs::default(), None),
+            InstalledUpDecision::StoppedNeedsPrivilege
+        );
+        let priv_err = stopped_needs_privilege_error(&denied);
+        assert_eq!(priv_err.code, ErrorCode::PermissionDenied);
+        assert!(priv_err.message.contains("stopped"));
+        assert!(priv_err.hint.contains("up"));
+
+        assert_eq!(
+            decide_installed_up(&denied, Some(true), &UpArgs::default(), None),
+            InstalledUpDecision::InstalledError
+        );
+        assert_eq!(
+            decide_installed_up(&denied, None, &UpArgs::default(), None),
+            InstalledUpDecision::InstalledError
+        );
+
+        // Foreground-only flags must be rejected unless `--state-dir` is explicit.
+        assert_eq!(
+            decide_installed_up(&stopped_registered, None, &UpArgs::default(), Some("KEY")),
+            InstalledUpDecision::RefuseForegroundFlags
+        );
+        for args in [
+            UpArgs {
+                ephemeral: true,
+                ..UpArgs::default()
+            },
+            UpArgs {
+                config: Some(PathBuf::from("/tmp/latchet.conf")),
+                ..UpArgs::default()
+            },
+            UpArgs {
+                expose: vec![String::from("8080")],
+                ..UpArgs::default()
+            },
+            UpArgs {
+                forward: vec![String::from("8080 db:8080")],
+                ..UpArgs::default()
+            },
+        ] {
+            assert_eq!(
+                decide_installed_up(&stopped_registered, None, &args, None),
+                InstalledUpDecision::RefuseForegroundFlags
+            );
+            assert_eq!(
+                decide_installed_up(&denied, Some(false), &args, None),
+                InstalledUpDecision::RefuseForegroundFlags
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn wait_for_daemon_started_waits_for_real_node_state_and_detects_failures() {
+        use sys::state_dir::InstalledScope;
+
+        let make_status = |node: &str, state: &str, error: Option<ErrorObject>| {
+            let mut view = minimal_status_view(ControlView {
+                state: state.to_owned(),
+                attempt: None,
+                delay_ms: None,
+                code: error.as_ref().map(|e| e.code.as_str().to_owned()),
+                error,
+            });
+            view.node = node.to_owned();
+            view
+        };
+
+        // Connecting with empty node id must keep polling until registered with a real node id.
+        let calls = std::cell::Cell::new(0usize);
+        let started = wait_for_daemon_started_with(
+            InstalledScope::System,
+            Path::new("/tmp/test-started"),
+            Duration::from_secs(1),
+            Duration::from_millis(5),
+            Duration::from_millis(50),
+            |_| {
+                let n = calls.get() + 1;
+                calls.set(n);
+                let response = if n == 1 {
+                    Err(ErrorObject::from_code(ErrorCode::NotRunning))
+                } else {
+                    Ok(Vec::new())
+                };
+                async move { response }
+            },
+            |_, _| {
+                let n = calls.get();
+                let response = if n == 2 {
+                    Ok(make_status("", "connecting", None))
+                } else {
+                    Ok(make_status("node-123", "registered", None))
+                };
+                async move { response }
+            },
+            |_| None,
+            || async { Ok(Some(true)) },
+        )
+        .await
+        .expect("node registered");
+        assert_eq!(started.node, "node-123");
+        assert_eq!(calls.get(), 3);
+
+        // Daemon opens socket while starting, then node is removed and daemon exits.
+        let mut removed_calls = 0usize;
+        let removed = wait_for_daemon_started_with(
+            InstalledScope::System,
+            Path::new("/tmp/test-removed"),
+            Duration::from_secs(1),
+            Duration::from_millis(5),
+            Duration::from_millis(50),
+            |_| {
+                removed_calls += 1;
+                let response = if removed_calls == 1 {
+                    Ok(Vec::new())
+                } else {
+                    Err(ErrorObject::from_code(ErrorCode::NotRunning))
+                };
+                async move { response }
+            },
+            |_, _| {
+                let view = make_status("", "connecting", None);
+                async move { Ok(view) }
+            },
+            |_| Some(String::from("This node was removed from the network.")),
+            || async { Ok(Some(false)) },
+        )
+        .await
+        .expect_err("removed node must fail");
+        assert_eq!(removed.code, ErrorCode::NodeRemoved);
+        assert!(removed.message.contains("removed"));
+
+        // Daemon opens socket while starting, then exits without removal file.
+        let mut exit_calls = 0usize;
+        let exited = wait_for_daemon_started_with(
+            InstalledScope::System,
+            Path::new("/tmp/test-exited"),
+            Duration::from_secs(1),
+            Duration::from_millis(5),
+            Duration::from_millis(50),
+            |_| {
+                exit_calls += 1;
+                let response = if exit_calls == 1 {
+                    Ok(Vec::new())
+                } else {
+                    Err(ErrorObject::from_code(ErrorCode::NotRunning))
+                };
+                async move { response }
+            },
+            |_, _| {
+                let view = make_status("", "connecting", None);
+                async move { Ok(view) }
+            },
+            |_| None,
+            || async { Ok(Some(false)) },
+        )
+        .await
+        .expect_err("early daemon exit must fail");
+        assert_eq!(exited.code, ErrorCode::NotRunning);
+
+        // Daemon never opens socket (e.g. unusable state directory) and service manager reports stopped.
+        let died_early = wait_for_daemon_started_with(
+            InstalledScope::System,
+            Path::new("/tmp/test-unusable"),
+            Duration::from_secs(1),
+            Duration::from_millis(5),
+            Duration::from_millis(10),
+            |_| async { Err(ErrorObject::from_code(ErrorCode::NotRunning)) },
+            |_, _| async { Err(ErrorObject::from_code(ErrorCode::NotRunning)) },
+            |_| None,
+            || async { Ok(Some(false)) },
+        )
+        .await
+        .expect_err("service exiting before socket bind must fail");
+        assert_eq!(died_early.code, ErrorCode::NotRunning);
+
+        // Daemon reports permanent control failure.
+        let failed = wait_for_daemon_started_with(
+            InstalledScope::System,
+            Path::new("/tmp/test-failed"),
+            Duration::from_secs(1),
+            Duration::from_millis(5),
+            Duration::from_millis(50),
+            |_| async { Ok(Vec::new()) },
+            |_, _| {
+                let err = ErrorObject::new(ErrorCode::NodeRemoved, "Node was removed.");
+                let view = make_status("node-123", "failed", Some(err));
+                async move { Ok(view) }
+            },
+            |_| None,
+            || async { Ok(Some(true)) },
+        )
+        .await
+        .expect_err("failed control state must fail");
+        assert_eq!(failed.code, ErrorCode::NodeRemoved);
+
+        // Timeout while stuck connecting says the service is running and still connecting.
+        let timed_out = wait_for_daemon_started_with(
+            InstalledScope::System,
+            Path::new("/tmp/test-timeout"),
+            Duration::from_millis(20),
+            Duration::from_millis(5),
+            Duration::from_millis(50),
+            |_| async { Ok(Vec::new()) },
+            |_, _| {
+                let view = make_status("", "connecting", None);
+                async move { Ok(view) }
+            },
+            |_| None,
+            || async { Ok(Some(true)) },
+        )
+        .await
+        .expect_err("stuck connecting must time out");
+        assert_eq!(timed_out.code, ErrorCode::Timeout);
+        assert!(timed_out.message.contains("running and still connecting"));
+    }
+
+    #[tokio::test]
+    async fn wait_for_daemon_started_handles_two_networks() {
+        use latchet_proto::identity::NetworkId;
+        use latchet_tun::joined::{Further, Joined};
+        use sys::state_dir::InstalledScope;
+
+        let make_status = |node: &str, state: &str| {
+            let mut view = minimal_status_view(ControlView {
+                state: state.to_owned(),
+                attempt: None,
+                delay_ms: None,
+                code: None,
+                error: None,
+            });
+            view.node = node.to_owned();
+            view
+        };
+
+        let first_id = NetworkId::from_bytes([1; 16]);
+        let second_id = NetworkId::from_bytes([2; 16]);
+        let make_network =
+            |id: NetworkId, suffix: &str, running: bool| crate::daemon::view::NetworkStateView {
+                network: crate::daemon::view::NetworkView {
+                    id: id.to_string(),
+                    suffix: suffix.to_owned(),
+                },
+                running,
+                exit: false,
+                error: None,
+            };
+
+        let dir =
+            std::env::temp_dir().join(format!("latchet-wait-two-networks-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let further = Further {
+            id: second_id,
+            dir: String::from("2"),
+        };
+        std::fs::create_dir_all(further.path(&dir)).unwrap();
+        let write_state = |path: &Path, id: NetworkId, suffix: &str, control: &str| {
+            let state = json!({
+                "version": 1,
+                "node_id": "11".repeat(32),
+                "name": "box",
+                "control": control,
+                "server_key": "22".repeat(32),
+                "network": {
+                    "id": id.to_string(),
+                    "suffix": suffix,
+                },
+            });
+            std::fs::write(path.join(naming::STATE_FILE), state.to_string()).unwrap();
+        };
+        write_state(&dir, first_id, "first.latchet", "first.example:443");
+        write_state(
+            &further.path(&dir),
+            second_id,
+            "second.latchet",
+            "second.example:443",
+        );
+        let mut list = Joined::default();
+        list.networks.push(further);
+        list.save(&dir).unwrap();
+
+        // First network cannot reach its server, while the second network connects.
+        let mut polls = 0usize;
+        let started = wait_for_daemon_started_with(
+            InstalledScope::System,
+            &dir,
+            Duration::from_secs(1),
+            Duration::from_millis(5),
+            Duration::from_millis(50),
+            |_| {
+                polls += 1;
+                let nets = if polls == 1 {
+                    vec![
+                        make_network(first_id, "first.latchet", false),
+                        make_network(second_id, "second.latchet", false),
+                    ]
+                } else {
+                    vec![
+                        make_network(first_id, "first.latchet", false),
+                        make_network(second_id, "second.latchet", true),
+                    ]
+                };
+                async move { Ok(nets) }
+            },
+            |_, network| {
+                let view = if network.as_deref() == Some(&second_id.to_string()) {
+                    make_status("node-second", "registered")
+                } else {
+                    make_status("node-first", "connecting")
+                };
+                async move { Ok(view) }
+            },
+            |_| None,
+            || async { Ok(Some(true)) },
+        )
+        .await
+        .expect("connected second network counts as started");
+        assert_eq!(started.node, "node-second");
+        assert_eq!(polls, 2);
+
+        // Neither network connects: timeout says the service runs and is still connecting,
+        // and names the servers that do not answer.
+        let timed_out = wait_for_daemon_started_with(
+            InstalledScope::System,
+            &dir,
+            Duration::from_millis(20),
+            Duration::from_millis(5),
+            Duration::from_millis(50),
+            |_| {
+                let nets = vec![
+                    make_network(first_id, "first.latchet", false),
+                    make_network(second_id, "second.latchet", false),
+                ];
+                async move { Ok(nets) }
+            },
+            |_, _| {
+                let view = make_status("", "connecting");
+                async move { Ok(view) }
+            },
+            |_| None,
+            || async { Ok(Some(true)) },
+        )
+        .await
+        .expect_err("unconnected networks must time out");
+        assert_eq!(timed_out.code, ErrorCode::Timeout);
+        assert!(
+            timed_out.message.contains("running and still connecting"),
+            "unexpected message: {}",
+            timed_out.message
+        );
+        assert!(
+            timed_out.message.contains("first.example:443")
+                && timed_out.message.contains("second.example:443"),
+            "expected both unanswered servers in message: {}",
+            timed_out.message
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn wait_for_daemon_started_preserves_known_network_error_at_timeout() {
+        use latchet_proto::identity::NetworkId;
+        use sys::state_dir::InstalledScope;
+
+        let make_status = |node: &str, state: &str, error: Option<ErrorObject>| {
+            let mut view = minimal_status_view(ControlView {
+                state: state.to_owned(),
+                attempt: None,
+                delay_ms: None,
+                code: error.as_ref().map(|e| e.code.as_str().to_owned()),
+                error,
+            });
+            view.node = node.to_owned();
+            view
+        };
+
+        // A network in Method::Networks with a changed server key must keep its own
+        // error message and hint at timeout instead of saying the server does not answer.
+        let key_error = ErrorObject::from_code(ErrorCode::ServerKeyChanged);
+        let net_id = NetworkId::from_bytes([7; 16]);
+        let key_err_for_poll = key_error.clone();
+        let timed_out = wait_for_daemon_started_with(
+            InstalledScope::System,
+            Path::new("/tmp/test-server-key-changed"),
+            Duration::from_millis(20),
+            Duration::from_millis(5),
+            Duration::from_millis(50),
+            move |_| {
+                let nets = vec![crate::daemon::view::NetworkStateView {
+                    network: crate::daemon::view::NetworkView {
+                        id: net_id.to_string(),
+                        suffix: String::from("corp.latchet"),
+                    },
+                    running: false,
+                    exit: false,
+                    error: Some(key_err_for_poll.clone()),
+                }];
+                async move { Ok(nets) }
+            },
+            |_, _| {
+                let view = make_status("", "connecting", None);
+                async move { Ok(view) }
+            },
+            |_| None,
+            || async { Ok(Some(true)) },
+        )
+        .await
+        .expect_err("server key mismatch must fail at timeout");
+        assert_eq!(timed_out.code, ErrorCode::ServerKeyChanged);
+        assert_eq!(timed_out.message, key_error.message);
+        assert_eq!(timed_out.hint, key_error.hint);
+        assert!(!timed_out.message.contains("does not answer"));
+        assert!(!timed_out.hint.contains("connects on its own"));
+
+        // A TLS failure reported on StatusView.control.error while connecting must
+        // likewise be shown with its own message and hint at timeout.
+        let tls_error = ErrorObject::from_code(ErrorCode::TlsInvalid);
+        let tls_err_for_poll = tls_error.clone();
+        let timed_out_tls = wait_for_daemon_started_with(
+            InstalledScope::System,
+            Path::new("/tmp/test-tls-failure"),
+            Duration::from_millis(20),
+            Duration::from_millis(5),
+            Duration::from_millis(50),
+            |_| async { Ok(Vec::new()) },
+            move |_, _| {
+                let view = make_status("", "connecting", Some(tls_err_for_poll.clone()));
+                async move { Ok(view) }
+            },
+            |_| None,
+            || async { Ok(Some(true)) },
+        )
+        .await
+        .expect_err("TLS failure must fail at timeout");
+        assert_eq!(timed_out_tls.code, ErrorCode::TlsInvalid);
+        assert_eq!(timed_out_tls.message, tls_error.message);
+        assert_eq!(timed_out_tls.hint, tls_error.hint);
+        assert!(!timed_out_tls.message.contains("does not answer"));
+        assert!(!timed_out_tls.hint.contains("connects on its own"));
+
+        // A transient error on an early poll (e.g. socket timeout once) that is gone
+        // on later daemon answers must not mask "still connecting" at timeout.
+        let mut transient_poll = 0usize;
+        let cleared_poll_err = wait_for_daemon_started_with(
+            InstalledScope::System,
+            Path::new("/tmp/test-transient-poll-error"),
+            Duration::from_millis(30),
+            Duration::from_millis(5),
+            Duration::from_millis(50),
+            |_| {
+                transient_poll += 1;
+                let response = if transient_poll == 1 {
+                    Err(ErrorObject::new(
+                        ErrorCode::Internal,
+                        "socket timed out once",
+                    ))
+                } else {
+                    Ok(Vec::new())
+                };
+                async move { response }
+            },
+            |_, _| {
+                let view = make_status("", "connecting", None);
+                async move { Ok(view) }
+            },
+            |_| None,
+            || async { Ok(Some(true)) },
+        )
+        .await
+        .expect_err("stuck connecting after transient poll error must time out");
+        assert!(transient_poll >= 2);
+        assert_eq!(cleared_poll_err.code, ErrorCode::Timeout);
+        assert!(cleared_poll_err
+            .message
+            .contains("running and still connecting"));
+
+        // A control error reported on an earlier poll that later disappears must also
+        // fall back to "still connecting" at timeout.
+        let mut transient_ctrl_poll = 0usize;
+        let cleared_ctrl_err = wait_for_daemon_started_with(
+            InstalledScope::System,
+            Path::new("/tmp/test-transient-control-error"),
+            Duration::from_millis(30),
+            Duration::from_millis(5),
+            Duration::from_millis(50),
+            |_| async { Ok(Vec::new()) },
+            |_, _| {
+                transient_ctrl_poll += 1;
+                let err = if transient_ctrl_poll == 1 {
+                    Some(ErrorObject::from_code(ErrorCode::TlsInvalid))
+                } else {
+                    None
+                };
+                let view = make_status("", "connecting", err);
+                async move { Ok(view) }
+            },
+            |_| None,
+            || async { Ok(Some(true)) },
+        )
+        .await
+        .expect_err("stuck connecting after cleared control error must time out");
+        assert!(transient_ctrl_poll >= 2);
+        assert_eq!(cleared_ctrl_err.code, ErrorCode::Timeout);
+        assert!(cleared_ctrl_err
+            .message
+            .contains("running and still connecting"));
+    }
+
+    #[test]
+    fn exit_node_cli_flags_and_subcommands_parse() {
+        let parse = |argv: &[&str]| -> Cli {
+            let matches = cli_command()
+                .try_get_matches_from(argv)
+                .unwrap_or_else(|err| panic!("{argv:?} failed: {err}"));
+            Cli::from_arg_matches(&matches).expect("from_arg_matches")
+        };
+
+        // Bare --exit-node parses as Some(None) (keep any saved choice) on both `up` and `login`.
+        for sub in ["up", "login"] {
+            let cli = parse(&["latchet", sub, "--tun", "--exit-node"]);
+            let args = match cli.command {
+                Command::Up { args } | Command::Login { args, .. } => args,
+                other => panic!("unexpected command: {other:?}"),
+            };
+            assert!(args.tun);
+            assert_eq!(args.exit_node, Some(None));
+
+            let cli = parse(&["latchet", sub, "--exit-node", "--tun"]);
+            let args = match cli.command {
+                Command::Up { args } | Command::Login { args, .. } => args,
+                other => panic!("unexpected command: {other:?}"),
+            };
+            assert!(args.tun);
+            assert_eq!(args.exit_node, Some(None));
+
+            let cli = parse(&["latchet", sub, "--tun", "--exit-node=auto"]);
+            let args = match cli.command {
+                Command::Up { args } | Command::Login { args, .. } => args,
+                other => panic!("unexpected command: {other:?}"),
+            };
+            assert_eq!(
+                args.exit_node.as_ref().and_then(|v| v.as_deref()),
+                Some("auto")
+            );
+
+            let cli = parse(&["latchet", sub, "--tun", "--exit-node=eu-gw"]);
+            let args = match cli.command {
+                Command::Up { args } | Command::Login { args, .. } => args,
+                other => panic!("unexpected command: {other:?}"),
+            };
+            assert_eq!(
+                args.exit_node.as_ref().and_then(|v| v.as_deref()),
+                Some("eu-gw")
+            );
+
+            let cli = parse(&["latchet", sub, "--tun", "--exit-node", "us-gw"]);
+            let args = match cli.command {
+                Command::Up { args } | Command::Login { args, .. } => args,
+                other => panic!("unexpected command: {other:?}"),
+            };
+            assert_eq!(
+                args.exit_node.as_ref().and_then(|v| v.as_deref()),
+                Some("us-gw")
+            );
+        }
+
+        // `latchet exit-node list`, `ls`, bare `exit-node`, `--json`, and `--network`.
+        for argv in [
+            &["latchet", "exit-node", "list"][..],
+            &["latchet", "exit-node", "ls"][..],
+            &["latchet", "exit-node"][..],
+            &["latchet", "exit-node", "list", "--json"][..],
+            &["latchet", "exit-node", "list", "--network", "beta-owl"][..],
+            &["latchet", "exit-node", "--network", "beta-owl", "list"][..],
+        ] {
+            let cli = parse(argv);
+            assert!(matches!(cli.command, Command::ExitNode { .. }));
+        }
+
+        // `latchet set exit-node` accepts off/on/auto/peer, optionally with `--network`.
+        for val in ["off", "on", "auto", "eu-gw"] {
+            let cli = parse(&["latchet", "set", "exit-node", val]);
+            match cli.command {
+                Command::Set { name, value, .. } => {
+                    assert_eq!(name, "exit-node");
+                    assert_eq!(value, val);
+                }
+                other => panic!("unexpected command: {other:?}"),
+            }
+            let cli = parse(&["latchet", "set", "exit-node", val, "--network", "beta-owl"]);
+            match cli.command {
+                Command::Set {
+                    name,
+                    value,
+                    network,
+                } => {
+                    assert_eq!(name, "exit-node");
+                    assert_eq!(value, val);
+                    assert_eq!(network.as_deref(), Some("beta-owl"));
+                }
+                other => panic!("unexpected command: {other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn exit_node_list_and_settings_text_render_selection_modes() {
+        let empty_off = ExitNodeListView::default();
+        assert_eq!(empty_off.mode, "off");
+        assert_eq!(empty_off.pinned, None);
+        assert!(empty_off.exit_nodes.is_empty());
+        let rendered_off = format_exit_nodes_text(&empty_off);
+        assert_eq!(
+            rendered_off,
+            "selection off\nno approved exit nodes available to this node"
+        );
+        assert!(!rendered_off.contains("latchet set exit-node"));
+
+        let empty_auto = ExitNodeListView {
+            mode: String::from("auto"),
+            ..Default::default()
+        };
+        let rendered_auto = format_exit_nodes_text(&empty_auto);
+        assert_eq!(
+            rendered_auto,
+            "selection auto\nno approved exit nodes available to this node"
+        );
+        assert!(!rendered_auto.contains("latchet set exit-node"));
+
+        let empty_pinned = ExitNodeListView {
+            mode: String::from("pinned"),
+            pinned: Some(String::from("eu-gw")),
+            routing_installed: Some(true),
+            ..Default::default()
+        };
+        let rendered_pinned = format_exit_nodes_text(&empty_pinned);
+        assert!(
+            rendered_pinned.starts_with("selection pinned (eu-gw)\n"),
+            "{rendered_pinned}"
+        );
+        assert!(
+            rendered_pinned.contains("no approved exit nodes available to this node"),
+            "{rendered_pinned}"
+        );
+        assert!(
+            rendered_pinned.contains("public traffic stays blocked"),
+            "{rendered_pinned}"
+        );
+        assert!(
+            rendered_pinned.contains("latchet set exit-node off"),
+            "{rendered_pinned}"
+        );
+        assert!(
+            rendered_pinned.contains("latchet set exit-node auto"),
+            "{rendered_pinned}"
+        );
+
+        let leaking = format_exit_nodes_text(&ExitNodeListView {
+            ipv6_leak: Some(String::from("en0")),
+            ..empty_pinned.clone()
+        });
+        assert!(
+            leaking.contains("public IPv6 traffic still leaves through en0")
+                && !leaking.contains("public traffic stays blocked"),
+            "{leaking}"
+        );
+
+        let unsaid = format_exit_nodes_text(&ExitNodeListView {
+            routing_installed: None,
+            ..empty_pinned.clone()
+        });
+        assert!(!unsaid.contains("public traffic"), "{unsaid}");
+
+        let not_routed = format_exit_nodes_text(&ExitNodeListView {
+            routing_installed: Some(false),
+            hint_network: Some(String::from("beta-owl")),
+            ..empty_pinned
+        });
+        assert!(
+            not_routed.contains("public traffic goes out directly"),
+            "{not_routed}"
+        );
+        assert!(
+            not_routed.contains("latchet set exit-node auto --network beta-owl"),
+            "{not_routed}"
+        );
+
+        let populated = ExitNodeListView {
+            mode: String::from("pinned"),
+            pinned: Some("11".repeat(32)),
+            exit_nodes: vec![
+                crate::daemon::view::ExitRouterView {
+                    name: String::from("eu-gw"),
+                    key: "11".repeat(32),
+                    online: true,
+                    paused: false,
+                    router_enabled: true,
+                    active: true,
+                    pinned: true,
+                    path: Some(String::from("direct")),
+                    rtt_ms: Some(14),
+                },
+                crate::daemon::view::ExitRouterView {
+                    name: String::from("us-gw"),
+                    key: "22".repeat(32),
+                    online: false,
+                    paused: false,
+                    router_enabled: true,
+                    active: false,
+                    pinned: false,
+                    path: None,
+                    rtt_ms: None,
+                },
+            ],
+            ..Default::default()
+        };
+        let rendered = format_exit_nodes_text(&populated);
+        assert!(rendered.contains("selection pinned (eu-gw)"), "{rendered}");
+        assert!(rendered.contains("eu-gw"), "{rendered}");
+        assert!(rendered.contains("yes*"), "{rendered}");
+        assert!(rendered.contains("14ms"), "{rendered}");
+        assert!(rendered.contains("us-gw"), "{rendered}");
+
+        let pinned_settings = crate::daemon::settings::SettingsView {
+            exit_node: true,
+            exit_node_mode: Some(String::from("pinned")),
+            exit_node_peer: Some(String::from("eu-gw")),
+            ..Default::default()
+        };
+        assert!(settings_text(&pinned_settings).contains("exit-node pinned (eu-gw)"));
+
+        let auto_settings = crate::daemon::settings::SettingsView {
+            exit_node: true,
+            exit_node_mode: Some(String::from("auto")),
+            ..Default::default()
+        };
+        assert!(settings_text(&auto_settings).contains("exit-node auto"));
+    }
+
+    #[test]
+    fn exit_node_list_json_preserves_single_multi_and_error_fallback_shapes() {
+        let network = |id: &str, suffix: &str| crate::daemon::view::NetworkView {
+            id: id.to_owned(),
+            suffix: suffix.to_owned(),
+        };
+        let beta_list = ExitNodeListView {
+            mode: String::from("pinned"),
+            pinned: Some("11".repeat(32)),
+            exit_nodes: vec![crate::daemon::view::ExitRouterView {
+                name: String::from("eu-gw"),
+                key: "11".repeat(32),
+                online: true,
+                paused: false,
+                router_enabled: true,
+                active: true,
+                pinned: true,
+                path: Some(String::from("direct")),
+                rtt_ms: Some(12),
+            }],
+            ..Default::default()
+        };
+
+        let single = network_report::json_value(&Asked::One(beta_list.clone()), |list| json!(list));
+        assert_eq!(single["mode"], "pinned");
+        assert_eq!(single["exit_nodes"][0]["name"], "eu-gw");
+        assert!(single.get("networks").is_none());
+
+        let multi = network_report::json_value(
+            &Asked::Several(vec![
+                network_report::Answer {
+                    network: network("net-a", "alpha-cat"),
+                    answer: Ok(ExitNodeListView::default()),
+                },
+                network_report::Answer {
+                    network: network("net-b", "beta-owl"),
+                    answer: Ok(beta_list.clone()),
+                },
+            ]),
+            |list| json!(list),
+        );
+        assert_eq!(multi["mode"], "off");
+        assert_eq!(multi["exit_nodes"], json!([]));
+        assert_eq!(multi["networks"][0]["network"]["suffix"], "alpha-cat");
+        assert_eq!(multi["networks"][0]["mode"], "off");
+        assert_eq!(multi["networks"][1]["network"]["suffix"], "beta-owl");
+        assert_eq!(multi["networks"][1]["mode"], "pinned");
+        assert_eq!(multi["networks"][1]["exit_nodes"][0]["name"], "eu-gw");
+
+        let first_errored = network_report::json_value(
+            &Asked::Several(vec![
+                network_report::Answer {
+                    network: network("net-a", "alpha-cat"),
+                    answer: Err(ErrorObject::new(
+                        ErrorCode::ControlUnavailable,
+                        "alpha-cat is offline",
+                    )),
+                },
+                network_report::Answer {
+                    network: network("net-b", "beta-owl"),
+                    answer: Ok(beta_list),
+                },
+            ]),
+            |list| json!(list),
+        );
+        assert_eq!(first_errored["mode"], "off");
+        assert!(first_errored.get("pinned").is_none());
+        assert_eq!(first_errored["exit_nodes"], json!([]));
+        assert_eq!(
+            first_errored["networks"][0]["error"]["code"],
+            "control_unavailable"
+        );
+        assert_eq!(
+            first_errored["networks"][0]["network"]["suffix"],
+            "alpha-cat"
+        );
+        assert_eq!(first_errored["networks"][1]["mode"], "pinned");
+        assert_eq!(
+            first_errored["networks"][1]["network"]["suffix"],
+            "beta-owl"
+        );
+    }
+
+    #[tokio::test]
+    async fn exit_node_list_fans_out_across_networks_and_handles_partial_errors() {
+        use std::sync::Arc;
+        use tokio::sync::watch;
+
+        use crate::daemon::server::{serve, Handler, HandlerFuture};
+        use crate::sys::socket::Listener;
+
+        struct ExitNodesHandler {
+            fail_first: bool,
+        }
+
+        impl Handler for ExitNodesHandler {
+            fn handle(&self, method: Method, params: Value) -> HandlerFuture {
+                let fail_first = self.fail_first;
+                let result = match method {
+                    Method::Networks => Ok(json!([
+                        { "id": "net-a", "suffix": "alpha-cat", "running": true },
+                        { "id": "net-b", "suffix": "beta-owl", "running": true, "exit": true }
+                    ])),
+                    Method::ExitNodes => {
+                        let network = params
+                            .get("network")
+                            .and_then(Value::as_str)
+                            .unwrap_or_default();
+                        match network {
+                            "net-a" | "alpha-cat" if fail_first => Err(ErrorObject::new(
+                                ErrorCode::ControlUnavailable,
+                                "alpha-cat is disconnected",
+                            )),
+                            "net-a" | "alpha-cat" => Ok(json!(ExitNodeListView::default())),
+                            "net-b" | "beta-owl" => Ok(json!(ExitNodeListView {
+                                mode: String::from("pinned"),
+                                pinned: Some("11".repeat(32)),
+                                exit_nodes: vec![crate::daemon::view::ExitRouterView {
+                                    name: String::from("eu-gw"),
+                                    key: "11".repeat(32),
+                                    online: true,
+                                    paused: false,
+                                    router_enabled: true,
+                                    active: true,
+                                    pinned: true,
+                                    path: Some(String::from("direct")),
+                                    rtt_ms: Some(15),
+                                }],
+                                ..Default::default()
+                            })),
+                            other => Err(ErrorObject::new(
+                                ErrorCode::NotFound,
+                                format!("unknown network {other}"),
+                            )),
+                        }
+                    }
+                    other => Err(ErrorObject::new(
+                        ErrorCode::Unsupported,
+                        format!("unexpected method {other:?}"),
+                    )),
+                };
+                Box::pin(async move { result })
+            }
+        }
+
+        let dir_ok = std::env::temp_dir().join(format!("l-ex-ok-{}", std::process::id()));
+        std::fs::create_dir_all(&dir_ok).expect("create temp socket dir");
+        let listener = Listener::bind(&dir_ok).expect("bind socket");
+        let (shutdown, rx) = watch::channel(false);
+        let server = tokio::spawn(serve(
+            listener,
+            Arc::new(ExitNodesHandler { fail_first: false }),
+            rx,
+        ));
+
+        let all: Asked<ExitNodeListView> = network_report::ask(&dir_ok, Method::ExitNodes, None)
+            .await
+            .expect("multi-network exit-node ask succeeds");
+        let Asked::Several(answers) = all else {
+            panic!("expected Asked::Several for two networks");
+        };
+        assert_eq!(answers.len(), 2);
+        assert_eq!(answers[0].network.suffix, "alpha-cat");
+        assert_eq!(answers[0].answer.as_ref().unwrap().mode, "off");
+        assert_eq!(answers[1].network.suffix, "beta-owl");
+        let beta = answers[1].answer.as_ref().unwrap();
+        assert_eq!(beta.mode, "pinned");
+        assert_eq!(beta.exit_nodes.len(), 1);
+        assert!(beta.exit_nodes[0].active);
+
+        let named: Asked<ExitNodeListView> =
+            network_report::ask(&dir_ok, Method::ExitNodes, Some("beta-owl"))
+                .await
+                .expect("named network exit-node ask succeeds");
+        let Asked::One(only_beta) = named else {
+            panic!("expected Asked::One when --network is specified");
+        };
+        assert_eq!(only_beta.mode, "pinned");
+        assert_eq!(only_beta.exit_nodes[0].name, "eu-gw");
+
+        let _ = shutdown.send(true);
+        let _ = server.await;
+        let _ = std::fs::remove_dir_all(&dir_ok);
+
+        let dir_err = std::env::temp_dir().join(format!("l-ex-err-{}", std::process::id()));
+        std::fs::create_dir_all(&dir_err).expect("create temp socket dir");
+        let listener = Listener::bind(&dir_err).expect("bind socket");
+        let (shutdown, rx) = watch::channel(false);
+        let server = tokio::spawn(serve(
+            listener,
+            Arc::new(ExitNodesHandler { fail_first: true }),
+            rx,
+        ));
+
+        let partial: Asked<ExitNodeListView> =
+            network_report::ask(&dir_err, Method::ExitNodes, None)
+                .await
+                .expect("partial-error exit-node ask succeeds");
+        let Asked::Several(answers) = partial else {
+            panic!("expected Asked::Several on partial error");
+        };
+        assert_eq!(answers.len(), 2);
+        assert_eq!(answers[0].network.suffix, "alpha-cat");
+        let err = answers[0]
+            .answer
+            .as_ref()
+            .expect_err("disconnected network should return error");
+        assert_eq!(err.code, ErrorCode::ControlUnavailable);
+        assert_eq!(answers[1].network.suffix, "beta-owl");
+        assert_eq!(answers[1].answer.as_ref().unwrap().mode, "pinned");
+
+        let _ = shutdown.send(true);
+        let _ = server.await;
+        let _ = std::fs::remove_dir_all(&dir_err);
+    }
+
     #[test]
     fn a_join_key_is_read_as_one_line() {
         let cli = Cli::try_parse_from(["latchet", "login", "--join", "-"]).expect("parse");
@@ -8417,6 +12693,66 @@ mod tests {
     }
 
     #[test]
+    fn status_names_a_network_the_device_was_removed_from() {
+        let mut status = minimal_status_view(
+            serde_json::from_value(json!({ "state": "registered" })).expect("control"),
+        );
+        status.removed = vec![String::from("This device is no longer in b.latchet.")];
+        let lines = status_lines(&status);
+        assert!(
+            lines.iter().any(
+                |line| line.starts_with("removed") && line.ends_with("no longer in b.latchet.")
+            ),
+            "{lines:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn the_forwards_of_a_network_that_is_away_are_still_listed() {
+        use crate::daemon::server::{serve, Handler, HandlerFuture};
+        use crate::sys::socket::Listener;
+
+        struct OneAway;
+        impl Handler for OneAway {
+            fn handle(&self, method: Method, params: Value) -> HandlerFuture {
+                let away = params["network"] == "net-a";
+                let result = match method {
+                    Method::Networks => Ok(json!([
+                        { "id": "net-a", "suffix": "away-owl", "running": false },
+                        { "id": "net-b", "suffix": "home-cat", "running": true }
+                    ])),
+                    Method::Services if !away => Ok(json!(ServicesView::default())),
+                    Method::Status if away => Ok(json!({ "saved": { "forward": [
+                        { "local": "127.0.0.1:5432", "node": "db", "port": 5432 }
+                    ] } })),
+                    _ => Err(ErrorObject::from_code(ErrorCode::ControlUnavailable)),
+                };
+                Box::pin(async move { result })
+            }
+        }
+
+        let dir = std::env::temp_dir().join(format!("l-away-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("create temp socket dir");
+        let listener = Listener::bind(&dir).expect("bind socket");
+        let (shutdown, rx) = tokio::sync::watch::channel(false);
+        let server = tokio::spawn(serve(listener, std::sync::Arc::new(OneAway), rx));
+
+        let services: Asked<ServicesView> = network_report::ask(&dir, Method::Services, None)
+            .await
+            .expect("ask");
+        let away = away_services(&dir, &services).await;
+        let listed = away_entries(&away, forward_list);
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0]["local"], "127.0.0.1:5432");
+        assert_eq!(listed[0]["network"]["suffix"], "away-owl");
+        assert_eq!(listed[0]["not_running"], "the network is not connected");
+
+        let _ = shutdown.send(true);
+        let _ = server.await;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn a_list_of_several_networks_names_the_one_that_is_away() {
         let network = |suffix: &str| crate::daemon::view::NetworkView {
             id: suffix.to_owned(),
@@ -8441,5 +12777,82 @@ mod tests {
         assert_eq!(all[0]["network"]["suffix"], "away-owl");
         assert_eq!(all[1]["all"], true);
         assert_eq!(all[1]["network"]["suffix"], "home-cat");
+    }
+
+    #[test]
+    fn update_flags_parse_dry_run_and_version() {
+        let plain = Cli::try_parse_from(["latchet", "update"]).expect("plain update");
+        assert!(matches!(
+            plain.command,
+            Command::Update {
+                version: None,
+                dry_run: false,
+            }
+        ));
+
+        let dry = Cli::try_parse_from(["latchet", "update", "--dry-run"]).expect("update dry-run");
+        assert!(matches!(
+            dry.command,
+            Command::Update {
+                version: None,
+                dry_run: true,
+            }
+        ));
+
+        let dry_json = Cli::try_parse_from([
+            "latchet",
+            "update",
+            "--version",
+            "0.2.8",
+            "--dry-run",
+            "--json",
+        ])
+        .expect("update dry-run json");
+        assert!(dry_json.json);
+        assert!(matches!(
+            dry_json.command,
+            Command::Update {
+                version: Some(ref version),
+                dry_run: true,
+            } if version == "0.2.8"
+        ));
+    }
+
+    #[test]
+    fn update_help_describes_dry_run_verification_failure_and_elevation() {
+        let help = render_cli_help(&["latchet", "update", "--help"]);
+        let normalized = help.split_whitespace().collect::<Vec<_>>().join(" ");
+        assert!(help.contains("--dry-run"), "{help}");
+        assert!(
+            normalized.contains("Verify the target release manifest and signature"),
+            "expected release verification in --help:\n{help}"
+        );
+        assert!(
+            normalized.contains("Fails when this machine or release cannot update"),
+            "expected failure parity in --help:\n{help}"
+        );
+        assert!(
+            normalized.contains("whether elevation is needed"),
+            "expected elevation reporting in --help:\n{help}"
+        );
+
+        let short_help = render_cli_help(&["latchet", "update", "-h"]);
+        let short_normalized = short_help.split_whitespace().collect::<Vec<_>>().join(" ");
+        assert!(short_help.contains("--dry-run"), "{short_help}");
+        assert!(
+            short_normalized.contains(
+                "Verify the target release manifest and signature without changing anything"
+            ),
+            "expected concise summary in -h:\n{short_help}"
+        );
+    }
+
+    #[test]
+    fn a_proxy_variable_naming_this_nodes_local_proxy_is_recognised() {
+        assert!(is_own_proxy("http://127.0.0.1:7378", None));
+        assert!(is_own_proxy("socks5://127.0.0.1:7378", None));
+        assert!(is_own_proxy("http://localhost:9000", Some(9000)));
+        assert!(!is_own_proxy("http://127.0.0.1:7890", None));
+        assert!(!is_own_proxy("http://proxy.corp:7378", None));
     }
 }

@@ -10,8 +10,7 @@ egress to private Latchet nodes), see the
 
 Create a join key on the **Join keys** tab of your network at
 <https://app.latchet.dev> and export it as `LATCHET_JOIN` before running the
-commands below. On a self-hosted server, create it with `latchet-server`
-instead.
+commands below.
 
 ## Choose a setup
 
@@ -154,8 +153,15 @@ in the namespace**:
 kubectl delete -f https://get.latchet.dev/k8s.yaml
 ```
 
-The server still lists the node. Remove it on the **Nodes** tab, or on a
-self-hosted server with
-`latchet-server --data /var/lib/latchet admin node remove <node-name>`. Revoke
-a reusable join key on the **Join keys** tab, or with
-`latchet-server --data /var/lib/latchet admin key revoke <id>`.
+The server still lists the node. Remove it on the **Nodes** tab, and revoke
+a reusable join key on the **Join keys** tab.
+
+## Self-hosted
+
+On your own server, create and revoke the key and remove the node with:
+
+```sh
+latchet-server --data /var/lib/latchet admin key create
+latchet-server --data /var/lib/latchet admin key revoke <id>
+latchet-server --data /var/lib/latchet admin node remove <node-name>
+```

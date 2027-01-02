@@ -16,7 +16,9 @@ batches, and access requests.
   server selected none and reports `version_unsupported`
   ([Protocol version](compat.md)).
 * The server enforces a 10-second TLS handshake timeout. After a successful
-  `register`, the server closes any older control connection for the same NodeId.
+  `register`, the server keeps at most two control connections for the same
+  NodeId. A third one takes the place of one that has been silent for more than
+  45 seconds; if both are alive, the new one is refused with `rate_limited`.
 
 ## 2. Framing
 
@@ -152,7 +154,8 @@ uniform jitter, capped at 60 s. Backoff resets after a successful `register`.
   `false` and clears published endpoints in subsequent maps.
 * Ephemeral nodes are deleted 60 seconds after disconnect unless they
   disconnected via `pause` (which preserves membership) or `logout` (which
-  deletes immediately).
+  deletes immediately). After a server restart the grace is 120 seconds, so
+  that a node waiting out its reconnect backoff is not deleted.
 * Removed or expired nodes disappear from every peer's map, and their relay
   tickets stop renewing.
 
@@ -358,21 +361,34 @@ Parameters:
 |---|---|---|---|
 | `tags` | array of string | required | 1..16 unique tags inside caller's delegation scope |
 | `ttl` | integer | required | `1..2592000` seconds, within caller scope's `max_ttl` |
-| `max_uses` | integer | optional | `1..1024`, default `1`, within caller scope's `max_children` |
+| `max_uses` | integer | optional | `1..1024`, default `1`, within caller scope's `max_children`; exactly `1` when `persistent` is true |
+| `persistent` | bool | optional | Default `false`. When true the token admits one persistent child; the caller's scope must allow persistent children. A client omits the member when it is false |
 
 Result:
 
 | Member | Type | Meaning |
 |---|---|---|
 | `token` | string | Complete join key ([Identity and credentials](identity.md) section 6.1) |
-| `expires_at` | integer or null | UNIX seconds of child expiry, capped at the parent's `expires_at` |
+| `expires_at` | integer or null | UNIX seconds of child expiry, capped at the parent's `expires_at`; for a persistent child, the parent's `expires_at` |
 | `key_id` | string | Optional. Parent-scoped identifier for the minted child join key (`k<u64>`), for passing to `revoke_child_key` (section 6.16); omitted by older servers |
 
-Minted tokens admit `ephemeral`, non-delegable nodes whose membership ends when
-the parent is removed or expires.
+Minted tokens admit non-delegable nodes whose membership ends when the parent is
+removed or expires. Without `persistent` the node is `ephemeral` and expires
+`ttl` seconds after the mint, capped at the parent's expiry. With `persistent`
+the node is not ephemeral and has no expiry of its own: it stays a member
+across disconnects and restarts until an administrator removes it or its
+parent, or the parent expires. `ttl` then bounds only how long the token admits
+a node. A persistent request without a persistent scope fails with
+`delegation_denied`. The server records the admission of every persistent
+child, and its removal alone or with its parent, in the approval log
+([Approval log](approvals.md) section 2). When that log is half full, `register`
+refuses a new persistent child with `resource_limit`
+([Approval log](approvals.md) section 7).
+Persistent and ephemeral children count toward the same `max_children` limit,
+at most 256.
 
-Rate limit: a burst of 256 per connection (the largest child limit), then 1 per
-second.
+Rate limit: a burst of 256 per node across reconnects (the largest child limit),
+then 1 per second.
 
 Errors: `delegation_denied`, `delegation_tag_denied`, `delegation_ttl_denied`,
 `delegation_limit`, `unauthorized`, `node_expired`, `invalid_params`,
@@ -459,8 +475,9 @@ Behaviour:
   hours per node. Deduplicated calls count toward the rate limit. Excess calls
   return `rate_limited` and keep the connection open.
 * **Resource caps**: At most 16 active `pending` requests per node, 256 active
-  `pending` requests per network, and 1000 stored requests per network. When
-  the per-node or per-network pending cap is reached, new (non-deduplicated)
+  `pending` requests per network, and 1000 stored requests per network. While
+  the network has 128 or more active `pending` requests, a node that already has
+  one cannot add another. When a pending cap is reached, new (non-deduplicated)
   requests fail with `resource_limit` and keep the connection open. Decided or
   expired records beyond the per-network storage cap are pruned oldest-first.
 * **Expiry**: Undecided `pending` requests expire after 7 days (604800 seconds)
@@ -578,8 +595,8 @@ Result: `{}`.
 * Revoking an already-revoked child key is idempotent and returns `{}`.
 * An older server answers `unknown_method` and keeps the connection open.
 
-Rate limit: a burst of 256 per connection (the largest child limit), then 1 per
-second.
+Rate limit: a burst of 256 per node across reconnects (the largest child limit),
+then 1 per second.
 
 Errors: `invalid_params`, `unauthorized`, `node_expired`, `not_found`,
 `rate_limited`, `unsupported`, `unknown_method` (from older servers),
@@ -772,7 +789,7 @@ deterministic behaviour in both mixed-version directions:
 | `netmap_part` count / slice / total / timeout | 64 parts / 700000 bytes (933334 b64url chars) / 32 MiB / 30 s |
 | `request_access` target / reason / id / note max length | 253 / 512 / 64 / 256 bytes |
 | `request_access` rate limit | 5 per 10 minutes and 20 per 24 hours per node |
-| `request_access` caps | 16 pending per node / 256 pending per network / 1000 stored per network |
+| `request_access` caps | 16 pending per node / 256 pending per network (1 per node from 128) / 1000 stored per network |
 | `request_access` default expiry | 7 days (604800 s) |
 | `mint_child_key` rate limit | burst 256, then 1 per second |
 | `revoke_child_key` rate limit | burst 256, then 1 per second |

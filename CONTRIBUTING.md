@@ -25,8 +25,9 @@ people and agents alike.
    `lab/down.sh`) and add a scenario under `lab/scenarios/` for a bug fix.
 4. List in the pull request the checks you ran and the ones you could not run.
 
-The CI runs the same `make check`, the binding tests and the Windows and macOS
-integration tests on every pull request.
+The CI runs the same `make check` on every pull request. A change in code also
+gets the tests on Windows, of the bindings and, where it can matter, on macOS.
+Everything runs again on `main` after the merge.
 
 ## Changes to saved files
 

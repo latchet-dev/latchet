@@ -314,6 +314,14 @@ impl Link {
         Self::Udp { socket, addr }
     }
 
+    /// The relay address of a UDP link.
+    pub(crate) fn udp_addr(&self) -> Option<SocketAddr> {
+        match self {
+            Self::Udp { addr, .. } => Some(*addr),
+            Self::Tcp(_) => None,
+        }
+    }
+
     /// Which transport this link uses.
     pub(crate) fn transport(&self) -> RelayTransport {
         match self {

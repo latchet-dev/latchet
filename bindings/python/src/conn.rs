@@ -32,9 +32,32 @@ enum WriteCommand {
     Close(oneshot::Sender<()>),
 }
 
+/// The read half and the bytes taken from it that no call has returned yet.
+///
+/// A read that is cancelled, by a timeout for one, must leave what it already
+/// received here, or the next read would start in the middle of the stream.
+struct Reader {
+    half: ReadHalf<latchet::TcpStream>,
+    held: Vec<u8>,
+}
+
+impl Reader {
+    /// Reads once from the stream into `held`; 0 is the end of the stream.
+    async fn fill(&mut self, limit: usize) -> std::io::Result<usize> {
+        self.held.reserve(limit.clamp(1, 64 * 1024));
+        self.half.read_buf(&mut self.held).await
+    }
+
+    /// Takes up to `n` of the held bytes.
+    fn take(&mut self, n: usize) -> Vec<u8> {
+        let rest = self.held.split_off(n.min(self.held.len()));
+        std::mem::replace(&mut self.held, rest)
+    }
+}
+
 /// State shared by the connection object and its reader and writer views.
 pub struct ConnInner {
-    reader: tokio::sync::Mutex<ReadHalf<latchet::TcpStream>>,
+    reader: tokio::sync::Mutex<Reader>,
     writer: mpsc::Sender<WriteCommand>,
     /// Tracks the send side across the split, so `wait_closed` can wait for
     /// the peer's acknowledgement instead of only for the local flush.
@@ -63,7 +86,10 @@ impl ConnInner {
             finished.clone(),
         ));
         Self {
-            reader: tokio::sync::Mutex::new(read_half),
+            reader: tokio::sync::Mutex::new(Reader {
+                half: read_half,
+                held: Vec::new(),
+            }),
             writer,
             ack,
             pending,
@@ -80,8 +106,9 @@ impl ConnInner {
         if self.closing.load(Ordering::Acquire) {
             return Err(closed_error("write to a closed connection"));
         }
-        let queued = self.pending.fetch_add(data.len(), Ordering::AcqRel) + data.len();
-        if queued > MAX_PENDING_BYTES {
+        // What is already queued decides, not the size of this write: one larger
+        // than the buffer could otherwise never be sent.
+        if self.pending.fetch_add(data.len(), Ordering::AcqRel) >= MAX_PENDING_BYTES {
             self.pending.fetch_sub(data.len(), Ordering::AcqRel);
             return Err(PyBufferError::new_err(
                 "the write buffer for this connection is full; await conn.drain() before writing more",
@@ -309,18 +336,22 @@ fn read_impl<'py>(inner: Arc<ConnInner>, py: Python<'py>, n: i64) -> PyResult<Bo
     }
     if n < 0 {
         return py_future(py, async move {
-            let mut collected = Vec::new();
+            let mut reader = inner.reader.lock().await;
             loop {
-                let chunk = read_chunk(inner.clone(), 64 * 1024).await?;
-                if chunk.is_empty() {
-                    return Ok(collected);
-                }
-                if collected.len() + chunk.len() > MAX_READ_ALL {
+                // Checked before reading, so the refused bytes stay readable.
+                if reader.held.len() > MAX_READ_ALL {
                     return Err(PyBufferError::new_err(
                         "read(-1) would buffer more than 16 MiB; read the stream in chunks",
                     ));
                 }
-                collected.extend_from_slice(&chunk);
+                let read = reader
+                    .fill(64 * 1024)
+                    .await
+                    .map_err(|error| read_error(&inner.ack, error))?;
+                if read == 0 {
+                    inner.eof.store(true, Ordering::Release);
+                    return Ok(std::mem::take(&mut reader.held));
+                }
             }
         });
     }
@@ -329,15 +360,19 @@ fn read_impl<'py>(inner: Arc<ConnInner>, py: Python<'py>, n: i64) -> PyResult<Bo
 }
 
 async fn read_chunk(inner: Arc<ConnInner>, limit: usize) -> PyResult<Vec<u8>> {
-    // Cap a single chunk allocation so `read(large_n)` cannot OOM before any bytes arrive.
-    let mut buffer = vec![0u8; limit.clamp(1, 64 * 1024)];
     let mut reader = inner.reader.lock().await;
-    let read = reader.read(&mut buffer).await.map_err(io_error)?;
-    if read == 0 {
-        inner.eof.store(true, Ordering::Release);
+    if reader.held.is_empty() {
+        // `fill` caps one allocation, so `read(large_n)` cannot OOM before any
+        // bytes arrive.
+        let read = reader
+            .fill(limit)
+            .await
+            .map_err(|error| read_error(&inner.ack, error))?;
+        if read == 0 {
+            inner.eof.store(true, Ordering::Release);
+        }
     }
-    buffer.truncate(read);
-    Ok(buffer)
+    Ok(reader.take(limit))
 }
 
 fn readexactly_impl<'py>(
@@ -346,21 +381,41 @@ fn readexactly_impl<'py>(
     n: usize,
 ) -> PyResult<Bound<'py, PyAny>> {
     py_future(py, async move {
-        let mut buffer = vec![0u8; n];
         let mut reader = inner.reader.lock().await;
-        let mut filled = 0;
-        while filled < n {
-            let read = reader.read(&mut buffer[filled..]).await.map_err(io_error)?;
+        while reader.held.len() < n {
+            let missing = n - reader.held.len();
+            let read = reader
+                .fill(missing)
+                .await
+                .map_err(|error| read_error(&inner.ack, error))?;
             if read == 0 {
                 inner.eof.store(true, Ordering::Release);
+                let filled = std::mem::take(&mut reader.held).len();
                 return Err(PyEOFError::new_err(format!(
                     "the peer closed the connection after {filled} of {n} bytes"
                 )));
             }
-            filled += read;
         }
-        Ok(buffer)
+        Ok(reader.take(n))
     })
+}
+
+/// A connection that broke off reports why, as the other SDKs do.
+fn read_error(ack: &latchet::SendAck, error: std::io::Error) -> PyErr {
+    let (code, message, hint) = match ack.error_code() {
+        None => return io_error(error),
+        Some(latchet::ErrorCode::PolicyDenied) => (
+            "policy_denied",
+            "The permission for this connection was withdrawn.",
+            "Ask an administrator to allow this access in the network policy.",
+        ),
+        Some(_) => (
+            "peer_unreachable",
+            "The connection broke off before the peer finished sending.",
+            "Treat what arrived as incomplete and connect again.",
+        ),
+    };
+    local_error(code, message, hint)
 }
 
 fn io_error(error: std::io::Error) -> PyErr {

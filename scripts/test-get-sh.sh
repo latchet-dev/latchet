@@ -108,7 +108,7 @@ hint_check 'ephemeral, local proxy' 'latchet peers --state-dir /tmp/latchet-node
 # path or the state directory may hold spaces, and global options may come
 # before the up subcommand.
 {
-    sed -n '/^daemon_pids() {/,/^}/p' "$here/get.sh"
+    sed -n '/^list_processes() {/,/^}/p; /^daemon_pids() {/,/^}/p' "$here/get.sh"
 } > "$work/pids.sh"
 cat > "$work/bin/ps" <<'PS'
 #!/bin/sh
@@ -117,7 +117,7 @@ PS
 chmod +x "$work/bin/ps"
 pid_check() {
     label=$1; want=$2; dir=$3; list=$4
-    got=$(env PATH="$work/bin:$PATH" FAKE_PS="$list" state_dir="$dir" work="$work" sh -c '. "$work/pids.sh"; daemon_pids' | tr '\n' ' ')
+    got=$(env PATH="$work/bin:$PATH" FAKE_PS="$list" state_dir="$dir" work="$work" sh -c 'state_run() { "$@"; }; . "$work/pids.sh"; daemon_pids' | tr '\n' ' ')
     if [ "$got" = "$want" ]; then echo "PASS pids: $label"; else echo "FAIL pids: $label: got '$got', expected '$want'"; failures=$((failures + 1)); fi
 }
 pid_check 'plain' '11 ' /h/.latchet '  11 /h/.local/bin/latchet up --name n --state-dir /h/.latchet --json'
@@ -128,6 +128,26 @@ pid_check 'backslash in the directory' '18 ' '/home/a\nb/.latchet' ' 18 /home/a\
 pid_check 'another state directory' '' /h/.latchet ' 15 /h/.local/bin/latchet up --state-dir /h/.latchet2'
 pid_check 'a command that is not up' '' /h/.latchet ' 16 /h/.local/bin/latchet status --state-dir /h/.latchet'
 pid_check 'another program' '' /h/.latchet ' 17 /usr/bin/vim up --state-dir /h/.latchet'
+# Without a usable ps the list comes from /proc: here a copy with one node, one
+# kernel thread without a command line, and one process that is already gone.
+mkdir -p "$work/no-ps" "$work/proc/21" "$work/proc/22" "$work/proc/23" "$work/proc/self"
+printf '#!/bin/sh\necho "ps: unrecognized option: a" >&2\nexit 1\n' > "$work/no-ps/ps"
+chmod +x "$work/no-ps/ps"
+printf '/usr/local/bin/latchet\0up\0--state-dir\0/h/a b\0--json\0' > "$work/proc/21/cmdline"
+: > "$work/proc/22/cmdline"
+sed "s#/proc/#$work/proc/#" "$work/pids.sh" > "$work/pids-proc.sh"
+got=$(env PATH="$work/no-ps:$PATH" state_dir='/h/a b' work="$work" sh -c 'set -eu; state_run() { "$@"; }; . "$work/pids-proc.sh"; daemon_pids' 2>&1) || got="exit $?"
+if [ "$got" = 21 ]; then echo 'PASS pids: no usable ps'; else echo "FAIL pids: no usable ps: got '$got'"; failures=$((failures + 1)); fi
+# A host also lists the nodes of its containers: those are left alone.
+cat > "$work/bin/readlink" <<'READLINK'
+#!/bin/sh
+case $1 in /proc/31/ns/pid) echo 'pid:[2]' ;; /proc/32/ns/pid) exit 1 ;; *) echo 'pid:[1]' ;; esac
+READLINK
+chmod +x "$work/bin/readlink"
+pid_check 'a node in a container is left alone' '30 32 ' /var/lib/latchet ' 30 /usr/local/bin/latchet up --state-dir /var/lib/latchet
+ 31 /usr/local/bin/latchet up --state-dir /var/lib/latchet
+ 32 /usr/local/bin/latchet up --state-dir /var/lib/latchet'
+rm "$work/bin/readlink"
 # --network: only a plain ID may reach the sign-in command, and it is passed on.
 sed -n '/^network_id_ok() {/,/^}/p' "$here/get.sh" > "$work/network.sh"
 network_check() {
@@ -153,7 +173,7 @@ re=$(awk -v s="$rs" 'NR > s && /^start_service\(\) \{/ {print NR; exit}' "$here/
 {
     sed -n '/^unit_word() /,/^xml_text() /p' "$here/get.sh"
     sed -n '/^gap() {/,/^indented() /p' "$here/get.sh"
-    sed -n '/^daemon_pids() {/,/^}/p' "$here/get.sh"
+    sed -n '/^list_processes() {/,/^}/p; /^daemon_pids() {/,/^}/p' "$here/get.sh"
     sed -n "${rs},$((re - 1))p" "$here/get.sh"
 } > "$work/retire.sh"
 mkdir "$work/svc"
@@ -470,14 +490,147 @@ he=$(grep -n '^# On a fresh system install, default to TUN' "$here/get.sh" | cut
 [ -n "$hs" ] && [ -n "$he" ]
 sed -n "${hs},$((he - 1))p" "$here/get.sh" > "$work/already.sh"
 already() {
-    env work="$work" sh -c 'set -eu; state_run() { "$@"; }; quoted() { printf "%s" "$1"; }; fail() { printf "%s\n" "$@"; exit 1; }; state_dir=$work/state; join_key=SECRET; ephemeral=false; user_mode=true; root=false; bin_dir=/b; system_bin=/usr/local/bin/latchet; tun=false local_proxy=false router=false gateway=false; . "$work/already.sh"' 2>&1 || true
+    env work="$work" sh -c 'set -eu; state_run() { "$@"; }; quoted() { printf "%s" "$1"; }; fail() { printf "%s\n" "$@"; exit 1; }; state_dir=$work/state; join_key=SECRET; ephemeral=false; user_mode=true; root=false; bin_dir=$work/b; system_bin=/usr/local/bin/latchet; tun=false local_proxy=false router=false gateway=false; . "$work/already.sh"' 2>&1 || true
 }
+mkdir -p "$work/b"
 : > "$work/state/state.json"
+out=$(already)
+case $out in
+    *'/b/latchet'*) echo "FAIL already a node: a removed program is named: $out"; failures=$((failures + 1)) ;;
+    *"rm -r $work/state"*) echo 'PASS already a node: after an uninstall the next step can be run' ;;
+    *) echo "FAIL already a node: no next step after an uninstall: $out"; failures=$((failures + 1)) ;;
+esac
+printf '#!/bin/sh\n' > "$work/b/latchet"
+chmod +x "$work/b/latchet"
 out=$(already)
 case $out in *'/b/latchet login --join -'*) ;; *) out=bad ;; esac
 case $out in bad|*SECRET*|*LATCHET_JOIN=*|*--all*) echo "FAIL already a node: $out"; failures=$((failures + 1)) ;; *) echo 'PASS already a node: the key is not put on a command line' ;; esac
 : > "$work/state/networks.json"
 case $(already) in *"logout --state-dir $work/state --all"*) echo 'PASS already a node: several networks use logout --all' ;; *) echo 'FAIL already a node: logout without --all'; failures=$((failures + 1)) ;; esac
 rm -f "$work/state/state.json" "$work/state/networks.json" "$work/state/node.key"
+
+# launchd keeps the label for a moment after bootout and refuses a bootstrap in
+# that window; a system install waits for it.
+{
+    sed -n '/^launchd_wait_gone() {/,/^}/p; /^launchd_bootstrap() {/,/^}/p; /^start_service() {/,/^}/p' "$here/get.sh"
+} > "$work/start.sh"
+mkdir "$work/ld"
+cat > "$work/ld/launchctl" <<'LAUNCHCTL'
+#!/bin/sh
+left=$(cat "$LABEL")
+case $1 in
+    bootout) echo 3 > "$LABEL" ;;
+    print) [ "$left" -gt 0 ] || exit 113; echo $((left - 1)) > "$LABEL" ;;
+    bootstrap) [ "$left" -eq 0 ] || { echo 'Bootstrap failed: 5: Input/output error' >&2; exit 5; }; echo started >> "$LABEL.started" ;;
+esac
+LAUNCHCTL
+printf '#!/bin/sh\n' > "$work/ld/sleep"
+chmod +x "$work/ld/launchctl" "$work/ld/sleep"
+echo 3 > "$work/label"
+got=$(env PATH="$work/ld:$PATH" LABEL="$work/label" work="$work" sh -c 'set -eu
+    as_root() { case $1 in launchctl) "$@" ;; esac; }; write_bootstrap() { :; }; apply_settings() { :; }; fail() { echo "$@"; exit 1; }
+    mode=launchd configured=true; . "$work/start.sh"; start_service' 2>&1) || true
+if [ -z "$got" ] && [ -s "$work/label.started" ]; then echo 'PASS launchd: a system install waits for the old service to go'; else echo "FAIL launchd: system bootstrap: $got"; failures=$((failures + 1)); fi
+
+# A system folder the installer has to create is open to every user, although
+# the installer's own files are private.
+sed -n '/^# Everyone must be able to reach a shared folder/,/^new_binary=/{/^new_binary=/!p;}' "$here/get.sh" > "$work/bindir.sh"
+env work="$work" sh -c 'set -eu; umask 077; as_root() { "$@"; }; user_mode=false; bin_dir=$work/fresh/local/bin; . "$work/bindir.sh"'
+modes=$(ls -ld "$work/fresh" "$work/fresh/local" "$work/fresh/local/bin" | cut -c1-10 | tr '\n' ' ')
+if [ "$modes" = 'drwxr-xr-x drwxr-xr-x drwxr-xr-x ' ]; then echo 'PASS a created bin folder is readable by everyone'; else echo "FAIL bin folder modes: $modes"; failures=$((failures + 1)); fi
+
+# The whole installer, upgrading a node of this user from a fake release, with a
+# step made to fail: a node that was running is running again afterwards.
+e2e=$work/e2e
+mkdir -p "$e2e/bin" "$e2e/dl" "$e2e/pkg"
+fake_latchet() { # FILE VERSION
+    cat > "$1" <<FAKE
+#!/bin/sh
+case " \$* " in
+    *' --version '*) echo 'latchet $2' ;;
+    *' up '*) trap 'exit 0' TERM; while :; do sleep 1; done ;;
+    *) exit 1 ;;
+esac
+FAKE
+    chmod +x "$1"
+}
+fake_latchet "$e2e/pkg/latchet" 2.0.0
+tar -czf "$e2e/dl/latchet-linux-amd64.tar.gz" -C "$e2e/pkg" latchet
+(cd "$e2e/dl" && { sha256sum latchet-linux-amd64.tar.gz 2>/dev/null || shasum -a 256 latchet-linux-amd64.tar.gz; }) > "$e2e/dl/SHA256SUMS"
+list=$( { sha256sum "$e2e/dl/SHA256SUMS" 2>/dev/null || shasum -a 256 "$e2e/dl/SHA256SUMS"; } | cut -d' ' -f1)
+sed 's/@LATCHET_MIN_GLIBC[^@]*@/2.17/g' "$here/get.sh" > "$e2e/get.sh"
+cp "$work/bin/curl" "$e2e/bin/curl"
+printf '#!/bin/sh\ncase $1 in -s) echo Linux ;; -m) echo x86_64 ;; esac\n' > "$e2e/bin/uname"
+printf '#!/bin/sh\necho "glibc 2.36"\n' > "$e2e/bin/getconf"
+cat > "$e2e/bin/systemctl" <<'SYSTEMCTL'
+#!/bin/sh
+echo "$*" >> "$CALLS"
+case "$*" in
+    *show-environment*) [ "$SYSTEMD" = yes ] ;;
+    *is-active*) [ "$(cat "$CALLS.active")" = yes ] ;;
+    *stop*) echo no > "$CALLS.active" ;;
+    *start*) echo yes > "$CALLS.active" ;;
+    *daemon-reload*) exit 1 ;;
+esac
+SYSTEMCTL
+cat > "$e2e/bin/mv" <<'MV'
+#!/bin/sh
+case "$FAIL_MV $*" in yes\ *.latchet.*) echo 'mv: Read-only file system' >&2; exit 1 ;; esac
+exec /bin/mv "$@"
+MV
+cat > "$e2e/bin/mktemp" <<'MKTEMP'
+#!/bin/sh
+case "$FAIL_STAGE $*" in yes\ */.latchet.*) echo 'mktemp: No space left on device' >&2; exit 1 ;; esac
+exec /usr/bin/mktemp "$@"
+MKTEMP
+chmod +x "$e2e/bin/"*
+upgrade() { # [ENV...]; a fresh home with release 1.0.0 installed and joined
+    rm -rf "${e2e:?}/home"
+    mkdir -p "$e2e/home/.local/bin" "$e2e/home/.latchet"
+    : > "$e2e/home/.latchet/state.json"
+    fake_latchet "$e2e/home/.local/bin/latchet" 1.0.0
+    : > "$e2e/calls"
+    echo yes > "$e2e/calls.active"
+    env PATH="$e2e/bin:$PATH" HOME="$e2e/home" FAKE_DL="$e2e/dl" CALLS="$e2e/calls" LATCHET_DOWNLOAD_BASE=http://x \
+        LATCHET_VERIFIED_LIST="$list" LATCHET_JOIN= LATCHET_VERSION= "$@" sh "$e2e/get.sh" --user > "$e2e/out" 2>&1
+}
+if upgrade SYSTEMD=yes FAIL_STAGE=yes; then staged=passed; else staged=failed; fi
+if [ "$staged" = failed ] && grep -q 'No space left' "$e2e/out" && ! grep -q 'stop' "$e2e/calls"; then
+    echo 'PASS upgrade: a full disk leaves the service running'
+else echo "FAIL upgrade: full disk: $staged $(cat "$e2e/out" "$e2e/calls")"; failures=$((failures + 1)); fi
+for step in FAIL_MV=yes FAIL_MV=no; do # the second run fails at daemon-reload
+    upgrade SYSTEMD=yes "$step" || true
+    if [ "$(cat "$e2e/calls.active")" = yes ]; then echo "PASS upgrade: the service runs again after a failure ($step)"; else
+        echo "FAIL upgrade: service left stopped ($step): $(cat "$e2e/out" "$e2e/calls")"; failures=$((failures + 1)); fi
+done
+# Without a service manager the node is a plain process.
+running() { pgrep -f "$e2e/home/.local/bin/latchet up" >/dev/null 2>&1; }
+rm -rf "${e2e:?}/home"
+mkdir -p "$e2e/home/.local/bin" "$e2e/home/.latchet"
+cat > "$e2e/bin/start-node" <<'NODE'
+#!/bin/sh
+nohup "$1" up --state-dir "$2" >/dev/null 2>&1 &
+NODE
+chmod +x "$e2e/bin/start-node"
+upgrade_process() {
+    : > "$e2e/home/.latchet/state.json"
+    fake_latchet "$e2e/home/.local/bin/latchet" 1.0.0
+    sh "$e2e/bin/start-node" "$e2e/home/.local/bin/latchet" "$e2e/home/.latchet"
+    : > "$e2e/calls"
+    env PATH="$e2e/bin:$PATH" HOME="$e2e/home" FAKE_DL="$e2e/dl" CALLS="$e2e/calls" LATCHET_DOWNLOAD_BASE=http://x \
+        LATCHET_VERIFIED_LIST="$list" LATCHET_JOIN= LATCHET_VERSION= SYSTEMD=no FAIL_MV=yes sh "$e2e/get.sh" --user > "$e2e/out" 2>&1 || true
+    sleep 1
+}
+upgrade_process
+if running; then echo 'PASS upgrade: a node without a service runs again after a failure'; else echo "FAIL upgrade: node left stopped: $(cat "$e2e/out")"; failures=$((failures + 1)); fi
+pkill -f "$e2e/home/.local/bin/latchet up" 2>/dev/null || true
+
+# A first join that failed leaves no macOS service file to load at the next boot.
+sed -n '/^stop_unjoined_node() {/,/^}/p' "$here/get.sh" > "$work/unjoined.sh"
+for mode in launchd useragent; do
+    : > "$work/plist"
+    env work="$work" mode="$mode" sh -c 'set -eu; registered=false; ephemeral=true; system_plist=$work/plist; agent_plist=$work/plist; is_joined() { false; }; stop_service_for_login() { :; }; as_root() { "$@"; }; . "$work/unjoined.sh"; stop_unjoined_node'
+    if [ ! -e "$work/plist" ]; then echo "PASS failed join: $mode does not start again"; else echo "FAIL failed join: $mode keeps its service file"; failures=$((failures + 1)); fi
+done
 
 [ "$failures" -eq 0 ] && echo 'get.sh signature tests passed'

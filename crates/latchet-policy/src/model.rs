@@ -12,8 +12,8 @@ use latchet_proto::ip::Ipv4Cidr;
 use latchet_proto::limits::{MAX_INGRESS_PER_GATEWAY, MAX_ROUTES_PER_NODE};
 use latchet_proto::netmap::IngressEndpoint;
 use latchet_proto::policy::{
-    AllowList, NodeIdent, PortSpec, Proto, Rule, Selector, UtcTimestamp, DEFAULT_INGRESS_PORT_MAX,
-    DEFAULT_INGRESS_PORT_MIN,
+    AllowList, NodeIdent, PolicyDocument, PortSpec, Proto, Rule, Selector, UtcTimestamp,
+    DEFAULT_INGRESS_PORT_MAX, DEFAULT_INGRESS_PORT_MIN,
 };
 use latchet_proto::routes::{RouteIn, RouteOut, RouteTarget};
 
@@ -594,6 +594,17 @@ impl CompiledPolicy {
     /// A shared node is left out: no peer relay is ever planned for it, and it
     /// must not narrow what the others may use one for.
     pub fn relay_scopes(&self, capable: impl Fn(NodeId) -> bool) -> BTreeMap<NodeId, Vec<NodeId>> {
+        self.relay_scopes_among(|_| true, capable)
+    }
+
+    /// [Self::relay_scopes] where a node that is not `present` needs no list:
+    /// one that is offline does not make the others send explicit ones.
+    pub fn relay_scopes_among(
+        &self,
+        present: impl Fn(NodeId) -> bool,
+        capable: impl Fn(NodeId) -> bool,
+    ) -> BTreeMap<NodeId, Vec<NodeId>> {
+        let legacy_node = |id: &NodeId| present(*id) && !capable(*id);
         let foreign = |id: &NodeId| {
             self.selector_inputs
                 .get(id)
@@ -606,7 +617,7 @@ impl CompiledPolicy {
                 (&group.sources, &group.destinations),
                 (&group.destinations, &group.sources),
             ] {
-                if let Some(&legacy) = right.iter().find(|p| !foreign(p) && !capable(**p)) {
+                if let Some(&legacy) = right.iter().find(|p| !foreign(p) && legacy_node(p)) {
                     for &id in left {
                         if !foreign(&id) && capable(id) {
                             mixed.insert(id, legacy);
@@ -617,7 +628,7 @@ impl CompiledPolicy {
         }
         for (&id, others) in &self.route_pairs {
             if capable(id) {
-                if let Some(&legacy) = others.iter().find(|p| !capable(**p)) {
+                if let Some(&legacy) = others.iter().find(|p| legacy_node(p)) {
                     mixed.insert(id, legacy);
                 }
             }
@@ -634,7 +645,7 @@ impl CompiledPolicy {
                 let sample: Vec<_> = right
                     .iter()
                     .copied()
-                    .filter(|p| !foreign(p) && capable(*p))
+                    .filter(|p| !foreign(p) && present(*p) && capable(*p))
                     .take(limit + 1)
                     .collect();
                 for &id in left {
@@ -657,7 +668,12 @@ impl CompiledPolicy {
             .map(|(id, witness)| {
                 let mut peers = scopes.remove(&id).unwrap_or_default();
                 if let Some(others) = self.route_pairs.get(&id) {
-                    peers.extend(others.iter().copied().filter(|p| capable(*p)));
+                    peers.extend(
+                        others
+                            .iter()
+                            .copied()
+                            .filter(|p| present(*p) && capable(*p)),
+                    );
                 }
                 let mut out: Vec<_> = peers.into_iter().take(limit).collect();
                 out.push(witness);
@@ -1033,7 +1049,8 @@ pub struct RouteSummary {
     /// The other router node names, in order of preference.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub standby: Vec<NodeName>,
-    /// Source node names, sorted.
+    /// Source node names, sorted. Empty while no node matches the src of the
+    /// route; the first one that does gets the route.
     pub sources: Vec<NodeName>,
     /// Targets the route covers, sorted.
     pub targets: Vec<RouteTarget>,
@@ -1055,6 +1072,11 @@ impl fmt::Display for RouteSummary {
             .map(ToString::to_string)
             .collect::<Vec<_>>()
             .join(",");
+        let sources = if sources.is_empty() {
+            "no node yet"
+        } else {
+            sources.as_str()
+        };
         let ports = self
             .ports
             .as_slice()
@@ -1176,6 +1198,9 @@ impl PolicyDiff {
         }
         if !self.routes_changed.is_empty() {
             parts.push(format!("{} routes changed", self.routes_changed.len()));
+        }
+        if parts.is_empty() {
+            parts.push("it also covers nodes that have not joined yet".to_owned());
         }
         Some(parts.join(", "))
     }
@@ -1357,6 +1382,9 @@ pub struct PolicyLimits {
     /// A document may keep naming them, so that the end of a share never
     /// blocks a later policy change.
     pub inactive_shares: BTreeSet<NodeName>,
+    /// Names of nodes that are gone and that the document may still name; see
+    /// [`keep_removed`](Self::keep_removed).
+    pub removed_nodes: BTreeSet<NodeName>,
 }
 
 impl PolicyLimits {
@@ -1371,7 +1399,22 @@ impl PolicyLimits {
             ingress_port_min: min,
             ingress_port_max: max,
             inactive_shares: BTreeSet::new(),
+            removed_nodes: BTreeSet::new(),
         })
+    }
+
+    /// Lets a document keep the names in `current`, the policy in force, that
+    /// none of `nodes` has any more.
+    ///
+    /// Such a name matches nothing. Refusing it would block every other change
+    /// until all of them are gone at once. A name `current` does not have is
+    /// still refused, as a typo.
+    pub fn keep_removed(&mut self, current: &PolicyDocument, nodes: &[NodeInfo]) {
+        // `node:` never names a node of another network.
+        let own = nodes.iter().filter(|node| !node.is_foreign());
+        let present: BTreeSet<&NodeName> = own.map(|node| &node.name).collect();
+        let named = node_names(current);
+        self.removed_nodes = named.difference(&present).copied().cloned().collect();
     }
 
     /// The largest number of ingress entries one gateway may serve.
@@ -1386,8 +1429,38 @@ impl Default for PolicyLimits {
             ingress_port_min: DEFAULT_INGRESS_PORT_MIN,
             ingress_port_max: DEFAULT_INGRESS_PORT_MAX,
             inactive_shares: BTreeSet::new(),
+            removed_nodes: BTreeSet::new(),
         }
     }
+}
+
+/// Every name a policy document gives in a `node:` selector.
+pub fn node_names(document: &PolicyDocument) -> BTreeSet<&NodeName> {
+    let rules = document
+        .rules
+        .iter()
+        .flat_map(|rule| rule.src.iter().chain(&rule.dst));
+    let tests = document
+        .tests
+        .iter()
+        .flat_map(|test| [&test.src, &test.dst]);
+    let routes = document
+        .routes
+        .iter()
+        .flat_map(|route| route.src.iter().chain(route.via.as_slice()));
+    let endpoints = document
+        .endpoints
+        .iter()
+        .flat_map(|endpoint| [&endpoint.gateway, &endpoint.target]);
+    rules
+        .chain(tests)
+        .chain(routes)
+        .chain(endpoints)
+        .filter_map(|selector| match selector {
+            Selector::Node(name) => Some(name),
+            _ => None,
+        })
+        .collect()
 }
 
 /// One connection attempt a node reported, aggregated over a window.

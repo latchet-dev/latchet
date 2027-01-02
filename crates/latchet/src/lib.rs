@@ -100,7 +100,8 @@ pub use io::{
 pub use types::{
     ChildKey, ConnectionEvent, ConnectionState, Error, ErrorCode, EventResult, FallbackReason,
     IngressConnection, IngressResult, NetworkInfo, NodeEvent, NodeId, NodeStats, PathInfo,
-    PathKind, PeerInfo, PeerStatus, PowerMode, Protocol, RouteInfo, Status, Target, UdpDropReason,
+    PathKind, PeerInfo, PeerService, PeerStatus, PowerMode, Protocol, RouteInfo, Status, Target,
+    UdpDropReason,
 };
 
 /// The environment variable a node reads its join key from.
@@ -366,6 +367,27 @@ impl Node {
             .map_err(Error::from_core)
     }
 
+    /// Like [`Node::whois`], with the local address the service accepted the
+    /// connection on as well. With both addresses the answer is for exactly
+    /// this connection.
+    ///
+    /// # Examples
+    ///
+    /// ```no_run
+    /// # use latchet::Node;
+    /// # async fn handle(node: &Node, stream: &tokio::net::TcpStream) -> Result<(), Box<dyn std::error::Error>> {
+    /// let peer = node.whois_on(stream.peer_addr()?, stream.local_addr()?)?;
+    /// println!("{} ({})", peer.name, peer.key.short());
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub fn whois_on(&self, peer_addr: SocketAddr, local: SocketAddr) -> Result<PeerInfo, Error> {
+        self.inner
+            .whois_on(peer_addr, local)
+            .map(PeerInfo::from_core)
+            .map_err(Error::from_core)
+    }
+
     /// Publish a UDP port and accept datagrams on it.
     ///
     /// Like a TCP port, a UDP port that is not published cannot be reached, and
@@ -594,6 +616,16 @@ impl Node {
     /// ```
     pub fn set_power_mode(&self, mode: PowerMode) {
         self.inner.set_power_mode(mode.to_core());
+    }
+
+    /// Tell the node that the host's network changed, for example from a mobile
+    /// operating system's connectivity callback.
+    ///
+    /// The node connects to its relays again and probes its peers at once.
+    /// Desktop and server hosts do not need this: the node watches the system
+    /// itself.
+    pub fn network_changed(&self) {
+        self.inner.network_changed();
     }
 
     /// Round trip a small message to another node.
@@ -950,8 +982,11 @@ impl Builder {
     ///
     /// This is the node's own consent, saved in the state directory like
     /// [Node::set_router]: an approved route through this node is still needed.
-    /// Without consent every routed request is answered with status 2, so a
-    /// node the policy routes through grants nothing by itself.
+    /// With a state directory, `router(true)` stays on across restarts even if
+    /// a later start omits it or passes `router(false)`; call
+    /// `node.set_router(false)` to turn it off. Without consent every routed
+    /// request is answered with status 2, so a node the policy routes through
+    /// grants nothing by itself.
     pub fn router(mut self, router: bool) -> Self {
         self.router = router;
         #[cfg(feature = "router")]

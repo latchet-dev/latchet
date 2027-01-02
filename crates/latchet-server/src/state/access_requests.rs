@@ -8,8 +8,8 @@
 //! deduplication, audit logging, and proposal generation on approval.
 
 use std::collections::{HashMap, VecDeque};
-use std::fs::OpenOptions;
-use std::io::Write;
+use std::fs::{self, OpenOptions};
+use std::io::{self, Write};
 use std::os::unix::fs::OpenOptionsExt;
 
 use latchet_proto::control::{
@@ -26,7 +26,7 @@ use latchet_proto::limits::{
     MAX_STORED_ACCESS_REQUESTS_PER_NETWORK,
 };
 use latchet_proto::names::NameSource;
-use latchet_proto::policy::{PortSpec, Proto, Rule, Selector};
+use latchet_proto::policy::{PolicyDocument, PortSpec, Proto, Rule, Selector};
 use serde::{Deserialize, Serialize};
 use tokio::sync::mpsc;
 
@@ -36,6 +36,10 @@ use super::{
 
 /// File in the data directory where access request audit records are appended.
 pub const ACCESS_REQUEST_AUDIT_FILE: &str = "access-requests-audit.jsonl";
+
+/// Size of that file from which new requests are refused, the same ceiling as
+/// the approval log. Decisions on requests already pending are still recorded.
+const MAX_AUDIT_BYTES: u64 = latchet_audit::MAX_EXPORT_BYTES as u64;
 
 /// Short sliding window for per-node `request_access` rate limiting (10 minutes).
 const SHORT_WINDOW_SECS: u64 = 10 * 60;
@@ -105,6 +109,49 @@ impl AccessRequestStored {
             created_at: self.created_at,
             expires_at: self.expires_at,
             decided_at: self.decided_at,
+        }
+    }
+
+    fn to_audit_record(
+        &self,
+        ts: u64,
+        action: &str,
+        operator_uid: Option<u32>,
+    ) -> AccessRequestAuditRecord {
+        AccessRequestAuditRecord {
+            ts,
+            action: action.to_owned(),
+            id: self.id.clone(),
+            requester_id: self.requester_id.to_hex(),
+            target: self.target.clone(),
+            proto: self.proto.as_str().to_owned(),
+            port: self.port,
+            reason: self.reason.clone(),
+            outcome: self.status.as_str().to_owned(),
+            proposal_id: self.proposal_id,
+            note: self.note.clone(),
+            operator_uid,
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+enum AdminDecisionKind {
+    Approve,
+    Deny,
+}
+
+impl AdminDecisionKind {
+    fn spec(self) -> (AccessRequestStatus, &'static str) {
+        match self {
+            Self::Approve => (
+                AccessRequestStatus::Approved,
+                "Only pending access requests can be approved.",
+            ),
+            Self::Deny => (
+                AccessRequestStatus::Denied,
+                "Only pending access requests can be denied.",
+            ),
         }
     }
 }
@@ -361,6 +408,30 @@ fn port_spec_for(proto: Proto, port: u16) -> PortSpec {
     }
 }
 
+/// The policy `base` with one more rule, as the bytes of a proposal.
+///
+/// An ingress that already expired is inactive, and a new proposal may not name
+/// one, so it is left behind.
+pub(super) fn with_rule(
+    base: &PolicyDocument,
+    rule: Rule,
+    now: u64,
+) -> Result<Vec<u8>, ErrorObject> {
+    let mut document = base.clone();
+    document
+        .endpoints
+        .retain(|endpoint| endpoint.expires_at.is_none_or(|until| now < until.unix()));
+    if !document.rules.contains(&rule) {
+        document.rules.push(rule);
+    }
+    serde_json::to_vec_pretty(&document).map_err(|_| {
+        ErrorObject::new(
+            ErrorCode::Internal,
+            "The generated policy proposal could not be encoded.",
+        )
+    })
+}
+
 impl Server {
     /// Subscribes one control session to access request decision pushes for `key`.
     pub(super) fn subscribe_access_request_updates(
@@ -395,7 +466,10 @@ impl Server {
         }
     }
 
-    fn append_access_request_audit(&self, record: &AccessRequestAuditRecord) {
+    fn append_access_request_audit(
+        &self,
+        record: &AccessRequestAuditRecord,
+    ) -> Result<(), ErrorObject> {
         tracing::info!(
             target: "audit",
             action = %record.action,
@@ -409,17 +483,49 @@ impl Server {
             operator_uid = ?record.operator_uid,
             "access request audit"
         );
-        let path = self.data_dir.join(ACCESS_REQUEST_AUDIT_FILE);
-        if let Ok(line) = serde_json::to_string(record) {
-            if let Ok(mut file) = OpenOptions::new()
+        let append = || -> io::Result<()> {
+            let mut line = serde_json::to_vec(record)?;
+            line.push(b'\n');
+            let _appending = self
+                .access_request_log
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let mut file = OpenOptions::new()
                 .create(true)
                 .append(true)
                 .mode(0o600)
-                .open(&path)
-            {
-                let _ = writeln!(file, "{line}");
-            }
+                .open(self.data_dir.join(ACCESS_REQUEST_AUDIT_FILE))?;
+            let length_before = file.metadata()?.len();
+            file.write_all(&line)
+                .and_then(|()| file.sync_data())
+                .inspect_err(|_| {
+                    let _ = file.set_len(length_before);
+                })
+        };
+        append().map_err(|error| {
+            tracing::error!(%error, "the access request log misses an entry");
+            ErrorObject::new(
+                ErrorCode::IoError,
+                format!("The change is in effect, but the access request log does not record it: {error}."),
+            )
+            .with_hint("Ask an administrator to check the disk that holds the server's data directory.")
+        })
+    }
+
+    fn check_access_request_audit_room(&self) -> Result<(), ErrorObject> {
+        // A file that cannot be asked for its size fails at the append instead.
+        if fs::metadata(self.data_dir.join(ACCESS_REQUEST_AUDIT_FILE))
+            .is_ok_and(|file| file.len() >= MAX_AUDIT_BYTES)
+        {
+            return Err(ErrorObject::new(
+                ErrorCode::ResourceLimit,
+                "The server's log of access requests is full.",
+            )
+            .with_hint(format!(
+                "Ask an administrator to move {ACCESS_REQUEST_AUDIT_FILE} out of the server's data directory."
+            )));
         }
+        Ok(())
     }
 
     /// Handles a node's `request_access` control method.
@@ -470,6 +576,8 @@ impl Server {
                 .with_hint("Wait before submitting another access request."));
             }
         }
+
+        self.check_access_request_audit_room()?;
 
         let mut expired_to_notify = Vec::new();
         let mut audit_to_append: Option<AccessRequestAuditRecord> = None;
@@ -532,6 +640,17 @@ impl Server {
                 )
                 .with_hint("Ask an administrator to clear pending access requests."));
             }
+            // The second half of the places goes one to a node, so a few nodes
+            // with many requests cannot keep all the others from asking.
+            if node_pending > 0 && network_pending >= MAX_PENDING_ACCESS_REQUESTS_PER_NETWORK / 2 {
+                return Err(ErrorObject::new(
+                    ErrorCode::ResourceLimit,
+                    "This network has many pending access requests, so each node can have only one waiting.",
+                )
+                .with_hint(
+                    "Wait for an administrator to decide your existing request before submitting another.",
+                ));
+            }
 
             let seq = state.next_access_request_id.max(1);
             state.next_access_request_id = seq.saturating_add(1);
@@ -552,23 +671,9 @@ impl Server {
                 expires_at,
                 decided_at: None,
             };
+            audit_to_append = Some(stored.to_audit_record(now, "requested", None));
             state.access_requests.push(stored);
             trim_access_requests(state);
-
-            audit_to_append = Some(AccessRequestAuditRecord {
-                ts: now,
-                action: String::from("requested"),
-                id: id.clone(),
-                requester_id: requester_id.to_hex(),
-                target: params.target.clone(),
-                proto: params.proto.as_str().to_owned(),
-                port: params.port,
-                reason: params.reason.clone(),
-                outcome: String::from("pending"),
-                proposal_id: None,
-                note: None,
-                operator_uid: None,
-            });
 
             Ok(RequestAccessResult {
                 id,
@@ -582,10 +687,9 @@ impl Server {
         for (node_id, update) in expired_to_notify {
             self.notify_access_request_update(node_id, update);
         }
-        if let Some(record) = audit_to_append {
-            self.append_access_request_audit(&record);
-        }
+        let recorded = audit_to_append.map(|record| self.append_access_request_audit(&record));
         synced?;
+        recorded.transpose()?;
         Ok(result)
     }
 
@@ -674,26 +778,18 @@ impl Server {
             .collect()
     }
 
-    /// Admin: approves a pending access request by generating a policy proposal.
-    ///
-    /// Never modifies the active policy directly; the proposal must still be
-    /// reviewed and applied through the existing policy approval flow.
-    pub fn admin_approve_access_request(
-        &self,
-        id: &str,
-        note: Option<String>,
-        operator_uid: u32,
-    ) -> Result<ApproveAccessRequestOutcome, ErrorObject> {
-        self.admin_approve_access_request_at(id, note, operator_uid, unix_now())
-    }
-
-    pub(crate) fn admin_approve_access_request_at(
+    fn decide_access_request_at<T, F>(
         &self,
         id: &str,
         note: Option<String>,
         operator_uid: u32,
         now: u64,
-    ) -> Result<ApproveAccessRequestOutcome, ErrorObject> {
+        kind: AdminDecisionKind,
+        prepare: F,
+    ) -> Result<(AdminAccessRequestView, T), ErrorObject>
+    where
+        F: FnOnce(&mut ServerState, &AccessRequestStored) -> Result<(Option<u64>, T), ErrorObject>,
+    {
         validate_access_request_id(id).map_err(|error| {
             ErrorObject::new(ErrorCode::InvalidArgument, error.message).with_hint(error.hint)
         })?;
@@ -706,11 +802,12 @@ impl Server {
             )?;
         }
 
+        let (status, pending_hint) = kind.spec();
         let mut expired_to_notify = Vec::new();
-        let mut approved_notify: Option<(NodeId, AccessRequestUpdate)> = None;
+        let mut decided_notify: Option<(NodeId, AccessRequestUpdate)> = None;
         let mut audit_record: Option<AccessRequestAuditRecord> = None;
 
-        let (outcome, synced) = self.update_published(false, |state| {
+        let (result, synced) = self.update_published(false, |state| {
             expired_to_notify = expire_pending(state, now);
 
             let idx = state
@@ -733,137 +830,149 @@ impl Server {
                     ErrorCode::InvalidArgument,
                     format!("Access request {id} is already {}.", req.status.as_str()),
                 )
-                .with_hint("Only pending access requests can be approved."));
+                .with_hint(pending_hint));
             }
 
-            let requester = state
-                .nodes
-                .iter()
-                .find(|node| {
-                    node.id == req.requester_id && node.expires_at.is_none_or(|exp| now < exp)
-                })
-                .ok_or_else(|| {
-                    ErrorObject::new(
-                        ErrorCode::NotFound,
-                        format!(
-                            "The requesting node ({}) is no longer active in this network.",
-                            req.requester_name
-                        ),
-                    )
-                    .with_hint("Deny this request instead.")
-                })?;
-            let src_selector = Selector::Node(requester.name.clone());
-
-            let dst_selectors = resolve_target_selectors(state, &req.target, now);
-            if dst_selectors.is_empty() {
-                return Err(ErrorObject::new(
-                    ErrorCode::NotFound,
-                    format!(
-                        "No active node or custom name matches target {:?} in this network.",
-                        req.target
-                    ),
-                )
-                .with_hint("Wait for the target node to join, or deny this request."));
-            }
-
-            let pending_proposals = state
-                .proposals
-                .iter()
-                .filter(|proposal| proposal.status == ProposalStatus::Pending)
-                .count();
-            if pending_proposals >= MAX_PENDING_PROPOSALS {
-                return Err(ErrorObject::new(
-                    ErrorCode::ResourceLimit,
-                    "There are too many pending proposals; apply or reject one first.",
-                ));
-            }
-
-            let mut candidate_doc = state.policy_document.clone();
-            let new_rule = Rule {
-                src: vec![src_selector],
-                dst: dst_selectors,
-                ports: vec![port_spec_for(req.proto, req.port)],
-            };
-            if !candidate_doc.rules.contains(&new_rule) {
-                candidate_doc.rules.push(new_rule);
-            }
-            let policy_bytes = serde_json::to_vec_pretty(&candidate_doc).map_err(|_| {
-                ErrorObject::new(
-                    ErrorCode::Internal,
-                    "The generated policy proposal could not be encoded.",
-                )
-            })?;
-            let prepared = self.prepare_policy(state, &policy_bytes, now)?;
-
-            let proposal_id = state.next_proposal_id;
-            state.next_proposal_id = proposal_id.saturating_add(1);
-            let proposal_summary = ProposalSummary {
-                id: proposal_id,
-                created_at: now,
-                widening: prepared.diff.widening,
-                warnings: prepared.warnings.len(),
-                added: prepared.diff.added.len(),
-                removed: prepared.diff.removed.len(),
-                status: ProposalStatus::Pending,
-                policy_sha256: prepared.policy_sha256.clone(),
-            };
-            state.proposals.push(ProposalRecord {
-                id: proposal_id,
-                created_at: now,
-                document: prepared.document,
-                policy_json: prepared.policy_json,
-                policy_sha256: prepared.policy_sha256,
-                diff: prepared.diff,
-                widening: proposal_summary.widening,
-                warnings: prepared.warnings,
-                status: ProposalStatus::Pending,
-                decided_at: None,
-            });
-            trim_proposals(state);
+            let (proposal_id, extra) = prepare(state, &req)?;
 
             let stored = &mut state.access_requests[idx];
-            stored.status = AccessRequestStatus::Approved;
+            stored.status = status;
             stored.decided_at = Some(now);
-            stored.proposal_id = Some(proposal_id);
-            stored.note = note.clone();
+            stored.proposal_id = proposal_id;
+            stored.note = note;
 
             let update = stored.to_update();
             let stored_clone = stored.clone();
             let view = admin_view(state, &stored_clone, now);
 
-            approved_notify = Some((stored_clone.requester_id, update));
-            audit_record = Some(AccessRequestAuditRecord {
-                ts: now,
-                action: String::from("approved"),
-                id: stored_clone.id.clone(),
-                requester_id: stored_clone.requester_id.to_hex(),
-                target: stored_clone.target.clone(),
-                proto: stored_clone.proto.as_str().to_owned(),
-                port: stored_clone.port,
-                reason: stored_clone.reason.clone(),
-                outcome: String::from("approved"),
-                proposal_id: Some(proposal_id),
-                note: stored_clone.note.clone(),
-                operator_uid: Some(operator_uid),
-            });
+            decided_notify = Some((stored_clone.requester_id, update));
+            audit_record =
+                Some(stored_clone.to_audit_record(now, status.as_str(), Some(operator_uid)));
 
-            Ok(ApproveAccessRequestOutcome {
-                request: view,
-                proposal: proposal_summary,
-            })
+            Ok((view, extra))
         })?;
 
         for (node_id, update) in expired_to_notify {
             self.notify_access_request_update(node_id, update);
         }
-        if let Some((node_id, update)) = approved_notify {
+        if let Some((node_id, update)) = decided_notify {
             self.notify_access_request_update(node_id, update);
         }
-        if let Some(record) = audit_record {
-            self.append_access_request_audit(&record);
-        }
+        let recorded = audit_record.map(|record| self.append_access_request_audit(&record));
         synced?;
-        Ok(outcome)
+        recorded.transpose()?;
+        Ok(result)
+    }
+
+    /// Admin: approves a pending access request by generating a policy proposal.
+    ///
+    /// Never modifies the active policy directly; the proposal must still be
+    /// reviewed and applied through the existing policy approval flow.
+    pub fn admin_approve_access_request(
+        &self,
+        id: &str,
+        note: Option<String>,
+        operator_uid: u32,
+    ) -> Result<ApproveAccessRequestOutcome, ErrorObject> {
+        self.admin_approve_access_request_at(id, note, operator_uid, unix_now())
+    }
+
+    pub(crate) fn admin_approve_access_request_at(
+        &self,
+        id: &str,
+        note: Option<String>,
+        operator_uid: u32,
+        now: u64,
+    ) -> Result<ApproveAccessRequestOutcome, ErrorObject> {
+        let (request, proposal) = self.decide_access_request_at(
+            id,
+            note,
+            operator_uid,
+            now,
+            AdminDecisionKind::Approve,
+            |state, req| {
+                let requester = state
+                    .nodes
+                    .iter()
+                    .find(|node| {
+                        node.id == req.requester_id && node.expires_at.is_none_or(|exp| now < exp)
+                    })
+                    .ok_or_else(|| {
+                        ErrorObject::new(
+                            ErrorCode::NotFound,
+                            format!(
+                                "The requesting node ({}) is no longer active in this network.",
+                                req.requester_name
+                            ),
+                        )
+                        .with_hint("Deny this request instead.")
+                    })?;
+                let src_selector = Selector::Node(requester.name.clone());
+
+                let dst_selectors = resolve_target_selectors(state, &req.target, now);
+                if dst_selectors.is_empty() {
+                    return Err(ErrorObject::new(
+                        ErrorCode::NotFound,
+                        format!(
+                            "No active node or custom name matches target {:?} in this network.",
+                            req.target
+                        ),
+                    )
+                    .with_hint("Wait for the target node to join, or deny this request."));
+                }
+
+                let pending_proposals = state
+                    .proposals
+                    .iter()
+                    .filter(|proposal| proposal.status == ProposalStatus::Pending)
+                    .count();
+                if pending_proposals >= MAX_PENDING_PROPOSALS {
+                    return Err(ErrorObject::new(
+                        ErrorCode::ResourceLimit,
+                        "There are too many pending proposals; apply or reject one first.",
+                    ));
+                }
+
+                let new_rule = Rule {
+                    src: vec![src_selector],
+                    dst: dst_selectors,
+                    ports: vec![port_spec_for(req.proto, req.port)],
+                };
+                let policy_bytes = with_rule(&state.policy_document, new_rule.clone(), now)?;
+                let prepared = self.prepare_policy(state, &policy_bytes, now)?;
+
+                let proposal_id = state.next_proposal_id;
+                state.next_proposal_id = proposal_id.saturating_add(1);
+                let proposal_summary = ProposalSummary {
+                    id: proposal_id,
+                    created_at: now,
+                    widening: prepared.diff.widening,
+                    warnings: prepared.warnings.len(),
+                    added: prepared.diff.added.len(),
+                    removed: prepared.diff.removed.len(),
+                    status: ProposalStatus::Pending,
+                    policy_sha256: prepared.policy_sha256.clone(),
+                };
+                state.proposals.push(ProposalRecord {
+                    id: proposal_id,
+                    created_at: now,
+                    document: prepared.document,
+                    policy_json: prepared.policy_json,
+                    policy_sha256: prepared.policy_sha256,
+                    base_policy_sha256: state.policy_sha256.clone(),
+                    requested_rule: Some(new_rule),
+                    diff: prepared.diff,
+                    widening: proposal_summary.widening,
+                    warnings: prepared.warnings,
+                    status: ProposalStatus::Pending,
+                    decided_at: None,
+                });
+                trim_proposals(state);
+
+                Ok((Some(proposal_id), proposal_summary))
+            },
+        )?;
+        Ok(ApproveAccessRequestOutcome { request, proposal })
     }
 
     /// Admin: denies a pending access request and notifies the requesting node.
@@ -883,86 +992,14 @@ impl Server {
         operator_uid: u32,
         now: u64,
     ) -> Result<AdminAccessRequestView, ErrorObject> {
-        validate_access_request_id(id).map_err(|error| {
-            ErrorObject::new(ErrorCode::InvalidArgument, error.message).with_hint(error.hint)
-        })?;
-        if let Some(note_text) = &note {
-            validate_access_request_text(note_text, MAX_ACCESS_REQUEST_NOTE_LEN, "note").map_err(
-                |error| {
-                    ErrorObject::new(ErrorCode::InvalidArgument, error.message)
-                        .with_hint(error.hint)
-                },
-            )?;
-        }
-
-        let mut expired_to_notify = Vec::new();
-        let mut denied_notify: Option<(NodeId, AccessRequestUpdate)> = None;
-        let mut audit_record: Option<AccessRequestAuditRecord> = None;
-
-        let (view, synced) = self.update_published(false, |state| {
-            expired_to_notify = expire_pending(state, now);
-
-            let idx = state
-                .access_requests
-                .iter()
-                .position(|req| req.id == id)
-                .ok_or_else(|| {
-                    ErrorObject::new(
-                        ErrorCode::NotFound,
-                        format!("There is no access request named {id}."),
-                    )
-                    .with_hint(
-                        "Run `latchet-server admin requests list` to see available requests.",
-                    )
-                })?;
-
-            if state.access_requests[idx].status != AccessRequestStatus::Pending {
-                let current = state.access_requests[idx].status.as_str();
-                return Err(ErrorObject::new(
-                    ErrorCode::InvalidArgument,
-                    format!("Access request {id} is already {current}."),
-                )
-                .with_hint("Only pending access requests can be denied."));
-            }
-
-            let stored = &mut state.access_requests[idx];
-            stored.status = AccessRequestStatus::Denied;
-            stored.decided_at = Some(now);
-            stored.note = note.clone();
-
-            let update = stored.to_update();
-            let stored_clone = stored.clone();
-            let view = admin_view(state, &stored_clone, now);
-
-            denied_notify = Some((stored_clone.requester_id, update));
-            audit_record = Some(AccessRequestAuditRecord {
-                ts: now,
-                action: String::from("denied"),
-                id: stored_clone.id.clone(),
-                requester_id: stored_clone.requester_id.to_hex(),
-                target: stored_clone.target.clone(),
-                proto: stored_clone.proto.as_str().to_owned(),
-                port: stored_clone.port,
-                reason: stored_clone.reason.clone(),
-                outcome: String::from("denied"),
-                proposal_id: None,
-                note: stored_clone.note.clone(),
-                operator_uid: Some(operator_uid),
-            });
-
-            Ok(view)
-        })?;
-
-        for (node_id, update) in expired_to_notify {
-            self.notify_access_request_update(node_id, update);
-        }
-        if let Some((node_id, update)) = denied_notify {
-            self.notify_access_request_update(node_id, update);
-        }
-        if let Some(record) = audit_record {
-            self.append_access_request_audit(&record);
-        }
-        synced?;
+        let (view, ()) = self.decide_access_request_at(
+            id,
+            note,
+            operator_uid,
+            now,
+            AdminDecisionKind::Deny,
+            |_, _| Ok((None, ())),
+        )?;
         Ok(view)
     }
 }
@@ -1302,5 +1339,214 @@ mod tests {
         assert_eq!(err.code, ErrorCode::ResourceLimit);
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_full_access_request_log_takes_decisions_but_no_new_requests() {
+        let (dir, server, secret) = test_server("audit-full");
+        let app_key = [0x31u8; 32];
+        register_node(&server, app_key, "app", &secret);
+        register_node(&server, [0x32u8; 32], "db", &secret);
+        let request = |port| RequestAccessParams {
+            target: "db".into(),
+            proto: Proto::Tcp,
+            port,
+            reason: "check".into(),
+        };
+        let pending = server
+            .request_access_at(app_key, request(5432), 1000)
+            .expect("room");
+        let path = dir.join(ACCESS_REQUEST_AUDIT_FILE);
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&path)
+            .expect("audit file")
+            .set_len(MAX_AUDIT_BYTES)
+            .expect("fill");
+
+        let error = server
+            .request_access_at(app_key, request(5433), 1001)
+            .unwrap_err();
+        assert_eq!(error.code, ErrorCode::ResourceLimit);
+        server
+            .admin_deny_access_request_at(&pending.id, None, 1000, 1002)
+            .expect("deny");
+        assert!(std::fs::metadata(&path).expect("audit file").len() > MAX_AUDIT_BYTES);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn an_access_request_that_cannot_be_logged_reports_it() {
+        let (dir, server, secret) = test_server("audit-unwritable");
+        let app_key = [0x33u8; 32];
+        register_node(&server, app_key, "app", &secret);
+        std::fs::create_dir(dir.join(ACCESS_REQUEST_AUDIT_FILE)).expect("block the file");
+        let error = server
+            .request_access_at(
+                app_key,
+                RequestAccessParams {
+                    target: "db".into(),
+                    proto: Proto::Tcp,
+                    port: 5432,
+                    reason: "check".into(),
+                },
+                1000,
+            )
+            .unwrap_err();
+        assert_eq!(error.code, ErrorCode::IoError);
+        assert_eq!(server.admin_list_access_requests(None).len(), 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_few_nodes_cannot_take_all_pending_places() {
+        let (dir, server, secret) = test_server("pending-share");
+        let busy = [0x41u8; 32];
+        let late = [0x42u8; 32];
+        register_node(&server, busy, "busy", &secret);
+        register_node(&server, late, "late", &secret);
+        let request = |port| RequestAccessParams {
+            target: "db".into(),
+            proto: Proto::Tcp,
+            port,
+            reason: "check".into(),
+        };
+        server
+            .request_access_at(busy, request(1), 1000)
+            .expect("first of the busy node");
+        {
+            let mut state = server.lock();
+            let mut other = state.access_requests[0].clone();
+            other.requester_id = NodeId::from_bytes([0x43; 32]);
+            while state.access_requests.len() < MAX_PENDING_ACCESS_REQUESTS_PER_NETWORK / 2 {
+                state.access_requests.push(other.clone());
+            }
+        }
+
+        let error = server
+            .request_access_at(busy, request(2), 1001)
+            .unwrap_err();
+        assert_eq!(error.code, ErrorCode::ResourceLimit);
+        server
+            .request_access_at(late, request(1), 1002)
+            .expect("a node with nothing waiting can still ask");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn deciding_non_pending_access_request_preserves_decision_specific_hints() {
+        let (dir, server, secret) = test_server("non-pending-hints");
+        let app_key = [0x77u8; 32];
+        register_node(&server, app_key, "app", &secret);
+        register_node(&server, [0x88u8; 32], "db", &secret);
+
+        let submit = |port, ts| {
+            server
+                .request_access_at(
+                    app_key,
+                    RequestAccessParams {
+                        target: "db".into(),
+                        proto: Proto::Tcp,
+                        port,
+                        reason: "check".into(),
+                    },
+                    ts,
+                )
+                .expect("request")
+                .id
+        };
+
+        let approved_id = submit(5432, 1000);
+        server
+            .admin_approve_access_request_at(&approved_id, None, 1000, 1001)
+            .expect("approve");
+        let denied_id = submit(5433, 1002);
+        server
+            .admin_deny_access_request_at(&denied_id, None, 1000, 1003)
+            .expect("deny");
+
+        for (id, status) in [(&approved_id, "approved"), (&denied_id, "denied")] {
+            let expected_msg = format!("Access request {id} is already {status}.");
+
+            let approve_err = server
+                .admin_approve_access_request_at(id, None, 1000, 1004)
+                .unwrap_err();
+            assert_eq!(approve_err.code, ErrorCode::InvalidArgument);
+            assert_eq!(approve_err.message, expected_msg);
+            assert_eq!(
+                approve_err.hint,
+                "Only pending access requests can be approved."
+            );
+
+            let deny_err = server
+                .admin_deny_access_request_at(id, None, 1000, 1005)
+                .unwrap_err();
+            assert_eq!(deny_err.code, ErrorCode::InvalidArgument);
+            assert_eq!(deny_err.message, expected_msg);
+            assert_eq!(deny_err.hint, "Only pending access requests can be denied.");
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn two_approved_requests_can_both_be_applied() {
+        let (dir, server, secret) = test_server("two-approvals");
+        register_node(&server, [0x11; 32], "app", &secret);
+        register_node(&server, [0x22; 32], "db", &secret);
+        let approve = |port: u16| {
+            let request = server
+                .request_access_at(
+                    [0x11; 32],
+                    RequestAccessParams {
+                        target: "db".into(),
+                        proto: Proto::Tcp,
+                        port,
+                        reason: "work".into(),
+                    },
+                    unix_now(),
+                )
+                .expect("request");
+            server
+                .admin_approve_access_request(&request.id, None, 0)
+                .expect("approve")
+                .proposal
+        };
+        let first = approve(1111);
+        let second = approve(2222);
+        server
+            .apply_proposal(first.id, &first.policy_sha256, unix_now(), 0)
+            .expect("apply the first");
+        server
+            .apply_proposal(second.id, &second.policy_sha256, unix_now(), 0)
+            .expect_err("reviewed against the policy before the first");
+        let review = server.proposal_diff(second.id).expect("made again");
+        server
+            .apply_proposal(second.id, &review.policy_sha256, unix_now(), 0)
+            .expect("apply the second");
+        let rules = server.snapshot().policy_document.rules;
+        for port in [1111, 2222] {
+            assert!(rules
+                .iter()
+                .any(|rule| rule.ports == vec![port_spec_for(Proto::Tcp, port)]));
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn an_expired_ingress_is_left_out_of_a_generated_proposal() {
+        let document = PolicyDocument::parse_json_with_ingress_port_range(
+            br#"{"rules":[],"tests":[],"endpoints":[{"name":"demo","gateway":"node:gw","listen":"tcp:8443","target":"node:web","port":"tcp:80","allow_cidrs":["0.0.0.0/0"],"expires_at":"2020-01-01T00:00:00Z"}]}"#,
+            1,
+            65535,
+        );
+        let document = document.expect("document");
+        let rule = Rule {
+            src: vec![Selector::Any],
+            dst: vec![Selector::Any],
+            ports: vec![port_spec_for(Proto::Tcp, 1)],
+        };
+        let bytes = with_rule(&document, rule, unix_now()).expect("bytes");
+        assert!(!String::from_utf8(bytes).unwrap().contains("demo"));
     }
 }

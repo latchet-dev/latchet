@@ -24,6 +24,10 @@ use std::time::Duration;
 #[cfg(feature = "daemon")]
 pub(crate) mod forward;
 
+#[allow(unsafe_code)]
+mod open_files;
+pub use open_files::raise_limit as raise_open_file_limit;
+
 /// IPv6 interface flags read safely from the host OS when available.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub(crate) struct Ipv6AddressFlags {
@@ -87,6 +91,9 @@ pub struct IcmpSupport {
     pub fix_hint: Option<String>,
 }
 
+#[cfg(all(feature = "daemon", not(test)))]
+pub(crate) use latchet_sys::lookup_ipv4;
+
 #[cfg(unix)]
 mod unix;
 #[cfg(all(unix, feature = "daemon"))]
@@ -99,7 +106,10 @@ pub use unix::{
     write_new_private,
 };
 #[cfg(unix)]
-pub(crate) use unix::{forbid_fragmentation, ipv6_address_flags, set_reuse_port, NetworkMonitor};
+pub(crate) use unix::{
+    delivered, forbid_fragmentation, ipv6_address_flags, set_reuse_port, undelivered,
+    NetworkMonitor,
+};
 #[cfg(all(unix, feature = "daemon"))]
 pub use unix::{probe_unprivileged_icmp, process_rss_bytes, send_icmp_echo, send_icmp_probe};
 /// A socket the platform can put a firewall mark on.
@@ -119,10 +129,11 @@ mod windows;
 #[cfg(all(windows, feature = "daemon"))]
 pub(crate) use windows::{bind_to_interface, set_socket_mark, BINDS_TO_INTERFACE};
 /// Whether an interface leads only to containers and virtual machines of this
-/// host. The exit node, which this is for, is not available on Windows.
+/// host. Another switch than the ones Windows makes for them can be joined to a
+/// network card.
 #[cfg(all(windows, feature = "daemon"))]
-pub(crate) fn leads_to_guests(_name: &str) -> bool {
-    false
+pub(crate) fn leads_to_guests(name: &str) -> bool {
+    name.starts_with("vEthernet (WSL") || name == "vEthernet (Default Switch)"
 }
 #[cfg(all(windows, feature = "daemon"))]
 pub use windows::{
@@ -130,8 +141,8 @@ pub use windows::{
 };
 #[cfg(windows)]
 pub(crate) use windows::{
-    forbid_fragmentation, ipv6_address_flags, secure_existing_node_key, set_reuse_port,
-    NetworkMonitor,
+    delivered, forbid_fragmentation, ipv6_address_flags, secure_existing_node_key, set_reuse_port,
+    undelivered, NetworkMonitor,
 };
 #[cfg(windows)]
 pub use windows::{is_account_sid, owned_by_administrators, OperatorSid};

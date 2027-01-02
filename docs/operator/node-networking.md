@@ -13,6 +13,9 @@ the whole block, a `/16`, is routed through the device. Peers that join or leave
 add or remove no route. The block is the only IPv4 range Latchet routes into the
 device by itself. IPv6 uses the network's own derived `/48`.
 
+TUN mode only carries traffic of the machine it runs on; install Latchet on every
+other machine that needs the network.
+
 Routes for approved route targets are separate system routes. On Linux and Windows
 every route Latchet adds has metric 1024, so a route the host already has for
 exactly the same destination keeps priority; macOS routes have no metric, so
@@ -37,10 +40,12 @@ scheduled task run it.
 The adapter, its address and its routes exist only while the daemon runs: the
 address and routes are set for the running system only, and Windows removes
 the adapter when the daemon exits, even when it is killed. Windows TUN mode
-always uses the userspace packet stack; `--dns-listen`, `--dns=resolv-conf` and
-the exit node are not available.
+always uses the userspace packet stack; `--dns-listen` and `--dns=resolv-conf` are
+not available.
 
-To send all other traffic through an exit node, run `latchet set exit-node on`; see
+To send all other traffic through an exit node, run `latchet set exit-node on`
+(or `latchet set exit-node <peer>` to pin a specific router from
+`latchet exit-node list`); see
 [Send all of a machine's traffic through an exit node](../reference/recipe-full-tunnel-linux.md).
 
 ## The local address block
@@ -279,6 +284,9 @@ containers whose resolver asks only the first answer (musl). At most 64 such
 queries are in flight, each upstream gets 1.5 seconds, and only sources in private
 address ranges are served. `latchet status --json`
 shows the address in use as `tun.dns_listen`.
+
+The host has to masquerade what the containers send, as Docker, Podman and
+Kubernetes do by default. Without it, the TUN device drops their traffic.
 
 To run Latchet TUN itself inside Docker instead of installing the CLI on the
 host, see [TUN mode in Docker](install.md#tun-mode-in-docker) for both host-wide

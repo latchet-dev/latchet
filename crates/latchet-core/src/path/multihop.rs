@@ -70,16 +70,28 @@ pub struct RelayMeasurement {
 }
 
 /// Live QUIC path counters sampled from the session layer.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct PeerQuicStats {
-    /// Smoothed RTT reported by QUIC, in microseconds.
+    /// Smoothed RTT reported by QUIC, in microseconds; 0 until the route in use
+    /// is measured.
     pub rtt_us: u64,
+    /// Cumulative packets the peer acknowledged that went over the route in use
+    /// at that time. ACK frames alone prove nothing: one is repeated with other
+    /// data while nothing new arrives.
+    pub delivered: u64,
+    /// Cumulative frames with data sent, which the peer has to acknowledge.
+    /// Probes do not count, as they may get lost on a path that works.
+    pub data_frames: u64,
     /// Cumulative QUIC packets sent on this path.
     pub sent_packets: u64,
     /// Cumulative QUIC packets declared lost.
     pub lost_packets: u64,
     /// Cumulative ACK frames received from the peer.
     pub acks_rx: u64,
+    /// Cumulative UDP datagrams received from the peer.
+    pub received_packets: u64,
+    /// Cumulative DATAGRAM frames sent.
+    pub datagrams: u64,
 }
 
 /// Per-peer input snapshot passed into [`MultihopRouter::evaluate`].
@@ -127,7 +139,8 @@ struct ActiveFlow {
     min_mh_rtt_us: Option<u64>,
     last_tx: u64,
     last_rx: u64,
-    tx_without_rx_since: Option<Instant>,
+    /// When sending went unanswered, and whether more was sent since.
+    unanswered_tx: Option<(Instant, bool)>,
     last_acks: u64,
     lost_at_unacked: u64,
     unacked_since: Option<Instant>,
@@ -361,7 +374,8 @@ impl MultihopRouter {
             // Track ordinary path QUIC SRTT and finish any pending ordinary benchmark.
             if entry.active.is_none() {
                 if let Some(quic) = input.quic {
-                    if !input.direct_active && quic.acks_rx >= MIN_ACKS_FOR_SRTT {
+                    if !input.direct_active && quic.acks_rx >= MIN_ACKS_FOR_SRTT && quic.rtt_us > 0
+                    {
                         entry.ordinary_quic_rtt_us = Some(quic.rtt_us);
                     }
                     if let Some(probe) = entry.pending_probe {
@@ -537,9 +551,18 @@ fn evaluate_active_peer(
     let stall_window = STALL_TIMEOUT.max(Duration::from_micros(flow.via_us.saturating_mul(3)));
     if rx > flow.last_rx {
         flow.last_rx = rx;
-        flow.tx_without_rx_since = None;
-    } else if tx > flow.last_tx || flow.tx_without_rx_since.is_some() {
-        let since = *flow.tx_without_rx_since.get_or_insert(now);
+        flow.unanswered_tx = None;
+    } else if tx > flow.last_tx {
+        // A lone trailing ACK is never answered, and must not pair with what is
+        // sent after an idle period.
+        flow.unanswered_tx = Some(match flow.unanswered_tx {
+            Some((since, more)) if more || now.saturating_duration_since(since) <= stall_window => {
+                (since, true)
+            }
+            _ => (now, false),
+        });
+    }
+    if let Some((since, true)) = flow.unanswered_tx {
         if now.saturating_duration_since(since) >= stall_window {
             return Some(ExitKind::Stall);
         }
@@ -566,7 +589,7 @@ fn evaluate_active_peer(
         }
 
         // Signal 3: QUIC smoothed RTT degrades worse than ordinary path.
-        if quic.acks_rx >= flow.enter_acks.saturating_add(MIN_ACKS_FOR_SRTT) {
+        if quic.acks_rx >= flow.enter_acks.saturating_add(MIN_ACKS_FOR_SRTT) && quic.rtt_us > 0 {
             let min_mh = flow
                 .min_mh_rtt_us
                 .map_or(quic.rtt_us, |prev| prev.min(quic.rtt_us));
@@ -659,7 +682,7 @@ fn maybe_enter_multihop(
         min_mh_rtt_us: None,
         last_tx: 0,
         last_rx: 0,
-        tx_without_rx_since: None,
+        unanswered_tx: None,
         last_acks,
         lost_at_unacked,
         unacked_since: None,
@@ -929,6 +952,7 @@ mod tests {
             sent_packets: 10,
             lost_packets: 0,
             acks_rx: 5,
+            ..Default::default()
         };
         router.evaluate(
             t_asym,
@@ -952,6 +976,7 @@ mod tests {
             sent_packets: 12,
             lost_packets: 2,
             acks_rx: 5,
+            ..Default::default()
         };
         let (has_flows, _) = router.evaluate(
             t_asym + Duration::from_millis(250) + STALL_TIMEOUT,
@@ -961,6 +986,27 @@ mod tests {
         );
         assert!(!has_flows);
         assert_eq!(router.stats().exits_stall, 2);
+    }
+
+    #[test]
+    fn a_lone_acknowledgement_before_a_quiet_period_is_no_stall() {
+        let router = MultihopRouter::new();
+        router.on_netmap(&sample_multihop_map(1000, 10, true));
+        let r1 = RelayId::parse("r1").unwrap();
+        let relays = relay_map(2, 150);
+        let peers = [peer_in("r3", false, None)];
+        let t0 = Instant::now();
+        let (_, upd) = router.evaluate(t0, Some(&r1), &relays, &peers);
+        let route = upd[0].1.clone().unwrap();
+
+        route.counters.tx_packets.fetch_add(1, Ordering::Relaxed);
+        router.evaluate(t0, Some(&r1), &relays, &peers);
+        let quiet = t0 + Duration::from_secs(10);
+        assert!(router.evaluate(quiet, Some(&r1), &relays, &peers).0);
+        // The next request, whose answer is not there yet.
+        route.counters.tx_packets.fetch_add(1, Ordering::Relaxed);
+        assert!(router.evaluate(quiet, Some(&r1), &relays, &peers).0);
+        assert_eq!(router.stats().exits_stall, 0);
     }
 
     #[test]
@@ -983,6 +1029,7 @@ mod tests {
                     sent_packets: 10,
                     lost_packets: 0,
                     acks_rx: 4,
+                    ..Default::default()
                 }),
             )],
         );
@@ -1001,6 +1048,7 @@ mod tests {
                     sent_packets: 10,
                     lost_packets: 0,
                     acks_rx: 4,
+                    ..Default::default()
                 }),
             )],
         );
@@ -1019,6 +1067,7 @@ mod tests {
                     sent_packets: 12,
                     lost_packets: 0,
                     acks_rx: 6,
+                    ..Default::default()
                 }),
             )],
         );
@@ -1036,6 +1085,7 @@ mod tests {
                     sent_packets: 14,
                     lost_packets: 0,
                     acks_rx: 7,
+                    ..Default::default()
                 }),
             )],
         );

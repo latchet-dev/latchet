@@ -428,7 +428,15 @@ class Server extends EventEmitter {
           await stream.close()
           return
         }
-        this.emit('connection', new PeerStream(stream), stream.peer ?? null)
+        try {
+          this.emit('connection', new PeerStream(stream), stream.peer ?? null)
+        } catch (error) {
+          // A bug in the handler is not a failed accept loop: report it as Node
+          // does for its own servers, and keep the port published.
+          process.nextTick(() => {
+            throw error
+          })
+        }
       }
     } catch (error) {
       if (!this.#closed) {
@@ -452,6 +460,10 @@ class Server extends EventEmitter {
   }
 }
 
+// A program may publish a port and keep no reference to the node or the handle.
+// Collecting the node would then silently stop everything it serves.
+const runningNodes = new Set()
+
 /**
  * A running node: the handle every SDK call goes through.
  *
@@ -461,7 +473,8 @@ class Node {
   #native
   #servers
   #services
-  #proxies
+  #proxy
+  #proxyPromise
   #eventStreams
   #udpListeners
   #udpSockets
@@ -472,12 +485,14 @@ class Node {
     this.#native = nativeNode
     this.#servers = new Set()
     this.#services = new Set()
-    this.#proxies = new Set()
+    this.#proxy = null
+    this.#proxyPromise = null
     this.#eventStreams = new Set()
     this.#udpListeners = new Set()
     this.#udpSockets = new Set()
     this.#closed = false
     this.#shutdownPromise = null
+    runningNodes.add(this)
   }
 
   /** This node's NodeId, 64 lowercase hexadecimal characters. */
@@ -613,6 +628,29 @@ class Node {
   routes() {
     this.#assertOpen('list routes')
     return this.#native.routes()
+  }
+
+  /**
+   * Switches the router role on or off while the node runs.
+   *
+   * This is this node's own opt-in; an administrator-approved route through
+   * this node is still required before any traffic is forwarded.
+   */
+  setRouter(enabled) {
+    this.#assertOpen('set router mode')
+    if (typeof enabled !== 'boolean') {
+      throw new LatchetError(
+        'invalid_argument',
+        'setRouter() takes a boolean.',
+        'Pass true to serve approved subnet routes, or false to stop.',
+      )
+    }
+    call(() => this.#native.setRouter(enabled))
+  }
+
+  /** True when this node currently has the router role enabled. */
+  isRouter() {
+    return this.#native.isRouter()
   }
 
   #checkRouterTarget(router, target) {
@@ -762,17 +800,76 @@ class Node {
     return settle(this.#native.revokeChildKey(keyId))
   }
 
+  async #ensureProxy() {
+    this.#assertOpen('start the proxy')
+    if (this.#proxy !== null) {
+      return this.#proxy
+    }
+    if (this.#proxyPromise === null) {
+      const pending = settle(this.#native.proxy()).then(
+        (proxy) => {
+          if (this.#closed) {
+            try {
+              proxy.close()
+            } catch {
+              // Ignore close errors during shutdown race.
+            }
+            throw new LatchetError(
+              'cancelled',
+              'Cannot start the proxy: the node is already shut down.',
+              'Call up() to start a new node.',
+            )
+          }
+          this.#proxy = proxy
+          return proxy
+        },
+        (error) => {
+          if (this.#proxyPromise === pending) {
+            this.#proxyPromise = null
+          }
+          throw error
+        },
+      )
+      this.#proxyPromise = pending
+    }
+    return this.#proxyPromise
+  }
+
   /**
-   * Starts a loopback proxy for network services and returns its URL.
+   * Starts a loopback proxy for network services and returns its HTTP CONNECT URL.
    *
-   * The proxy speaks HTTP CONNECT and SOCKS5 on 127.0.0.1 and requires the
-   * random token carried by the URL. The proxy runs until shutdown().
+   * The proxy speaks HTTP CONNECT and SOCKS5 on 127.0.0.1, requires the random
+   * token carried by the URL, and is reused across calls until shutdown().
    */
   async proxy() {
-    this.#assertOpen('start the proxy')
-    const proxy = await settle(this.#native.proxy())
-    this.#proxies.add(proxy)
-    return proxy.httpUrl
+    const proxy = await this.#ensureProxy()
+    const url = proxy.httpUrl
+    if (typeof url !== 'string' || url.length === 0) {
+      throw new LatchetError(
+        'cancelled',
+        'Cannot read the proxy URL: the node is already shut down.',
+        'Call up() to start a new node.',
+      )
+    }
+    return url
+  }
+
+  /**
+   * Starts a loopback proxy for network services and returns its SOCKS5 URL.
+   *
+   * Shares the same loopback listener and token as proxy() until shutdown().
+   */
+  async socks5Proxy() {
+    const proxy = await this.#ensureProxy()
+    const url = proxy.socks5Url
+    if (typeof url !== 'string' || url.length === 0) {
+      throw new LatchetError(
+        'cancelled',
+        'Cannot read the SOCKS5 proxy URL: the node is already shut down.',
+        'Call up() to start a new node.',
+      )
+    }
+    return url
   }
 
   /**
@@ -780,9 +877,11 @@ class Node {
    *
    * Pass the peer address the local service saw, for example
    * node.whois('127.0.0.1', 53122). whois only knows connections that arrived
-   * through an expose() handle and that are still open.
+   * through an expose() handle and that are still open. localHost and localPort
+   * are the address the service accepted the connection on; with both addresses
+   * the answer is for exactly this connection.
    */
-  whois(host, port) {
+  whois(host, port, localHost, localPort) {
     this.#assertOpen('look up a peer')
     if (typeof host !== 'string' || host.length === 0) {
       throw new LatchetError(
@@ -798,7 +897,23 @@ class Node {
         'Pass the port the local service saw.',
       )
     }
-    return call(() => this.#native.whois(host, port))
+    if (localHost !== undefined || localPort !== undefined) {
+      if (typeof localHost !== 'string' || localHost.length === 0) {
+        throw new LatchetError(
+          'invalid_argument',
+          'The local address must be a literal IP address string.',
+          'Pass both the local address and the local port, or neither.',
+        )
+      }
+      if (!Number.isInteger(localPort) || localPort < 1 || localPort > 65535) {
+        throw new LatchetError(
+          'invalid_argument',
+          'The local port must be an integer between 1 and 65535.',
+          'Pass both the local address and the local port, or neither.',
+        )
+      }
+    }
+    return call(() => this.#native.whois(host, port, localHost, localPort))
   }
 
   /** The peers this node can see, in network map order. */
@@ -810,6 +925,25 @@ class Node {
   /** A snapshot of the node and the path to each peer. */
   status() {
     return this.#native.status()
+  }
+
+  /**
+   * Round trips a small encrypted message to another member.
+   *
+   * Opens the session to the peer if there is none, checking the path, the
+   * peer identity, and that the peer answers without requiring a published
+   * port. target may be a member name, a suffixed name, or a NodeId.
+   */
+  async ping(target) {
+    this.#assertOpen('ping a peer')
+    if (typeof target !== 'string' || target.trim().length === 0) {
+      throw new LatchetError(
+        'invalid_argument',
+        'target must not be empty.',
+        'Pass a member name, a suffixed name or a node id.',
+      )
+    }
+    await settle(this.#native.ping(target))
   }
 
   /** UDP drop counters since the node started. */
@@ -850,14 +984,25 @@ class Node {
       for (const service of [...this.#services]) {
         service.close()
       }
-      for (const proxy of this.#proxies) {
+      if (this.#proxy !== null) {
         try {
-          proxy.close()
+          this.#proxy.close()
         } catch {
           // The proxy is already gone; shutdown must still finish.
         }
+        this.#proxy = null
+      } else if (this.#proxyPromise !== null) {
+        await this.#proxyPromise
+          .then((proxy) => {
+            try {
+              proxy.close()
+            } catch {
+              // Ignore close errors during shutdown.
+            }
+          })
+          .catch(() => {})
       }
-      this.#proxies.clear()
+      this.#proxyPromise = null
       for (const socket of [...this.#udpSockets]) {
         await socket.close().catch(() => {})
       }
@@ -872,7 +1017,7 @@ class Node {
       )
       this.#eventStreams.clear()
       await settle(this.#native.shutdown())
-    })()
+    })().finally(() => runningNodes.delete(this))
     return this.#shutdownPromise
   }
 }
@@ -996,7 +1141,14 @@ async function up(options = {}) {
     throw new LatchetError(
       'invalid_argument',
       'up() takes an options object.',
-      'Call up({ join, name, ephemeral, stateDir, shutdownTimeoutMs }).',
+      'Call up({ join, name, ephemeral, stateDir, shutdownTimeoutMs, router }).',
+    )
+  }
+  if (options.router !== undefined && typeof options.router !== 'boolean') {
+    throw new LatchetError(
+      'invalid_argument',
+      'router must be a boolean.',
+      'Pass router: true to opt into serving approved subnet routes, or omit it.',
     )
   }
   const nativeNode = await settle(
@@ -1006,6 +1158,7 @@ async function up(options = {}) {
       ephemeral: options.ephemeral ?? undefined,
       stateDir: options.stateDir ?? undefined,
       shutdownTimeoutMs: options.shutdownTimeoutMs ?? undefined,
+      router: options.router ?? undefined,
     }),
   )
   return new Node(nativeNode)

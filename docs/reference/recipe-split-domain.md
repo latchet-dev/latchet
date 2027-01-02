@@ -10,7 +10,7 @@ administrator does it. An agent only uses the name.
 
 ## What the person does
 
-In the panel (https://app.latchet.dev), open the network, select **Names**, and
+In the panel (https://app.latchet.dev), open the network, select **DNS**, and
 select **Add name**. Enter `api.example.com` and list the target nodes (`web1`,
 or up to 8 nodes such as `web1, web2`) or target tags (`web`).
 
@@ -27,7 +27,7 @@ printf 'Authorization: Bearer %s\n' "$LATCHET_API_TOKEN" |
 
 A wildcard with a leading `*.` (`*.dev.example.com`) covers `a.dev.example.com`,
 `a.b.dev.example.com` and so on, but not `dev.example.com` itself. Edit or remove
-a name under **Names**, or with `PATCH` or `DELETE` on
+a name under **DNS**, or with `PATCH` or `DELETE` on
 `/api/v1/orgs/<org>/networks/<network>/names/<name_id>`.
 
 Only members that can reach the machine behind a name see the name. Everyone

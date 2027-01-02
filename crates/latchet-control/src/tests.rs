@@ -2202,6 +2202,44 @@ fn the_push_window_shares_a_build_round_among_the_build_workers() {
     );
 }
 
+/// A machine that comes back after an outage, from another address or under
+/// another name, finds the session it left behind still open.
+#[tokio::test]
+async fn a_reconnect_after_a_silent_session_gets_no_duplicate_notice() {
+    let server = TestServer::start(Config::default()).await;
+    let seed = [0x6eu8; 32];
+    let register = || serde_json::to_value(Client::register_params()).unwrap();
+    let mut first = Client::connect_with(
+        server.addr,
+        server.server_key,
+        Identity::from_seed(&seed).unwrap(),
+    )
+    .await;
+    first.send(1, Method::Register, register()).await;
+    first.next().await;
+    for sessions in server.control.connections.lock().unwrap().values_mut() {
+        for session in sessions {
+            session.hostname = String::from("before-the-outage");
+            session.last_activity = std::time::Instant::now()
+                .checked_sub(Duration::from_secs(60))
+                .unwrap();
+        }
+    }
+    let mut second = Client::connect_with(
+        server.addr,
+        server.server_key,
+        Identity::from_seed(&seed).unwrap(),
+    )
+    .await;
+    second.send(1, Method::Register, register()).await;
+    match second.next().await {
+        Message::Response(Response::Ok { result, .. }) => {
+            assert!(result.get("notice").is_none(), "{result}");
+        }
+        other => panic!("expected register Ok, got {}", describe(other)),
+    }
+}
+
 #[tokio::test]
 async fn duplicate_key_concurrent_sessions_warn_without_revoking_and_third_connection_hints_duplicate(
 ) {
@@ -2737,4 +2775,241 @@ async fn revoke_child_key_is_rate_limited_after_a_burst() {
         }
     }
     panic!("never limited");
+}
+
+#[tokio::test]
+async fn mint_child_key_rate_limit_persists_across_reconnects() {
+    let server = TestServer::start(Config::default()).await;
+    let seed = [71u8; 32];
+    let other_seed = [72u8; 32];
+    let params = serde_json::json!({"tags": ["agent"], "ttl": 60});
+    let burst = u64::from(latchet_proto::limits::MAX_DELEGATED_CHILDREN);
+
+    {
+        let mut client = Client::connect_with(
+            server.addr,
+            server.server_key,
+            Identity::from_seed(&seed).unwrap(),
+        )
+        .await;
+        client.register().await;
+        let mut limited = false;
+        for n in 0..burst + 100 {
+            client
+                .send(100 + n, Method::MintChildKey, params.clone())
+                .await;
+            match client.next().await {
+                Message::Response(Response::Err { error, .. })
+                    if error.code == ErrorCode::DelegationDenied => {}
+                Message::Response(Response::Err { error, .. })
+                    if error.code == ErrorCode::RateLimited =>
+                {
+                    assert!(n >= burst, "limited after {n}");
+                    limited = true;
+                    break;
+                }
+                other => panic!("unexpected {}", describe(other)),
+            }
+        }
+        assert!(limited, "first connection never hit rate limit");
+        let ended = server.handler.state.lock().unwrap().disconnects.len();
+        drop(client);
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while server.handler.state.lock().unwrap().disconnects.len() == ended {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "connection never ended"
+            );
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    }
+
+    // Reconnecting with the same NodeKey must NOT reset the rate limiter.
+    let mut reconnected = Client::connect_with(
+        server.addr,
+        server.server_key,
+        Identity::from_seed(&seed).unwrap(),
+    )
+    .await;
+    reconnected.register().await;
+    reconnected
+        .send(1000, Method::MintChildKey, params.clone())
+        .await;
+    match reconnected.next().await {
+        Message::Response(Response::Err { error, .. }) => {
+            assert_eq!(error.code, ErrorCode::RateLimited);
+        }
+        other => panic!(
+            "expected RateLimited after reconnect, got {}",
+            describe(other)
+        ),
+    }
+
+    // A different NodeKey keeps its own independent budget.
+    let mut other = Client::connect_with(
+        server.addr,
+        server.server_key,
+        Identity::from_seed(&other_seed).unwrap(),
+    )
+    .await;
+    other.register().await;
+    other.send(1001, Method::MintChildKey, params).await;
+    match other.next().await {
+        Message::Response(Response::Err { error, .. }) => {
+            assert_eq!(error.code, ErrorCode::DelegationDenied);
+        }
+        other => panic!("unexpected {}", describe(other)),
+    }
+}
+
+#[tokio::test]
+async fn revoke_child_key_rate_limit_persists_across_reconnects() {
+    let server = TestServer::start(Config::default()).await;
+    let seed = [73u8; 32];
+    let other_seed = [74u8; 32];
+    let params = serde_json::json!({"key_id": "k1"});
+    let burst = u64::from(latchet_proto::limits::MAX_DELEGATED_CHILDREN);
+
+    {
+        let mut client = Client::connect_with(
+            server.addr,
+            server.server_key,
+            Identity::from_seed(&seed).unwrap(),
+        )
+        .await;
+        client.register().await;
+        let mut limited = false;
+        for n in 0..burst + 100 {
+            client
+                .send(100 + n, Method::RevokeChildKey, params.clone())
+                .await;
+            match client.next().await {
+                Message::Response(Response::Err { error, .. })
+                    if error.code == ErrorCode::UnknownMethod => {}
+                Message::Response(Response::Err { error, .. })
+                    if error.code == ErrorCode::RateLimited =>
+                {
+                    assert!(n >= burst, "limited after {n}");
+                    limited = true;
+                    break;
+                }
+                other => panic!("unexpected {}", describe(other)),
+            }
+        }
+        assert!(limited, "first connection never hit rate limit");
+        let ended = server.handler.state.lock().unwrap().disconnects.len();
+        drop(client);
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while server.handler.state.lock().unwrap().disconnects.len() == ended {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "connection never ended"
+            );
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    }
+
+    // Reconnecting with the same NodeKey must NOT reset the rate limiter.
+    let mut reconnected = Client::connect_with(
+        server.addr,
+        server.server_key,
+        Identity::from_seed(&seed).unwrap(),
+    )
+    .await;
+    reconnected.register().await;
+    reconnected
+        .send(1000, Method::RevokeChildKey, params.clone())
+        .await;
+    match reconnected.next().await {
+        Message::Response(Response::Err { error, .. }) => {
+            assert_eq!(error.code, ErrorCode::RateLimited);
+        }
+        other => panic!(
+            "expected RateLimited after reconnect, got {}",
+            describe(other)
+        ),
+    }
+
+    // A different NodeKey keeps its own independent budget.
+    let mut other = Client::connect_with(
+        server.addr,
+        server.server_key,
+        Identity::from_seed(&other_seed).unwrap(),
+    )
+    .await;
+    other.register().await;
+    other.send(1001, Method::RevokeChildKey, params).await;
+    match other.next().await {
+        Message::Response(Response::Err { error, .. }) => {
+            assert_eq!(error.code, ErrorCode::UnknownMethod);
+        }
+        other => panic!("unexpected {}", describe(other)),
+    }
+}
+
+/// More current nodes behind one address than lookups run at once all get back
+/// in, whatever the join budget of the address says.
+#[tokio::test]
+async fn a_site_of_current_nodes_reconnects_at_once() {
+    let config = Config {
+        registration_attempts_per_minute: 0,
+        ..Config::default()
+    };
+    let server = TestServer::start(config).await;
+    let gate = Arc::new(tokio::sync::Notify::new());
+    *server.handler.current_node_gate.lock().unwrap() = Some(Arc::clone(&gate));
+    let nodes = crate::limits::CURRENT_MISSES_PER_MINUTE + 2;
+    let mut tasks = Vec::new();
+    for round in 0..nodes {
+        let mut seed = [7u8; 32];
+        seed[..4].copy_from_slice(&round.to_be_bytes());
+        let identity = Identity::from_seed(&seed).unwrap();
+        let key = identity.node_key();
+        server.handler.state.lock().unwrap().registered.insert(key);
+        let (addr, server_key) = (server.addr, server.server_key);
+        tasks.push(tokio::spawn(async move {
+            let mut client = Client::connect_with(addr, server_key, identity).await;
+            let params = serde_json::to_value(Client::register_params()).unwrap();
+            client.send(1, Method::Register, params).await;
+            matches!(client.next().await, Message::Response(Response::Ok { .. }))
+        }));
+    }
+    let open = async {
+        loop {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            gate.notify_waiters();
+        }
+    };
+    let all = async {
+        for task in tasks {
+            assert!(task.await.unwrap(), "a current node was refused");
+        }
+    };
+    tokio::select! {
+        () = all => {}
+        () = open => {}
+        () = tokio::time::sleep(Duration::from_secs(10)) => panic!("registers did not finish"),
+    }
+}
+
+#[tokio::test]
+async fn a_silent_connection_makes_room_for_the_node_that_left_it() {
+    let server = TestServer::start(Config::default()).await;
+    let seed = [91u8; 32];
+    let connect = || {
+        Client::connect_with(
+            server.addr,
+            server.server_key,
+            Identity::from_seed(&seed).unwrap(),
+        )
+    };
+    let mut first = connect().await;
+    first.register().await;
+    let mut second = connect().await;
+    second.register().await;
+    for sessions in server.control.connections.lock().unwrap().values_mut() {
+        sessions[0].last_activity -= Duration::from_secs(60);
+    }
+    let mut third = connect().await;
+    third.register().await;
 }

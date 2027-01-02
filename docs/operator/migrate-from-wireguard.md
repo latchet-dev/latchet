@@ -14,23 +14,23 @@ need an Administrator PowerShell).
 
 | WireGuard (`wg` / `wg-quick`) | Latchet | Notes |
 |---|---|---|
-| `wg genkey` / `wg pubkey` + `[Peer]` blocks | Join keys (`LATCHET_JOIN`) + automatic network map | Each node creates its own `node.key`. A join key admits one node by default (`--reusable` to share). |
+| `wg genkey` / `wg pubkey` + `[Peer]` blocks | Join keys (`LATCHET_JOIN`) + automatic network map | Each node creates its own `node.key`. A join key admits one node by default; choose **Uses** when you create it to share it. |
 | Manual key rotation | Remove node or re-join | Removing a node revokes its access on the next network map update. |
 | `AllowedIPs = 10.0.0.2/32` | `latchet-policy.json` + `sudo latchet expose add` | Access needs both a published port and a policy rule. |
 | `AllowedIPs = 10.20.0.0/24` + gateway `ip_forward`/NAT | `sudo latchet set router on` + policy `routes` | Router forwards in userspace without `ip_forward` or NAT on the gateway (WireGuard clients never needed those; only the gateway did). |
-| `Endpoint`, `ListenPort`, `PersistentKeepalive` | Direct QUIC + relay fallback | Nodes are outbound-only. A self-hosted `latchet-server` needs TCP 7300 and UDP/TCP 7301 open ([server guide](server.md)). |
-| `wg-quick up wg0` / `down wg0` | Installed service / `sudo latchet down` | `latchet up` runs in the foreground and refuses to start next to an installed service unless `--state-dir` is explicit. See [Rollback](#rollback) to restart the service. |
+| `Endpoint`, `ListenPort`, `PersistentKeepalive` | Direct QUIC + relay fallback | Nodes only connect out. No port to open. |
+| `wg-quick up wg0` / `down wg0` | `sudo latchet up` / `sudo latchet down` | Bare `sudo latchet up` starts a stopped installed service (`latchet up` for `--user`); pass `--state-dir` to run a separate foreground daemon. |
 | `wg show` | `sudo latchet status`, `sudo latchet peers` | `peers` shows `NAME`, `ONLINE`, `PATH`, `RTT`, `PORTS`; `ip6`, `tun_addr`, and `kx` are in `--json`. |
-| Static IPs (`Address = 10.x.x.x/24`) | Private DNS names (`<node>.<suffix>`, **Names**) | TUN maps names to a host-local IPv4 block ([Node networking](node-networking.md)). |
+| Static IPs (`Address = 10.x.x.x/24`) | Private DNS names (`<node>.<suffix>`, **DNS**) | TUN maps names to a host-local IPv4 block ([Node networking](node-networking.md)). |
 | Kernel `wg0` or userspace WireGuard | TUN, `--user --local-proxy`, `latchet forward`, or [SDKs](../reference/install-sdk.md) | WireGuard also runs without root in userspace; Latchet ships built-in no-root proxy, forward, and SDK modes alongside TUN. |
 
 Full CLI options: [Command line reference](../reference/cli.md).
 
 ## What to know first
 
-- **The first network starts open.** The first network created in the panel, and
-  a network created with `latchet-server init`, start with one allow-all rule
-  (`*` to `*` on `*`). Replace it before publishing a port.
+- **Nothing is allowed at first.** A new network starts with no rule. Allow
+  each access you need, or select **Can reach every node** when you approve your
+  own computer.
 - **Policy selectors are `*`, `tag:`, and `node:`.** There are no users or
   groups.
 - **Published services default to and see `127.0.0.1`.** `latchet expose add <port>`
@@ -43,10 +43,11 @@ Full CLI options: [Command line reference](../reference/cli.md).
   `127.0.0.1`, which affects `pg_hba.conf`, address allowlists, and logs; pass
   `--proxy-protocol` where supported
   ([PROXY protocol example](../reference/recipe-proxy-protocol.md)).
-- **TCP, UDP, and ping only; no site-to-site.** Machines behind a router cannot
-  open connections back into Latchet.
-- **Exit nodes carry IPv4 only, on Linux and macOS.**
-- **Self-hosted servers need TCP 7300 and UDP/TCP 7301 open.**
+- **TCP, UDP, and ping only.** Full site-to-site is not supported. To let
+  machines behind a router reach one service, open a forward on the router:
+  `latchet forward add 10.0.1.10:5432 db:5432`, where `10.0.1.10` is the
+  router's address on that network.
+- **Exit nodes carry IPv4 only, on Linux, macOS and Windows.**
 
 ## Policy
 
@@ -67,10 +68,8 @@ least one `expect: "deny"` test:
 If you also migrate routed subnets, add a `"routes"` entry naming an installed
 router node (see [Deploy a router node](../reference/recipe-router.md)). Check a
 draft locally with `sudo latchet policy draft-check latchet-policy.json` — it
-sees only what this node can see, so submit in **Access** (or run
-`latchet-server --data /var/lib/latchet admin policy propose latchet-policy.json`
-and then `latchet-server --data /var/lib/latchet admin policy apply <id>`) for a
-network-wide check. To inspect the **policy in force** (not a draft), run
+sees only what this node can see, so submit it in **Access** for a network-wide
+check. To inspect the **policy in force** (not a draft), run
 `sudo latchet policy explain self db tcp:5432` on `app`. See the
 [Policy guide](../reference/policy-guide.md).
 
@@ -87,9 +86,9 @@ network-wide check. To inspect the **policy in force** (not a draft), run
    already in use ([The local address block](node-networking.md#the-local-address-block)).
    Keep any overlapping routed subnet on `wg0` until ready to switch.
 
-2. **Create one join key per host** in `https://app.latchet.dev` or with
-   `latchet-server --data /var/lib/latchet admin key create` (pass `--tags app`
-   for client keys, or `--reusable` if several hosts share the same tags).
+2. **Create one join key per host** on the **Join keys** tab at
+   <https://app.latchet.dev>. Give client keys the tag `app`. To share a key
+   between hosts with the same tags, raise **Uses**.
 
 3. **Install on `db` and `app`** with their own keys and names:
 
@@ -105,7 +104,7 @@ network-wide check. To inspect the **policy in force** (not a draft), run
    unset LATCHET_JOIN
    ```
 
-4. **Apply the policy above.** It replaces the whole current policy. Do this before publishing ports: submit it in **Access**, or run `latchet-server --data /var/lib/latchet admin policy propose latchet-policy.json` and then `latchet-server --data /var/lib/latchet admin policy apply <id>`.
+4. **Apply the policy above.** It replaces the whole current policy. Do this before publishing ports: submit it in **Access**, review it and select **Approve and apply**.
 5. **Publish on `db`:** `sudo latchet expose add 5432`.
 6. **Verify from `app`:**
 
@@ -117,7 +116,7 @@ network-wide check. To inspect the **policy in force** (not a draft), run
    ```
 
 7. **Switch clients** from the WireGuard IP to `db.<suffix>:5432`, a custom
-   name under **Names**, or `sudo latchet forward add 15432 db:5432`. To test a
+   name under **DNS**, or `sudo latchet forward add 15432 db:5432`. To test a
    host on an overlapping routed subnet through a router before cutting the
    subnet over, run `sudo latchet forward add 15432 <host>:5432 --via <router>`.
 8. **SSH over `wg0`:** If you use SSH over the old network, first allow
@@ -130,5 +129,22 @@ network-wide check. To inspect the **policy in force** (not a draft), run
 
 - **Keep `wg0.conf` intact** during cutover; Latchet does not modify it.
 - **Service:** point the client back to the WireGuard IP.
-- **Stop and restart Latchet:** `sudo latchet down` keeps state (`sudo latchet logout` removes it). Start a system install again with `sudo systemctl start latchet` (Linux), `sudo launchctl kickstart system/com.latchet.daemon` (macOS), or `Start-ScheduledTask -TaskName Latchet` (Windows, in an Administrator PowerShell). For `--user` installs, use `systemctl --user start latchet` (Linux) or `launchctl kickstart gui/$(id -u)/com.latchet.agent` (macOS); on Windows with `-User` there is no scheduled task, so run the installer again with `-User`.
+- **Stop and restart Latchet:** `sudo latchet down` keeps state (`sudo latchet logout` removes it). Start a stopped system install again with `sudo latchet up` (Linux and macOS) or `latchet up` in an Administrator PowerShell (Windows). For `--user` installs, run `latchet up` (Linux and macOS); on Windows with `-User` there is no scheduled task, so run the installer again with `-User`.
 - **Restore `wg0` if stopped:** `sudo systemctl enable --now wg-quick@wg0`, reopen UDP `ListenPort` if you closed it, and check `sudo wg show` before running `sudo latchet down`.
+
+## Self-hosted
+
+The steps are the same on your own [server](server.md), with these differences:
+
+- The server needs TCP 7300 and UDP/TCP 7301 open.
+- A new network starts with one rule that allows everything. Apply your policy
+  before you publish a port.
+- There is no sign-in page. Create a join key for each host with
+  `latchet-server --data /var/lib/latchet admin key create` (`--tags app` sets
+  a tag, `--reusable` admits several hosts).
+- Submit and apply the policy on the server:
+
+  ```sh
+  latchet-server --data /var/lib/latchet admin policy propose latchet-policy.json
+  latchet-server --data /var/lib/latchet admin policy apply <id>
+  ```
