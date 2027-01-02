@@ -1532,6 +1532,10 @@ try {
             Write-LatchetParagraph 'The node starts at boot. To stop it:'
             Write-LatchetCommand (Get-LatchetCommandText 'down')
         } else {
+            # The launcher starts a node that joined before until it connects.
+            if ($registered -and (Get-ScheduledTask -TaskName $taskName -TaskPath '\' -ErrorAction SilentlyContinue).State -eq 'Running') {
+                throw "Latchet is installed and running, but has not connected yet. It keeps trying. To check on it, run: $(Get-LatchetCommandText 'status')"
+            }
             $reported = Get-LatchetDaemonError (Join-Path $installDir 'daemon.log')
             if ($reported) { throw $reported }
             throw 'Timed out after 60s waiting to connect. Check the join key and network, then retry.'
