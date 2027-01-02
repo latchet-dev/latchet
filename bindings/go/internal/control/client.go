@@ -99,6 +99,9 @@ type Failed struct {
 // KeyPinned is sent when the server moved to the announced key.
 type KeyPinned struct{ Key wire.NodeID }
 
+// KeyWithdrawn is sent when the server no longer announces a new key.
+type KeyWithdrawn struct{}
+
 // KeyAnnounced is sent when the server announced a new key.
 type KeyAnnounced struct{ Next statedir.NextKey }
 
@@ -407,12 +410,15 @@ func (c *Client) connect(staged *transport, changed <-chan struct{}) ended {
 			return ended{stopped: true}
 		}
 		if t == nil {
-			if untrusted {
-				return ended{permanent: wire.Errorf(wire.CodeServerKeyChanged,
-					"The server presented a key this node does not trust, so the network has rotated its server key.").
-					WithHint("Ask the network administrator for a new join key that carries the current server key.")}
+			if !untrusted {
+				return ended{code: wire.CodeControlUnavailable}
 			}
-			return ended{code: wire.CodeControlUnavailable, registered: c.registered}
+			// A network that inspects connections can answer for the server for
+			// a while, so only a node that is just joining gives up.
+			if c.config.Secret != "" {
+				return ended{permanent: KeyChanged()}
+			}
+			return ended{code: wire.CodeServerKeyChanged}
 		}
 	}
 	defer t.conn.Close()
@@ -428,6 +434,13 @@ func (c *Client) connect(staged *transport, changed <-chan struct{}) ended {
 	}
 	s := &session{client: c, ctx: ctx, transport: t, primaryFailed: primaryFailed}
 	return s.serve(changed)
+}
+
+// KeyChanged says that the server's key is not one this node knows.
+func KeyChanged() *wire.Error {
+	return wire.Errorf(wire.CodeServerKeyChanged,
+		"The server presented a key this node does not trust, so the network has rotated its server key.").
+		WithHint("Try another network, as this one may inspect connections. If the server was set up again, use a new join key.")
 }
 
 // permanent lists the refusals that a retry cannot change.
@@ -497,6 +510,9 @@ type session struct {
 	streak        int
 	lastResync    time.Time
 	lastMessage   time.Time
+	// registered is set once this connection registered. Only that resets the
+	// wait between attempts.
+	registered bool
 }
 
 type received struct {
@@ -545,7 +561,7 @@ func (s *session) failure(err error) ended {
 	if errors.Is(err, wire.ErrFrame) {
 		code = wire.CodeInvalidRequest
 	}
-	return ended{registered: s.client.registered, code: code}
+	return ended{registered: s.registered, code: code}
 }
 
 // ask sends one of the first requests and waits for its answer. Nothing else
@@ -609,8 +625,14 @@ func (s *session) serve(changed <-chan struct{}) ended {
 		return s.end(err)
 	}
 	if refused != nil {
-		if permanent(refused.Code) {
+		// A node that is refused for lack of room has no use for a retry without
+		// its key, which would hide the reason.
+		if permanent(refused.Code) || refused.Code == wire.CodeResourceLimit && params.JoinSecret != "" {
 			return ended{permanent: refused}
+		}
+		if refused.Code == wire.CodeRateLimited {
+			// The key was not looked at.
+			c.config.Secret = params.JoinSecret
 		}
 		return ended{code: refused.Code}
 	}
@@ -618,7 +640,7 @@ func (s *session) serve(changed <-chan struct{}) ended {
 	if err != nil {
 		return s.failure(err)
 	}
-	c.registered = true
+	c.registered, s.registered = true, true
 	active := s.transport.endpoint
 	if len(registration.Endpoints) > 0 {
 		c.endpoints = unique(registration.Endpoints)
@@ -659,7 +681,7 @@ func (s *session) end(err error) ended {
 		return ended{stopped: true}
 	}
 	if errors.Is(err, context.DeadlineExceeded) {
-		return ended{registered: s.client.registered, code: wire.CodeTimeout}
+		return ended{registered: s.registered, code: wire.CodeTimeout}
 	}
 	return s.failure(err)
 }
@@ -900,6 +922,8 @@ func (s *session) verify(m *wire.Netmap) string {
 	}
 	if next := trust.Announce(m.KeyNext); next != nil {
 		s.client.config.Handle(KeyAnnounced{*next})
+	} else if m.KeyNext == nil && trust.Withdraw(m.Ticket, Now()) {
+		s.client.config.Handle(KeyWithdrawn{})
 	}
 	return ""
 }

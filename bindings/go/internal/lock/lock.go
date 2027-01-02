@@ -146,6 +146,17 @@ func (l *NetworkLock) WithStateDir(dir *statedir.Dir) *wire.Error {
 	return l.persist(l.policyVersion, l.policySHA256, l.revokedGrants, l.revokedNodes, l.revokedBefore)
 }
 
+// Enrolled returns the saved state of a member that enrolled with the grant in
+// token, which restarting needs no new admission for, or nil.
+func Enrolled(dir *statedir.Dir, nodeKey wire.NodeID, token *wire.JoinToken) *NetworkLock {
+	saved, err := FromStateDir(dir, nodeKey)
+	if err != nil || saved == nil || saved.networkKey != token.Lock.NetworkKey ||
+		saved.proof.Grant != wire.NewPeerLock(token.Lock.Grant.EncodeSigned(token.Lock.GrantSignature), nil).Grant {
+		return nil
+	}
+	return saved
+}
+
 // FromStateDir rebuilds a NetworkLock from a persisted lock.json when a node
 // restarts without a join key. Returns (nil, nil) when no lock.json exists.
 func FromStateDir(dir *statedir.Dir, nodeKey wire.NodeID) (*NetworkLock, *wire.Error) {

@@ -32,7 +32,13 @@ class PeerMiddleware:
     The value is a dictionary with the peer's `key`, `name`, `tags` and `ip6`,
     or None when the connection did not arrive through the node's exposed service
     (a health check from the local machine, for example). The request is never
-    rejected because the identity is unknown.
+    rejected because the identity is unknown. None means "unknown caller":
+    never treat it as local or trusted.
+
+    Turn off the server's proxy header handling (`uvicorn --no-proxy-headers`).
+    Every connection from the exposed port comes from 127.0.0.1, which uvicorn
+    trusts by default, so a peer sending X-Forwarded-For would replace the
+    address the peer is looked up by.
 
     The node can be the asyncio node from `latchet.up()` or the blocking node from
     `latchet.sync.up()`; `whois` is a plain call in both.

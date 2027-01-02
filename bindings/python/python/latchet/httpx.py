@@ -116,8 +116,15 @@ async def httpx_client(node: Any, **kwargs: Any) -> Any:
             except httpx.ProxyError as error:
                 raise _network_error(httpx, request, str(error)) from error
 
+    # httpx applies these only to the transport it builds itself, never to a
+    # mounted one, so a private CA or a client certificate would be dropped.
+    options = {
+        name: kwargs[name]
+        for name in ("verify", "cert", "trust_env", "http1", "http2", "limits")
+        if name in kwargs
+    }
     mounts = {
-        "http://": Transport(proxy=socks5_proxy),
-        "https://": Transport(proxy=http_proxy),
+        "http://": Transport(proxy=socks5_proxy, **options),
+        "https://": Transport(proxy=http_proxy, **options),
     }
     return httpx.AsyncClient(mounts=mounts, **kwargs)

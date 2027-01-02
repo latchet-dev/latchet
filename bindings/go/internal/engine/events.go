@@ -237,7 +237,7 @@ func (n *Node) emitConnectionEvent(event session.Event) {
 	n.broadcastEvent(marshalEvent(map[string]any{
 		"kind":   "connection",
 		"peer":   event.Peer.String(),
-		"proto":  string(event.Proto),
+		"proto":  event.Proto.String(),
 		"port":   event.Port,
 		"result": string(event.Result),
 		"ts":     event.Time,

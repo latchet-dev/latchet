@@ -5,6 +5,7 @@ use std::os::fd::{FromRawFd, IntoRawFd, OwnedFd};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use latchet_tun::exit_names::{ExitNames, Reply};
 use latchet_tun::{dns, lock_responder, Responder, TcpFlow};
 use tokio::io::{unix::AsyncFd, AsyncReadExt, AsyncWriteExt};
 
@@ -45,26 +46,46 @@ async fn system_answer(question: &[u8]) -> Option<Vec<u8>> {
     Some(answer)
 }
 
-async fn exchange(flow: &mut TcpFlow, resolver: &Mutex<Responder>) -> Option<()> {
+async fn exchange(
+    flow: &mut TcpFlow,
+    resolver: &Mutex<Responder>,
+    exit_names: &Arc<ExitNames>,
+) -> Option<()> {
     let len = usize::from(flow.read_u16().await.ok()?);
     if len > dns::MAX_MESSAGE {
         return None;
     }
     let mut query = vec![0; len];
     flow.read_exact(&mut query).await.ok()?;
-    let mut answer = lock_responder(resolver).packet_answer(&query, latchet_tun::now_ms())?;
-    if answer[3] & 15 == 5 {
-        // Send only the normalized question produced by the responder.
-        answer[2..4].copy_from_slice(&[1, 0]);
-        answer = system_answer(&answer).await?;
-    }
+    let now = latchet_tun::now_ms();
+    let taken = exit_names.reply(&lock_responder(resolver), &query, now);
+    let answer = match taken {
+        Some(Reply::Now(answer)) => answer?,
+        Some(Reply::Later(later)) => later.await?,
+        None => {
+            let mut answer = lock_responder(resolver).packet_answer(&query, now)?;
+            if answer[3] & 15 == 5 {
+                // Send only the normalized question produced by the responder.
+                answer[2..4].copy_from_slice(&[1, 0]);
+                answer = system_answer(&answer).await?;
+            }
+            answer
+        }
+    };
     flow.write_u16(answer.len() as u16).await.ok()?;
     flow.write_all(&answer).await.ok()
 }
 
-pub(crate) async fn serve_dns(mut flow: TcpFlow, resolver: Arc<Mutex<Responder>>) {
-    while let Ok(Some(())) =
-        tokio::time::timeout(Duration::from_secs(15), exchange(&mut flow, &resolver)).await
+pub(crate) async fn serve_dns(
+    mut flow: TcpFlow,
+    resolver: Arc<Mutex<Responder>>,
+    exit_names: Arc<ExitNames>,
+) {
+    while let Ok(Some(())) = tokio::time::timeout(
+        Duration::from_secs(15),
+        exchange(&mut flow, &resolver, &exit_names),
+    )
+    .await
     {}
     let _ = flow.shutdown().await;
 }

@@ -31,8 +31,10 @@ let proxy = try await node.proxy()
 
 A node has to be told where its key lives. `stateDirectory:` keeps the key and
 the identity across runs; on iOS use a folder inside the app's Application
-Support directory. `ephemeral: true` keeps the key in memory and gives a new
-identity on every start. Passing neither, or both, fails with
+Support directory. Give the node a folder of its own: it is left out of iCloud
+and computer backups, because a key restored to another device would make two
+devices one node. A new device joins again. `ephemeral: true` keeps the key in
+memory and gives a new identity on every start. Passing neither, or both, fails with
 `invalid_argument`.
 
 The call signatures are in the [Swift reference](../../docs/reference/api-swift.md).

@@ -1,6 +1,7 @@
 package control
 
 import (
+	"slices"
 	"sync"
 	"time"
 
@@ -91,6 +92,19 @@ func (t *Trust) Announce(next *wire.ServerKeyNext) *statedir.NextKey {
 	}
 	t.next = &statedir.NextKey{Key: next.Key, At: next.At}
 	return t.next
+}
+
+// Withdraw forgets an announced key that the server no longer announces, as one
+// restored from before the announcement does. ticket is from a whole map without
+// one: the pinned key has to have signed it and still be accepted.
+func (t *Trust) Withdraw(ticket wire.Ticket, now uint64) bool {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if t.next == nil || !slices.Contains(t.accepted(now), t.pinned) || !t.pinned.Verify(ticket.SigningInput(), ticket.Signature) {
+		return false
+	}
+	t.next = nil
+	return true
 }
 
 // Pin moves to the key a server proved to own. It reports whether that was a

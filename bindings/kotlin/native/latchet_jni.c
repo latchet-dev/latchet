@@ -640,6 +640,15 @@ JNIEXPORT void JNICALL Java_dev_latchet_Native_setPowerMode(JNIEnv *env, jclass 
     }
 }
 
+JNIEXPORT void JNICALL Java_dev_latchet_Native_networkChanged(JNIEnv *env, jclass cls, jlong node) {
+    (void)cls;
+    char *error = NULL;
+    int32_t status = latchet_network_changed((latchet_node)node, &error);
+    if (status != LATCHET_OK) {
+        throw_error(env, status, error);
+    }
+}
+
 JNIEXPORT void JNICALL Java_dev_latchet_Native_ping(JNIEnv *env, jclass cls, jlong node, jbyteArray target,
                                                     jint timeout_ms) {
     (void)cls;

@@ -181,6 +181,21 @@ class LabTest {
     }
 
     @Test
+    @Order(3)
+    fun closingAStreamThenItsSocketLeavesOtherConnectionsAlone() {
+        lab()
+        runBlocking {
+            val first = client.dial(echoTarget, echoPort, 1.minutes)
+            first.inputStream.close()
+            // The next connection gets the descriptor number just released.
+            client.dial(echoTarget, echoPort, 1.minutes).use { second ->
+                first.close()
+                assertEquals("still open", String(echoThrough(second, "still open".toByteArray())))
+            }
+        }
+    }
+
+    @Test
     @Order(4)
     fun unpublishedPortIsRefusedWithItsCode() {
         lab()

@@ -15,6 +15,8 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
+import { setFlagsFromString } from 'node:v8'
+import { runInNewContext } from 'node:vm'
 
 import native from '../native.js'
 import { withDeadline } from '../lab/harness.mjs'
@@ -789,3 +791,54 @@ test('ping() validates target, delegates to native, and fails after shutdown', a
   assert.equal(afterClose.code, 'cancelled')
 })
 
+
+test('a running node outlives the references the program drops', async () => {
+  setFlagsFromString('--expose-gc')
+  const gc = runInNewContext('gc')
+  const collect = async () => {
+    await new Promise((resolve) => setImmediate(resolve))
+    gc()
+  }
+  let node = new Node({
+    expose: async () => ({ port: 80, local: '127.0.0.1:80', close() {} }),
+    shutdown: async () => {},
+  })
+  await node.expose(80, '127.0.0.1:80')
+  const ref = new WeakRef(node)
+  node = null
+  await collect()
+  assert.ok(ref.deref(), 'collecting the node would unpublish the port')
+
+  await ref.deref().shutdown()
+  await collect()
+  assert.equal(ref.deref(), undefined, 'a stopped node must not be kept')
+})
+
+test('an exception in a connection handler does not close the server', () => {
+  const index = JSON.stringify(
+    new URL('../index.js', import.meta.url).pathname,
+  )
+  const script = `
+    const { Server } = require(${index})
+    let accepted = 0
+    const server = new Server({
+      port: 5000,
+      accept: async () =>
+        accepted++ < 2 ? { peer: null } : new Promise(() => {}),
+      close: async () => console.log('unpublished'),
+    })
+    process.on('uncaughtException', (error) => console.log('uncaught', error.message))
+    let handled = 0
+    server.on('connection', () => {
+      console.log('connection', ++handled)
+      if (handled === 1) throw new Error('boom')
+    })
+  `
+  const result = spawnSync(process.execPath, ['-e', script], {
+    encoding: 'utf8',
+  })
+  assert.equal(result.status, 0, result.stderr)
+  assert.match(result.stdout, /uncaught boom/)
+  assert.match(result.stdout, /connection 2/)
+  assert.doesNotMatch(result.stdout, /unpublished/)
+})

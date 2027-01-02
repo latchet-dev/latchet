@@ -633,7 +633,9 @@ fn invalid_address() -> PyErr {
 #[pyclass(module = "latchet._latchet")]
 pub struct Listener {
     inner: Arc<tokio::sync::Mutex<Option<latchet::TcpListener>>>,
-    cancel: Arc<tokio::sync::Notify>,
+    // A flag, not a notification: every accept has to see it, including the
+    // ones still waiting their turn for the listener.
+    closed: tokio::sync::watch::Sender<bool>,
     port: u16,
 }
 
@@ -641,18 +643,9 @@ impl Listener {
     fn new(listener: latchet::TcpListener, port: u16) -> Self {
         Self {
             inner: Arc::new(tokio::sync::Mutex::new(Some(listener))),
-            cancel: Arc::new(tokio::sync::Notify::new()),
+            closed: tokio::sync::watch::Sender::new(false),
             port,
         }
-    }
-}
-
-impl Drop for Listener {
-    fn drop(&mut self) {
-        // A pending accept holds the only other reference to the listener. Waking
-        // it lets the last reference go, which withdraws the published port.
-        self.cancel.notify_waiters();
-        self.cancel.notify_one();
     }
 }
 
@@ -667,7 +660,9 @@ impl Listener {
     /// Wait for the next connection from the network.
     pub fn accept<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
         let inner = self.inner.clone();
-        let cancel = self.cancel.clone();
+        // Dropping the listener drops the sender, which also ends the wait. That
+        // lets the last reference go and withdraws the published port.
+        let mut closed = self.closed.subscribe();
         let port = self.port;
         py_future(py, async move {
             let (stream, peer) = {
@@ -676,8 +671,9 @@ impl Listener {
                     return Err(listener_closed());
                 };
                 tokio::select! {
+                    biased;
+                    _ = closed.wait_for(|closed| *closed) => return Err(listener_closed()),
                     accepted = listener.accept() => accepted.map_err(from_error)?,
-                    _ = cancel.notified() => return Err(listener_closed()),
                 }
             };
             let info = PeerInfo::from_peer(&peer);
@@ -688,12 +684,8 @@ impl Listener {
     /// Stop listening and unpublish the port.
     pub fn close<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
         let inner = self.inner.clone();
-        let cancel = self.cancel.clone();
+        self.closed.send_replace(true);
         py_future(py, async move {
-            // Wake every accept that is already pending, and leave one permit for
-            // an accept that starts after the listener has been taken away.
-            cancel.notify_waiters();
-            cancel.notify_one();
             let mut guard = inner.lock().await;
             guard.take();
             Ok(())

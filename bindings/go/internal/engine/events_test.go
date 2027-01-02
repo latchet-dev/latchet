@@ -130,6 +130,9 @@ func TestEventStreamEmitsAllParityKindsAndDrainsOnFinish(t *testing.T) {
 		if parsed["kind"] != want {
 			t.Fatalf("event %d: got kind=%v, want %s (%s)", i, parsed["kind"], want, payload)
 		}
+		if want == "connection" && parsed["proto"] != "tcp" {
+			t.Fatalf("connection event: proto=%q", parsed["proto"])
+		}
 		if i == len(wantKinds)-1 && parsed["state"] != Stopped {
 			t.Fatalf("final control event: got state=%v, want %s", parsed["state"], Stopped)
 		}
