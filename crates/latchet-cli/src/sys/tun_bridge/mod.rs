@@ -338,31 +338,33 @@ pub async fn start(
 }
 
 /// Pumps one network UDP association through two bounded channels.
+///
+/// The directions do not wait for each other. The flow at the other end of the
+/// channels sends before it receives again: with both channels full, each side
+/// would otherwise wait for the other for good.
 pub(super) fn spawn_udp_pump(
     socket: latchet_core::udp::UdpSocket,
 ) -> (mpsc::Sender<Vec<u8>>, mpsc::Receiver<Vec<u8>>) {
     let (to_network, mut outbound) = mpsc::channel::<Vec<u8>>(crate::tun::UDP_QUEUE);
     let (inbound, from_network) = mpsc::channel::<Vec<u8>>(crate::tun::UDP_QUEUE);
     tokio::spawn(async move {
-        loop {
-            tokio::select! {
-                payload = outbound.recv() => match payload {
-                    Some(payload) => {
-                        if socket.send(&payload).is_err() {
-                            break;
-                        }
-                    }
-                    None => break,
-                },
-                received = socket.recv() => match received {
-                    Some(payload) => {
-                        if inbound.send(payload).await.is_err() {
-                            break;
-                        }
-                    }
-                    None => break,
-                },
+        let send = async {
+            while let Some(payload) = outbound.recv().await {
+                if socket.send(&payload).is_err() {
+                    break;
+                }
             }
+        };
+        let receive = async {
+            while let Some(payload) = socket.recv().await {
+                if inbound.send(payload).await.is_err() {
+                    break;
+                }
+            }
+        };
+        tokio::select! {
+            () = send => {}
+            () = receive => {}
         }
         socket.close();
     });
